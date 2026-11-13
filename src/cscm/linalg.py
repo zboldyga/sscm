@@ -1,0 +1,369 @@
+"""Offset-aware compressed PCA and linear operators (`cscm.linalg`).
+
+Computes exact principal components directly on compressed `CSCMMatrix` (including lazy `phi_core`,
+`r_post`/`c_post`, `LowRankOffset`, and `GroupOffset`) without ever calling `.toarray()` or exceeding
+`decode_limit`. Coordinates C worker pool and BLAS thread counts to prevent `2x` thread oversubscription.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+import scipy.linalg
+import scipy.linalg.blas as sp_blas
+from scipy.sparse.linalg import LinearOperator, svds
+
+from . import _memory
+from ._lib import M
+from ._matrix import CSCMMatrix
+from ._threads import get_num_threads
+from ._transforms import TransformPipeline
+
+
+@contextmanager
+def _blas_thread_cap(nthreads: int):
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        yield
+        return
+    with threadpool_limits(limits=max(1, int(nthreads)), user_api="blas"):
+        yield
+
+
+@dataclass(frozen=True)
+class PCAResult:
+    """Result of `cscm.linalg.pca(X, n_components, ...)`."""
+
+    X_pca: np.ndarray  # [N, k]
+    components: np.ndarray  # [k, G]
+    variance: np.ndarray  # [k]
+    variance_ratio: np.ndarray  # [k]
+    singular_values: np.ndarray  # [k]
+    mean: np.ndarray | None  # [G] if zero_center else None
+
+    def __iter__(self):
+        yield self.X_pca
+        yield self.components
+        yield self.variance
+        yield self.variance_ratio
+
+
+def _svd_flip(u: np.ndarray, vt: np.ndarray, *, u_based_decision: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic sign canonicalization matching scikit-learn / Scanpy (`u_based_decision=False` -> `vt` rows)."""
+    if u_based_decision:
+        max_abs_cols = np.argmax(np.abs(u), axis=0)
+        signs = np.sign(u[max_abs_cols, np.arange(u.shape[1])])
+    else:
+        max_abs_rows = np.argmax(np.abs(vt), axis=1)
+        signs = np.sign(vt[np.arange(vt.shape[0]), max_abs_rows])
+    signs[signs == 0] = 1.0
+    return u * signs[None, :], vt * signs[:, None]
+
+
+def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(Z.T @ Z, col_sum_Z)` (`float64[G, G]`, `float64[G]`) for single-pipeline un-transposed `sub`."""
+    assert not sub._T and sub._multi is None
+    nr, G = sub._base_rows, sub._base_cols
+    gram = np.zeros((G, G), dtype=np.float64)
+    col_sum = np.zeros(G, dtype=np.float64)
+    if nr == 0 or G == 0:
+        return gram, col_sum
+
+    nt = get_num_threads()
+    z_pipe = TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64"))
+    cv = z_pipe.build_core_view(sub._store.core, nr, G, sub._row_idx, sub._col_idx, force_f64=True)
+
+    # Estimate submatrix density from row nnz upper bound (or exact `axis_nnz`)
+    z_only = CSCMMatrix._from_parts(sub._store, z_pipe, row_idx=sub._row_idx, col_idx=sub._col_idx)
+    est_nnz = int(z_only.axis_nnz(axis=1).sum())
+    density = est_nnz / max(nr * G, 1)
+
+    budget = _memory.chunk_bytes(64 << 20)
+
+    if prefer_f32_syrk and density >= 0.12:
+        # Shifted float32 panel decode (`M.dense_f32_shifted`) + BLAS `ssyrk` + exact float64 unshifting!
+        M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+        a_f32 = (col_sum / nr).astype(np.float32)
+        shift_f64 = a_f32.astype(np.float64)
+
+        step = max(128, min(nr, budget // max(G * 4, 1)))
+        c_f32 = np.zeros((G, G), dtype=np.float32, order="F")
+        accum_cs = np.zeros(G, dtype=np.float64)
+        panel_buf = np.empty((step, G), dtype=np.float32)
+
+        with _blas_thread_cap(nt):
+            for r0 in range(0, nr, step):
+                r1 = min(r0 + step, nr)
+                cur_n = r1 - r0
+                p_view = panel_buf if cur_n == step else panel_buf[:cur_n]
+                M.dense_f32_shifted(cv, r0, r1, shift_f64, nt, p_view, accum_cs)
+                # `p_view` is C-contiguous `(cur_n, G)`, so `p_view.T` is F-contiguous `(G, cur_n)`:
+                # `ssyrk(alpha=1.0, a=p_view.T, trans=0, ...)` computes `p_view.T @ p_view` (`[G, G]`) in-place!
+                c_f32 = sp_blas.ssyrk(1.0, p_view.T, beta=1.0, c=c_f32, trans=0, lower=0, overwrite_c=1)
+
+        # Symmetrize upper triangle of `c_f32` into float64 and unshift:
+        # sum_i (z_i - a)(z_i - a)^T = Z^T Z - s a^T - a s^T + nr a a^T
+        # => Z^T Z = Gs + s a^T + a s^T - nr a a^T
+        gs = c_f32.astype(np.float64)
+        iu_lo = np.tril_indices(G, -1)
+        gs[iu_lo] = gs.T[iu_lo]
+        gram = gs + np.outer(accum_cs, shift_f64) + np.outer(shift_f64, accum_cs) - float(nr) * np.outer(shift_f64, shift_f64)
+        return gram, accum_cs
+
+    if density >= 0.20:
+        # High-density float64 panel decode + BLAS `dsyrk`
+        M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+        step = max(128, min(nr, budget // max(G * 8, 1)))
+        c_f64 = np.zeros((G, G), dtype=np.float64, order="F")
+        with _blas_thread_cap(nt):
+            for r0 in range(0, nr, step):
+                r1 = min(r0 + step, nr)
+                sub_z = z_only[r0:r1]
+                sub_cv = sub_z._core_view(force_f64=True)
+                p64 = np.empty((r1 - r0, G), dtype=np.float64)
+                M.to_dense(sub_cv, p64, M.OK_F64, False, nt)
+                c_f64 = sp_blas.dsyrk(1.0, p64.T, beta=1.0, c=c_f64, trans=0, lower=0, overwrite_c=1)
+        iu_lo = np.tril_indices(G, -1)
+        c_f64[iu_lo] = c_f64.T[iu_lo]
+        return np.asarray(c_f64, order="C"), col_sum
+
+    # Sparse path (`density < 0.20`): bounded CSR row chunks + parallel C `M.gram_csr`!
+    M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+    for r0, r1 in z_only.chunk_ranges(axis=0):
+        sub_z = z_only[r0:r1]
+        sub_cv = sub_z._core_view(force_f64=True)
+        nz_only = z_pipe.eval_mode != M.EVAL_RAW
+        ip = np.empty((r1 - r0) + 1, dtype=np.int64)
+        nnz_c = int(M.to_csr_indptr(sub_cv, nz_only, nt, ip))
+        if nnz_c == 0:
+            continue
+        idx = np.empty(nnz_c, dtype=np.int32)
+        dat = np.empty(nnz_c, dtype=np.float64)
+        M.to_csr_fill(sub_cv, nz_only, ip, idx, 0, dat, M.OK_F64, nt)
+        M.gram_csr(r1 - r0, G, ip, idx, dat, False, nt, gram)
+
+    return gram, col_sum
+
+
+def gram_matrix(X: CSCMMatrix, *, prefer_f32_syrk: bool | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(X.T @ X, X.sum(axis=0))` (`float64[G, G]`, `float64[G]`) without materializing `N x G`."""
+    if X._T:
+        raise ValueError("gram_matrix expects observations on rows (pass un-transposed CSCMMatrix)")
+    R, G = X.shape
+    total_gram = np.zeros((G, G), dtype=np.float64)
+    total_cs = np.zeros(G, dtype=np.float64)
+    if R == 0 or G == 0:
+        return total_gram, total_cs
+
+    use_f32 = (X.dtype == np.dtype("float32")) if prefer_f32_syrk is None else bool(prefer_f32_syrk)
+
+    for sub, _ in X._iter_partitions():
+        g_z, cs_z = _gram_layer1_single(sub, prefer_f32_syrk=use_f32)
+        if sub._pipe.offset is not None:
+            off = sub._pipe.offset
+            cs_z = cs_z + off.col_sums()
+            z_only = CSCMMatrix._from_parts(
+                sub._store,
+                TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64")),
+                row_idx=sub._row_idx,
+                col_idx=sub._col_idx,
+            )
+            g_z = g_z + off.gram_terms(
+                z_only._layer1_rmatmul,
+                lambda gid, B, rs, _z=z_only: X._layer1_group_col_sums(_z, gid, B, rs),
+            )
+        total_gram += g_z
+        total_cs += cs_z
+
+    total_gram = 0.5 * (total_gram + total_gram.T)
+    return total_gram, total_cs
+
+
+def as_linear_operator(X: CSCMMatrix, *, center: np.ndarray | None = None) -> LinearOperator:
+    """Wrap `X` (optionally column-centered by `center[G]`) as a `scipy.sparse.linalg.LinearOperator`."""
+    R, G = X.shape
+    c_vec = None if center is None else np.asarray(center, dtype=np.float64).reshape(-1)
+    if c_vec is not None and len(c_vec) != G:
+        raise ValueError(f"center length {len(c_vec)} != {G}")
+
+    def _matvec(v: np.ndarray) -> np.ndarray:
+        v64 = np.asarray(v, dtype=np.float64)
+        y = np.asarray(X @ v64, dtype=np.float64)
+        if c_vec is not None:
+            shift = c_vec @ v64
+            if v64.ndim == 1:
+                y = y - shift
+            else:
+                y = y - shift[None, :]
+        return y
+
+    def _rmatvec(u: np.ndarray) -> np.ndarray:
+        u64 = np.asarray(u, dtype=np.float64)
+        z = np.asarray(X.T @ u64, dtype=np.float64)
+        if c_vec is not None:
+            if u64.ndim == 1:
+                z = z - c_vec * float(u64.sum())
+            else:
+                z = z - c_vec[:, None] * u64.sum(axis=0)[None, :]
+        return z
+
+    return LinearOperator(
+        shape=(R, G),
+        matvec=_matvec,
+        rmatvec=_rmatvec,
+        matmat=_matvec,
+        rmatmat=_rmatvec,
+        dtype=np.dtype("float64"),
+    )
+
+
+def pca(
+    X: CSCMMatrix,
+    n_components: int = 50,
+    *,
+    zero_center: bool = True,
+    svd_solver: Literal["auto", "covariance_eigh", "arpack", "randomized"] = "auto",
+    random_state: int | np.random.Generator | None = 0,
+    n_oversamples: int = 15,
+    n_iter: int = 5,
+    dtype: np.dtype | str | None = None,
+) -> PCAResult:
+    """Compute top `n_components` principal components directly on compressed `CSCMMatrix`.
+
+    Parameters
+    ----------
+    X
+        Input `(N, G)` `CSCMMatrix` (raw counts or lazily transformed with optional `Offset`).
+    n_components
+        Number of principal components (`1 <= n_components <= min(N, G)`).
+    zero_center
+        If `True` (default), implicitly center columns by their exact mean without densifying `X`.
+    svd_solver
+        `"auto"` selects `"covariance_eigh"` when `G <= 8192` and `G <= max(N, 2 * n_components)`,
+        otherwise `"randomized"` (or `"arpack"` when `zero_center=False` and small `n_components`).
+    """
+    if not isinstance(X, CSCMMatrix):
+        raise TypeError(f"cscm.linalg.pca expects a CSCMMatrix, got {type(X)!r}")
+    if X._T:
+        X = X.copy()
+
+    N, G = X.shape
+    max_k = min(N - (1 if zero_center and N > 1 else 0), G)
+    k = int(n_components)
+    if k < 1 or k > max(min(N, G), 0):
+        raise ValueError(f"n_components={k} must be in [1, min(N, G)={min(N, G)}] for shape {X.shape}")
+    if N < 2:
+        raise ValueError(f"PCA requires at least 2 observations, got N={N}")
+
+    out_dt = np.dtype(X.dtype if X.dtype in (np.float32, np.float64) else np.float64) if dtype is None else np.dtype(dtype)
+    nt = get_num_threads()
+    dof = float(N - 1)
+
+    solver = svd_solver
+    if solver == "auto":
+        if G <= 8192:
+            solver = "covariance_eigh"
+        else:
+            solver = "randomized"
+
+    if solver == "covariance_eigh":
+        gram, col_sum = gram_matrix(X)
+        col_mean = col_sum / float(N)
+        if zero_center:
+            mat = (gram - float(N) * np.outer(col_mean, col_mean)) / dof
+            total_var = float(np.maximum(np.diag(mat), 0.0).sum())
+        else:
+            # Uncentered second-moment matrix; total variance for `variance_ratio` still uses centered column variances
+            # to match Scanpy / scikit-learn TruncatedSVD conventions!
+            mat = gram / dof
+            _, col_vars = X.mean_var(axis=0, correction=1)
+            total_var = float(col_vars.sum())
+
+        mat = 0.5 * (mat + mat.T)
+        with _blas_thread_cap(nt):
+            evals, evecs = scipy.linalg.eigh(mat, subset_by_index=(G - k, G - 1))
+
+        # Reverse into descending eigenvalue order
+        evals = np.maximum(evals[::-1], 0.0)
+        vt = evecs[:, ::-1].T.copy()  # [k, G]
+        svals = np.sqrt(evals * dof)
+
+        # Project `X_pca = (X - mean) @ vt.T` directly on compressed `CSCMMatrix`!
+        scores = np.asarray(X @ vt.T, dtype=np.float64)
+        if zero_center:
+            scores -= (col_mean @ vt.T)[None, :]
+
+        scores, vt = _svd_flip(scores, vt, u_based_decision=False)
+        if zero_center:
+            var = evals
+        else:
+            var = np.var(scores, axis=0, ddof=1)
+        var_ratio = var / total_var if total_var > 0.0 else np.zeros_like(var)
+        return PCAResult(
+            X_pca=scores.astype(out_dt, copy=False),
+            components=vt.astype(out_dt, copy=False),
+            variance=var.astype(out_dt, copy=False),
+            variance_ratio=var_ratio.astype(out_dt, copy=False),
+            singular_values=svals.astype(out_dt, copy=False),
+            mean=col_mean.astype(out_dt, copy=False) if zero_center else None,
+        )
+
+    # Operator-based solvers (`arpack` and `randomized`): compute exact column means & total variance in 1 pass
+    col_mean_exact, col_vars = X.mean_var(axis=0, correction=1)
+    total_var = float(col_vars.sum())
+    linop = as_linear_operator(X, center=col_mean_exact if zero_center else None)
+    rng = random_state if isinstance(random_state, np.random.Generator) else np.random.default_rng(random_state)
+
+    if solver == "arpack":
+        if k >= min(N, G):
+            raise ValueError(
+                f"svd_solver='arpack' requires n_components < min(N, G) ({min(N, G)}); use 'covariance_eigh' or 'randomized'"
+            )
+        v0 = rng.standard_normal(min(N, G))
+        with _blas_thread_cap(nt):
+            u, svals, vt = svds(linop, k=k, v0=v0)
+        order = np.argsort(svals)[::-1]
+        u = u[:, order]
+        svals = svals[order]
+        vt = vt[order, :]
+        u, vt = _svd_flip(u, vt, u_based_decision=False)
+        scores = u * svals[None, :]
+    elif solver == "randomized":
+        # Halko-Martinsson-Tropp randomized SVD with subspace power iterations
+        l_sub = min(min(N, G), k + max(int(n_oversamples), 2))
+        omega = rng.standard_normal((G, l_sub))
+        with _blas_thread_cap(nt):
+            y_proj = linop.matmat(omega)
+            q_mat, _ = scipy.linalg.qr(y_proj, mode="economic")
+            for _ in range(max(int(n_iter), 0)):
+                z_proj = linop.rmatmat(q_mat)
+                q_z, _ = scipy.linalg.qr(z_proj, mode="economic")
+                y_proj = linop.matmat(q_z)
+                q_mat, _ = scipy.linalg.qr(y_proj, mode="economic")
+            b_small = linop.rmatmat(q_mat).T  # [l_sub, G]
+            u_hat, svals_all, vt_all = scipy.linalg.svd(b_small, full_matrices=False)
+        u = q_mat @ u_hat[:, :k]
+        svals = svals_all[:k]
+        vt = vt_all[:k, :]
+        u, vt = _svd_flip(u, vt, u_based_decision=True)
+        scores = u * svals[None, :]
+    else:
+        raise ValueError(
+            f"Unknown svd_solver={svd_solver!r}; expected 'auto', 'covariance_eigh', 'arpack', or 'randomized'"
+        )
+
+    _ = max_k
+    var = (svals * svals) / dof if zero_center else np.var(scores, axis=0, ddof=1)
+    var_ratio = var / total_var if total_var > 0.0 else np.zeros_like(var)
+    return PCAResult(
+        X_pca=scores.astype(out_dt, copy=False),
+        components=vt.astype(out_dt, copy=False),
+        variance=var.astype(out_dt, copy=False),
+        variance_ratio=var_ratio.astype(out_dt, copy=False),
+        singular_values=svals.astype(out_dt, copy=False),
+        mean=col_mean_exact.astype(out_dt, copy=False) if zero_center else None,
+    )

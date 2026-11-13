@@ -70,6 +70,8 @@ CorruptFormatError = M.CorruptFormatError
 CscmBytes = M.CscmBytes
 CoreStore = M.CoreStore
 CoreView = M.CoreView
+HEADER_BYTES: int = M.HEADER_BYTES
+PAD_BYTES: int = M.PAD_BYTES
 
 
 def active_isa() -> str:
