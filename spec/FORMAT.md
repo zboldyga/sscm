@@ -1,0 +1,168 @@
+# CSCM Binary Format Specification (`v1.0`)
+
+Status: **Frozen for `v1.0.x`** (`version_major = 1`, `version_minor = 0`).
+
+A Compressed Sparse Count Matrix (`CSCM`) store represents an immutable `N x G` 2D non-negative integer count matrix (`0 <= count <= 2^32 - 1`) in two self-contained little-endian byte streams:
+
+1. **`data` (`CSCMDAT\x01`)**: 64-byte framed header followed by `N` concatenated, byte-aligned `S2c` compressed row records.
+2. **`aux` (`CSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 `FOR-256`/Rice-compressed metadata sections (`row_byte_len`, `cell_nnz`, `cell_excess`, `gene_nnz_st`, `src_of_stored`, and optional `row_order`).
+
+All multi-byte integers are unsigned or two's-complement signed **little-endian**. All bitstreams are **LSB-first** within bytes (`bit_pos` resides at byte `bit_pos >> 3`, bit `bit_pos & 7`).
+
+---
+
+## 1. Stream Framing & Integrity (`xxHash64`)
+
+### 1.1 `data` Header (`64` bytes, offsets `0..64`)
+
+| Byte Offset | Type | Field | Description |
+|---|---|---|---|
+| `0..8` | `char[8]` | `magic` | Exact ASCII + version tag `"CSCMDAT\x01"` (`43 53 43 4D 44 41 54 01`). |
+| `8..10` | `uint16` | `version_major` | `1` (readers MUST reject `version_major != 1`). |
+| `10..12` | `uint16` | `version_minor` | `0` (readers MUST accept `>= 0` when `flags` has no unknown bits). |
+| `12..13` | `uint8` | `endianness` | `1` = little-endian (readers MUST reject `!= 1`). |
+| `13..14` | `uint8` | `S` | Active feature segments (`0 <= S <= 64`; `S == 0` iff `total_nnz == 0`). |
+| `14..15` | `uint8` | `ndense` | Dense bitmap segments `[0, ndense)` (`0 <= ndense <= S`). |
+| `15..16` | `uint8` | `flags` | Bit `0`: `pos_mode` (`0` = CRice-64 enabled, `1` = disabled). Bits `1..7` MUST be `0`. |
+| `16..24` | `uint64` | `n_rows` | Logical row count `N` (`0 <= N <= 2^62`). |
+| `24..32` | `uint64` | `n_cols` | Logical column count `G` (`0 <= G <= 2^31 - 1`). |
+| `32..40` | `uint64` | `total_nnz` | Total stored nonzeros across all `N` rows (`0 <= total_nnz <= N * G`). |
+| `40..48` | `uint64` | `payload_bytes` | Exact byte length of record payload (`data[64 : 64 + payload_bytes]`). |
+| `48..56` | `uint64` | `payload_xxh64` | `XXH64(data[64 : 64 + payload_bytes], seed=0)`. |
+| `56..64` | `uint64` | `header_xxh64` | `XXH64(data[0 : 56], seed=0)`. |
+
+**In-Memory Tail Padding (`CSCM_PAD = 64`):**
+When loaded into RAM, implementations MUST allocate at least **`64` trailing zero bytes** immediately after `data[64 + payload_bytes]` so branchless 64-bit, 128-bit NEON, 256-bit AVX2, and 512-bit AVX-512 bit-readers never read past heap bounds on the final record.
+
+---
+
+### 1.2 `aux` Header (`64` bytes, offsets `0..64`) & Fixed Layout Table (`480` bytes, offsets `64..544`)
+
+#### `aux` Header (`0..64`)
+
+| Byte Offset | Type | Field | Description |
+|---|---|---|---|
+| `0..8` | `char[8]` | `magic` | Exact tag `"CSCMAUX\x01"` (`43 53 43 4D 41 55 58 01`). |
+| `8..10` | `uint16` | `version_major` | `1`. |
+| `10..12` | `uint16` | `version_minor` | `0`. |
+| `12..13` | `uint8` | `endianness` | `1` (little-endian). |
+| `13..14` | `uint8` | `S` | Must equal `data.S`. |
+| `14..15` | `uint8` | `ndense` | Must equal `data.ndense`. |
+| `15..16` | `uint8` | `flags` | Bit `0`: `pos_mode`; Bit `1`: `gene_nnz_exact`; Bit `2`: `has_row_order`; Bit `3`: `row_order_u64`; Bit `4`: `cell_excess_u64`; Bit `5`: `gene_nnz_u64`; Bits `6..7` = `0`. |
+| `16..24` | `uint64` | `n_rows` | Must equal `data.n_rows` (`N`). |
+| `24..32` | `uint64` | `n_cols` | Must equal `data.n_cols` (`G`). |
+| `32..40` | `uint64` | `total_nnz` | Must equal `data.total_nnz`. |
+| `40..48` | `uint64` | `payload_bytes` | Exact byte length of `aux[64 : 64 + payload_bytes]` (`>= 480`). |
+| `48..56` | `uint64` | `payload_xxh64` | `XXH64(aux[64 : 64 + payload_bytes], seed=0)`. |
+| `56..64` | `uint64` | `header_xxh64` | `XXH64(aux[0 : 56], seed=0)`. |
+
+#### Fixed Layout Table (`64..544`, `480` bytes)
+
+| Byte Offset | Type | Field | Description |
+|---|---|---|---|
+| `64..68` | `uint32` | `RG` | Row-group stride (`>= 1`, default `2048`). |
+| `68..72` | `uint32` | `band` | Target dense-band width (`>= 1`, default `256`). |
+| `72..76` | `uint32` | `max_value` | Maximum integer count in store (`0` iff `total_nnz == 0`). |
+| `76..80` | `uint32` | `reserved0` | Must be `0`. |
+| `80..340` | `int32[65]` | `seg_lo` | `0 == seg_lo[0] < seg_lo[1] < ... < seg_lo[S] <= G`; trailing entries `0`. |
+| `340..404` | `uint8[64]` | `wm` | Bit width (`0..32`) of `(m_s - 1)` in active segment `s` header (`0 <= s < S`). |
+| `404..468` | `uint8[64]` | `wl` | Bit width (`1..32`) of payload bit-length `L_s` in active segment `s` header (`0 <= s < S`). |
+| `468..472` | `uint32` | `reserved1` | Must be `0`. |
+| `472..520` | `uint64[6]` | `sec_len` | Byte lengths of the 6 metadata sections packed consecutively starting at byte `544`. |
+| `520..544` | `uint64[3]` | `reserved2` | Must be `{0, 0, 0}`. |
+
+`480 + sum(sec_len[0..5])` MUST equal `aux.payload_bytes`.
+
+#### Metadata Sections (`544 .. 64 + payload_bytes`)
+
+1. **Section 0 (`row_byte_len`, `N` `uint32` elements, `FOR-256`/Rice):** Byte length of each stored row record `r` in `data` payload. Cumulative `uint64` sum yields `row_byte_off[0..N]` with `row_byte_off[0] = 0` and `row_byte_off[N] == data.payload_bytes`.
+2. **Section 1 (`cell_nnz`, `N` `uint32` elements, `FOR-256`/Rice):** Exact nonzero count of each stored row (`0 <= cell_nnz[r] <= seg_lo[S]`); `sum(cell_nnz) == total_nnz`.
+3. **Section 2 (`cell_excess`, `N` elements):** Per-stored-row `cell_total[r] - cell_nnz[r]`. Encoded via `FOR-256`/Rice (`uint32`) when `cell_excess_u64 == 0`, or raw little-endian `uint64[N]` when `cell_excess_u64 == 1`.
+4. **Section 3 (`gene_nnz_st`, `G` elements):** Per-stored-column nonzero count (`gene_nnz[src_of_stored[g]]`). Encoded via `FOR-256`/Rice (`uint32`) when `gene_nnz_u64 == 0`, or raw little-endian `uint64[G]` when `gene_nnz_u64 == 1`.
+5. **Section 4 (`src_of_stored`, `G` `uint32` elements, `FOR-256`/Rice):** Bijective permutation of `0 .. G-1` mapping stored column ID -> logical source column ID. Within every active segment `[seg_lo[s], seg_lo[s+1])`, `src_of_stored` is strictly ascending.
+6. **Section 5 (`row_order`, `0` bytes when `has_row_order == 0`, else `N` elements):** Bijective permutation of `0 .. N-1` mapping stored row `r` -> logical source row `row_order[r]`. Encoded via `FOR-256`/Rice (`uint32`) when `row_order_u64 == 0`, or raw little-endian `uint64[N]` when `row_order_u64 == 1`.
+
+---
+
+## 2. `FOR-256` / Rice Metadata Codec (`pack_u32` / `unpack_u32`)
+
+Given `n` `uint32` integers (`0` bytes when `n == 0`), values are partitioned into blocks of `cnt = min(256, n - i0)` elements (`i0 = 0, 256, ...`):
+
+1. **Block Minimum `mn`:**
+   - Bit `0` == `0`: `mn = 0` (`1` bit).
+   - Bit `0` == `1`: `5`-bit `(bmn - 1)` (`bmn in 1..32`), followed by `bmn`-bit unsigned `mn`.
+2. **6-bit Block `mode`:**
+   - `mode == 0`: All `cnt` elements equal `mn` (`0` payload bits).
+   - `1 <= mode <= 32` (`FOR-b`, `b = mode`): `cnt` consecutive `b`-bit unsigned deltas `d[i]`, reconstructed as `mn + d[i]` (`uint32` modular or exact non-overflowing `mn + d[i] < 2^32`).
+   - `33 <= mode <= 55` (`Rice-k`, `k = mode - 33 in 0..22`):
+     - If `k > 0`: `cnt` consecutive `k`-bit low remainders `r[i]`.
+     - `cnt` unary quotients `q[i]`: `q[i]` zero bits terminated by a `1` bit, reconstructed as `mn + r[i] + (q[i] << k)`.
+   - `mode > 55`: Invalid (MUST be rejected as `CSCM_ECORRUPT`).
+3. **Byte Alignment:** `(8 - (bit_pos & 7)) & 7` zero bits pad the end of the array to an exact byte boundary.
+
+---
+
+## 3. `S2c` Cell Record Bitstream (`data[64 + row_byte_off[r] : 64 + row_byte_off[r+1]]`)
+
+Let `b0 = row_byte_off[r]`, `b1 = row_byte_off[r+1]`, `rec_bytes = b1 - b0`:
+
+- **Empty Row (`cell_nnz[r] == 0`):** `rec_bytes == 0` (`0` bits).
+- **Non-Empty Row (`cell_nnz[r] >= 1`):** `rec_bytes >= 1`, starting at bit `0` of `rec = data + 64 + b0`:
+  1. **`seg_mask` (`S` bits):** Bit `s` (`0 <= s < S`) is `1` iff segment `s` has `m_s >= 1` nonzeros in row `r` (`seg_mask != 0`).
+  2. **Zone 0 — Active Segment Headers** (for each set bit `s` of `seg_mask` in ascending order):
+     - `(m_s - 1)` in `wm[s]` bits (`m_s = 1` when `wm[s] == 0`). Readers MUST verify `1 <= m_s <= U_s = seg_lo[s+1] - seg_lo[s]`.
+     - If `s >= ndense`: `disk_tag` in `2` bits (`0` = `CRice-64`, `1` = `EF-64`, `2` = `Bitmap-64`, `3` = `Absent-EF-64`). If `s < ndense`, `disk_tag` is implicitly `2` (`Bitmap-64`) and `0` tag bits are stored.
+     - `L_s` in `wl[s]` bits: exact bit length of segment `s`'s payload in Zone 1.
+  3. **Zone 1 — Active Segment Payloads** (for each set bit `s` of `seg_mask` in ascending order, `L_s` bits total; let `m = m_s`, `U = U_s`, `ncp = (m - 1) >> 6`):
+     - **Position Container (`0 <= ids[0] < ... < ids[m-1] < U`):**
+       - `disk_tag == 0` (**`CRice-64`**, valid only when `s >= ndense && pos_mode == 0 && U <= 65535`):
+         - `k` (`4` bits, `0..15`).
+         - If `m > 64`: `u_tot` (`16` bits).
+         - If `m > 64`: `ncp` 32-bit checkpoints `(ids[64*c + 63] & 0xFFFF) | (u_acc << 16)`.
+         - If `k > 0`: `m` `k`-bit gap remainders (`gaps[0] = ids[0]`, `gaps[i] = ids[i] - ids[i-1] - 1`).
+         - Unary gap quotients (`u_tot` bits): `(gaps[i] >> k)` zero bits + `1` bit for `i = 0..m-1`.
+       - `disk_tag == 1` (**`EF-64`**):
+         - `l = max(0, bit_length(U // m) - 1)`, `max_hq = (U - 1) >> l`, `pcw = bit_length(max_hq)` if `m > 64` else `0`.
+         - `m` `l`-bit low parts `ids[i] & ((1 << l) - 1)`.
+         - `ncp` `pcw`-bit checkpoints `ids[64*(c+1)] >> l` (when `m > 64 && pcw > 0`).
+         - `(m + max_hq)`-bit high unary bitvector with `1`s at `(ids[i] >> l) + i`.
+       - `disk_tag == 2` (**`Bitmap-64`**):
+         - If `m > 64 && U > 1024`: `ncp` checkpoints of `bit_length(U - 1)` bits storing `ids[64*(c+1)]`.
+         - `U`-bit presence bitmap (`bit g == 1` iff `g` is present).
+       - `disk_tag == 3` (**`Absent-EF-64`**, valid when `s >= ndense` and every 64-present-entry window spans `<= 1024` local IDs):
+         - If `m == U`: `0` bits (`ids[i] = i`).
+         - If `m < U` (`z = U - m`): if `m > 64`, `ncp` checkpoints of `bit_length(U - 1)` bits storing `ids[64*(c+1)]`, followed by uncheckpointed `EF(z, U)` over the `z` absent local IDs.
+     - **Value Block (`vals[0..m-1] >= 1`):**
+       - Bit `0` == `1`: **All-ones fast path** (`vals[0..m-1] = 1`, `1` bit total).
+       - Bit `0` == `0`: **7-bit header `vhdr`** (`k = (vhdr >> 1) & 7`, `np_u = (vhdr >> 4) & 3`, `has_ovf = (vhdr >> 6) & 1`, `np_u <= 2`, `vmax_base = (np_u + 1) << k`, `idx_w = bit_length(m - 1)` if `m > 1` else `0`):
+         - `k` transposed remainder bit-planes `R[0..k-1]` of `m` bits each.
+         - Quotient planes:
+           - `np_u == 0`: `0` bits.
+           - `np_u == 1`: `E1` bitmap (`m` bits).
+           - `np_u == 2`: `(q1_cnt - 1)` in `idx_w` bits (`1 <= q1_cnt <= m`), `E1` (`m` bits), `ncp` checkpoints of `bit_length(q1_cnt)` bits (if `m > 64`), and `X2` (`q1_cnt` bits).
+         - Overflow patch table (iff `has_ovf == 1`):
+           - `(n_ovf - 1)` in `idx_w` bits (`1 <= n_ovf <= m`), `vw_code` in `5` bits (`val_w = 32` if `vw_code == 31` else `vw_code`).
+           - `n_ovf` strictly ascending `(ov_idx, ov_ext)` pairs of `idx_w + val_w` bits each, setting `vals[ov_idx] = vmax_base + 1 + ov_ext`.
+  4. **Record Padding:** `(8 - (end_bit & 7)) & 7` zero bits; `((end_bit + 7) >> 3)` MUST equal `rec_bytes` and `sum_s m_s` MUST equal `cell_nnz[r]`.
+
+---
+
+## 4. `.h5ad` and `.zarr` Container Encoding (`IOSpec("cscm_matrix", "1.0.0")`)
+
+Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
+
+- Group attributes:
+  - `encoding-type`: `"cscm_matrix"`
+  - `encoding-version`: `"1.0.0"`
+  - `shape`: `[N, G]` (`int64[2]`)
+  - `logical_dtype`: NumPy dtype string (e.g., `"int32"`, `"int64"`, `"uint32"`, `"float32"`, `"float64"`)
+  - Optional `store_ref`: string group path inside the same `.h5ad`/`.zarr` container when multiple `AnnData` layers share one immutable backing `Store` (HDF5 hard-links `data` and `aux` datasets; Zarr references `store_ref`).
+- Datasets / Arrays:
+  - `data`: `uint8[64 + data_payload_bytes]` — written **contiguous and unfiltered** in HDF5 (`chunks=None, compression=None`) for parallel `pread`, and in `16–64 MiB` uncompressed byte chunks in Zarr.
+  - `aux`: `uint8[64 + aux_payload_bytes]` — contiguous unfiltered `uint8`.
+- Optional `transform` subgroup (present iff the matrix carries a lazy 2-layer count transformation `Diag(r_post) * phi_core(X) * Diag(c_post) + Offset`):
+  - `ops_codes` (`int32[n_ops]`), `ops_scalars` (`float64[n_ops]`), and `op_vec_<i>` (`float64` 1D vectors for `ROWMUL`/`COLMUL`).
+  - Optional `r_post` (`float64[N]`), `c_post` (`float64[G]`).
+  - Optional `offset` subgroup:
+    - `kind == "low_rank"`: `u` (`float64[N, r]`), `v` (`float64[G, r]`).
+    - `kind == "group"`: `group_id` (`int32[N]`), `table` (`float64[B, G]`).
