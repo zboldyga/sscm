@@ -4,10 +4,10 @@ from __future__ import annotations
 
 __version__ = "1.0.0"
 
-from . import linalg
+from . import linalg, scverse
 from ._io import ENCODING_TYPE, ENCODING_VERSION, convert_h5ad, read_elem, read_rows, write_elem
 from ._lib import CorruptFormatError, active_isa, cpu_features
-from ._matrix import CSCMMatrix, Matrix, PerformanceAdvisory, PerformanceReport, hstack, vstack
+from ._matrix import CSCMMatrix, Matrix, PerformanceAdvisory, PerformanceReport, from_csr_chunks, hstack, vstack
 from ._memory import CSCMMemoryError, available_memory, decode_limit, get_decode_limit, set_decode_limit
 from ._store import Store
 from ._threads import get_num_threads, num_threads, set_num_threads, usable_cpus
@@ -42,8 +42,10 @@ __all__ = [
     "PCAResult",
     "pca",
     "linalg",
+    "scverse",
     "vstack",
     "hstack",
+    "from_csr_chunks",
     "encode_csr",
     "encode_csr_chunks",
     "encode_dense",

@@ -44,6 +44,7 @@ class PCAResult:
     variance_ratio: np.ndarray  # [k]
     singular_values: np.ndarray  # [k]
     mean: np.ndarray | None  # [G] if zero_center else None
+    solver: str = "covariance_eigh"
 
     def __iter__(self):
         yield self.X_pca
@@ -277,10 +278,10 @@ def pca(
             mat = (gram - float(N) * np.outer(col_mean, col_mean)) / dof
             total_var = float(np.maximum(np.diag(mat), 0.0).sum())
         else:
-            # Uncentered second-moment matrix; total variance for `variance_ratio` still uses centered column variances
-            # to match Scanpy / scikit-learn TruncatedSVD conventions!
+            # Uncentered second-moment matrix; `TruncatedSVD` (`zero_center=False`) uses `ddof=0` (`correction=0`)
+            # for both `explained_variance_` and `explained_variance_ratio_` in scikit-learn / Scanpy!
             mat = gram / dof
-            _, col_vars = X.mean_var(axis=0, correction=1)
+            _, col_vars = X.mean_var(axis=0, correction=0)
             total_var = float(col_vars.sum())
 
         mat = 0.5 * (mat + mat.T)
@@ -301,7 +302,7 @@ def pca(
         if zero_center:
             var = evals
         else:
-            var = np.var(scores, axis=0, ddof=1)
+            var = np.var(scores, axis=0, ddof=0)
         var_ratio = var / total_var if total_var > 0.0 else np.zeros_like(var)
         return PCAResult(
             X_pca=scores.astype(out_dt, copy=False),
@@ -310,13 +311,18 @@ def pca(
             variance_ratio=var_ratio.astype(out_dt, copy=False),
             singular_values=svals.astype(out_dt, copy=False),
             mean=col_mean.astype(out_dt, copy=False) if zero_center else None,
+            solver="covariance_eigh",
         )
 
     # Operator-based solvers (`arpack` and `randomized`): compute exact column means & total variance in 1 pass
-    col_mean_exact, col_vars = X.mean_var(axis=0, correction=1)
+    col_mean_exact, col_vars = X.mean_var(axis=0, correction=1 if zero_center else 0)
     total_var = float(col_vars.sum())
     linop = as_linear_operator(X, center=col_mean_exact if zero_center else None)
-    rng = random_state if isinstance(random_state, np.random.Generator) else np.random.default_rng(random_state)
+    rng = (
+        random_state
+        if isinstance(random_state, (np.random.Generator, np.random.RandomState))
+        else np.random.default_rng(random_state)
+    )
 
     if solver == "arpack":
         if k >= min(N, G):
@@ -357,7 +363,7 @@ def pca(
         )
 
     _ = max_k
-    var = (svals * svals) / dof if zero_center else np.var(scores, axis=0, ddof=1)
+    var = (svals * svals) / dof if zero_center else np.var(scores, axis=0, ddof=0)
     var_ratio = var / total_var if total_var > 0.0 else np.zeros_like(var)
     return PCAResult(
         X_pca=scores.astype(out_dt, copy=False),
@@ -366,4 +372,5 @@ def pca(
         variance_ratio=var_ratio.astype(out_dt, copy=False),
         singular_values=svals.astype(out_dt, copy=False),
         mean=col_mean_exact.astype(out_dt, copy=False) if zero_center else None,
+        solver=solver,
     )

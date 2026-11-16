@@ -581,13 +581,13 @@ class CSCMMatrix:
         if base_ax == 1:
             budget = _memory.chunk_bytes(64 << 20)
             other = max(self.shape[1 - ax], 1)
-            step = max(64, min(max_rows, budget // max(other * 8, 1)))
+            step = max(1, min(max_rows, budget // max(other * 12, 1)))
             return [(i, min(i + step, n)) for i in range(0, n, step)]
 
         # Row-axis chunking guided by exact `cell_nnz` when available
         if max_nnz is None:
             budget = _memory.chunk_bytes(64 << 20)
-            max_nnz = max(250_000, budget // 16)
+            max_nnz = max(1, budget // 16)
         if self._multi is None and not self.has_offset:
             cnnz = self._store.cell_nnz if self._row_idx is None else self._store.cell_nnz[self._row_idx]
             cum = np.empty(n + 1, dtype=np.int64)
@@ -603,7 +603,7 @@ class CSCMMatrix:
                 lo = hi
             return ranges
 
-        step = max(64, min(max_rows, _memory.chunk_bytes(64 << 20) // max(self.shape[1 - ax] * 8, 1)))
+        step = max(1, min(max_rows, _memory.chunk_bytes(64 << 20) // max(self.shape[1 - ax] * 8, 1)))
         return [(i, min(i + step, n)) for i in range(0, n, step)]
 
     # ------------------------------------------------------------------
@@ -1209,8 +1209,9 @@ class CSCMMatrix:
             base = self._base_matrix()
             if out is None and not self.has_offset and base._multi is None and c_dt == dt:
                 cv = base._core_view()
-                # `res` with shape (C_base, R_base) in C-order is `res.T` with shape (R_base, C_base) in F-order!
-                M.to_dense(cv, res, ok_tag, not col_major, nt)
+                # When col_major=False, `res` is (C_base, R_base) C-contiguous == (R_base, C_base) F-contiguous.
+                # When col_major=True, `res` is (C_base, R_base) F-contiguous, so `res.T` is (R_base, C_base) C-contiguous.
+                M.to_dense(cv, res.T if col_major else res, ok_tag, not col_major, nt)
                 return res
             tmp = base.toarray(order="F" if not col_major else "C")
             res[...] = tmp.T
@@ -1226,10 +1227,11 @@ class CSCMMatrix:
             if c_dt == res.dtype and (
                 (not col_major and res.flags["C_CONTIGUOUS"]) or (col_major and res.flags["F_CONTIGUOUS"])
             ):
-                M.to_dense(cv, res, ok_tag, col_major, nt)
+                # When `res` is F-contiguous `(R, C)`, `res.T` is C-contiguous `(C, R)` over the same column-major memory!
+                M.to_dense(cv, res.T if col_major else res, ok_tag, col_major, nt)
                 return res
             buf = np.empty((R, C), dtype=c_dt, order="F" if col_major else "C")
-            M.to_dense(cv, buf, ok_tag, col_major, nt)
+            M.to_dense(cv, buf.T if col_major else buf, ok_tag, col_major, nt)
             res[...] = buf
             return res
 
@@ -1237,7 +1239,7 @@ class CSCMMatrix:
         cv_f64 = self._core_view(force_f64=True)
         off = self._pipe.offset
         assert off is not None
-        step = max(256, min(4096, _memory.chunk_bytes(64 << 20) // max(C * 8, 1)))
+        step = max(1, min(4096, _memory.chunk_bytes(64 << 20) // max(C * 8, 1)))
         for r0 in range(0, R, step):
             r1 = min(r0 + step, R)
             sub_mat = self[r0:r1]
@@ -1932,6 +1934,48 @@ class CSCMMatrix:
             out += np.count_nonzero(base[r0:r1].toarray(), axis=0)
         return out
 
+    def count_nonzero(self, axis: int | None = None) -> int | np.ndarray:
+        """Return exact non-zero count (`int` when `axis is None`, `int64` 1D array when `axis in (0, 1)`)."""
+        if axis is None:
+            return self.nnz
+        return self.axis_nnz(axis=axis)
+
+    def is_nonnegative_integer(self) -> bool:
+        """Check whether all entries are non-negative integers without full-matrix decoding."""
+        if self.is_identity and (self.dtype != np.dtype("float32") or self._store.max_value <= 16_777_216):
+            return True
+        if self.dtype.kind == "u" or self.dtype == np.dtype("bool"):
+            return True
+        if self.dtype.kind == "i":
+            R, C = self.shape
+            return True if (R == 0 or C == 0) else bool(self.min() >= 0)
+        base = self._base_matrix()
+        if not base.has_offset:
+            for r0, r1 in base.chunk_ranges(axis=0):
+                d = base[r0:r1].tocsr().data
+                if len(d) > 0 and (np.signbit(d).any() or np.any((d % 1) != 0)):
+                    return False
+            return True
+        for r0, r1 in base.chunk_ranges(axis=0):
+            blk = base[r0:r1].toarray()
+            if blk.size > 0 and (np.signbit(blk).any() or np.any((blk % 1) != 0)):
+                return False
+        return True
+
+    def power(self, n: float | int, dtype=None) -> CSCMMatrix:
+        """Element-wise power `self ** n` with optional output `dtype`."""
+        res = self**n
+        return res if dtype is None else res.astype(dtype)
+
+    def _default_sum_dtype(self) -> np.dtype:
+        if self.dtype.kind == "u":
+            return np.dtype("uint64")
+        if self.dtype.kind in ("i", "b"):
+            return np.dtype("int64")
+        if self.dtype == np.dtype("float32"):
+            return np.dtype("float32")
+        return np.dtype("float64")
+
     def sum(self, axis: int | None = None, dtype=None, out: np.ndarray | None = None, keepdims: bool = False):
         R, C = self.shape
         if axis is not None:
@@ -1944,6 +1988,34 @@ class CSCMMatrix:
         base = self._base_matrix()
         bR, bC = base._base_rows, base._base_cols
         nt = get_num_threads()
+        tgt_dt = np.dtype(dtype) if dtype is not None else self._default_sum_dtype()
+
+        # Match NumPy semantics when summing floating values into an explicit integer accumulator (`np.sum(f, dtype=int64)`
+        # truncates each element to `tgt_dt` before summing!)
+        if dtype is not None and tgt_dt.kind in ("i", "u") and self.dtype.kind == "f" and not base.is_identity:
+            if ax is None:
+                tot_i = tgt_dt.type(0)
+                if not base.has_offset:
+                    for r0, r1 in base.chunk_ranges(axis=0):
+                        d = base[r0:r1].tocsr().data.astype(tgt_dt)
+                        tot_i = tgt_dt.type(tot_i + d.sum(dtype=tgt_dt))
+                else:
+                    for r0, r1 in base.chunk_ranges(axis=0):
+                        tot_i = tgt_dt.type(tot_i + np.sum(base[r0:r1].toarray(), dtype=tgt_dt))
+                return self._wrap_axis_result(tot_i, None, (R, C), keepdims, out)
+            base_ax = (1 - ax) if self._T else ax
+            acc = np.zeros(bR if base_ax == 1 else bC, dtype=tgt_dt)
+            for r0, r1 in base.chunk_ranges(axis=0):
+                if not base.has_offset:
+                    csr_b = base[r0:r1].tocsr().astype(tgt_dt)
+                    s_b = np.asarray(csr_b.sum(axis=base_ax, dtype=tgt_dt)).reshape(-1)
+                else:
+                    s_b = np.sum(base[r0:r1].toarray(), axis=base_ax, dtype=tgt_dt)
+                if base_ax == 1:
+                    acc[r0:r1] = s_b
+                else:
+                    acc += s_b
+            return self._wrap_axis_result(acc, ax, (R, C), keepdims, out)
 
         # Fast O(N) metadata shortcut for untransformed counts without column subsetting
         if (
@@ -1952,12 +2024,6 @@ class CSCMMatrix:
             and (self.dtype != np.dtype("float32") or base._store.max_value <= 16_777_216)
         ):
             ct = base._store.cell_total if base._row_idx is None else base._store.cell_total[base._row_idx]
-            default_dt = (
-                np.dtype("uint64")
-                if self.dtype.kind == "u"
-                else (np.dtype("int64") if self.dtype.kind == "i" else np.dtype("float64"))
-            )
-            tgt_dt = np.dtype(dtype) if dtype is not None else default_dt
             if ax is None:
                 tot = int(ct.sum(dtype=np.uint64))
                 val_s = tgt_dt.type(tot)
@@ -1968,7 +2034,6 @@ class CSCMMatrix:
 
         if base.is_raw:
             cv = base._core_view()
-            tgt_dt = np.dtype(dtype) if dtype is not None else (np.dtype("uint64") if self.dtype.kind == "u" else np.dtype("int64"))
             if ax is None:
                 rs = np.zeros(bR, dtype=np.uint64)
                 M.reduce_u64(cv, nt, rs, None, None, None, None, None, None, None)
@@ -1984,7 +2049,6 @@ class CSCMMatrix:
             return self._wrap_axis_result(cs.astype(tgt_dt), ax, (R, C), keepdims, out)
 
         # Transformed or offset-bearing float64 accumulation
-        tgt_dt = np.dtype(dtype) if dtype is not None else np.dtype("float64")
         if ax is None:
             r_sums = self.sum(axis=1, dtype=np.float64)
             val_f = tgt_dt.type(r_sums.sum(dtype=np.float64))
@@ -2014,7 +2078,8 @@ class CSCMMatrix:
 
     def mean(self, axis: int | None = None, dtype=None, out: np.ndarray | None = None, keepdims: bool = False):
         R, C = self.shape
-        tgt_dt = np.dtype(dtype) if dtype is not None else np.dtype("float64")
+        default_mean_dt = np.dtype("float32") if self.dtype == np.dtype("float32") else np.dtype("float64")
+        tgt_dt = np.dtype(dtype) if dtype is not None else default_mean_dt
         if axis is None:
             denom = R * C
             s = float(self.sum(axis=None, dtype=np.float64))
@@ -2028,6 +2093,54 @@ class CSCMMatrix:
         with np.errstate(divide="ignore", invalid="ignore"):
             m = s / denom if denom > 0 else np.full_like(s, np.nan)
         return self._wrap_axis_result(m.astype(tgt_dt, copy=False), ax, (R, C), keepdims, out)
+
+    def nanmean(self, axis: int | None = None, dtype=None) -> np.ndarray | np.floating:
+        """Compute `NaN`-ignoring mean without full-matrix decoding."""
+        R, C = self.shape
+        default_dt = np.dtype("float32") if self.dtype == np.dtype("float32") else np.dtype("float64")
+        tgt_dt = np.dtype(dtype) if dtype is not None else default_dt
+        if R == 0 or C == 0:
+            if axis is None:
+                return tgt_dt.type(np.nan)
+            ax = axis if axis >= 0 else axis + 2
+            return np.full(C if ax == 0 else R, np.nan, dtype=tgt_dt)
+
+        # Fast path when pipeline contains no NaNs: identical to `mean()`
+        s_probe = self.sum(axis=None, dtype=np.float64)
+        if np.isfinite(s_probe):
+            return self.mean(axis=axis, dtype=tgt_dt)
+
+        base = self._base_matrix()
+        if axis is None:
+            tot_s = 0.0
+            tot_n = 0
+            for r0, r1 in base.chunk_ranges(axis=0):
+                blk = base[r0:r1].toarray().astype(np.float64, copy=False)
+                fin = ~np.isnan(blk)
+                tot_n += int(fin.sum())
+                tot_s += float(np.nansum(blk))
+            return tgt_dt.type(tot_s / tot_n if tot_n > 0 else np.nan)
+
+        ax = axis if axis >= 0 else axis + 2
+        base_ax = (1 - ax) if self._T else ax
+        bR, bC = base._base_rows, base._base_cols
+        if base_ax == 1:
+            res = np.empty(bR, dtype=np.float64)
+            for r0, r1 in base.chunk_ranges(axis=0):
+                blk = base[r0:r1].toarray().astype(np.float64, copy=False)
+                with np.errstate(invalid="ignore"):
+                    res[r0:r1] = np.nanmean(blk, axis=1)
+            return res.astype(tgt_dt, copy=False)
+
+        col_s = np.zeros(bC, dtype=np.float64)
+        col_n = np.zeros(bC, dtype=np.int64)
+        for r0, r1 in base.chunk_ranges(axis=0):
+            blk = base[r0:r1].toarray().astype(np.float64, copy=False)
+            col_n += (~np.isnan(blk)).sum(axis=0)
+            col_s += np.nansum(blk, axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            m = np.where(col_n > 0, col_s / col_n, np.nan)
+        return m.astype(tgt_dt, copy=False)
 
     def mean_var(self, axis: int = 0, *, correction: int | float = 0) -> tuple[np.ndarray, np.ndarray]:
         """Exact `float64` `(mean, var)` along `axis` (`0` or `1`) in 1 pass, including `Offset` cross-terms."""
@@ -2231,20 +2344,45 @@ class CSCMMatrix:
             out[out_r] = sub_out
         return out
 
+    row_topn_sums = row_topn
+
     def group_reduce(
         self,
         codes: np.ndarray | Sequence[int],
         n_groups: int,
         *,
         clip_hi: np.ndarray | None = None,
-        clip_per_group: bool = False,
+        clip: np.ndarray | None = None,
+        clip_per_group: bool | None = None,
         want_nnz: bool = True,
         want_sum: bool = True,
         want_sumsq: bool = True,
+        nnz: bool | None = None,
+        sum: bool | None = None,  # noqa: A002
+        sumsq: bool | None = None,
     ) -> dict[str, np.ndarray]:
         """Grouped per-column `nnz`, `sum`, and `sumsq` across row group `codes` (`-1` ignored)."""
         if self._T:
-            raise ValueError("group_reduce requires an un-transposed CSCMMatrix (rows = observations)")
+            return self.copy().group_reduce(
+                codes,
+                n_groups,
+                clip_hi=clip_hi,
+                clip=clip,
+                clip_per_group=clip_per_group,
+                want_nnz=want_nnz,
+                want_sum=want_sum,
+                want_sumsq=want_sumsq,
+                nnz=nnz,
+                sum=sum,
+                sumsq=sumsq,
+            )
+        if nnz is not None or sum is not None or sumsq is not None:
+            want_nnz = bool(nnz)
+            want_sum = bool(sum)
+            want_sumsq = bool(sumsq)
+        if clip is not None and clip_hi is None:
+            clip_hi = clip
+
         R, C = self.shape
         K = int(n_groups)
         if K < 0:
@@ -2269,6 +2407,18 @@ class CSCMMatrix:
         clip_arr = None
         if clip_hi is not None:
             clip_arr = np.ascontiguousarray(clip_hi, dtype=np.float64)
+            if clip_per_group is None:
+                if clip_arr.ndim == 2 and clip_arr.shape[0] == 1:
+                    clip_arr = np.ascontiguousarray(clip_arr[0])
+                    clip_per_group = False
+                elif clip_arr.ndim == 2 and clip_arr.shape[0] == K:
+                    clip_per_group = True
+                else:
+                    clip_per_group = False
+            elif not clip_per_group and clip_arr.ndim == 2 and clip_arr.shape[0] == 1:
+                clip_arr = np.ascontiguousarray(clip_arr[0])
+        else:
+            clip_per_group = bool(clip_per_group)
 
         if self.has_offset:
             # Exact grouped streaming when offset is present (bounded row chunks, zero full-matrix dense alloc)
@@ -2328,6 +2478,36 @@ class CSCMMatrix:
             res["sumsq"] = out_sumsq
         return res
 
+    def group_mean_var(
+        self,
+        codes: np.ndarray | Sequence[int],
+        n_groups: int,
+        *,
+        correction: int | float = 0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute grouped per-column `(mean, var, counts)` in 1 pass (`float64[K, C], float64[K, C], int64[K]`)."""
+        R, C = self.shape
+        K = int(n_groups)
+        c_arr = np.ascontiguousarray(codes, dtype=np.int32)
+        if c_arr.ndim != 1 or len(c_arr) != R:
+            raise ValueError(f"codes must be 1D of length {R}, got {c_arr.shape}")
+        valid = (c_arr >= 0) & (c_arr < K)
+        counts = np.bincount(c_arr[valid], minlength=K)[:K].astype(np.int64) if K > 0 and np.any(valid) else np.zeros(K, dtype=np.int64)
+        if R == 0 or C == 0 or K == 0:
+            nan_m = np.full((K, C), np.nan, dtype=np.float64)
+            return nan_m, nan_m.copy(), counts
+
+        red = self.group_reduce(c_arr, K, sum=True, sumsq=True)
+        s1 = red["sum"]
+        s2 = red["sumsq"]
+        cnt_col = counts[:, None].astype(np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mean = np.where(cnt_col > 0.0, s1 / cnt_col, np.nan)
+            dof = cnt_col - float(correction)
+            ss = np.maximum(s2 - s1 * mean, 0.0)
+            var = np.where(dof > 0.0, ss / dof, np.nan)
+        return mean, var, counts
+
     def wilcoxon(
         self,
         group_id: np.ndarray | Sequence[int],
@@ -2369,7 +2549,7 @@ class CSCMMatrix:
         if n_tot < 2:
             return out_z
 
-        col_step = max(16, min(256, _memory.chunk_bytes(64 << 20) // max(R * 8 * 2, 1)))
+        col_step = max(1, min(256, _memory.chunk_bytes(64 << 20) // max(R * 8 * 2, 1)))
         from scipy.stats import rankdata
 
         pos_mask = gid >= 0
@@ -2870,7 +3050,7 @@ def hstack(
         CSCMMatrix._from_parts(m._store, TransformPipeline(dtype=np.dtype("uint32")), row_idx=m._row_idx, col_idx=m._col_idx, transposed=m._T)
         for m in mats
     ]
-    step = max(256, min(8192, _memory.chunk_bytes(64 << 20) // max(sum(m.shape[1] for m in mats) * 4, 1)))
+    step = max(1, min(8192, _memory.chunk_bytes(64 << 20) // max(sum(m.shape[1] for m in mats) * 4, 1)))
     from ._writer import encode_csr_chunks
 
     if R == 0:
@@ -2903,3 +3083,41 @@ def hstack(
         col_cur += gm
 
     return CSCMMatrix._from_parts(new_store, TransformPipeline((), None, cp_merged, off_merged, out_dt))
+
+
+def from_csr_chunks(
+    chunks: Any,
+    n_cols: int | None = None,
+    *,
+    shape: tuple[int, int] | None = None,
+    dtype: Any = None,
+    RG: int = 2048,
+    band: int = 256,
+    dense_p: float = 0.28,
+    S: int | None = None,
+    pos_mode: int = 0,
+    validate: bool = False,
+) -> CSCMMatrix:
+    """Stream an iterable of CSR row blocks directly into a compressed `CSCMMatrix`."""
+    from ._writer import encode_csr_chunks
+
+    if n_cols is None and shape is not None:
+        n_cols = int(shape[1])
+
+    it = iter(chunks)
+    first = next(it, None)
+    if first is None:
+        if n_cols is None:
+            raise ValueError("n_cols is required when chunks is empty")
+        out_dt = np.dtype("float32") if dtype is None else np.dtype(dtype)
+        st = encode_csr_chunks((), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, pos_mode=pos_mode, validate=validate)
+        return CSCMMatrix(st, dtype=out_dt)
+
+    out_dt = np.dtype(first.dtype) if dtype is None else np.dtype(dtype)
+
+    def _chain():
+        yield first
+        yield from it
+
+    st = encode_csr_chunks(_chain(), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, pos_mode=pos_mode, validate=validate)
+    return CSCMMatrix(st, dtype=out_dt)

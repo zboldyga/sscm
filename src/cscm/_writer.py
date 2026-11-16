@@ -264,6 +264,7 @@ def encode_csr(
 def encode_csr_chunks(
     chunks: Sequence[sp.spmatrix | sp.sparray],
     *,
+    n_cols: int | None = None,
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
@@ -274,8 +275,18 @@ def encode_csr_chunks(
     """Encode a sequence of CSR row chunks into a single `Store` without concatenating them in CSR first."""
     chunk_list = list(chunks)
     if not chunk_list:
-        raise ValueError("chunks must be non-empty")
-    G = int(chunk_list[0].shape[1])
+        if n_cols is None:
+            raise ValueError("chunks must be non-empty when n_cols is not provided")
+        return encode_csr(
+            sp.csr_matrix((0, int(n_cols)), dtype=np.uint32),
+            RG=RG,
+            band=band,
+            dense_p=dense_p,
+            S=S,
+            pos_mode=pos_mode,
+            validate=validate,
+        )
+    G = int(chunk_list[0].shape[1]) if n_cols is None else int(n_cols)
     for i, c in enumerate(chunk_list):
         if int(c.shape[1]) != G:
             raise ValueError(f"Chunk {i} has {c.shape[1]} columns, expected {G}")
