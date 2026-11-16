@@ -41,6 +41,7 @@ class Store:
         if validate_records:
             self._core.validate_records(get_num_threads())
 
+        self._data_buf = data_buf
         self._aux_buf = aux_buf
         self._aux_len = int(len(memoryview(aux_buf)))
         self._data_logical_len = int(data_logical_len)
@@ -138,9 +139,14 @@ class Store:
         return int(seg_lo[nd]) if (len(seg_lo) > 1 and nd > 0) else 0
 
     def framed_data_view(self) -> memoryview:
-        """Return a read-only `memoryview` of the framed `CSCMDAT\\x01` stream (`data_logical_len` bytes)."""
-        raw = self._core.framed_data_bytes()
-        return memoryview(raw)[: self._data_logical_len]
+        """Return a read-only zero-copy `memoryview` of the framed `CSCMDAT\\x01` stream (`data_logical_len` bytes)."""
+        return memoryview(self._data_buf).cast("B")[: self._data_logical_len]
+
+    def payload_view(self) -> memoryview:
+        """Return a read-only zero-copy `memoryview` of the raw cell-record payload bytes (excluding 64B header)."""
+        from ._lib import HEADER_BYTES
+
+        return memoryview(self._data_buf).cast("B")[HEADER_BYTES : self._data_logical_len]
 
     def framed_aux_view(self) -> memoryview:
         """Return a read-only `memoryview` of the framed `CSCMAUX\\x01` stream."""

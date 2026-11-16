@@ -4,7 +4,7 @@ from __future__ import annotations
 
 __version__ = "1.0.0"
 
-from . import linalg, scverse
+from . import cuda, linalg, scverse, torch
 from ._io import ENCODING_TYPE, ENCODING_VERSION, convert_h5ad, read_elem, read_rows, write_elem
 from ._lib import CorruptFormatError, active_isa, cpu_features
 from ._matrix import CSCMMatrix, Matrix, PerformanceAdvisory, PerformanceReport, from_csr_chunks, hstack, vstack
@@ -43,6 +43,8 @@ __all__ = [
     "pca",
     "linalg",
     "scverse",
+    "cuda",
+    "torch",
     "vstack",
     "hstack",
     "from_csr_chunks",

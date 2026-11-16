@@ -1067,6 +1067,22 @@ class CSCMMatrix:
             transposed=base._T,
         )
 
+    def to_gpu(self, device: int | str = 0, *, backend: str = "cupy"):
+        """Upload this `CSCMMatrix` (and its backing compressed `Store`) to a CUDA GPU (`DeviceCSCMMatrix`)."""
+        from .cuda import DeviceCSCMMatrix
+
+        dev_id = int(device.split(":", 1)[1]) if isinstance(device, str) and ":" in device else int(device) if isinstance(device, int) else 0
+        eff_backend = device if (isinstance(device, str) and device == "emu") else backend
+        return DeviceCSCMMatrix(self, backend=eff_backend, device_id=dev_id)
+
+    def to_device(self, device: str | int):
+        """Array-API style device transfer (`'cpu'`, `'cuda'`, `'cuda:0'`, or `'emu'`)."""
+        if isinstance(device, str) and device.strip().lower() == "cpu":
+            return self
+        if isinstance(device, str) and device.strip().lower() == "emu":
+            return self.to_gpu(0, backend="emu")
+        return self.to_gpu(device)
+
     @staticmethod
     def _resolve_out_kind(dt: np.dtype) -> tuple[np.dtype, int]:
         dt = np.dtype(dt)

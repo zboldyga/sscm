@@ -2587,6 +2587,121 @@ done:
     Py_RETURN_NONE;
 }
 
+typedef struct {
+    const cscm_store *St;
+    const int64_t *rows;
+    const uint64_t *dst_off;
+    uint8_t *dst;
+    int64_t n;
+    int64_t block;
+} cscm_pack_batch_ctx;
+
+static void cscm_pack_batch_item(void *vctx, int64_t blk, cscm_scratch *Py_UNUSED(sc)) {
+    const cscm_pack_batch_ctx *ctx = (const cscm_pack_batch_ctx *)vctx;
+    const cscm_store *St = ctx->St;
+    int64_t i0 = blk * ctx->block;
+    int64_t i1 = i0 + ctx->block < ctx->n ? (i0 + ctx->block) : ctx->n;
+    for (int64_t i = i0; i < i1; i++) {
+        int64_t r = ctx->rows[i];
+        int64_t sr = St->stored_of_row ? St->stored_of_row[r] : r;
+        uint64_t s0 = St->row_byte_off[sr];
+        uint64_t s1 = St->row_byte_off[sr + 1];
+        if (s1 > s0) {
+            memcpy(ctx->dst + ctx->dst_off[i], St->data + s0, (size_t)(s1 - s0));
+        }
+    }
+}
+
+static PyObject *py_pack_batch_records(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *store_obj = NULL, *o_rows = NULL, *o_out = NULL, *o_rbo = NULL, *o_cnnz = NULL;
+    int nthreads = 1;
+    if (!PyArg_ParseTuple(args, "OOOOOi", &store_obj, &o_rows, &o_out, &o_rbo, &o_cnnz, &nthreads)) {
+        return NULL;
+    }
+    CoreStoreObject *so = NULL;
+    if (cscm_check_store(store_obj, &so) != 0) return NULL;
+    const cscm_store *St = &so->St;
+    const int64_t N = St->n_rows;
+
+    Py_buffer b_rows, b_out, b_rbo, b_cnnz;
+    int h_rows = 0, h_out = 0, h_rbo = 0, h_cnnz = 0;
+    if (cscm_get_ro_buf(o_rows, &b_rows, 0u, "rows") != 0) goto done;
+    h_rows = 1;
+    if ((b_rows.len % 8) != 0) {
+        PyErr_SetString(PyExc_ValueError, "rows must be a C-contiguous int64 buffer");
+        goto done;
+    }
+    size_t B = (size_t)(b_rows.len / 8);
+
+    if (cscm_get_opt_rw_buf(o_rbo, &b_rbo, &h_rbo, (B + 1u) * 8u, "out_rbo") != 0 ||
+        cscm_get_opt_rw_buf(o_cnnz, &b_cnnz, &h_cnnz, B * 4u, "out_cnnz") != 0) {
+        goto done;
+    }
+    if (!h_rbo || (B > 0u && !h_cnnz)) {
+        PyErr_SetString(PyExc_ValueError, "out_rbo and out_cnnz buffers are required");
+        goto done;
+    }
+    if (PyObject_GetBuffer(o_out, &b_out, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) != 0) goto done;
+    h_out = 1;
+
+    const int64_t *rows = (const int64_t *)b_rows.buf;
+    uint64_t *rbo = (uint64_t *)b_rbo.buf;
+    uint32_t *cnnz = B > 0u ? (uint32_t *)b_cnnz.buf : NULL;
+    uint64_t cur = 0ULL;
+    rbo[0] = 0ULL;
+    for (size_t i = 0; i < B; i++) {
+        int64_t r = rows[i];
+        if (r < 0 || r >= N) {
+            PyErr_Format(PyExc_IndexError, "Row index %lld out of bounds for %lld rows", (long long)r, (long long)N);
+            goto done;
+        }
+        int64_t sr = St->stored_of_row ? St->stored_of_row[r] : r;
+        uint64_t len = St->row_byte_off[sr + 1] - St->row_byte_off[sr];
+        cur += len;
+        rbo[i + 1u] = cur;
+        cnnz[i] = St->cell_nnz[sr];
+    }
+
+    uint64_t aligned = (cur + 7ULL) & ~7ULL;
+    uint64_t padded = aligned + 256ULL;
+    if ((uint64_t)b_out.len < padded) {
+        cscm_rel_buf(&b_rows, h_rows);
+        cscm_rel_buf(&b_out, h_out);
+        cscm_rel_buf(&b_rbo, h_rbo);
+        cscm_rel_buf(&b_cnnz, h_cnnz);
+        return PyLong_FromLongLong(-(long long)padded);
+    }
+
+    int rc = CSCM_OK;
+    CSCM_BEGIN_NOGIL(ts);
+    uint8_t *dst = (uint8_t *)b_out.buf;
+    if (B > 0u && cur > 0ULL) {
+        if (nthreads <= 1 || B < 256u || cur < (256ULL << 10)) {
+            cscm_pack_batch_ctx ctx = {St, rows, rbo, dst, (int64_t)B, (int64_t)B};
+            cscm_pack_batch_item(&ctx, 0, NULL);
+        } else {
+            int nt = nthreads > CSCM_MAXT ? CSCM_MAXT : nthreads;
+            int64_t block = ((int64_t)B + (int64_t)nt * 4 - 1) / ((int64_t)nt * 4);
+            if (block < 64) block = 64;
+            int64_t nblk = ((int64_t)B + block - 1) / block;
+            cscm_pack_batch_ctx ctx = {St, rows, rbo, dst, (int64_t)B, block};
+            cscm_scratch_spec spec = {0u, 0u};
+            rc = cscm_parallel_for(nblk, nt, cscm_pack_batch_item, &ctx, &spec);
+        }
+    }
+    memset(dst + cur, 0, (size_t)(padded - cur));
+    CSCM_END_NOGIL(ts);
+
+done:
+    cscm_rel_buf(&b_rows, h_rows);
+    cscm_rel_buf(&b_out, h_out);
+    cscm_rel_buf(&b_rbo, h_rbo);
+    cscm_rel_buf(&b_cnnz, h_cnnz);
+    if (PyErr_Occurred()) return NULL;
+    if (rc != CSCM_OK) return cscm_raise_rc(rc, NULL);
+    return PyLong_FromLongLong((long long)padded);
+}
+
 /* ---------------------------------------------------------------- 8. Module Definition & Initialization */
 
 static PyMethodDef cscm_module_methods[] = {
@@ -2618,6 +2733,7 @@ static PyMethodDef cscm_module_methods[] = {
     {"dense_f32_shifted", py_dense_f32_shifted, METH_VARARGS, "Fused row-panel float32 materialization with shift and col_sum."},
     {"gram_csr", py_gram_csr, METH_VARARGS, "Accumulate symmetric CSR Gram matrix X.T @ X."},
     {"wilcoxon", py_wilcoxon, METH_VARARGS, "Exact tie-corrected Mann-Whitney-Wilcoxon z-scores (vs-rest & vs-ref)."},
+    {"pack_batch_records", py_pack_batch_records, METH_VARARGS, "Zero-decode parallel gather of cell records into a preallocated host/pinned buffer."},
     {NULL, NULL, 0, NULL}
 };
 
