@@ -903,10 +903,12 @@ CSCM_DEV void cscm_batch_impl(
     const i32 max_tok = (MODE == 2) ? d_max_tok[0] : 0;
     const i64 tok_row_base = (MODE == 2) ? ((i64)slot * (i64)max_tok) : 0ll;
 
-    if (MODE == 2 && blockIdx.y == 0 && threadIdx.x == 0) {
-        const u32 cell_m = (S > 0 && S <= 64) ? sh.elem_off[S] : 0u;
-        const u32 cap = (max_tok > 0) ? (u32)max_tok : 0u;
-        lengths[slot] = (i32)(cell_m < cap ? cell_m : cap);
+    if constexpr (MODE == 2) {
+        if (blockIdx.y == 0 && threadIdx.x == 0) {
+            const u32 cell_m = (S > 0 && S <= 64) ? sh.elem_off[S] : 0u;
+            const u32 cap = (max_tok > 0) ? (u32)max_tok : 0u;
+            lengths[slot] = (i32)(cell_m < cap ? cell_m : cap);
+        }
     }
 
     const u32 warp_global = (u32)blockIdx.y * (u32)NWARPS + (u32)wid;
@@ -1641,7 +1643,7 @@ CSCM_KERNEL cscm_reduce_4w(
                         if (is_nz) rnnz++;
                         if (col_sum) atomicAdd(&col_sum[col], vf);
                         if (col_sumsq) atomicAdd(&col_sumsq[col], vf * vf);
-                        if (col_nnz && is_nz) atomicAdd(&col_nnz[col], 1ll);
+                        if (col_nnz && is_nz) atomicAdd((unsigned long long*)&col_nnz[col], 1ull);
                     }
                 } else {
                     const i64 d0 = dup_ptr[sid], d1 = dup_ptr[sid + 1];
@@ -1654,7 +1656,7 @@ CSCM_KERNEL cscm_reduce_4w(
                         if (is_nz) rnnz++;
                         if (col_sum) atomicAdd(&col_sum[col], vf);
                         if (col_sumsq) atomicAdd(&col_sumsq[col], vf * vf);
-                        if (col_nnz && is_nz) atomicAdd(&col_nnz[col], 1ll);
+                        if (col_nnz && is_nz) atomicAdd((unsigned long long*)&col_nnz[col], 1ull);
                     }
                 }
             }

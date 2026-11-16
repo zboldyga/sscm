@@ -133,6 +133,15 @@ def raise_if_kernel_error(err_code: int) -> None:
     raise CorruptFormatError(f"Corrupt CSCM bitstream detected in GPU kernel (code={err_code})")
 
 
+def wrap_cuda_stream(cp: Any, stream: Any, device_id: int) -> Any:
+    """Wrap an external CUDA stream (e.g. `torch.cuda.Stream`) for CuPy without deprecation warnings."""
+    if hasattr(stream, "__cuda_stream__") and hasattr(cp.cuda.Stream, "from_external"):
+        return cp.cuda.Stream.from_external(stream)
+    if hasattr(stream, "cuda_stream"):
+        return cp.cuda.ExternalStream(int(stream.cuda_stream), device_id=device_id)
+    return stream
+
+
 class CupyBackend:
     """Hardware CUDA backend via CuPy NVRTC with persistent CUBIN caching and explicit stream/device guards."""
 
@@ -157,7 +166,7 @@ class CupyBackend:
             rt_ver = int(cp.cuda.runtime.runtimeGetVersion())
             src = kernel_source()
             extra_opts = tuple(os.environ.get("CSCM_NVRTC_OPTS", "").split())
-            opts = ("-std=c++17", f"--gpu-architecture=compute_{cc}", *extra_opts)
+            opts = ("-std=c++17", *extra_opts)
             key_src = f"v1|{cc}|{rt_ver}|{' '.join(opts)}|{src}".encode("utf-8")
             digest = hashlib.sha256(key_src).hexdigest()[:24]
 
@@ -165,9 +174,10 @@ class CupyBackend:
             cubin_path = cache_dir / f"cscm_sm{cc}_{digest}.cubin"
             self.cached_hit = cubin_path.exists()
             if not self.cached_hit:
-                cubin_bytes = cp_compiler.compile_using_nvrtc(
-                    src, options=opts, arch=f"compute_{cc}", filename="cscm_kernels.cu", log_stream=None
+                res = cp_compiler.compile_using_nvrtc(
+                    src, options=opts, arch=cc, filename="cscm_kernels.cu", log_stream=None
                 )
+                cubin_bytes = res[0] if isinstance(res, tuple) else res
                 tmp_path = cache_dir / f".tmp_{uuid.uuid4().hex}.cubin"
                 try:
                     tmp_path.write_bytes(cubin_bytes)
@@ -238,14 +248,9 @@ class CupyBackend:
         fn = self._fns[name]
         with cp.cuda.Device(self.device_id):
             if stream is not None:
-                if hasattr(stream, "cuda_stream"):
-                    # PyTorch `torch.cuda.Stream` -> wrap as ExternalStream without synchronizing!
-                    ext = cp.cuda.ExternalStream(int(stream.cuda_stream), device_id=self.device_id)
-                    with ext:
-                        fn((gx, gy), (int(block_x),), tuple(conv))
-                else:
-                    with stream:
-                        fn((gx, gy), (int(block_x),), tuple(conv))
+                ext = wrap_cuda_stream(cp, stream, self.device_id)
+                with ext:
+                    fn((gx, gy), (int(block_x),), tuple(conv))
             else:
                 fn((gx, gy), (int(block_x),), tuple(conv))
 

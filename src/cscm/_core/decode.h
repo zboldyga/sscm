@@ -162,9 +162,9 @@ static inline size_t cscm_ef_plain_decode(const uint8_t *buf, size_t pos, size_t
         uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
         while (w && i < m) {
             uint64_t p = off + (uint64_t)ctz64(w);
-            uint32_t val = x[i] | (uint32_t)((p - i) << l);
-            x[i] = val < u ? val : (u - 1u);
-            if (val >= u && corrupt) *corrupt = 1;
+            uint64_t val64 = (uint64_t)x[i] | ((p - i) << l);
+            x[i] = val64 < (uint64_t)u ? (uint32_t)val64 : (u - 1u);
+            if (val64 >= (uint64_t)u && corrupt) *corrupt = 1;
             i++;
             w &= w - 1ULL;
         }
@@ -231,9 +231,9 @@ static inline size_t cscm_ef64_decode(const uint8_t *buf, size_t pos, size_t bit
         uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
         while (w && i < m) {
             uint64_t p = off + (uint64_t)ctz64(w);
-            uint32_t val = x[i] | (uint32_t)((p - i) << l);
-            x[i] = val < u ? val : (u - 1u);
-            if (val >= u && corrupt) *corrupt = 1;
+            uint64_t val64 = (uint64_t)x[i] | ((p - i) << l);
+            x[i] = val64 < (uint64_t)u ? (uint32_t)val64 : (u - 1u);
+            if (val64 >= (uint64_t)u && corrupt) *corrupt = 1;
             i++;
             w &= w - 1ULL;
         }
@@ -411,10 +411,14 @@ static inline uint32_t cscm_words_to_ids(const uint64_t *bm, uint32_t nw, uint32
     return m;
 }
 
-static inline uint32_t cscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos, uint32_t m, uint32_t U,
-                                             const uint32_t *want_ids, int nw, int need_ranks, uint32_t *out_ranks,
-                                             uint32_t *out_widx, uint32_t *m_out) {
+static inline uint32_t cscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
+                                             uint32_t U, const uint32_t *want_ids, int nw, int need_ranks,
+                                             uint32_t *out_ranks, uint32_t *out_widx, uint32_t *m_out) {
     size_t bpos = cscm_bitmap_bpos(seg_pos, m, U);
+    if (bpos > bit_limit || (size_t)U > bit_limit - bpos) {
+        *m_out = 0u;
+        return 0u;
+    }
     uint32_t nf = 0u;
     for (int w = 0; w < nw; w++) {
         if (cscm_get_bits(buf, bpos + want_ids[w], 1u)) out_widx[nf++] = (uint32_t)w;
@@ -576,9 +580,11 @@ static inline size_t cscm_crice_subblock(const uint8_t *buf, size_t low_pos, siz
             out[j] = rsum + j + ((out[j] - j) << k);
         }
     }
-    if (out[cnt - 1u] >= U) {
-        if (corrupt) *corrupt = 1;
-        for (uint32_t z = 0; z < cnt; z++) if (out[z] >= U) out[z] = U - 1u;
+    for (uint32_t z = 0; z < cnt; z++) {
+        if (out[z] >= U) {
+            out[z] = U ? (U - 1u) : 0u;
+            if (corrupt) *corrupt = 1;
+        }
     }
     return u_end;
 }
@@ -686,8 +692,16 @@ typedef struct {
     size_t pbase;
 } cscm_vh;
 
-static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, uint32_t m, cscm_vh *H) {
-    uint32_t vhdr = (uint32_t)cscm_get_bits(buf, pos, 7u);
+static inline size_t cscm_vhdr_fallback_ones(cscm_vh *H, size_t end_ret) {
+    memset(H, 0, sizeof(*H));
+    H->all_ones = 1;
+    H->vmax_base = 1u;
+    return end_ret;
+}
+
+static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, cscm_vh *H) {
+    if (pos >= bit_limit) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+    uint32_t vhdr = (uint32_t)cscm_get_bits(buf, pos, bit_limit - pos < 7u ? (unsigned)(bit_limit - pos) : 7u);
     if (vhdr & 1u) {
         memset(H, 0, sizeof(*H));
         H->all_ones = 1;
@@ -696,17 +710,19 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, uint32_t m, cscm_
         H->pbase = pos + 1u;
         return pos + 1u;
     }
+    if (bit_limit - pos < 7u) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
     unsigned k = (vhdr >> 1) & 7u;
     unsigned np_u = (vhdr >> 4) & 3u;
     if (np_u > 2u) np_u = 2u;
     unsigned has_ovf = (vhdr >> 6) & 1u;
     unsigned idx_w = (m > 1u) ? (unsigned)cscm_bw32(m - 1u) : 0u;
+    size_t rpos = pos + 7u;
+    if ((size_t)k * (size_t)m > bit_limit - rpos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
     H->all_ones = 0;
     H->k = (uint8_t)k;
     H->np_u = (uint8_t)np_u;
     H->idx_w = (uint8_t)idx_w;
     H->vmax_base = (uint32_t)(np_u + 1u) << k;
-    size_t rpos = pos + 7u;
     H->rpos = rpos;
     size_t qpos = rpos + (size_t)k * (size_t)m;
     size_t opos = qpos;
@@ -716,14 +732,18 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, uint32_t m, cscm_
     H->q2chk = 0u;
     H->q2pos = 0u;
     if (np_u == 1u) {
+        if ((size_t)m > bit_limit - qpos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         H->q1pos = qpos;
         opos = qpos + (size_t)m;
     } else if (np_u == 2u) {
+        if ((size_t)idx_w > bit_limit - qpos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         uint32_t q1_cnt = (idx_w ? (uint32_t)cscm_get_bits(buf, qpos, idx_w) : 0u) + 1u;
         if (q1_cnt > m) q1_cnt = m;
         size_t q1pos = qpos + idx_w;
         uint32_t ncp = (m - 1u) >> 6;
         unsigned qcw = (m > 64u) ? (unsigned)cscm_bw32(q1_cnt) : 0u;
+        size_t need_q = (size_t)m + (size_t)ncp * (size_t)qcw + (size_t)q1_cnt;
+        if (need_q > bit_limit - q1pos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         size_t q2chk = q1pos + (size_t)m;
         size_t q2pos = q2chk + (size_t)ncp * (size_t)qcw;
         H->q1_cnt = q1_cnt;
@@ -734,11 +754,15 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, uint32_t m, cscm_
         opos = q2pos + (size_t)q1_cnt;
     }
     if (has_ovf) {
+        if ((size_t)idx_w + 5u > bit_limit - opos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         uint32_t n_ovf = (idx_w ? (uint32_t)cscm_get_bits(buf, opos, idx_w) : 0u) + 1u;
         if (n_ovf > m) n_ovf = m;
         unsigned vw_code = (unsigned)cscm_get_bits(buf, opos + idx_w, 5u);
         unsigned val_w = (vw_code == 31u) ? 32u : vw_code;
         size_t pbase = opos + idx_w + 5u;
+        if ((size_t)n_ovf * (size_t)(idx_w + val_w) > bit_limit - pbase) {
+            return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+        }
         H->n_ovf = n_ovf;
         H->val_w = (uint8_t)val_w;
         H->pbase = pbase;
@@ -772,9 +796,9 @@ static inline uint32_t cscm_ovf_lower_bound(const uint8_t *buf, const cscm_vh *H
     return lo;
 }
 
-static inline size_t cscm_values(const uint8_t *buf, size_t pos, uint32_t m, uint32_t *vals) {
+static inline size_t cscm_values(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t *vals) {
     cscm_vh H;
-    size_t end_pos = cscm_vhdr(buf, pos, m, &H);
+    size_t end_pos = cscm_vhdr(buf, pos, bit_limit, m, &H);
     if (H.all_ones) {
         for (uint32_t i = 0; i < m; i++) vals[i] = 1u;
         return end_pos;
@@ -793,8 +817,11 @@ static inline size_t cscm_values(const uint8_t *buf, size_t pos, uint32_t m, uin
         uint64_t E2 = 0ULL;
         if (np_u == 2 && E1) {
             unsigned n1 = (unsigned)popcount64(E1);
-            uint64_t X2 = cscm_get_bits(buf, H.q2pos + rk, n1);
-            E2 = pdep64(X2, E1);
+            if (rk < H.q1_cnt) {
+                unsigned nr = H.q1_cnt - rk < n1 ? (unsigned)(H.q1_cnt - rk) : n1;
+                uint64_t X2 = cscm_get_bits(buf, H.q2pos + rk, nr);
+                E2 = pdep64(X2, E1);
+            }
             rk += n1;
         }
         uint32_t *v = vals + o;
@@ -824,14 +851,14 @@ static inline size_t cscm_values(const uint8_t *buf, size_t pos, uint32_t m, uin
     return end_pos;
 }
 
-static inline const uint32_t *cscm_values_sub(const uint8_t *buf, size_t vpos, uint32_t m, uint32_t j0, uint32_t j1,
-                                              uint32_t *vals) {
+static inline const uint32_t *cscm_values_sub(const uint8_t *buf, size_t vpos, size_t bit_limit, uint32_t m,
+                                              uint32_t j0, uint32_t j1, uint32_t *vals) {
     if (j0 == 0u && j1 == m) {
-        cscm_values(buf, vpos, m, vals);
+        cscm_values(buf, vpos, bit_limit, m, vals);
         return vals;
     }
     cscm_vh H;
-    cscm_vhdr(buf, vpos, m, &H);
+    cscm_vhdr(buf, vpos, bit_limit, m, &H);
     if (H.all_ones) {
         uint32_t n = j1 - j0;
         for (uint32_t i = 0; i < n; i++) vals[i] = 1u;
@@ -857,8 +884,11 @@ static inline const uint32_t *cscm_values_sub(const uint8_t *buf, size_t vpos, u
         uint64_t E2 = 0ULL;
         if (np_u == 2 && E1) {
             unsigned n1 = (unsigned)popcount64(E1);
-            uint64_t X2 = cscm_get_bits(buf, H.q2pos + rk, n1);
-            E2 = pdep64(X2, E1);
+            if (rk < H.q1_cnt) {
+                unsigned nr = H.q1_cnt - rk < n1 ? (unsigned)(H.q1_cnt - rk) : n1;
+                uint64_t X2 = cscm_get_bits(buf, H.q2pos + rk, nr);
+                E2 = pdep64(X2, E1);
+            }
             rk += n1;
         }
         uint32_t *v = vals + (o - c0);
@@ -888,9 +918,9 @@ static inline const uint32_t *cscm_values_sub(const uint8_t *buf, size_t vpos, u
     return vals + (j0 - c0);
 }
 
-static inline uint32_t cscm_value_at(const uint8_t *buf, size_t pos, uint32_t m, uint32_t i) {
+static inline uint32_t cscm_value_at(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t i) {
     cscm_vh H;
-    cscm_vhdr(buf, pos, m, &H);
+    cscm_vhdr(buf, pos, bit_limit, m, &H);
     if (H.all_ones) return 1u;
     if (H.n_ovf) {
         uint32_t p = cscm_ovf_lower_bound(buf, &H, i);
@@ -916,7 +946,7 @@ static inline uint32_t cscm_value_at(const uint8_t *buf, size_t pos, uint32_t m,
                 uint64_t w1 = cscm_get_bits(buf, H.q1pos + o, i - o);
                 rk += (uint32_t)popcount64(w1);
             }
-            q = 1u + (uint32_t)cscm_get_bits(buf, H.q2pos + rk, 1u);
+            q = 1u + (rk < H.q1_cnt ? (uint32_t)cscm_get_bits(buf, H.q2pos + rk, 1u) : 0u);
         }
     }
     return 1u + r + (q << H.k);
@@ -939,8 +969,11 @@ static inline uint64_t cscm_vchunk_gt1(const uint8_t *buf, const cscm_vh *H, uin
     uint64_t E2 = 0ULL;
     if (np_u == 2 && E1) {
         unsigned n1 = (unsigned)popcount64(E1);
-        uint64_t X2 = cscm_get_bits(buf, H->q2pos + *rk, n1);
-        E2 = pdep64(X2, E1);
+        if (*rk < H->q1_cnt) {
+            unsigned nr = H->q1_cnt - *rk < n1 ? (unsigned)(H->q1_cnt - *rk) : n1;
+            uint64_t X2 = cscm_get_bits(buf, H->q2pos + *rk, nr);
+            E2 = pdep64(X2, E1);
+        }
         *rk += n1;
     }
     uint64_t gt1 = (r_or | E1) & emask;
@@ -1033,7 +1066,7 @@ static inline uint32_t cscm_seg(const uint8_t *buf, cscm_rec *R, int s, uint32_t
     }
     if (vpos) *vpos = pos;
     if (vals && m) {
-        size_t vend = cscm_values(buf, pos, m, vals);
+        size_t vend = cscm_values(buf, pos, limit, m, vals);
         if (vend != limit) R->corrupt = 1;
     }
     return m;

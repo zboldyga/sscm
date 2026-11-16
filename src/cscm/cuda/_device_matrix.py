@@ -39,6 +39,7 @@ from ._backend import (
     get_backend,
     pack_gpu_pipe_bytes,
     raise_if_kernel_error,
+    wrap_cuda_stream,
 )
 
 
@@ -269,7 +270,7 @@ def _apply_offset_to_dense(
         dt = np.float32 if is_f32 else np.float64
         if backend.is_gpu and stream is not None:
             cp = backend.cp
-            ext = cp.cuda.ExternalStream(int(stream.cuda_stream), device_id=backend.device_id) if hasattr(stream, "cuda_stream") else stream
+            ext = wrap_cuda_stream(cp, stream, backend.device_id)
             with cp.cuda.Device(backend.device_id), ext:
                 u_d = cp.asarray(np.ascontiguousarray(u_sub, dtype=dt))
                 v_d = cp.asarray(np.ascontiguousarray(v_sub, dtype=dt))

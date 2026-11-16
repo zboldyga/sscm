@@ -337,7 +337,8 @@ def test_matmul_and_rmatmul_all_paths(dtype_np, ok_tag, rtol):
         codes, a1, a2, vecs = _make_ops_arrays(ops)
         view = M.CoreView(store, rows.size, K_cols, rows, cols, M.VT_F64, codes, a1, a2, vecs, r_post, c_post)
         sub_raw = dense[rows] if cols is None else dense[np.ix_(rows, cols)]
-        A_ref = _eval_dense_ref(sub_raw, ops, r_post, c_post).astype(dtype_np)
+        A_ref_f64 = _eval_dense_ref(sub_raw, ops, r_post, c_post)
+        atol = 3e-4 if dtype_np == np.float32 else 1e-11
 
         # Test `ncols = 1` (SpMV), `ncols = 7`, and `ncols = 75` (crosses `KM_C = 64` L2 column tile!), plus strided ldd
         for ncols in (1, 7, 75):
@@ -346,14 +347,16 @@ def test_matmul_and_rmatmul_all_paths(dtype_np, ok_tag, rtol):
             Y_pad = np.full((rows.size, ncols + 2), np.nan, dtype=dtype_np)
             Y = Y_pad[:, :ncols]
             M.matmul(view, D_pad, ncols + 3, ncols, ok_tag, 4, Y_pad, ncols + 2)
-            np.testing.assert_allclose(Y, A_ref @ D, rtol=rtol, atol=rtol * 10)
+            Y_ref = (A_ref_f64 @ D.astype(np.float64)).astype(dtype_np)
+            np.testing.assert_allclose(Y, Y_ref, rtol=rtol, atol=atol)
 
             U_pad = rng.standard_normal((rows.size, ncols + 4)).astype(dtype_np)
             U = U_pad[:, :ncols]
             Z_pad = np.full((K_cols, ncols + 1), np.nan, dtype=dtype_np)
             Z = Z_pad[:, :ncols]
             M.rmatmul(view, U_pad, ncols + 4, ncols, ok_tag, 4, Z_pad, ncols + 1)
-            np.testing.assert_allclose(Z, A_ref.T @ U, rtol=rtol, atol=rtol * 10)
+            Z_ref = (A_ref_f64.T @ U.astype(np.float64)).astype(dtype_np)
+            np.testing.assert_allclose(Z, Z_ref, rtol=rtol, atol=atol)
 
 
 def test_dense_f32_shifted_gram_csr_and_bucket_rows():

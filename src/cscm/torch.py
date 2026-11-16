@@ -28,7 +28,7 @@ import numpy as np
 from ._lib import M
 from ._matrix import CSCMMatrix
 from ._threads import get_num_threads
-from .cuda._backend import CupyBackend, EmuBackend, get_backend
+from .cuda._backend import CupyBackend, EmuBackend, get_backend, wrap_cuda_stream
 from .cuda._device_matrix import DeviceCSCMMatrix, decode_packed_batch
 
 
@@ -286,7 +286,7 @@ class CSCMDataLoader:
             self._backend: CupyBackend | EmuBackend | None = get_backend(backend, device_id=dev_id)
         elif in_dev_mat is not None:
             self._backend = in_dev_mat.backend
-        elif dev_str.startswith("cuda"):
+        elif residence != "cpu" and dev_str.startswith("cuda"):
             self._backend = get_backend("cupy", device_id=dev_id)
         else:
             self._backend = None
@@ -593,7 +593,7 @@ class CSCMDataLoader:
                     g_slice = gpu_pay[slot][:nbytes]
                     g_slice.copy_(p_buf[:nbytes], non_blocking=True)
                     slot_events[slot].record(prefetch_stream)
-                    ext = cp.cuda.ExternalStream(int(prefetch_stream.cuda_stream), device_id=self.device_id)
+                    ext = wrap_cuda_stream(cp, prefetch_stream, self.device_id)
                     with cp.cuda.Device(self.device_id), ext:
                         W_d = cp.from_dlpack(g_slice).view(cp.uint64)
                         rbo_d = cp.asarray(rbo_h)
