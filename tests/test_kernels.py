@@ -485,3 +485,99 @@ def test_matmul_sparse_all_paths(dt, rtol):
     ref_sub = X_sub.toarray().astype(np.float64) @ W_sub.toarray().astype(np.float64)
     np.testing.assert_allclose(got_sub, ref_sub, rtol=1e-5 if dt == np.float32 else 1e-11, atol=1e-5)
 
+
+def test_keyword_reduce_and_layout_object_marshaling():
+    import cscm
+    from cscm._plan import plan_bands
+
+    store, dense, rng = _build_fixture(seed=104, N=50, G=64, density=0.25)
+    v_raw = M.CoreView(store, 50, 64)
+
+    # 1. `M.reduce_u64` via keyword arguments (defaulting omitted buffers to None)
+    rs_u64 = np.empty(50, dtype=np.uint64)
+    cmax_u32 = np.empty(64, dtype=np.uint32)
+    M.reduce_u64(v_raw, nthreads=2, row_sum=rs_u64, col_max=cmax_u32)
+    np.testing.assert_array_equal(rs_u64, dense.sum(axis=1, dtype=np.uint64))
+    np.testing.assert_array_equal(cmax_u32, dense.max(axis=0))
+
+    # 2. `M.reduce` via keyword arguments
+    ops = [(M.OP_LOG1P, 0.0, 0.0, None)]
+    codes, a1, a2, vecs = _make_ops_arrays(ops)
+    v_f64 = M.CoreView(store, 50, 64, None, None, M.VT_F64, codes, a1, a2, vecs, None, None)
+    cs_f64 = np.empty(64, dtype=np.float64)
+    rn_i64 = np.empty(50, dtype=np.int64)
+    M.reduce(v_f64, nz_only=True, nthreads=2, col_sum=cs_f64, row_nnz=rn_i64)
+    ref_log = np.log1p(dense.astype(np.float64))
+    np.testing.assert_allclose(cs_f64, ref_log.sum(axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(rn_i64, (ref_log != 0.0).sum(axis=1))
+
+    # 3. `CSCMMatrix.reduce` fused method + `CSCMUfuncMixin` direct methods
+    X = cscm.CSCMMatrix(sp.csr_matrix(dense), dtype=np.float64)
+    X_scaled = X * rng.uniform(-1.7, 2.3, size=(1, 64))
+    red = X_scaled.reduce(row_sum=True, col_sumsq=True, row_min=True, col_max=True)
+    ref_sc = X_scaled.toarray()
+    np.testing.assert_allclose(red["row_sum"], ref_sc.sum(axis=1), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(red["col_sumsq"], (ref_sc**2).sum(axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(red["row_min"], ref_sc.min(axis=1), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(red["col_max"], ref_sc.max(axis=0), rtol=1e-12, atol=1e-12)
+
+    np.testing.assert_allclose(X_scaled.abs().toarray(), np.abs(ref_sc), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_scaled.sign().toarray(), np.sign(ref_sc), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_scaled.floor().toarray(), np.floor(ref_sc), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_scaled.ceil().toarray(), np.ceil(ref_sc), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_scaled.rint().toarray(), np.rint(ref_sc), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_scaled.trunc().toarray(), np.trunc(ref_sc), rtol=1e-12, atol=1e-12)
+
+    # 4. `cscm_parse_layout` produces bit-for-bit identical bytes from `Layout` object vs legacy 12-tuple
+    csr = sp.csr_array(dense)
+    gnnz = np.asarray((dense > 0).sum(axis=0), dtype=np.int64)
+    gsum = np.asarray(dense.sum(axis=0), dtype=np.float64)
+    lay = plan_bands(gnnz, gsum, 50, max_row_nnz=int((dense > 0).sum(axis=1).max()), max_value=int(dense.max()))
+
+    rlen_a = np.zeros(50, dtype=np.uint32)
+    cnnz_a = np.zeros(50, dtype=np.uint32)
+    ctot_a = np.zeros(50, dtype=np.uint64)
+    pay_obj = M.encode_csr_payload(
+        lay, None, None, 50, csr.indptr, 0, csr.indices, 0, csr.data, M.IN_U32, None, 2, rlen_a, cnnz_a, ctot_a
+    )
+    fr_obj = M.frame_data_chunks(lay, None, None, 50, int(cnnz_a.sum()), (pay_obj,))
+    aux_obj = M.build_aux(
+        lay, None, None, 50, int(cnnz_a.sum()), rlen_a, cnnz_a, ctot_a, gnnz[lay.src_of_stored].astype(np.uint64), None
+    )
+
+    rlen_b = np.zeros(50, dtype=np.uint32)
+    cnnz_b = np.zeros(50, dtype=np.uint32)
+    ctot_b = np.zeros(50, dtype=np.uint64)
+    pay_tup = M.encode_csr_payload(
+        lay.c_tuple(),
+        lay.src_of_stored,
+        lay.stored_of_src,
+        50,
+        csr.indptr,
+        0,
+        csr.indices,
+        0,
+        csr.data,
+        M.IN_U32,
+        None,
+        2,
+        rlen_b,
+        cnnz_b,
+        ctot_b,
+    )
+    fr_tup = M.frame_data_chunks(lay.c_tuple(), lay.src_of_stored, lay.stored_of_src, 50, int(cnnz_b.sum()), (pay_tup,))
+    aux_tup = M.build_aux(
+        lay.c_tuple(),
+        lay.src_of_stored,
+        lay.stored_of_src,
+        50,
+        int(cnnz_b.sum()),
+        rlen_b,
+        cnnz_b,
+        ctot_b,
+        gnnz[lay.src_of_stored].astype(np.uint64),
+        None,
+    )
+    assert bytes(fr_obj) == bytes(fr_tup)
+    assert bytes(aux_obj) == bytes(aux_tup)
+

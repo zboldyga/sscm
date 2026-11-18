@@ -22,6 +22,8 @@ from ._matrix import CSCMMatrix
 from ._threads import get_num_threads
 from ._transforms import TransformPipeline
 
+GramDtype = Literal["auto", "float32", "float64"]
+
 
 @contextmanager
 def _blas_thread_cap(nthreads: int):
@@ -65,7 +67,13 @@ def _svd_flip(u: np.ndarray, vt: np.ndarray, *, u_based_decision: bool = False) 
     return u * signs[None, :], vt * signs[:, None]
 
 
-def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.ndarray, np.ndarray]:
+def _gram_layer1_single(
+    sub: CSCMMatrix,
+    *,
+    prefer_f32_syrk: bool,
+    force_f32_syrk: bool = False,
+    force_f64_syrk: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Compute `(Z.T @ Z, col_sum_Z)` (`float64[G, G]`, `float64[G]`) for single-pipeline un-transposed `sub`."""
     assert not sub._T and sub._multi is None
     nr, G = sub._base_rows, sub._base_cols
@@ -93,17 +101,16 @@ def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.n
     f32_thr = 0.03 if G <= 4096 else 0.12
     f64_thr = 0.04 if G <= 4096 else 0.20
 
-    if prefer_f32_syrk and density >= f32_thr:
+    if force_f32_syrk or (prefer_f32_syrk and density >= f32_thr):
         # Shifted float32 panel decode (`M.dense_f32_shifted`) + BLAS `ssyrk` + exact float64 unshifting!
-        # Estimate conditioning shift `a_f32` from <= 1,024 stride-sampled rows (`accum_cs` unshifts exactly).
         if nr <= 1024:
-            M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+            M.reduce(cv, nz_only=False, nthreads=nt, col_sum=col_sum)
             a_f32 = (col_sum / nr).astype(np.float32)
         else:
             stride_s = max(1, nr // 1024)
             samp_z = z_only[::stride_s]
             samp_cs = np.zeros(G, dtype=np.float64)
-            M.reduce(samp_z._core_view(force_f64=True), False, nt, None, None, None, None, None, samp_cs, None, None, None, None)
+            M.reduce(samp_z._core_view(force_f64=True), nz_only=False, nthreads=nt, col_sum=samp_cs)
             a_f32 = (samp_cs / max(samp_z.shape[0], 1)).astype(np.float32)
         shift_f64 = a_f32.astype(np.float64)
 
@@ -118,20 +125,20 @@ def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.n
                 cur_n = r1 - r0
                 p_view = panel_buf if cur_n == step else panel_buf[:cur_n]
                 M.dense_f32_shifted(cv, r0, r1, shift_f64, nt, p_view, accum_cs)
-                # `p_view` is C-contiguous `(cur_n, G)`, so `p_view.T` is F-contiguous `(G, cur_n)`:
-                # `ssyrk(alpha=1.0, a=p_view.T, trans=0, ...)` computes `p_view.T @ p_view` (`[G, G]`) in-place!
                 c_f32 = sp_blas.ssyrk(1.0, p_view.T, beta=1.0, c=c_f32, trans=0, lower=0, overwrite_c=1)
 
-        # Symmetrize upper triangle of `c_f32` into float64 and unshift:
-        # sum_i (z_i - a)(z_i - a)^T = Z^T Z - s a^T - a s^T + nr a a^T
-        # => Z^T Z = Gs + s a^T + a s^T - nr a a^T
         gs = c_f32.astype(np.float64)
         iu_lo = np.tril_indices(G, -1)
         gs[iu_lo] = gs.T[iu_lo]
-        gram = gs + np.outer(accum_cs, shift_f64) + np.outer(shift_f64, accum_cs) - float(nr) * np.outer(shift_f64, shift_f64)
+        gram = (
+            gs
+            + np.outer(accum_cs, shift_f64)
+            + np.outer(shift_f64, accum_cs)
+            - float(nr) * np.outer(shift_f64, shift_f64)
+        )
         return gram, accum_cs
 
-    if density >= f64_thr:
+    if force_f64_syrk or density >= f64_thr:
         # High-density float64 panel decode + BLAS `dsyrk` (accumulating exact `col_sum` from panels in 1 pass)
         step = max(128, min(nr, budget // max(G * 8, 1)))
         c_f64 = np.zeros((G, G), dtype=np.float64, order="F")
@@ -150,8 +157,8 @@ def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.n
         c_f64[iu_lo] = c_f64.T[iu_lo]
         return np.asarray(c_f64, order="C"), col_sum
 
-    # Sparse path (`density < 0.20`): bounded CSR row chunks + parallel C `M.gram_csr`!
-    M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+    # Sparse float64 path (`density < f64_thr`): bounded CSR row chunks + parallel C `M.gram_csr`!
+    M.reduce(cv, nz_only=False, nthreads=nt, col_sum=col_sum)
     for r0, r1 in z_only.chunk_ranges(axis=0):
         sub_z = z_only[r0:r1]
         sub_cv = sub_z._core_view(force_f64=True)
@@ -168,8 +175,24 @@ def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.n
     return gram, col_sum
 
 
-def gram_matrix(X: CSCMMatrix, *, prefer_f32_syrk: bool | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Compute `(X.T @ X, X.sum(axis=0))` (`float64[G, G]`, `float64[G]`) without materializing `N x G`."""
+def gram_matrix(
+    X: CSCMMatrix,
+    *,
+    gram_dtype: GramDtype = "auto",
+    prefer_f32_syrk: bool | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(X.T @ X, X.sum(axis=0))` (`float64[G, G]`, `float64[G]`) without materializing `N x G`.
+
+    Parameters
+    ----------
+    gram_dtype
+        `"auto"` (default) uses shifted `float32` `ssyrk` when `X.dtype == float32` (at non-trivial density)
+        and `float64` `dsyrk` / `gram_csr` when `X.dtype == float64`.
+        `"float64"` forces exact `float64` `dsyrk` / `gram_csr` even on a `float32` view.
+        `"float32"` forces shifted `float32` `ssyrk`.
+    """
+    if gram_dtype not in ("auto", "float32", "float64"):
+        raise ValueError(f"gram_dtype must be 'auto', 'float32', or 'float64', got {gram_dtype!r}")
     if X._T:
         raise ValueError("gram_matrix expects observations on rows (pass un-transposed CSCMMatrix)")
     R, G = X.shape
@@ -178,10 +201,19 @@ def gram_matrix(X: CSCMMatrix, *, prefer_f32_syrk: bool | None = None) -> tuple[
     if R == 0 or G == 0:
         return total_gram, total_cs
 
-    use_f32 = (X.dtype == np.dtype("float32")) if prefer_f32_syrk is None else bool(prefer_f32_syrk)
+    force_f32 = False
+    if prefer_f32_syrk is not None:
+        use_f32 = bool(prefer_f32_syrk)
+    elif gram_dtype == "float32":
+        use_f32 = True
+        force_f32 = True
+    elif gram_dtype == "float64":
+        use_f32 = False
+    else:
+        use_f32 = X.dtype == np.dtype("float32")
 
     for sub, _ in X._iter_partitions():
-        g_z, cs_z = _gram_layer1_single(sub, prefer_f32_syrk=use_f32)
+        g_z, cs_z = _gram_layer1_single(sub, prefer_f32_syrk=use_f32, force_f32_syrk=force_f32)
         if sub._pipe.offset is not None:
             off = sub._pipe.offset
             cs_z = cs_z + off.col_sums()
@@ -246,6 +278,7 @@ def pca(
     *,
     zero_center: bool = True,
     svd_solver: Literal["auto", "covariance_eigh", "arpack", "randomized"] = "auto",
+    gram_dtype: GramDtype = "auto",
     random_state: int | np.random.Generator | None = 0,
     n_oversamples: int = 15,
     n_iter: int = 5,
@@ -262,9 +295,12 @@ def pca(
     zero_center
         If `True` (default), implicitly center columns by their exact mean without densifying `X`.
     svd_solver
-        `"auto"` selects `"covariance_eigh"` when `G <= 8192` and `G <= max(N, 2 * n_components)`,
-        otherwise `"randomized"` (or `"arpack"` when `zero_center=False` and small `n_components`).
+        `"auto"` selects `"covariance_eigh"` when `G <= 8192`, otherwise `"randomized"`.
+    gram_dtype
+        Precision policy for `"covariance_eigh"` Gram accumulation (`"auto"`, `"float32"`, or `"float64"`).
     """
+    if gram_dtype not in ("auto", "float32", "float64"):
+        raise ValueError(f"gram_dtype must be 'auto', 'float32', or 'float64', got {gram_dtype!r}")
     if not isinstance(X, CSCMMatrix):
         raise TypeError(f"cscm.linalg.pca expects a CSCMMatrix, got {type(X)!r}")
     if X._T:
@@ -290,14 +326,12 @@ def pca(
             solver = "randomized"
 
     if solver == "covariance_eigh":
-        gram, col_sum = gram_matrix(X)
+        gram, col_sum = gram_matrix(X, gram_dtype=gram_dtype)
         col_mean = col_sum / float(N)
         if zero_center:
             mat = (gram - float(N) * np.outer(col_mean, col_mean)) / dof
             total_var = float(np.maximum(np.diag(mat), 0.0).sum())
         else:
-            # Uncentered second-moment matrix; `TruncatedSVD` (`zero_center=False`) uses `ddof=0` (`correction=0`)
-            # for both `explained_variance_` and `explained_variance_ratio_` in scikit-learn / Scanpy!
             mat = gram / dof
             _, col_vars = X.mean_var(axis=0, correction=0)
             total_var = float(col_vars.sum())
@@ -306,21 +340,16 @@ def pca(
         with _blas_thread_cap(nt):
             evals, evecs = scipy.linalg.eigh(mat, subset_by_index=(G - k, G - 1))
 
-        # Reverse into descending eigenvalue order
         evals = np.maximum(evals[::-1], 0.0)
         vt = evecs[:, ::-1].T.copy()  # [k, G]
         svals = np.sqrt(evals * dof)
 
-        # Project `X_pca = (X - mean) @ vt.T` directly on compressed `CSCMMatrix`!
         scores = np.asarray(X @ vt.T, dtype=np.float64)
         if zero_center:
             scores -= (col_mean @ vt.T)[None, :]
 
         scores, vt = _svd_flip(scores, vt, u_based_decision=False)
-        if zero_center:
-            var = evals
-        else:
-            var = np.var(scores, axis=0, ddof=0)
+        var = evals if zero_center else np.var(scores, axis=0, ddof=0)
         var_ratio = var / total_var if total_var > 0.0 else np.zeros_like(var)
         return PCAResult(
             X_pca=scores.astype(out_dt, copy=False),
@@ -332,7 +361,6 @@ def pca(
             solver="covariance_eigh",
         )
 
-    # Operator-based solvers (`arpack` and `randomized`): compute exact column means & total variance in 1 pass
     col_mean_exact, col_vars = X.mean_var(axis=0, correction=1 if zero_center else 0)
     total_var = float(col_vars.sum())
     linop = as_linear_operator(X, center=col_mean_exact if zero_center else None)
@@ -357,7 +385,6 @@ def pca(
         u, vt = _svd_flip(u, vt, u_based_decision=False)
         scores = u * svals[None, :]
     elif solver == "randomized":
-        # Halko-Martinsson-Tropp randomized SVD with subspace power iterations
         l_sub = min(min(N, G), k + max(int(n_oversamples), 2))
         omega = rng.standard_normal((G, l_sub))
         with _blas_thread_cap(nt):
