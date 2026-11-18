@@ -125,11 +125,11 @@ CSCM_INLINE double cscm_finish_vt(const cscm_view *V, double v) {
     return (v == 0.0) ? 0.0 : v; /* canonicalize -0.0 -> +0.0 */
 }
 
-/* Lazy per-row 16-entry LUT for `CSCM_EVAL_LUT16` (evaluates `r_post[ro] * phi_core(x; ro)` for `1 <= x < 16`
+/* Lazy per-row 64-entry LUT for `CSCM_EVAL_LUT16` (evaluates `r_post[ro] * phi_core(x; ro)` for `1 <= x < 64`
    on demand; when `c_post == NULL`, `vt` rounding is baked directly into the LUT!). */
 typedef struct {
-    double lut[16];
-    uint16_t valid_mask;
+    double lut[64];
+    uint64_t valid_mask;
     int64_t ro;
     double r_mul;
     uint8_t has_r;
@@ -138,7 +138,7 @@ typedef struct {
 
 CSCM_INLINE void cscm_lut_init(cscm_row_lut *L, const cscm_view *V, int64_t ro) {
     L->lut[0] = 0.0;
-    L->valid_mask = 1u; /* slot 0 is valid */
+    L->valid_mask = 1ULL; /* slot 0 is valid */
     L->ro = ro;
     L->has_r = (V->r_post != NULL);
     L->r_mul = V->r_post ? V->r_post[ro] : 1.0;
@@ -147,8 +147,8 @@ CSCM_INLINE void cscm_lut_init(cscm_row_lut *L, const cscm_view *V, int64_t ro) 
 
 /* Evaluate `r_post[ro] * phi_core(x; ro)` (without `c_post`; with `vt` cast iff `c_post == NULL`). */
 CSCM_INLINE double cscm_lut_eval_row(cscm_row_lut *L, const cscm_view *V, uint32_t x) {
-    if (x < 16u) {
-        uint16_t bit = (uint16_t)(1u << x);
+    if (x < 64u) {
+        uint64_t bit = 1ULL << x;
         if (L->valid_mask & bit) return L->lut[x];
         double v = cscm_eval_core_only(V, L->ro, 0, 0, x);
         if (L->has_r) v *= L->r_mul;

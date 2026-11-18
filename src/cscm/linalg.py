@@ -78,17 +78,33 @@ def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.n
     z_pipe = TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64"))
     cv = z_pipe.build_core_view(sub._store.core, nr, G, sub._row_idx, sub._col_idx, force_f64=True)
 
-    # Estimate submatrix density from row nnz upper bound (or exact `axis_nnz`)
+    # Estimate submatrix density from stored `gene_nnz` (`O(G)`) or <= 512 stride-sampled rows
     z_only = CSCMMatrix._from_parts(sub._store, z_pipe, row_idx=sub._row_idx, col_idx=sub._col_idx)
-    est_nnz = int(z_only.axis_nnz(axis=1).sum())
+    if sub._row_idx is None and sub._store.gene_nnz_exact:
+        gn = sub._store.gene_nnz
+        est_nnz = int(gn.sum()) if sub._col_idx is None else int(gn[sub._col_idx].sum())
+    else:
+        stride_d = max(1, nr // 512)
+        samp_d = z_only[::stride_d]
+        est_nnz = int(round(float(samp_d.axis_nnz(axis=1).sum()) * (nr / max(samp_d.shape[0], 1))))
     density = est_nnz / max(nr * G, 1)
 
-    budget = _memory.chunk_bytes(64 << 20)
+    budget = _memory.chunk_bytes(128 << 20)
+    f32_thr = 0.03 if G <= 4096 else 0.12
+    f64_thr = 0.04 if G <= 4096 else 0.20
 
-    if prefer_f32_syrk and density >= 0.12:
+    if prefer_f32_syrk and density >= f32_thr:
         # Shifted float32 panel decode (`M.dense_f32_shifted`) + BLAS `ssyrk` + exact float64 unshifting!
-        M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
-        a_f32 = (col_sum / nr).astype(np.float32)
+        # Estimate conditioning shift `a_f32` from <= 1,024 stride-sampled rows (`accum_cs` unshifts exactly).
+        if nr <= 1024:
+            M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+            a_f32 = (col_sum / nr).astype(np.float32)
+        else:
+            stride_s = max(1, nr // 1024)
+            samp_z = z_only[::stride_s]
+            samp_cs = np.zeros(G, dtype=np.float64)
+            M.reduce(samp_z._core_view(force_f64=True), False, nt, None, None, None, None, None, samp_cs, None, None, None, None)
+            a_f32 = (samp_cs / max(samp_z.shape[0], 1)).astype(np.float32)
         shift_f64 = a_f32.astype(np.float64)
 
         step = max(128, min(nr, budget // max(G * 4, 1)))
@@ -115,18 +131,20 @@ def _gram_layer1_single(sub: CSCMMatrix, *, prefer_f32_syrk: bool) -> tuple[np.n
         gram = gs + np.outer(accum_cs, shift_f64) + np.outer(shift_f64, accum_cs) - float(nr) * np.outer(shift_f64, shift_f64)
         return gram, accum_cs
 
-    if density >= 0.20:
-        # High-density float64 panel decode + BLAS `dsyrk`
-        M.reduce(cv, False, nt, None, None, None, None, None, col_sum, None, None, None, None)
+    if density >= f64_thr:
+        # High-density float64 panel decode + BLAS `dsyrk` (accumulating exact `col_sum` from panels in 1 pass)
         step = max(128, min(nr, budget // max(G * 8, 1)))
         c_f64 = np.zeros((G, G), dtype=np.float64, order="F")
+        p64_buf = np.empty((step, G), dtype=np.float64)
         with _blas_thread_cap(nt):
             for r0 in range(0, nr, step):
                 r1 = min(r0 + step, nr)
+                cur_n = r1 - r0
                 sub_z = z_only[r0:r1]
                 sub_cv = sub_z._core_view(force_f64=True)
-                p64 = np.empty((r1 - r0, G), dtype=np.float64)
+                p64 = p64_buf if cur_n == step else p64_buf[:cur_n]
                 M.to_dense(sub_cv, p64, M.OK_F64, False, nt)
+                col_sum += p64.sum(axis=0)
                 c_f64 = sp_blas.dsyrk(1.0, p64.T, beta=1.0, c=c_f64, trans=0, lower=0, overwrite_c=1)
         iu_lo = np.tril_indices(G, -1)
         c_f64[iu_lo] = c_f64.T[iu_lo]

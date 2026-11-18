@@ -1,4 +1,4 @@
-"""Clean-room pure-Python reference decoder & validator for CSCM v1.0 (`spec/FORMAT.md`).
+"""Clean-room pure-Python reference decoder & validator for CSCM (`2codec-lean`, `spec/FORMAT.md`).
 
 Implemented strictly from `spec/FORMAT.md` using only the Python standard library, NumPy, and SciPy
 (zero imports from `cscm._core` or any C/CUDA extension) to serve as an independent differential
@@ -121,10 +121,25 @@ def _bw(x: int) -> int:
     return int(x).bit_length()
 
 
-def _ef_l(m: int, u: int) -> int:
-    if m <= 0 or u <= m:
+def _sef_l(k: int, U: int) -> int:
+    """Deterministic `SEF-64` low-bit width `l in 0..bw(U - k)` (`spec/FORMAT.md` §3.2)."""
+    if k <= 0 or k >= U:
         return 0
-    return max(0, (u // m).bit_length() - 1)
+    Z = U - k
+    max_l = _bw(Z)
+    d = max_l - _bw(k)
+    lo = (d - 1) if d > 1 else 0
+    hi = min(max_l - 1, max(0, d + 1))
+    best_l = lo
+    best_cost: int | None = None
+    for l in range(lo, hi + 1):
+        cost = k * (l + 1) + (Z >> l)
+        if best_cost is None or cost < best_cost:
+            best_cost = cost
+            best_l = l
+    if best_cost is None or k * max_l < best_cost:
+        best_l = max_l
+    return best_l
 
 
 def unpack_u32_ref(buf: bytes | memoryview, n: int) -> np.ndarray:
@@ -248,103 +263,69 @@ def _parse_header(mv: memoryview, expected_magic: bytes, max_flag_mask: int) -> 
     return vmaj, vmin, S, ndense, flags, n_rows, n_cols, total_nnz, payload_bytes, payload
 
 
-def _decode_ef_plain(br: BitReader, pos: int, m: int, u: int) -> tuple[list[int], int]:
-    l = _ef_l(m, u)
-    max_hq = (u - 1) >> l
-    hlen = m + max_hq
-    lows = [br.get(pos + i * l, l) if l > 0 else 0 for i in range(m)]
-    hp = pos + m * l
-    ids: list[int] = []
+def _decode_sef64(br: BitReader, pos: int, k: int, U: int) -> tuple[list[int], int]:
+    """Reference decoder & checkpoint validator for `SEF-64(seq, k, U)` (`spec/FORMAT.md` §3.2)."""
+    if k == 0:
+        return [], pos
+    if k == U:
+        return list(range(U)), pos
+    if k < 0 or k > U:
+        raise CorruptFormatError(f"Invalid SEF-64 k={k}, U={U}")
+
+    Z = U - k
+    l = _sef_l(k, U)
+    max_hq = Z >> l
+    lows = [br.get(pos + i * l, l) if l > 0 else 0 for i in range(k)]
+    cp_pos = pos + k * l
+
+    if max_hq == 0:
+        seq: list[int] = []
+        for i, y in enumerate(lows):
+            if y > Z:
+                raise CorruptFormatError("SEF-64 low part exceeds Z")
+            val = y + i
+            if seq and val <= seq[-1]:
+                raise CorruptFormatError("SEF-64 non-monotonic sequence")
+            seq.append(val)
+        return seq, cp_pos
+
+    ncp = (k - 1) >> 6
+    pcw = _bw(max_hq) if k > 64 else 0
+    cps = [br.get(cp_pos + c * pcw, pcw) if pcw > 0 else 0 for c in range(ncp)]
+    hp = cp_pos + ncp * pcw
+    hlen = k + max_hq
+    seq = []
     for p in range(hlen):
         if br.get(hp + p, 1):
-            idx = len(ids)
-            if idx >= m:
-                raise CorruptFormatError("EF high bits contain > m set bits")
-            val = ((p - idx) << l) | lows[idx]
-            if val >= u or (ids and val <= ids[-1]):
-                raise CorruptFormatError("EF decoded ID out of bounds or non-monotonic")
-            ids.append(val)
-    if len(ids) != m:
-        raise CorruptFormatError(f"EF decoded {len(ids)} != {m} items")
-    return ids, hp + hlen
+            idx = len(seq)
+            if idx >= k:
+                raise CorruptFormatError("SEF-64 high bits contain > k set bits")
+            if p < idx:
+                raise CorruptFormatError("SEF-64 high bit position < idx")
+            hq = p - idx
+            if hq > max_hq:
+                raise CorruptFormatError("SEF-64 high quotient > max_hq")
+            y = (hq << l) | lows[idx]
+            if y > Z:
+                raise CorruptFormatError("SEF-64 y > Z")
+            val = y + idx
+            if seq and val <= seq[-1]:
+                raise CorruptFormatError("SEF-64 non-monotonic sequence")
+            seq.append(val)
+    if len(seq) != k:
+        raise CorruptFormatError(f"SEF-64 decoded {len(seq)} != {k} items")
+    for c, cp_hq in enumerate(cps):
+        idx = 64 * (c + 1)
+        if ((seq[idx] - idx) >> l) != cp_hq:
+            raise CorruptFormatError("SEF-64 checkpoint mismatch")
+    return seq, hp + hlen
 
 
 def _decode_positions(
-    br: BitReader, pos: int, dtag: int, m: int, U: int, s: int, ndense: int, pos_mode: int
+    br: BitReader, pos: int, tag: int, m: int, U: int, s: int, ndense: int
 ) -> tuple[list[int], int]:
     ncp = (m - 1) >> 6
-    if dtag == 0:
-        if s < ndense or pos_mode != 0 or U > 65535:
-            raise CorruptFormatError("CRice-64 disallowed in this segment/mode")
-        k = br.get(pos, 4)
-        cur = pos + 4
-        u_tot_hdr = None
-        if m > 64:
-            u_tot_hdr = br.get(cur, 16)
-            cur += 16
-        cps = []
-        for _ in range(ncp):
-            cp = br.get(cur, 32)
-            cps.append((cp & 0xFFFF, cp >> 16))
-            cur += 32
-        rems = [br.get(cur + i * k, k) if k > 0 else 0 for i in range(m)]
-        u_pos = cur + m * k
-        ids: list[int] = []
-        u_cur = u_pos
-        prev = -1
-        for i in range(m):
-            q = 0
-            while br.get(u_cur, 1) == 0:
-                q += 1
-                u_cur += 1
-            u_cur += 1
-            gap = (q << k) | rems[i]
-            gid = prev + 1 + gap
-            if gid >= U:
-                raise CorruptFormatError(f"CRice-64 ID {gid} >= U={U}")
-            ids.append(gid)
-            prev = gid
-        u_tot = u_cur - u_pos
-        if u_tot_hdr is not None and u_tot != u_tot_hdr:
-            raise CorruptFormatError(f"CRice-64 u_tot header {u_tot_hdr} != {u_tot}")
-        for c, (cp_id, cp_ubit) in enumerate(cps):
-            if ids[64 * c + 63] != cp_id:
-                raise CorruptFormatError("CRice-64 checkpoint ID mismatch")
-            # Verify unary bit offset checkpoint
-            # Recompute u_acc through entry 64*c + 63
-            gaps_c = [ids[0]] + [ids[j] - ids[j - 1] - 1 for j in range(1, 64 * c + 64)]
-            u_acc = sum((g >> k) + 1 for g in gaps_c)
-            if u_acc != cp_ubit:
-                raise CorruptFormatError("CRice-64 checkpoint unary offset mismatch")
-        return ids, u_cur
-
-    if dtag == 1:
-        l = _ef_l(m, U)
-        max_hq = (U - 1) >> l
-        pcw = _bw(max_hq) if m > 64 else 0
-        lows = [br.get(pos + i * l, l) if l > 0 else 0 for i in range(m)]
-        cp_pos = pos + m * l
-        cps_ef = [br.get(cp_pos + c * pcw, pcw) if pcw > 0 else 0 for c in range(ncp)]
-        hp = cp_pos + ncp * pcw
-        hlen = m + max_hq
-        ids = []
-        for p in range(hlen):
-            if br.get(hp + p, 1):
-                idx = len(ids)
-                if idx >= m:
-                    raise CorruptFormatError("EF-64 > m set bits")
-                val = ((p - idx) << l) | lows[idx]
-                if val >= U or (ids and val <= ids[-1]):
-                    raise CorruptFormatError("EF-64 non-monotonic or >= U")
-                ids.append(val)
-        if len(ids) != m:
-            raise CorruptFormatError(f"EF-64 decoded {len(ids)} != {m}")
-        for c, hq in enumerate(cps_ef):
-            if pcw > 0 and (ids[64 * (c + 1)] >> l) != hq:
-                raise CorruptFormatError("EF-64 checkpoint mismatch")
-        return ids, hp + hlen
-
-    if dtag == 2:
+    if tag == 0:
         cur = pos
         cps_bm = []
         if m > 64 and U > 1024:
@@ -360,9 +341,14 @@ def _decode_positions(
                 raise CorruptFormatError("Bitmap-64 checkpoint mismatch")
         return ids, cur + U
 
-    if dtag == 3:
-        if s < ndense:
-            raise CorruptFormatError("Absent-EF-64 disallowed in dense band")
+    if tag == 1:
+        if s < ndense or 2 * m > U:
+            raise CorruptFormatError("Present SEF-64 disallowed in dense band or when 2*m > U")
+        return _decode_sef64(br, pos, m, U)
+
+    if tag == 2:
+        if s < ndense or 2 * m <= U:
+            raise CorruptFormatError("Absent SEF-64 disallowed in dense band or when 2*m <= U")
         z = U - m
         if z == 0:
             return list(range(U)), pos
@@ -373,34 +359,36 @@ def _decode_positions(
             for _ in range(ncp):
                 cps_aef.append(br.get(cur, pcw))
                 cur += pcw
-        abs_ids, vpos = _decode_ef_plain(br, cur, z, U)
+        abs_ids, vpos = _decode_sef64(br, cur, z, U)
         abs_set = set(abs_ids)
         ids = [g for g in range(U) if g not in abs_set]
         if len(ids) != m:
-            raise CorruptFormatError("Absent-EF-64 complement count mismatch")
+            raise CorruptFormatError("Absent-SEF-64 complement count mismatch")
         for c, cp_g in enumerate(cps_aef):
             if ids[64 * (c + 1)] != cp_g:
-                raise CorruptFormatError("Absent-EF-64 checkpoint mismatch")
-        for c in range(ncp + 1):
-            g_lo = 0 if c == 0 else ids[64 * c]
-            g_hi = ids[64 * (c + 1)] if c < ncp else U
-            if g_hi - g_lo > 1024:
-                raise CorruptFormatError("Absent-EF-64 violates <= 1024 sub-chunk span")
+                raise CorruptFormatError("Absent-SEF-64 present checkpoint mismatch")
         return ids, vpos
 
-    raise CorruptFormatError(f"Unknown position tag {dtag}")
+    raise CorruptFormatError(f"Unknown position tag {tag}")
 
 
-def _decode_values(br: BitReader, pos: int, m: int) -> tuple[list[int], int]:
+def _decode_values(br: BitReader, pos: int, m: int, max_value: int) -> tuple[list[int], int]:
     if br.get(pos, 1) == 1:
+        if max_value < 1:
+            raise CorruptFormatError("all_ones value > max_value=0")
         return [1] * m, pos + 1
     vhdr = br.get(pos, 7)
     cur = pos + 7
-    k = (vhdr >> 1) & 7
+    k_hdr = (vhdr >> 1) & 7
     np_u = (vhdr >> 4) & 3
     has_ovf = (vhdr >> 6) & 1
     if np_u > 2:
         raise CorruptFormatError(f"Invalid np_u={np_u} > 2")
+    if k_hdr == 7:
+        k = 7 + br.get(cur, 4)
+        cur += 4
+    else:
+        k = k_hdr
     vmax_base = (np_u + 1) << k
     idx_w = _bw(m - 1) if m > 1 else 0
     ncp = (m - 1) >> 6
@@ -446,6 +434,8 @@ def _decode_values(br: BitReader, pos: int, m: int) -> tuple[list[int], int]:
     vals = [1 + rems[i] + (quots[i] << k) for i in range(m)]
 
     if has_ovf:
+        ovf_mode = br.get(cur, 1)
+        cur += 1
         n_ovf = (br.get(cur, idx_w) if idx_w > 0 else 0) + 1
         cur += idx_w
         if n_ovf > m:
@@ -453,22 +443,49 @@ def _decode_values(br: BitReader, pos: int, m: int) -> tuple[list[int], int]:
         vw_code = br.get(cur, 5)
         cur += 5
         val_w = 32 if vw_code == 31 else vw_code
-        prev_idx = -1
-        for _ in range(n_ovf):
-            oi = br.get(cur, idx_w) if idx_w > 0 else 0
-            cur += idx_w
-            ex = br.get(cur, val_w) if val_w > 0 else 0
-            cur += val_w
-            if oi <= prev_idx or oi >= m:
-                raise CorruptFormatError("Overflow index non-ascending or >= m")
-            if rems[oi] != 0 or quots[oi] != 0:
-                raise CorruptFormatError("Overflow entry had non-zero base plane bits")
-            patched = vmax_base + 1 + ex
-            if patched >= (1 << 32):
-                raise CorruptFormatError("Overflow value >= 2^32")
-            vals[oi] = patched
-            prev_idx = oi
+        if ovf_mode == 0:
+            prev_idx = -1
+            for _ in range(n_ovf):
+                oi = br.get(cur, idx_w) if idx_w > 0 else 0
+                cur += idx_w
+                ex = br.get(cur, val_w) if val_w > 0 else 0
+                cur += val_w
+                if oi <= prev_idx or oi >= m:
+                    raise CorruptFormatError("Overflow index non-ascending or >= m")
+                if rems[oi] != 0 or quots[oi] != 0:
+                    raise CorruptFormatError("Overflow entry had non-zero base plane bits")
+                patched = vmax_base + 1 + ex
+                if patched >= (1 << 32):
+                    raise CorruptFormatError("Overflow value >= 2^32")
+                vals[oi] = patched
+                prev_idx = oi
+        else:
+            ovf_mask = [br.get(cur + i, 1) for i in range(m)]
+            cur += m
+            if sum(ovf_mask) != n_ovf:
+                raise CorruptFormatError(f"popcount(ovf_mask)={sum(ovf_mask)} != n_ovf={n_ovf}")
+            if m > 64:
+                ovf_cw = _bw(n_ovf)
+                running = 0
+                for c in range(ncp):
+                    running += sum(ovf_mask[64 * c : 64 * (c + 1)])
+                    cp_val = br.get(cur, ovf_cw) if ovf_cw > 0 else 0
+                    cur += ovf_cw
+                    if cp_val != running:
+                        raise CorruptFormatError("ovf_chk checkpoint mismatch")
+            for oi in range(m):
+                if ovf_mask[oi]:
+                    if rems[oi] != 0 or quots[oi] != 0:
+                        raise CorruptFormatError("Overflow entry had non-zero base plane bits")
+                    ex = br.get(cur, val_w) if val_w > 0 else 0
+                    cur += val_w
+                    patched = vmax_base + 1 + ex
+                    if patched >= (1 << 32):
+                        raise CorruptFormatError("Overflow value >= 2^32")
+                    vals[oi] = patched
 
+    if any(v < 1 or v > max_value for v in vals):
+        raise CorruptFormatError("Decoded value exceeds store max_value")
     return vals, cur
 
 
@@ -496,8 +513,8 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     cell_excess_u64 = bool((a_flags >> 4) & 1)
     gene_nnz_u64 = bool((a_flags >> 5) & 1)
 
-    if total_nnz == 0 and S != 0:
-        raise CorruptFormatError("total_nnz == 0 requires S == 0")
+    if total_nnz == 0 and (S != 0 or ndense != 0 or d_pay_len != 0):
+        raise CorruptFormatError("total_nnz == 0 requires S == 0, ndense == 0, payload_bytes == 0")
     if total_nnz > 0 and S == 0:
         raise CorruptFormatError("total_nnz > 0 requires S >= 1")
     if total_nnz > N * G:
@@ -629,7 +646,13 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
         seg_mask = rec_br.get(0, S)
         if seg_mask == 0:
             raise CorruptFormatError(f"Non-empty row {r} has seg_mask == 0")
-        p = S
+
+        sp_mask = seg_mask & ~((1 << ndense) - 1)
+        n_sp = sp_mask.bit_count()
+        tag_bits = rec_br.get(S, n_sp) if n_sp > 0 else 0
+        p = S + n_sp
+        sp_idx = 0
+
         active_segs = []
         for s in range(S):
             if (seg_mask >> s) & 1:
@@ -639,24 +662,25 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
                 if m_s < 1 or m_s > U_s:
                     raise CorruptFormatError(f"Row {r} seg {s}: m_s={m_s} out of [1, {U_s}]")
                 if s >= ndense:
-                    dtag = rec_br.get(p, 2)
-                    p += 2
+                    tbit = (tag_bits >> sp_idx) & 1
+                    sp_idx += 1
+                    tag = 0 if tbit == 0 else (1 if 2 * m_s <= U_s else 2)
                 else:
-                    dtag = 2
+                    tag = 0
                 L_s = rec_br.get(p, int(wl[s]))
                 p += int(wl[s])
-                active_segs.append((s, U_s, m_s, dtag, L_s))
+                active_segs.append((s, U_s, m_s, tag, L_s))
 
         r_cols: list[int] = []
         r_vals: list[int] = []
-        for s, U_s, m_s, dtag, L_s in active_segs:
+        for s, U_s, m_s, tag, L_s in active_segs:
             seg_start = p
             seg_end = seg_start + L_s
             if seg_end > rec_bytes * 8:
                 raise CorruptFormatError(f"Row {r} seg {s} L_s overflows record")
             seg_br = BitReader(d_pay[b0:b1], seg_end)
-            ids, vpos = _decode_positions(seg_br, seg_start, dtag, m_s, U_s, s, ndense, pos_mode)
-            vals, end_pos = _decode_values(seg_br, vpos, m_s)
+            ids, vpos = _decode_positions(seg_br, seg_start, tag, m_s, U_s, s, ndense)
+            vals, end_pos = _decode_values(seg_br, vpos, m_s, max_value)
             if end_pos != seg_end:
                 raise CorruptFormatError(f"Row {r} seg {s}: decoded bit end {end_pos} != {seg_end}")
             lo = int(seg_lo[s])

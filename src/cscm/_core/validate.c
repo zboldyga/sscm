@@ -444,6 +444,145 @@ typedef struct {
     atomic_i64 bad_row;
 } cscm_deep_val_ctx;
 
+/* Verify internal value-block structural invariants (`Q2` popcount/checkpoints, `ovf_mode == 0` strict
+   ascending indices & zero base bits, `ovf_mode == 1` mask popcount, checkpoints, & zero base bits,
+   and no `uint32` overflow on `vmax_base + 1 + extra`). */
+static int cscm_validate_vblock(const uint8_t *buf, size_t vpos, size_t limit, uint32_t m) {
+    cscm_vh H;
+    size_t vend = cscm_vhdr(buf, vpos, limit, m, &H);
+    if (vend != limit) return 0;
+    if (H.all_ones) return 1;
+
+    const uint32_t ncp = (m - 1u) >> 6;
+    if (H.np_u == 2u) {
+        uint32_t running_q1 = 0u;
+        for (uint32_t c = 0; c <= ncp; c++) {
+            uint32_t o = 64u * c;
+            unsigned e = (m - o < 64u) ? (m - o) : 64u;
+            running_q1 += (uint32_t)popcount64(cscm_get_bits(buf, H.q1pos + o, e));
+            if (m > 64u && c < ncp) {
+                uint32_t cp_v = H.qcw ? (uint32_t)cscm_get_bits(buf, H.q2chk + (size_t)c * H.qcw, H.qcw) : 0u;
+                if (cp_v != running_q1) return 0;
+            }
+        }
+        if (running_q1 != H.q1_cnt) return 0;
+    }
+
+    if (H.n_ovf > 0u) {
+        if (H.ovf_mode == 1u) {
+            uint32_t running_ov = 0u;
+            for (uint32_t c = 0; c <= ncp; c++) {
+                uint32_t o = 64u * c;
+                unsigned e = (m - o < 64u) ? (m - o) : 64u;
+                uint64_t mov = cscm_get_bits(buf, H.pbase + o, e);
+                if (mov) {
+                    uint64_t base_or = (H.np_u >= 1u) ? cscm_get_bits(buf, H.q1pos + o, e) : 0ULL;
+                    for (int b = 0; b < (int)H.k; b++) {
+                        base_or |= cscm_get_bits(buf, H.rpos + (size_t)b * (size_t)m + o, e);
+                    }
+                    if ((mov & base_or) != 0ULL) return 0;
+                }
+                running_ov += (uint32_t)popcount64(mov);
+                if (m > 64u && c < ncp) {
+                    uint32_t cp_v = H.ovf_cw ? (uint32_t)cscm_get_bits(buf, H.ovf_chk + (size_t)c * H.ovf_cw, H.ovf_cw) : 0u;
+                    if (cp_v != running_ov) return 0;
+                }
+            }
+            if (running_ov != H.n_ovf) return 0;
+            if (H.val_w == 32u) {
+                for (uint32_t p = 0; p < H.n_ovf; p++) {
+                    uint64_t ex = cscm_get_bits(buf, H.ovf_vals + (size_t)p * 32u, 32u);
+                    if ((uint64_t)H.vmax_base + 1ULL + ex > 0xFFFFFFFFULL) return 0;
+                }
+            }
+        } else {
+            unsigned iw = H.idx_w, vw = H.val_w;
+            unsigned pe = iw + vw;
+            uint32_t prev_oi = 0u;
+            for (uint32_t p = 0; p < H.n_ovf; p++) {
+                size_t bit_p = H.pbase + (size_t)p * (size_t)pe;
+                uint32_t oi;
+                uint64_t ex;
+                if (pe <= 56u) {
+                    uint64_t raw = pe ? cscm_get_bits(buf, bit_p, pe) : 0ULL;
+                    oi = iw ? (uint32_t)(raw & cscm_lowmask(iw)) : 0u;
+                    ex = vw ? ((raw >> iw) & cscm_lowmask(vw)) : 0ULL;
+                } else {
+                    oi = iw ? (uint32_t)cscm_get_bits(buf, bit_p, iw) : 0u;
+                    ex = vw ? cscm_get_bits(buf, bit_p + iw, vw) : 0ULL;
+                }
+                if (oi >= m || (p > 0u && oi <= prev_oi)) return 0;
+                if ((uint64_t)H.vmax_base + 1ULL + ex > 0xFFFFFFFFULL) return 0;
+                if (H.np_u >= 1u && cscm_get_bits(buf, H.q1pos + oi, 1u)) return 0;
+                for (int b = 0; b < (int)H.k; b++) {
+                    if (cscm_get_bits(buf, H.rpos + (size_t)b * (size_t)m + oi, 1u)) return 0;
+                }
+                prev_oi = oi;
+            }
+        }
+    }
+    return 1;
+}
+
+static int cscm_validate_pos_checkpoints(const uint8_t *buf, size_t seg_pos, int tag, uint32_t m, uint32_t U,
+                                         const uint32_t *ids, const uint32_t *abs_ids) {
+    if (tag == CSCM_TAG_BITMAP64) {
+        size_t bpos = cscm_bitmap_bpos(seg_pos, m, U);
+        if (cscm_bitmap_pop_range(buf, bpos, 0u, U) != m) return 0;
+        if (m > 64u && U > 1024u) {
+            uint32_t ncp = (m - 1u) >> 6;
+            unsigned pcw = (unsigned)cscm_bw32(U - 1u);
+            for (uint32_t c = 0; c < ncp; c++) {
+                if ((uint32_t)cscm_get_bits(buf, seg_pos + (size_t)c * pcw, pcw) != ids[64u * (c + 1u)]) return 0;
+            }
+        }
+        return 1;
+    }
+    if (tag == CSCM_TAG_SEF64) {
+        if (m >= U || m <= 64u) return 1;
+        uint32_t Z = U - m;
+        int l = cscm_sef_l(m, U);
+        uint32_t max_hq = (uint32_t)((uint64_t)Z >> l);
+        if (max_hq == 0u) return 1;
+        uint32_t ncp = (m - 1u) >> 6;
+        unsigned pcw = (unsigned)cscm_bw32(max_hq);
+        size_t cp_pos = seg_pos + (size_t)m * (size_t)l;
+        for (uint32_t c = 0; c < ncp; c++) {
+            uint32_t idx = 64u * (c + 1u);
+            uint32_t exp_cp = (ids[idx] - idx) >> l;
+            if ((uint32_t)cscm_get_bits(buf, cp_pos + (size_t)c * pcw, pcw) != exp_cp) return 0;
+        }
+        return 1;
+    }
+    if (tag == CSCM_TAG_ABSEF64) {
+        if (m >= U) return 1;
+        if (m > 64u) {
+            uint32_t ncp_p = (m - 1u) >> 6;
+            unsigned pcw_p = (unsigned)cscm_bw32(U - 1u);
+            for (uint32_t c = 0; c < ncp_p; c++) {
+                if ((uint32_t)cscm_get_bits(buf, seg_pos + (size_t)c * pcw_p, pcw_p) != ids[64u * (c + 1u)]) return 0;
+            }
+        }
+        uint32_t z = U - m;
+        if (z > 64u) {
+            int l_a = cscm_sef_l(z, U);
+            uint32_t max_hq_a = (uint32_t)((uint64_t)m >> l_a);
+            if (max_hq_a > 0u) {
+                uint32_t ncp_a = (z - 1u) >> 6;
+                unsigned pcw_a = (unsigned)cscm_bw32(max_hq_a);
+                size_t cp_a = cscm_absef_sefpos(seg_pos, m, U) + (size_t)z * (size_t)l_a;
+                for (uint32_t c = 0; c < ncp_a; c++) {
+                    uint32_t idx = 64u * (c + 1u);
+                    uint32_t exp_cp = (abs_ids[idx] - idx) >> l_a;
+                    if ((uint32_t)cscm_get_bits(buf, cp_a + (size_t)c * pcw_a, pcw_a) != exp_cp) return 0;
+                }
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void cscm_deep_val_item(void *vctx, int64_t g, cscm_scratch *sc) {
     cscm_deep_val_ctx *ctx = (cscm_deep_val_ctx *)vctx;
     const cscm_store *St = ctx->S;
@@ -469,22 +608,19 @@ static void cscm_deep_val_item(void *vctx, int64_t g, cscm_scratch *sc) {
         for (uint64_t mk = R.seg_mask; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
             uint32_t U = cscm_seg_u(St, s);
-            if (R.tag[s] == CSCM_TAG_CRICE64 && (s < L->ndense || L->pos_mode != 0u || U > 65535u)) goto bad;
-            if (R.tag[s] == CSCM_TAG_ABSEF64 && s < L->ndense) goto bad;
-            uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            int tag = R.tag[s];
+            if (s < L->ndense && tag != CSCM_TAG_BITMAP64) goto bad;
+            if (tag == CSCM_TAG_SEF64 && 2ULL * (uint64_t)R.m[s] > (uint64_t)U) goto bad;
+            if (tag == CSCM_TAG_ABSEF64 && 2ULL * (uint64_t)R.m[s] <= (uint64_t)U) goto bad;
+            size_t vpos = 0u;
+            uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, &vpos);
             if (R.corrupt || m != R.m[s]) goto bad;
+            if (!cscm_validate_pos_checkpoints(buf, R.seg[s], tag, m, U, sc->ids, sc->x)) goto bad;
+            if (!cscm_validate_vblock(buf, vpos, R.seg_end[s], m)) goto bad;
             for (uint32_t j = 0; j < m; j++) {
                 if (sc->ids[j] >= U || (j > 0u && sc->ids[j] <= sc->ids[j - 1u])) goto bad;
                 if (sc->vals[j] == 0u || sc->vals[j] > L->max_value) goto bad;
                 row_tot += sc->vals[j];
-            }
-            if (R.tag[s] == CSCM_TAG_ABSEF64 && m < U) {
-                uint32_t ncp = (m - 1u) >> 6;
-                for (uint32_t c = 0; c <= ncp; c++) {
-                    uint32_t glo = (c == 0u) ? 0u : sc->ids[64u * c];
-                    uint32_t ghi = (c < ncp) ? sc->ids[64u * (c + 1u)] : U;
-                    if (ghi - glo > 1024u) goto bad;
-                }
             }
             row_nnz += m;
         }

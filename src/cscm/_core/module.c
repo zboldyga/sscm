@@ -1111,17 +1111,16 @@ static PyObject *cscm_enc_stats_to_dict(const cscm_enc_stats *st, int S) {
     PyObject *d = PyDict_New();
     if (!d) return NULL;
     uint64_t tab_m_sum = 0, tab_tag_sum = 0, tab_L_sum = 0;
-    uint64_t pos_sum = 0, cp_sum = 0, val_sum = 0, nnz_sum = 0;
-    uint64_t n_tag_tot[4] = {0, 0, 0, 0};
+    uint64_t pos_sum = 0, val_sum = 0, nnz_sum = 0;
+    uint64_t n_tag_tot[3] = {0, 0, 0};
     for (int s = 0; s < S; s++) {
         tab_m_sum += st->tab_m[s];
         tab_tag_sum += st->tab_tag[s];
         tab_L_sum += st->tab_L[s];
         pos_sum += st->pos_bits[s];
-        cp_sum += st->crice_cp_bits[s];
         val_sum += st->val_bits[s];
         nnz_sum += st->seg_nnz[s];
-        for (int t = 0; t < 4; t++) n_tag_tot[t] += st->n_tag[s][t];
+        for (int t = 0; t < 3; t++) n_tag_tot[t] += st->n_tag[s][t];
     }
     #define ST_SET(k, v) do { \
         PyObject *_o = PyLong_FromUnsignedLongLong((unsigned long long)(v)); \
@@ -1133,17 +1132,21 @@ static PyObject *cscm_enc_stats_to_dict(const cscm_enc_stats *st, int S) {
     ST_SET("tab_tag_bits", tab_tag_sum);
     ST_SET("tab_L_bits", tab_L_sum);
     ST_SET("pos_bits", pos_sum);
-    ST_SET("crice_cp_bits", cp_sum);
+    ST_SET("crice_cp_bits", 0ULL);
     ST_SET("val_bits", val_sum);
     ST_SET("pad_bits", st->pad_bits);
     ST_SET("seg_nnz", nnz_sum);
     ST_SET("n_vblocks", st->n_vblocks);
     ST_SET("n_all_ones", st->n_all_ones);
+    ST_SET("n_k_ext", st->n_k_ext);
+    ST_SET("n_ovf_mode0", st->n_ovf_mode0);
+    ST_SET("n_ovf_mode1", st->n_ovf_mode1);
     ST_SET("n_ovf_entries", st->n_ovf_entries);
-    ST_SET("n_crice64", n_tag_tot[0]);
+    ST_SET("n_bitmap64", n_tag_tot[0]);
+    ST_SET("n_sef64", n_tag_tot[1]);
     ST_SET("n_ef64", n_tag_tot[1]);
-    ST_SET("n_bitmap64", n_tag_tot[2]);
-    ST_SET("n_absef64", n_tag_tot[3]);
+    ST_SET("n_absef64", n_tag_tot[2]);
+    ST_SET("n_crice64", 0ULL);
     #undef ST_SET
     return d;
 }
@@ -2238,6 +2241,71 @@ static PyObject *py_matmul(PyObject *Py_UNUSED(self), PyObject *args) {
     Py_RETURN_NONE;
 }
 
+static PyObject *py_matmul_sparse(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *view_obj = NULL, *o_ip = NULL, *o_idx = NULL, *o_dat = NULL, *o_Y = NULL;
+    long long w_nnz_ll = 0, ldy_ll = 0;
+    int ncols = 0, dtype_tag = CSCM_OK_F64, nthreads = 1;
+
+    if (!PyArg_ParseTuple(args, "OOOOLiiiOL",
+                          &view_obj, &o_ip, &o_idx, &o_dat, &w_nnz_ll,
+                          &ncols, &dtype_tag, &nthreads, &o_Y, &ldy_ll)) {
+        return NULL;
+    }
+    CoreViewObject *vo = NULL;
+    if (cscm_check_view(view_obj, &vo) != 0) return NULL;
+    if (ncols < 0 || w_nnz_ll < 0 || (dtype_tag != CSCM_OK_F64 && dtype_tag != CSCM_OK_F32) || ldy_ll < ncols) {
+        PyErr_SetString(PyExc_ValueError, "Invalid matmul_sparse dimensions or dtype_tag");
+        return NULL;
+    }
+    size_t esz = (dtype_tag == CSCM_OK_F32) ? 4u : 8u;
+    int64_t M = vo->V.n_out_rows, K = vo->V.n_out_cols;
+    size_t min_ip = (size_t)(K + 1) * sizeof(int64_t);
+    size_t min_idx = (size_t)w_nnz_ll * sizeof(int32_t);
+    size_t min_dat = (size_t)w_nnz_ll * sizeof(double);
+    size_t min_y = (M > 0 && ncols > 0) ? (((size_t)(M - 1) * (size_t)ldy_ll + (size_t)ncols) * esz) : 0u;
+
+    Py_buffer b_ip, b_idx, b_dat, b_Y;
+    if (cscm_get_ro_buf(o_ip, &b_ip, min_ip, "w_indptr") != 0) return NULL;
+    if (cscm_get_ro_buf(o_idx, &b_idx, min_idx, "w_indices") != 0) {
+        PyBuffer_Release(&b_ip);
+        return NULL;
+    }
+    if (cscm_get_ro_buf(o_dat, &b_dat, min_dat, "w_data") != 0) {
+        PyBuffer_Release(&b_idx);
+        PyBuffer_Release(&b_ip);
+        return NULL;
+    }
+    if (PyObject_GetBuffer(o_Y, &b_Y, PyBUF_WRITABLE) != 0) {
+        PyBuffer_Release(&b_dat);
+        PyBuffer_Release(&b_idx);
+        PyBuffer_Release(&b_ip);
+        return NULL;
+    }
+    if ((size_t)b_Y.len < min_y) {
+        PyBuffer_Release(&b_Y);
+        PyBuffer_Release(&b_dat);
+        PyBuffer_Release(&b_idx);
+        PyBuffer_Release(&b_ip);
+        PyErr_SetString(PyExc_ValueError, "Output buffer Y is smaller than required");
+        return NULL;
+    }
+
+    int rc = CSCM_OK;
+    CSCM_BEGIN_NOGIL(ts);
+    rc = cscm_matmul_sparse(&vo->store->St, &vo->V,
+                            (const int64_t *)b_ip.buf, (const int32_t *)b_idx.buf, (const double *)b_dat.buf,
+                            (int64_t)w_nnz_ll, ncols, dtype_tag, nthreads,
+                            b_Y.buf, (int64_t)ldy_ll);
+    CSCM_END_NOGIL(ts);
+
+    PyBuffer_Release(&b_Y);
+    PyBuffer_Release(&b_dat);
+    PyBuffer_Release(&b_idx);
+    PyBuffer_Release(&b_ip);
+    if (rc != CSCM_OK) return cscm_raise_rc(rc, NULL);
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_rmatmul(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *view_obj = NULL, *o_U = NULL, *o_Z = NULL;
     long long ldu_ll = 0, ldz_ll = 0;
@@ -2724,6 +2792,7 @@ static PyMethodDef cscm_module_methods[] = {
     {"row_topn", py_row_topn, METH_VARARGS, "Top-N values per row (exact 64-bin L1 histogram on raw counts)."},
     {"group_reduce", py_group_reduce, METH_VARARGS, "Grouped per-column nnz, sum, and sumsq with automatic RAM cap."},
     {"matmul", py_matmul, METH_VARARGS, "SpMM / SpMV: Y = View @ D."},
+    {"matmul_sparse", py_matmul_sparse, METH_VARARGS, "Sparse-RHS SpMM: Y_dense = View @ W_csr."},
     {"rmatmul", py_rmatmul, METH_VARARGS, "Transposed SpMM / SpMV: Z = View.T @ U."},
     {"to_csr_indptr", py_to_csr_indptr, METH_VARARGS, "Compute exact CSR indptr for a CoreView."},
     {"to_csr_fill", py_to_csr_fill, METH_VARARGS, "Populate canonical sorted CSR indices and data."},

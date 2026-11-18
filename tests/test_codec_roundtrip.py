@@ -1,16 +1,22 @@
-"""Phase 1 Codec Conformance & Round-Trip Tests (`encode.c`, `validate.c`, `decode.h` vs `ref_decoder.py`).
+"""Codec Conformance & Round-Trip Tests (`2codec-lean`: `encode.c`, `validate.c`, `decode.h`, `kernels.cu` vs `ref_decoder.py`).
 
-Verifies bit-for-bit spec conformance and exact integer round-tripping across:
-- FOR-256 / Rice metadata packing (`pack_u32` / `unpack_u32`)
-- All 4 position containers (`CRice-64`, `EF-64`, `Bitmap-64`, `Absent-EF-64`) including `m > 64` checkpoints
-- All value-plane layouts (`all_ones`, `np_u = 0, 1, 2`, sparse overflow table, 31-bit & 32-bit `uint32` max)
-- All 11 input dtypes, unsorted/duplicate CSR entries, explicit zeros, and invalid-count rejection
-- Degenerate shapes (`0x0`, `0xG`, `Nx0`, all-zero, `1x1`, wide all-ones `1x5000`), `row_order`, `shuffle_frame_rows`,
-  `scan_store_subset`, and `transcode_rows` (including column permutation, dropping, and duplicate columns).
+Verifies bit-for-bit spec conformance and exact integer/floating-point parity across:
+- `FOR-256` / Rice metadata packing (`pack_u32` / `unpack_u32`)
+- 1-bit sparse `tag_bits` Zone-0 layout (`S <= 32` and `S > 32` up to `64` segments) and all 3 internal position regimes:
+  `Bitmap-64` (`tag == 0`, including `U > 1024, m > 64` checkpoints and `>= 20%` speed-guard boundary),
+  `Present SEF-64` (`tag == 1`, `2*m <= U`, including `max_hq == 0` and `m > 64` checkpoints), and
+  `Absent SEF-64` (`tag == 2`, `2*m > U`, including `m == U` `0`-bit fast path, `m > 64` present checkpoints, and `z > 64` absent checkpoints)
+- Lean Multimodal Value Engine (`all_ones` fast pre-scan, `k in 0..22` with `k_hdr == 7` escape, `np_u in {0, 1, 2}`,
+  `ovf_mode == 0` sparse pairs vs `ovf_mode == 1` dense mask + checkpoints + `val_w in 0..32`, corrupt `np_u == 3` rejection)
+- All 5 cross-operation performance guards (`_plan.py` `U >= 64` & decode amortization, `k >= 5` `cscm_vchunk_gt1` SIMD transpose,
+  32-entry GPU LUT & pure-register `Absent-SEF-64`, 64-entry lazy CPU LUT + single-load `SpMM`/`rSpMM` + `to_csr` radix sort,
+  and `> 170k`-column `reduce` / `reduce_u64` contiguous mutex merge + `dense_f32_shifted` stored-order `slot_csum`)
+- `EmuBackend` GPU parity across `T1`, `T2`, `T4_tok`, `T4_csr`, `SpMM`/`rSpMM`, reductions, and `stream` DataLoader mode.
 """
 
 from __future__ import annotations
 
+import struct
 import sys
 from pathlib import Path
 
@@ -21,7 +27,7 @@ import scipy.sparse as sp
 from cscm._lib import CorruptFormatError, M
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "conformance"))
-from ref_decoder import decode_store_ref  # noqa: E402
+from ref_decoder import CorruptFormatError as RefCorruptError, decode_store_ref, xxh64_ref  # noqa: E402
 
 _IN_KIND = {
     np.dtype("int32"): M.IN_I32,
@@ -63,7 +69,6 @@ def _make_test_layout(
 
     active = np.flatnonzero(gene_nnz > 0)
     dead = np.flatnonzero(gene_nnz == 0)
-    # Sort active columns by descending gene_nnz, breaking ties by ascending source column ID
     if active.size > 0:
         order = np.lexsort((active, -gene_nnz[active]))
         active_sorted = active[order]
@@ -79,12 +84,10 @@ def _make_test_layout(
         rem_segs = 64 - len(wm)
         u = seg_width if rem_segs > 1 else (active_sorted.size - pos)
         u = min(u, active_sorted.size - pos)
-        # Within each segment, src_of_stored MUST be strictly ascending (`spec/FORMAT.md` §1.2)
         seg_cols = np.sort(active_sorted[pos : pos + u]).astype(np.int32)
         src_parts.append(seg_cols)
         seg_lo.append(seg_lo[-1] + int(u))
         wm.append(_bw(u - 1) if u > 1 else 0)
-        # Conservative upper bound on segment payload bits L_s: pos + values + overflow <= u * 64 + 256
         max_ls = int(u) * 64 + 256
         wl.append(max(1, _bw(max_ls)))
         pos += u
@@ -184,7 +187,6 @@ def _encode_and_verify(
     # 1. Clean-room pure-Python reference oracle (`spec/FORMAT.md`)
     ref = decode_store_ref(memoryview(framed_data), memoryview(aux_bytes))
 
-    # Canonicalize input CSR (sum duplicates, eliminate zeros, cast to uint64 for exact comparison)
     canon = sp.csr_array((dat.astype(np.uint64), idx.astype(np.int64), ip.astype(np.int64)), shape=(N, G))
     canon.sum_duplicates()
     canon.eliminate_zeros()
@@ -236,8 +238,8 @@ def test_pack_unpack_u32_all_modes():
         np.zeros(0, dtype=np.uint32),
         np.zeros(513, dtype=np.uint32),
         np.full(300, 123456789, dtype=np.uint32),
-        rng.geometric(0.35, size=1000).astype(np.uint32),  # Rice-k mode
-        rng.integers(1000, 1050, size=600, dtype=np.uint32),  # FOR-b with non-zero min
+        rng.geometric(0.35, size=1000).astype(np.uint32),
+        rng.integers(1000, 1050, size=600, dtype=np.uint32),
         np.array([0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF], dtype=np.uint32),
     ]
     for arr in cases:
@@ -247,84 +249,151 @@ def test_pack_unpack_u32_all_modes():
         np.testing.assert_array_equal(out, arr)
 
 
-def test_all_four_position_containers_and_checkpoints():
-    """Craft rows spanning sparse, clustered, medium, near-dense, and 100%-dense regimes (`m > 64`)."""
+def test_2codec_lean_all_position_regimes_checkpoints_and_gt32_segments():
+    """Verify `Bitmap-64`, `Present SEF-64` (`m <= 64` & `m > 64`), and `Absent SEF-64` (`m == U`, `z <= 64`,
+    `z > 64` with absent checkpoints, and `>= 20%` speed guard choosing `Bitmap-64` around 55..75% density),
+    plus `S = 48 > 32` sparse segments exercising both halves of the 64-bit `tag_bits` word on CPU & GPU `emu`.
+    """
+    import cscm
+
     rng = np.random.default_rng(7)
-    G = 600
+    G = 1200  # > 1024 so Bitmap-64 with m > 64 writes checkpoints too!
     rows = []
 
-    # Row 0: ultra-sparse (EF-64)
+    # Row 0: ultra-sparse -> Present SEF-64 (m <= 64)
     r0 = np.zeros(G, dtype=np.uint32)
-    r0[[3, 97, 250, 411, 598]] = [1, 2, 1, 5, 3]
+    r0[[3, 97, 250, 411, 888, 1198]] = [1, 2, 1, 5, 3, 4]
     rows.append(r0)
 
-    # Row 1: clustered / narrow-gap run with m > 64 -> CRice-64 with checkpoints
+    # Row 1: sparse with m = 110 > 64 -> Present SEF-64 with checkpoints
     r1 = np.zeros(G, dtype=np.uint32)
-    cols_crice = np.arange(0, 220, 2)  # 110 entries in segment 0 (`m=110 > 64`, gap=1)
-    r1[cols_crice] = rng.integers(1, 8, size=cols_crice.size, dtype=np.uint32)
+    cols_sef = np.sort(rng.choice(G, size=110, replace=False))
+    r1[cols_sef] = rng.integers(1, 8, size=cols_sef.size, dtype=np.uint32)
     rows.append(r1)
 
-    # Row 2: ~50% density across 300 columns -> Bitmap-64 with checkpoints
+    # Row 2: ~65% density (`2*m > U`, `ab * 5 > bmb * 4`) -> speed guard selects Bitmap-64 (`U = 1200 > 1024, m > 64` checkpoints!)
     r2 = np.zeros(G, dtype=np.uint32)
-    cols_bm = rng.choice(300, size=150, replace=False)
+    cols_bm = rng.choice(G, size=780, replace=False)
     r2[cols_bm] = rng.integers(1, 4, size=cols_bm.size, dtype=np.uint32)
     rows.append(r2)
 
-    # Row 3: 97% dense in segment -> Absent-EF-64 with checkpoints (`m > 64, m < U`)
-    r3 = np.ones(G, dtype=np.uint32)
-    r3[[5, 77, 199, 310, 450]] = 0
+    # Row 3: ~93% dense (`z = 80 > 64`, `ab * 5 <= bmb * 4`) -> Absent-SEF-64 with BOTH `ncp_p` AND `ncp_a` checkpoints!
+    r3 = np.ones(G, dtype=np.uint32) * 2
+    abs3 = rng.choice(G, size=80, replace=False)
+    r3[abs3] = 0
     rows.append(r3)
 
-    # Row 4: 100% dense -> Absent-EF-64 `m == U` (`0` position bits!) and `all_ones` (`1` value bit!)
+    # Row 4: 99.5% dense (`z = 5 <= 64`) -> Absent-SEF-64
     r4 = np.ones(G, dtype=np.uint32)
+    r4[[0, 77, 199, 610, 1199]] = 0
     rows.append(r4)
 
-    # Row 5: empty cell (`0` bytes)
+    # Row 5: 100% dense (`m == U`) -> Absent-SEF-64 `0` position bits + `all_ones` `1` value bit!
+    rows.append(np.ones(G, dtype=np.uint32))
+
+    # Row 6: empty cell (`0` bytes)
     rows.append(np.zeros(G, dtype=np.uint32))
 
-    mat = sp.csr_array(np.vstack(rows))
-    _, stats, _, _, _ = _encode_and_verify(mat, seg_width=300, ndense=0)
-    # Verify all 4 container tags were exercised!
-    assert stats["n_crice64"] > 0
-    assert stats["n_ef64"] > 0
-    assert stats["n_bitmap64"] > 0
-    assert stats["n_absef64"] > 0
-    assert stats["n_all_ones"] > 0
+    arr = np.vstack(rows)
+    mat = sp.csr_array(arr)
+    _, stats, _, _, _ = _encode_and_verify(mat, seg_width=1200, ndense=0)
+    assert stats["n_crice64"] == 0
+    assert stats["n_sef64"] >= 2
+    assert stats["n_ef64"] == stats["n_sef64"]
+    assert stats["n_bitmap64"] >= 1
+    assert stats["n_absef64"] >= 3
+    assert stats["n_all_ones"] >= 2
 
-    # Also test with `ndense=1` (implicit Bitmap-64 in segment 0 with 0 tag bits) and `pos_mode=1`
-    _encode_and_verify(mat, seg_width=300, ndense=1, pos_mode=0)
-    _encode_and_verify(mat, seg_width=300, ndense=0, pos_mode=1)
+    # Also verify `S = 48` segments (`ndense = 3`, `n_sp <= 45`) so `tag_bits` spans > 32 bits in `decode.h` & `kernels.cu`!
+    _, stats_48, layout_48, sos_48, sts_48 = _encode_and_verify(mat, seg_width=25, ndense=3)
+    assert layout_48[1] == 48
+    assert stats_48["n_bitmap64"] > 0 and stats_48["n_sef64"] > 0 and stats_48["n_absef64"] > 0
+
+    # Verify narrow `<= 64`-col `to_dense` and `to_csc` sub-chunk seek paths across all 3 codecs!
+    st_hi = cscm.encode_csr(sp.csr_matrix(arr), band=1200, S=1, validate=True)
+    X_hi = cscm.CSCMMatrix(st_hi, dtype=np.float64)
+    narrow_cols = np.array([0, 3, 63, 64, 65, 77, 199, 600, 610, 1023, 1024, 1198, 1199], dtype=np.int64)
+    np.testing.assert_array_equal(X_hi[:, narrow_cols].toarray(), arr[:, narrow_cols].astype(np.float64))
+    np.testing.assert_array_equal(X_hi[:, narrow_cols].tocsc().toarray(), arr[:, narrow_cols].astype(np.float64))
+    np.testing.assert_array_equal(
+        np.asfortranarray(X_hi[:, narrow_cols].toarray()), arr[:, narrow_cols].astype(np.float64)
+    )
+
+    # Verify `EmuBackend` GPU parity on `S = 48` multi-segment store across `T1`, `T2`, `T4_csr`, `T4_tok`, and `stream`!
+    st_48 = cscm.encode_csr(sp.csr_matrix(arr), S=48, band=25, RG=4, validate=True)
+    X_cpu = cscm.CSCMMatrix(st_48, dtype=np.float32)
+    X_gpu = X_cpu.to_device("emu")
+    np.testing.assert_allclose(X_gpu.toarray(), arr.astype(np.float32), rtol=1e-6, atol=0.0)
+    np.testing.assert_allclose(X_gpu.read_dense([0, 1, 2, 3, 5, 6], cols=narrow_cols), arr[[0, 1, 2, 3, 5, 6]][:, narrow_cols].astype(np.float32))
+    np.testing.assert_allclose(X_gpu.tocsr().toarray(), arr.astype(np.float32), rtol=1e-6, atol=0.0)
+    t_ids, t_vals, t_len = X_gpu.read_tokens(np.arange(arr.shape[0]), max_tokens=256)
+    assert int(t_len[0]) == 6 and int(t_len[6]) == 0
+
+    loader = cscm.torch.CSCMDataLoader(
+        X_cpu, batch_size=3, shuffle=False, mode="dense", residence="stream", backend="emu", as_torch=False
+    )
+    batches = [np.asarray(bx) for bx in loader]
+    np.testing.assert_allclose(np.vstack(batches), arr.astype(np.float32), rtol=1e-6, atol=0.0)
 
 
-def test_value_planes_and_uint32_overflow_boundaries():
-    """Exercise `np_u = 0, 1, 2` (`m > 64` Q2 checkpoints) and 31-bit / 32-bit `uint32` max counts."""
+def test_value_planes_lut32_and_uint32_overflow_boundaries():
+    """Exercise `np_u = 0, 1, 2`, 32-entry GPU LUT & 64-entry lazy CPU LUT (`x in 1..100`), `k < 5` vs `k >= 5`
+    `cscm_vchunk_gt1` single-load SpMM/rSpMM, and 31-bit / 32-bit `uint32` max counts.
+    """
+    import cscm
+
     rng = np.random.default_rng(123)
-    G = 200
+    G = 220
     rows = []
 
-    # Row 0: all ones (`all_ones == 1`)
+    # Row 0: all ones (`all_ones == 1` fast pre-scan)
     r0 = np.zeros(G, dtype=np.uint32)
     r0[:100] = 1
     rows.append(r0)
 
-    # Row 1: mixture of 1, 2, 3 across 140 entries -> exercises `np_u == 2` with `m > 64` Q2 checkpoints!
+    # Row 1: mixture of 1, 2, 3 across 140 entries -> `k < 5`, `np_u == 2` with `m > 64` Q2 checkpoints!
     r1 = np.zeros(G, dtype=np.uint32)
     r1[:140] = rng.choice(np.array([1, 2, 3], dtype=np.uint32), size=140, p=[0.65, 0.20, 0.15])
     rows.append(r1)
 
-    # Row 2: counts around 30-bit, 31-bit (`raw_vw == 31 -> val_w = 32`), and `2^32 - 1` (`4294967295`)!
-    r2 = np.ones(G, dtype=np.uint32)
-    r2[0] = (1 << 30) - 1
-    r2[1] = (1 << 30) + 77  # raw_vw == 31 boundary!
-    r2[2] = (1 << 31) - 1
-    r2[3] = 1 << 31
-    r2[4] = 0xFFFFFFFE
-    r2[5] = 0xFFFFFFFF
+    # Row 2: counts spanning `1..90` (`k >= 5` SIMD transpose in `cscm_vchunk_gt1`, hitting `x < 32`, `32 <= x < 64`, `x >= 64` in LUT!)
+    r2 = np.zeros(G, dtype=np.uint32)
+    r2[:160] = rng.integers(1, 91, size=160, dtype=np.uint32)
+    r2[:15] = 1  # mix `== 1` and `> 1` in same sub-chunk for `eq = (~gt1) & emask`!
     rows.append(r2)
 
-    mat = sp.csr_array(np.vstack(rows))
-    _, stats, _, _, _ = _encode_and_verify(mat, seg_width=200)
+    # Row 3: 30-bit, 31-bit (`raw_vw == 31 -> val_w = 32`), and `2^32 - 1`!
+    r3 = np.ones(G, dtype=np.uint32)
+    r3[0] = (1 << 30) - 1
+    r3[1] = (1 << 30) + 77
+    r3[2] = (1 << 31) - 1
+    r3[3] = 1 << 31
+    r3[4] = 0xFFFFFFFE
+    r3[5] = 0xFFFFFFFF
+    rows.append(r3)
+
+    arr = np.vstack(rows)
+    mat = sp.csr_array(arr)
+    _, stats, _, _, _ = _encode_and_verify(mat, seg_width=220)
     assert stats["n_ovf_entries"] >= 6
+
+    # Verify LUT evaluation + single-load `fast_gt1` SpMM & rSpMM across CPU and GPU `emu`!
+    st = cscm.encode_csr(sp.csr_matrix(arr), band=220, validate=True)
+    X_cpu = cscm.CSCMMatrix(st, dtype=np.float64)
+    r_vec = rng.uniform(0.5, 1.7, size=(arr.shape[0], 1))
+    c_vec = rng.uniform(0.6, 1.4, size=(1, G))
+    X_lut_c = np.log1p(X_cpu * r_vec) * c_vec
+    X_lut_g = X_lut_c.to_device("emu")
+    ref_lut = np.log1p(arr.astype(np.float64) * r_vec) * c_vec
+
+    W = rng.standard_normal((G, 6))
+    U = rng.standard_normal((5, arr.shape[0]))
+    np.testing.assert_allclose(X_lut_c.toarray(), ref_lut, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_lut_g.toarray(), ref_lut, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_lut_c @ W, ref_lut @ W, rtol=1e-12, atol=1e-11)
+    np.testing.assert_allclose(X_lut_g @ W, ref_lut @ W, rtol=1e-12, atol=1e-11)
+    np.testing.assert_allclose(U @ X_lut_c, U @ ref_lut, rtol=1e-12, atol=1e-11)
+    np.testing.assert_allclose(U @ X_lut_g, U @ ref_lut, rtol=1e-12, atol=1e-11)
 
 
 @pytest.mark.parametrize(
@@ -353,12 +422,10 @@ def test_all_11_input_dtypes_unsorted_dups_and_zeros(dtype):
         _encode_and_verify(csr, seg_width=4)
         return
 
-    # Construct non-canonical CSR manually (unsorted columns + duplicate column 2 + explicit zero)
     ip = np.array([0, 5, 5, 8], dtype=np.int64)
     idx = np.array([7, 2, 4, 2, 0, 6, 1, 6], dtype=np.int64)
     dat = np.array([3, 5, 0, 4, 1, 2, 9, 1], dtype=dtype)
     csr = sp.csr_array((dat, idx, ip), shape=(3, 10))
-    # Force non-canonical arrays back onto csr_array in case scipy sorted them
     csr.indptr = ip
     csr.indices = idx
     csr.data = dat
@@ -373,25 +440,25 @@ def test_invalid_counts_rejected_cleanly():
     gnnz = np.zeros(4, dtype=np.uint64)
     gsum = np.zeros(4, dtype=np.uint64)
 
-    # Negative int32
     with pytest.raises(ValueError, match="negative"):
         M.scan_csr_chunk(1, 4, ip, 1, idx, 0, np.array([1, -2], dtype=np.int32), M.IN_I32, 1, rnnz, ctot, gnnz, gsum)
 
-    # Negative float64
     with pytest.raises(ValueError, match="negative"):
-        M.scan_csr_chunk(1, 4, ip, 1, idx, 0, np.array([1.0, -1.0], dtype=np.float64), M.IN_F64, 1, rnnz, ctot, gnnz, gsum)
+        M.scan_csr_chunk(
+            1, 4, ip, 1, idx, 0, np.array([1.0, -1.0], dtype=np.float64), M.IN_F64, 1, rnnz, ctot, gnnz, gsum
+        )
 
-    # Fractional float32 / NaN / Inf
     for bad in ([1.0, 2.5], [1.0, np.nan], [1.0, np.inf]):
         with pytest.raises(ValueError, match="non-integer|NaN"):
-            M.scan_csr_chunk(1, 4, ip, 1, idx, 0, np.array(bad, dtype=np.float64), M.IN_F64, 1, rnnz, ctot, gnnz, gsum)
+            M.scan_csr_chunk(
+                1, 4, ip, 1, idx, 0, np.array(bad, dtype=np.float64), M.IN_F64, 1, rnnz, ctot, gnnz, gsum
+            )
 
-    # > uint32 max in int64 / uint64 / duplicate sum
     with pytest.raises(OverflowError):
         M.scan_csr_chunk(
             1, 4, ip, 1, idx, 0, np.array([1, 1 << 33], dtype=np.int64), M.IN_I64, 1, rnnz, ctot, gnnz, gsum
         )
-    # Duplicate column sum exceeding 0xFFFFFFFF
+
     with pytest.raises(OverflowError):
         M.scan_csr_chunk(
             1,
@@ -411,7 +478,6 @@ def test_invalid_counts_rejected_cleanly():
 
 
 def test_degenerate_shapes_wide_segments_and_row_order():
-    # 0x0, 0x10, 10x0, all-zero 12x15, 1x1
     for shape, data_fn in [
         ((0, 0), lambda: np.zeros((0, 0), dtype=np.uint32)),
         ((0, 10), lambda: np.zeros((0, 10), dtype=np.uint32)),
@@ -421,11 +487,10 @@ def test_degenerate_shapes_wide_segments_and_row_order():
     ]:
         _encode_and_verify(sp.csr_array(data_fn()))
 
-    # Wide 1 x 5000 all-ones segment (`Absent-EF` `m == U == 5000`, `0` pos bits + `1` value bit -> tiny payload!)
+    # Wide 2 x 5000 all-ones segment (`Absent-SEF-64` `m == U == 5000`, `0` pos bits + `1` value bit -> 2 bytes/row!)
     wide = sp.csr_array(np.ones((2, 5000), dtype=np.uint32))
     _encode_and_verify(wide, seg_width=5000)
 
-    # Physical row permutation (`has_row_order == 1`)
     rng = np.random.default_rng(99)
     dense = (rng.random((60, 80)) < 0.18).astype(np.uint32) * rng.integers(1, 20, size=(60, 80), dtype=np.uint32)
     perm = rng.permutation(60).astype(np.int64)
@@ -436,13 +501,12 @@ def test_shuffle_frame_rows_and_transcode_rows_with_duplicates():
     rng = np.random.default_rng(2026)
     N, G = 80, 90
     dense = (rng.random((N, G)) < 0.22).astype(np.uint32) * rng.integers(1, 15, size=(N, G), dtype=np.uint32)
-    dense[:, [10, 44]] = 0  # include dead columns
+    dense[:, [10, 44]] = 0
     perm = rng.permutation(N).astype(np.int64)
     store, _, layout, src_of_stored, stored_of_src = _encode_and_verify(
         sp.csr_array(dense), seg_width=32, row_order=perm
     )
 
-    # 1. `shuffle_frame_rows`: slice/reorder/duplicate rows without touching bitstreams!
     row_sel = np.array([5, 0, 5, 79, 12, 33, 12], dtype=np.int64)
     rbo = np.empty(N + 1, dtype=np.uint64)
     cnnz = np.empty(N, dtype=np.uint32)
@@ -467,7 +531,7 @@ def test_shuffle_frame_rows_and_transcode_rows_with_duplicates():
         256,
         layout[5],
         layout[6],
-        0,  # gene_nnz_exact = False on fast row slice!
+        0,
         0,
         layout[9],
         layout[10],
@@ -482,7 +546,6 @@ def test_shuffle_frame_rows_and_transcode_rows_with_duplicates():
     ref_sub = decode_store_ref(memoryview(sub_data), memoryview(sub_aux))
     np.testing.assert_array_equal(ref_sub.csr.toarray(), dense[row_sel])
 
-    # 2. `scan_store_subset` + `transcode_rows` with reordered + duplicated columns!
     col_sel = np.array([7, 2, 7, 10, 55, 0, 55, 89], dtype=np.int64)
     keep_old = np.zeros(G, dtype=np.uint8)
     old_sids = stored_of_src[col_sel]
@@ -499,8 +562,7 @@ def test_shuffle_frame_rows_and_transcode_rows_with_duplicates():
 
     new_st_of_old = np.full(G, -1, dtype=np.int32)
     counts = np.bincount(old_sids, minlength=G)
-    has_dup = bool(np.any(counts > 1))
-    assert has_dup
+    assert bool(np.any(counts > 1))
     dup_ptr = np.zeros(G + 1, dtype=np.int64)
     dup_ptr[1:] = np.cumsum(counts, dtype=np.int64)
     dup_new_st = np.empty(new_G, dtype=np.int32)
@@ -510,7 +572,6 @@ def test_shuffle_frame_rows_and_transcode_rows_with_duplicates():
         new_st_of_old[old_sid] = nst
         dup_new_st[cur[old_sid]] = nst
         cur[old_sid] += 1
-    # Sort each stored col's duplicate target list
     for sid in range(G):
         a, b = dup_ptr[sid], dup_ptr[sid + 1]
         if b - a > 1:
@@ -541,16 +602,14 @@ def test_shuffle_frame_rows_and_transcode_rows_with_duplicates():
         dst_layout, dst_src, dst_st, st_sel.size, tr_nnz, tr_rlen, tr_cnnz, tr_ctot, tr_gnnz_st, None
     )
     ref_tr = decode_store_ref(memoryview(tr_data), memoryview(tr_aux))
-    expected_sub = dense[np.ix_(row_sel, col_sel)]
-    np.testing.assert_array_equal(ref_tr.csr.toarray(), expected_sub)
+    np.testing.assert_array_equal(ref_tr.csr.toarray(), dense[np.ix_(row_sel, col_sel)])
 
 
 def test_checksum_corruption_detected():
     mat = sp.csr_array(np.array([[1, 0, 3], [0, 5, 2]], dtype=np.uint32))
     store, _, _, _, _ = _encode_and_verify(mat)
     raw = bytearray(store.framed_data_bytes().tobytes())
-    raw[-1] ^= 0x01  # flip 1 bit in record payload
-    # Rebuild valid aux to pair with corrupted data
+    raw[-1] ^= 0x01
     layout, s_src, s_st = _make_test_layout(3, np.array([1, 1, 2], dtype=np.uint64), 5)
     aux = M.build_aux(
         layout,
@@ -566,3 +625,346 @@ def test_checksum_corruption_detected():
     )
     with pytest.raises(CorruptFormatError):
         M.CoreStore(raw, len(raw), aux, True)
+
+
+def test_escape_uncapped_k_8_12_18_22_and_compute_widths():
+    """Verify `k_hdr == 7` (`4`-bit `k_ext` for `k = 7..22`), `compute_widths` on `max_value = 10_000_000` / `2^32 - 1`,
+    CPU ops (`X[:, cols]`, `SpMM`, `rSpMM`, `to_csr`), and GPU warp-emulator parity.
+    """
+    import cscm
+
+    rng = np.random.default_rng(202604)
+    G = 280
+    rows = []
+
+    r0 = np.zeros(G, dtype=np.uint32)
+    r0[:180] = rng.integers(1, 513, size=180, dtype=np.uint32)
+    rows.append(r0)
+
+    r1 = np.zeros(G, dtype=np.uint32)
+    r1[:160] = rng.integers(1, 12_001, size=160, dtype=np.uint32)
+    rows.append(r1)
+
+    r2 = np.zeros(G, dtype=np.uint32)
+    r2[:150] = rng.integers(1, 700_001, size=150, dtype=np.uint32)
+    rows.append(r2)
+
+    r3 = np.zeros(G, dtype=np.uint32)
+    r3[:140] = rng.integers(1, 10_000_001, size=140, dtype=np.uint32)
+    r3[0] = 10_000_000
+    rows.append(r3)
+
+    r4 = np.zeros(G, dtype=np.uint32)
+    r4[rng.choice(G, size=25, replace=False)] = rng.integers(1, 12, size=25, dtype=np.uint32)
+    rows.append(r4)
+
+    arr = np.vstack(rows)
+    csr = sp.csr_array(arr)
+    _, stats, _, _, _ = _encode_and_verify(csr, seg_width=280)
+    assert stats["n_k_ext"] >= 4
+    assert stats["n_ovf_entries"] == 0
+    assert stats["n_ovf_mode0"] == 0
+    assert stats["n_ovf_mode1"] == 0
+
+    st_10m = cscm.encode_csr(sp.csr_matrix(arr), validate=True)
+    ref_10m = decode_store_ref(st_10m.framed_data_view(), st_10m.framed_aux_view())
+    np.testing.assert_array_equal(ref_10m.csr.toarray(), arr)
+
+    arr_u32max = arr.copy()
+    arr_u32max[3, 1] = np.uint32(0xFFFFFFFF)
+    st_max = cscm.encode_csr(sp.csr_matrix(arr_u32max), validate=True)
+    X_cpu = cscm.CSCMMatrix(st_max, dtype=np.float64)
+    np.testing.assert_array_equal(X_cpu.toarray(), arr_u32max.astype(np.float64))
+    np.testing.assert_array_equal(X_cpu.tocsr().toarray(), arr_u32max.astype(np.float64))
+
+    cols = np.array([0, 1, 7, 63, 64, 127, 128, 179, 250, 1], dtype=np.int64)
+    np.testing.assert_array_equal(X_cpu[:, cols].tocsc().toarray(), arr_u32max[:, cols].astype(np.float64))
+
+    W = rng.standard_normal((G, 5))
+    U = rng.standard_normal((3, arr_u32max.shape[0]))
+    r_vec = rng.uniform(0.5, 1.8, size=(arr_u32max.shape[0], 1))
+    np.testing.assert_allclose(X_cpu @ W, arr_u32max.astype(np.float64) @ W, rtol=1e-11, atol=1e-9)
+    np.testing.assert_allclose(U @ X_cpu, U @ arr_u32max.astype(np.float64), rtol=1e-11, atol=1e-9)
+    X_norm = np.log1p(X_cpu * r_vec)
+    ref_norm = np.log1p(arr_u32max.astype(np.float64) * r_vec)
+    np.testing.assert_allclose(X_norm @ W, ref_norm @ W, rtol=1e-11, atol=1e-11)
+
+    X_gpu = X_cpu.to_device("emu")
+    np.testing.assert_array_equal(X_gpu.toarray(), X_cpu.toarray())
+    np.testing.assert_array_equal(X_gpu.tocsr().toarray(), X_cpu.toarray())
+    np.testing.assert_allclose(X_gpu @ W, X_cpu @ W, rtol=1e-11, atol=1e-9)
+    np.testing.assert_allclose(np.log1p(X_gpu * r_vec) @ W, X_norm @ W, rtol=1e-11, atol=1e-11)
+
+
+def test_ovf_mode0_vs_ovf_mode1_bimodal_and_checkpoints():
+    """Verify `ovf_mode == 0` (sparse index pairs) vs `ovf_mode == 1` (dense bitmask + `ovf_chk` checkpoints)."""
+    import cscm
+
+    rng = np.random.default_rng(8888)
+    G = 260
+    rows = []
+
+    # Row 0: Sparse outliers -> `ovf_mode == 0`
+    r0 = np.zeros(G, dtype=np.uint32)
+    r0[:220] = rng.integers(1, 9, size=220, dtype=np.uint32)
+    r0[[5, 100, 205]] = [5432, 9999, 14800]
+    rows.append(r0)
+
+    # Row 1: Bimodal `m = 220 > 64` -> `ovf_mode == 1` + `ovf_chk`
+    r1 = np.zeros(G, dtype=np.uint32)
+    r1[:220] = rng.integers(1, 13, size=220, dtype=np.uint32)
+    hi1 = rng.choice(220, size=48, replace=False)
+    r1[hi1] = rng.integers(2_000, 15_000, size=48, dtype=np.uint32)
+    rows.append(r1)
+
+    # Row 2: Bimodal `m = 52 <= 64` -> `ovf_mode == 1`, `ncp == 0`
+    r2 = np.zeros(G, dtype=np.uint32)
+    cols2 = np.sort(rng.choice(G, size=52, replace=False))
+    vals2 = rng.integers(1, 5, size=52, dtype=np.uint32)
+    vals2[rng.choice(52, size=15, replace=False)] = rng.integers(1_000, 8_000, size=15, dtype=np.uint32)
+    r2[cols2] = vals2
+    rows.append(r2)
+
+    # Row 3: Forced `ovf_mode == 1, val_w == 0` (`vmax_base(k=22, np_u=2) + 1 = 12_582_913`)
+    r3 = np.zeros(G, dtype=np.uint32)
+    r3[:180] = rng.integers(1, 12_000_000, size=180, dtype=np.uint32)
+    r3[rng.choice(180, size=40, replace=False)] = 12_582_913
+    rows.append(r3)
+
+    # Row 4: Bimodal with `val_w == 32` (`vw_code == 31`) + `k_hdr == 7`
+    r4 = np.zeros(G, dtype=np.uint32)
+    r4[:200] = rng.integers(1, 1025, size=200, dtype=np.uint32)
+    hi4 = rng.choice(200, size=45, replace=False)
+    r4[hi4] = rng.integers(1 << 30, 0xFFFFFFFF, size=45, dtype=np.uint32)
+    r4[hi4[0]] = np.uint32(0xFFFFFFFF)
+    rows.append(r4)
+
+    arr = np.vstack(rows)
+    csr = sp.csr_array(arr)
+    _, stats, _, _, _ = _encode_and_verify(csr, seg_width=260)
+    assert stats["n_ovf_mode0"] >= 1
+    assert stats["n_ovf_mode1"] >= 4
+    assert stats["n_k_ext"] >= 2
+
+    st = cscm.encode_csr(sp.csr_matrix(arr), band=260, RG=3, validate=True)
+    for dt, rtol in ((np.float64, 1e-11), (np.float32, 1e-5)):
+        X_cpu = cscm.CSCMMatrix(st, dtype=dt)
+        X_gpu = X_cpu.to_device("emu")
+        ref_arr = arr.astype(dt)
+        np.testing.assert_allclose(X_cpu.toarray(), ref_arr, rtol=rtol, atol=0.0)
+        np.testing.assert_allclose(X_gpu.toarray(), ref_arr, rtol=rtol, atol=0.0)
+        np.testing.assert_allclose(X_gpu.tocsr().toarray(), ref_arr, rtol=rtol, atol=0.0)
+
+        probe_cols = np.array([0, 5, 63, 64, 65, 100, 127, 128, 191, 192, 205, 219, 255], dtype=np.int64)
+        np.testing.assert_allclose(X_cpu[:, probe_cols].tocsc().toarray(), ref_arr[:, probe_cols], rtol=rtol, atol=0.0)
+        np.testing.assert_allclose(X_cpu[:, probe_cols].toarray(), ref_arr[:, probe_cols], rtol=rtol, atol=0.0)
+        np.testing.assert_allclose(
+            X_gpu.read_dense(np.arange(len(rows)), cols=probe_cols), ref_arr[:, probe_cols], rtol=rtol, atol=0.0
+        )
+
+        t_ids, t_vals, t_len = X_gpu.read_tokens(np.arange(len(rows)))
+        for b in range(len(rows)):
+            L = int(t_len[b])
+            order = np.argsort(t_ids[b, :L])
+            nz_cols = np.flatnonzero(arr[b])
+            np.testing.assert_array_equal(t_ids[b, :L][order], nz_cols)
+            np.testing.assert_allclose(t_vals[b, :L][order], arr[b, nz_cols].astype(np.float32), rtol=1e-6, atol=0.0)
+
+        W = rng.standard_normal((G, 4)).astype(dt)
+        U = rng.standard_normal((3, len(rows))).astype(dt)
+        r_vec = rng.uniform(0.6, 1.6, size=(len(rows), 1)).astype(dt)
+        np.testing.assert_allclose(X_cpu @ W, ref_arr @ W, rtol=rtol * 10, atol=1e-4 if dt == np.float32 else 1e-8)
+        np.testing.assert_allclose(X_gpu @ W, X_cpu @ W, rtol=rtol * 10, atol=1e-4 if dt == np.float32 else 1e-8)
+        np.testing.assert_allclose(U @ X_cpu, U @ ref_arr, rtol=rtol * 10, atol=1e-4 if dt == np.float32 else 1e-8)
+        X_lut = np.log1p(X_cpu * r_vec)
+        G_lut = np.log1p(X_gpu * r_vec)
+        ref_lut = np.log1p(ref_arr * r_vec)
+        np.testing.assert_allclose(X_lut @ W, ref_lut @ W, rtol=rtol * 10, atol=1e-5)
+        np.testing.assert_allclose(G_lut @ W, X_lut @ W, rtol=rtol * 10, atol=1e-5)
+
+
+def test_sef64_and_absef64_seek_many_and_wide_guards():
+    """Stress `cscm_sef64_seek_many` (shared `y >> l` buckets, `max_hq == 0`, chunk boundaries `63/64`),
+    `cscm_absef64_seek_many` (0-absent sub-chunk fast path `a_start == a_end` + multi-absent binary search),
+    `to_csr` radix sort (`cnt > 32` non-monotonic column view), `dense_f32_shifted` stored-order `slot_csum`,
+    and `G = 220_000` (`> 170_000` -> `!use_slot_col`) `reduce` & `reduce_u64` contiguous mutex merge + unpermute!
+    """
+    import cscm
+
+    rng = np.random.default_rng(777)
+    G = 512
+    rows = []
+
+    # Row 0: Present SEF-64 with `m = 75 > 64` (checkpointed!) and clustered runs (`y[i] == y[i-1]`)
+    r0 = np.zeros(G, dtype=np.uint32)
+    ef_cols = np.unique(
+        np.concatenate(
+            [
+                np.array([2, 3, 4, 15, 16, 17, 63, 64, 65], dtype=np.int32),
+                np.arange(80, 500, 6, dtype=np.int32),
+            ]
+        )
+    )
+    r0[ef_cols] = np.arange(1, ef_cols.size + 1, dtype=np.uint32) * 3
+    rows.append(r0)
+
+    # Row 1: Absent-SEF-64 with 0 absent cols in sub-chunks 2 & 3 (`a_start == a_end` fast path!) and absent runs at 0 & 511
+    r1 = np.arange(1, G + 1, dtype=np.uint32)
+    r1[[0, 1, 100, 101, 510, 511]] = 0
+    rows.append(r1)
+
+    # Row 2: Absent-SEF-64 with `m == U` (0 absent columns!) and non-unit values
+    r2 = rng.integers(1, 50, size=G, dtype=np.uint32)
+    rows.append(r2)
+
+    arr = np.vstack(rows)
+    _, stats, _, _, _ = _encode_and_verify(sp.csr_array(arr), seg_width=512, ndense=0)
+    assert stats["n_sef64"] >= 1
+    assert stats["n_absef64"] >= 2
+
+    st = cscm.encode_csr(sp.csr_matrix(arr), band=512, validate=True)
+    X = cscm.CSCMMatrix(st, dtype=np.float64)
+    qcols = np.array(
+        [0, 1, 2, 3, 4, 5, 14, 15, 16, 17, 18, 63, 64, 65, 99, 100, 101, 102, 160, 220, 509, 510, 511],
+        dtype=np.int64,
+    )
+    np.testing.assert_array_equal(X[:, qcols].tocsc().toarray(), arr[:, qcols].astype(np.float64))
+    np.testing.assert_array_equal(X[:, qcols[::-1]].tocsc().toarray(), arr[:, qcols[::-1]].astype(np.float64))
+    np.testing.assert_array_equal(X[:, qcols[::-1]].toarray(), arr[:, qcols[::-1]].astype(np.float64))
+
+    # Exercise `cscm_csr_radix_sort` (`!sorted && cnt > 32` via shuffled column view of 120 columns)
+    shuf_cols = rng.permutation(G)[:120]
+    np.testing.assert_array_equal(X[:, shuf_cols].tocsr().toarray(), arr[:, shuf_cols].astype(np.float64))
+
+    # Exercise `cscm_dense_f32_shifted` stored-order `slot_csum` via `cscm.linalg.gram_matrix(..., prefer_f32_syrk=True)`!
+    arr_pca = rng.poisson(2.5, size=(40, 128)).astype(np.uint32)
+    X_pca = np.log1p(cscm.CSCMMatrix(arr_pca, dtype=np.float64))
+    ref_pca = np.log1p(arr_pca.astype(np.float64))
+    gram_c, csum_c = cscm.linalg.gram_matrix(X_pca, prefer_f32_syrk=True)
+    np.testing.assert_allclose(csum_c, ref_pca.sum(axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(gram_c, ref_pca.T @ ref_pca, rtol=1e-5, atol=1e-4)
+
+    # Exercise `G = 220_000 > 170_000` (`!ctx.use_slot_col`) `reduce` (`float64` + `LUT`) & `reduce_u64` (`int64` raw)!
+    G_wide = 220_000
+    N_wide = 16
+    nnz_per_row = 120
+    w_ip = np.arange(0, (N_wide + 1) * nnz_per_row, nnz_per_row, dtype=np.int64)
+    w_idx = np.concatenate([np.sort(rng.choice(G_wide, size=nnz_per_row, replace=False)) for _ in range(N_wide)]).astype(
+        np.int32
+    )
+    w_dat = rng.integers(1, 25, size=N_wide * nnz_per_row, dtype=np.int32)
+    w_csr = sp.csr_matrix((w_dat, w_idx, w_ip), shape=(N_wide, G_wide))
+    st_w = cscm.encode_csr(w_csr, validate=True)
+    # Planner micro-segment guard: every sparse segment on `G = 220_000` has `U >= 64`!
+    seg_widths = np.diff(st_w.seg_lo)
+    assert np.all(seg_widths >= 64)
+
+    X_wi64 = cscm.CSCMMatrix(st_w, dtype=np.int64)
+    np.testing.assert_array_equal(X_wi64.sum(axis=0), np.asarray(w_csr.sum(axis=0)).ravel())
+    np.testing.assert_array_equal(X_wi64.max(axis=0), np.asarray(w_csr.max(axis=0).toarray()).ravel())
+    np.testing.assert_array_equal(X_wi64.min(axis=0), np.asarray(w_csr.min(axis=0).toarray()).ravel())
+
+    X_wf64 = np.log1p(cscm.CSCMMatrix(st_w, dtype=np.float64) * 1.25)
+    w_csr_f = w_csr.astype(np.float64).copy()
+    w_csr_f.data = np.log1p(w_csr_f.data * 1.25)
+    ref_mean = np.asarray(w_csr_f.mean(axis=0)).ravel()
+    got_mean, _ = X_wf64.mean_var(axis=0)
+    np.testing.assert_allclose(got_mean, ref_mean, rtol=1e-12, atol=1e-12)
+
+
+def test_validate_and_ref_decoder_reject_corrupt_kext_and_ovf_mode1():
+    """Craft bit-exact corrupt `ovf_mode == 1` & `k_hdr == 7` (`np_u == 3`) cell records in `2codec-lean` wire format
+    with recomputed `xxHash64` checksums, verifying both `validate.c` and `ref_decoder.py` raise `CorruptFormatError`
+    and CPU & GPU-emu decoders never crash.
+    """
+    import cscm
+
+    def _rehash(raw: bytes | bytearray) -> bytes:
+        b = bytearray(raw)
+        struct.pack_into("<Q", b, 48, xxh64_ref(memoryview(b)[64:]))
+        struct.pack_into("<Q", b, 56, xxh64_ref(memoryview(b)[:56]))
+        return bytes(b)
+
+    def _set_bits_le(buf: bytearray, bit_pos: int, nb: int, val: int) -> None:
+        for i in range(nb):
+            bp = bit_pos + i
+            if (val >> i) & 1:
+                buf[bp >> 3] |= 1 << (bp & 7)
+            else:
+                buf[bp >> 3] &= ~(1 << (bp & 7))
+
+    # Build a clean 1-row, 1-segment (`ndense=0`, `U=80`, `m=80` -> `tbit=1` Absent-SEF-64 with `0` pos payload bits!)
+    vals = np.ones(80, dtype=np.uint32)
+    vals[1::2] = 2
+    vals[:20] = np.arange(1000, 1020, dtype=np.uint32)
+    csr = sp.csr_array(vals.reshape(1, 80))
+    store, stats, layout, _, _ = _encode_and_verify(csr, seg_width=80, ndense=0)
+    assert stats["n_ovf_mode1"] == 1
+    assert stats["n_absef64"] == 1
+
+    data_orig = bytes(store.framed_data_bytes())
+    rlen = np.array([len(data_orig) - 64], dtype=np.uint32)
+    cnnz = np.array([80], dtype=np.uint32)
+    ctot = np.array([int(vals.sum())], dtype=np.uint64)
+    gnnz = np.ones(80, dtype=np.uint64)
+    src_id = np.arange(80, dtype=np.int32)
+    aux_orig = bytes(M.build_aux(layout, src_id, src_id, 1, 80, rlen, cnnz, ctot, gnnz, None))
+
+    # Exact `2codec-lean` Zone-0 layout for `S = 1, ndense = 0, wm[0] = 7, wl[0] = wl0`:
+    #   seg_mask: 1 bit (`1`)
+    #   tag_bits: 1 bit (`1` = Minority-SEF-64 -> `Absent-SEF-64` since `2*80 > 80`)
+    #   m_raw: 7 bits (`79`)
+    #   L_s: `wl[0]` bits
+    #   pos (`m == U == 80`): `0` bits!
+    #   vpos = 1 + 1 + 7 + wl[0]!
+    wl0 = layout[11][0]
+    vpos_rec = 1 + 1 + 7 + wl0
+    vpos_file_bits = 64 * 8 + vpos_rec
+    pay = bytearray(data_orig)
+    vhdr_got = sum(((pay[(vpos_file_bits + i) >> 3] >> ((vpos_file_bits + i) & 7)) & 1) << i for i in range(7))
+    assert vhdr_got == 80  # all_ones=0, k=0, np_u=1, has_ovf=1
+    ovf_pos = vpos_file_bits + 7 + 80
+    assert ((pay[ovf_pos >> 3] >> (ovf_pos & 7)) & 1) == 1  # ovf_mode == 1!
+    mask_pos = ovf_pos + 1 + 7 + 5
+    chk_pos = mask_pos + 80
+
+    mutations = []
+    # 1. Corrupt `ovf_mask` bit 79 (`0 -> 1`) so `popcount(ovf_mask) == 21 != n_ovf (20)`
+    m1 = bytearray(data_orig)
+    _set_bits_le(m1, mask_pos + 79, 1, 1)
+    mutations.append(m1)
+
+    # 2. Corrupt `ovf_chk[0]` (`20 -> 19`) while keeping `popcount(ovf_mask) == 20`
+    m2 = bytearray(data_orig)
+    _set_bits_le(m2, chk_pos, 5, 19)
+    mutations.append(m2)
+
+    # 3. Non-zero base quotient bit (`Q1`) at overflow index `0`
+    m3 = bytearray(data_orig)
+    _set_bits_le(m3, vpos_file_bits + 7 + 0, 1, 1)
+    mutations.append(m3)
+
+    # 4. Invalid `np_u == 3` with `k_hdr == 7`!
+    m4 = bytearray(data_orig)
+    bad_vhdr = (7 << 1) | (3 << 4) | (0 << 6)
+    _set_bits_le(m4, vpos_file_bits, 7, bad_vhdr)
+    mutations.append(m4)
+
+    for bad_raw in mutations:
+        d_rh = _rehash(bad_raw)
+        with pytest.raises(CorruptFormatError):
+            cscm.Store(d_rh, aux_orig, verify_checksum=True, validate_records=True)
+        with pytest.raises(RefCorruptError):
+            decode_store_ref(memoryview(d_rh), memoryview(aux_orig))
+        st_unval = cscm.Store(d_rh, aux_orig, verify_checksum=True, validate_records=False)
+        X_unval = cscm.CSCMMatrix(st_unval, dtype=np.float64)
+        for fn in (
+            lambda: X_unval.toarray(),
+            lambda: X_unval[:, [0, 19, 64, 79]].tocsc(),
+            lambda: X_unval @ np.ones(80),
+            lambda: X_unval.to_device("emu").toarray(),
+        ):
+            try:
+                _ = fn()
+            except (CorruptFormatError, ValueError):
+                pass
