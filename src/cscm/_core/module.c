@@ -1420,12 +1420,12 @@ static PyObject *py_scan_csr_chunk(PyObject *Py_UNUSED(self), PyObject *args) {
     long long nrows_ll = 0;
     int G = 0, indptr_i64 = 0, indices_i64 = 0, data_kind = 0, nthreads = 1;
     PyObject *o_ip = NULL, *o_idx = NULL, *o_dat = NULL;
-    PyObject *o_rnnz = NULL, *o_ctot = NULL, *o_gnnz = NULL, *o_gsum = NULL;
+    PyObject *o_rnnz = NULL, *o_ctot = NULL, *o_gnnz = NULL, *o_gsum = NULL, *o_gsumsq = Py_None;
 
-    if (!PyArg_ParseTuple(args, "LiOiOiOiiOOOO",
+    if (!PyArg_ParseTuple(args, "LiOiOiOiiOOOO|O",
                           &nrows_ll, &G,
                           &o_ip, &indptr_i64, &o_idx, &indices_i64, &o_dat, &data_kind,
-                          &nthreads, &o_rnnz, &o_ctot, &o_gnnz, &o_gsum)) {
+                          &nthreads, &o_rnnz, &o_ctot, &o_gnnz, &o_gsum, &o_gsumsq)) {
         return NULL;
     }
     if (nrows_ll < 0 || G < 0) {
@@ -1440,8 +1440,8 @@ static PyObject *py_scan_csr_chunk(PyObject *Py_UNUSED(self), PyObject *args) {
         return NULL;
     }
 
-    Py_buffer b_ip, b_idx, b_dat, b_rnnz, b_ctot, b_gnnz, b_gsum;
-    int h_ip = 0, h_idx = 0, h_dat = 0, h_rnnz = 0, h_ctot = 0, h_gnnz = 0, h_gsum = 0;
+    Py_buffer b_ip, b_idx, b_dat, b_rnnz, b_ctot, b_gnnz, b_gsum, b_gsumsq;
+    int h_ip = 0, h_idx = 0, h_dat = 0, h_rnnz = 0, h_ctot = 0, h_gnnz = 0, h_gsum = 0, h_gsumsq = 0;
 
     if (cscm_get_ro_buf(o_ip, &b_ip, ((size_t)nrows_ll + 1u) * ip_esz, "indptr") != 0) goto done;
     h_ip = 1;
@@ -1458,7 +1458,8 @@ static PyObject *py_scan_csr_chunk(PyObject *Py_UNUSED(self), PyObject *args) {
     if (cscm_get_opt_rw_buf(o_rnnz, &b_rnnz, &h_rnnz, (size_t)nrows_ll * 4u, "out_row_nnz") != 0 ||
         cscm_get_opt_rw_buf(o_ctot, &b_ctot, &h_ctot, (size_t)nrows_ll * 8u, "out_cell_tot") != 0 ||
         cscm_get_opt_rw_buf(o_gnnz, &b_gnnz, &h_gnnz, (size_t)G * 8u, "accum_gene_nnz") != 0 ||
-        cscm_get_opt_rw_buf(o_gsum, &b_gsum, &h_gsum, (size_t)G * 8u, "accum_gene_sum") != 0) {
+        cscm_get_opt_rw_buf(o_gsum, &b_gsum, &h_gsum, (size_t)G * 8u, "accum_gene_sum") != 0 ||
+        cscm_get_opt_rw_buf(o_gsumsq, &b_gsumsq, &h_gsumsq, (size_t)G * 8u, "accum_gene_sumsq") != 0) {
         goto done;
     }
 
@@ -1470,7 +1471,9 @@ static PyObject *py_scan_csr_chunk(PyObject *Py_UNUSED(self), PyObject *args) {
                              b_idx.buf, indices_i64 ? 1 : 0,
                              b_dat.buf, data_kind, nthreads,
                              (uint32_t *)b_rnnz.buf, (uint64_t *)b_ctot.buf,
-                             (uint64_t *)b_gnnz.buf, (uint64_t *)b_gsum.buf, &max_val);
+                             (uint64_t *)b_gnnz.buf, (uint64_t *)b_gsum.buf,
+                             h_gsumsq ? (double *)b_gsumsq.buf : NULL,
+                             &max_val);
     CSCM_END_NOGIL(ts);
 
 done:
@@ -1481,6 +1484,7 @@ done:
     cscm_rel_buf(&b_ctot, h_ctot);
     cscm_rel_buf(&b_gnnz, h_gnnz);
     cscm_rel_buf(&b_gsum, h_gsum);
+    cscm_rel_buf(&b_gsumsq, h_gsumsq);
     if (PyErr_Occurred()) return NULL;
     if (rc != CSCM_OK) return cscm_raise_rc(rc, NULL);
     return PyLong_FromUnsignedLong((unsigned long)max_val);

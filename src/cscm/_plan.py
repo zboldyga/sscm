@@ -161,6 +161,10 @@ class Layout:
     def D(self) -> int:
         return int(self.seg_lo[self.ndense]) if (self.S > 0 and self.ndense > 0) else 0
 
+    @property
+    def col_nnz_exact(self) -> bool:
+        return bool(self.gene_nnz_exact)
+
     def c_tuple(self) -> tuple:
         """Return the 12-tuple accepted by `cscm_parse_layout` in `module.c`."""
         return (
@@ -179,10 +183,17 @@ class Layout:
         )
 
 
-def _gene_octaves(mu: np.ndarray) -> np.ndarray:
-    """Map conditional nonzero gene mean `mu >= 1` to 95th-percentile count octave `0 .. 24`."""
+def _gene_octaves(mu: np.ndarray, col_std: np.ndarray | None = None) -> np.ndarray:
+    """Map conditional nonzero column mean `mu >= 1` (and optional `col_std`) to 95th-percentile count octave `0 .. 24`."""
     is_one = mu <= 1.0 + 1e-12
     v95 = np.where(is_one, 1.0, 1.0 + 2.2 * (mu - 1.0))
+    if col_std is not None:
+        # Heavy-tailed non-biological guard (e.g. Zipf / clickstream counts): when conditional nonzero `std`
+        # exceeds `2.0 * (mu - 1.0)` (above the `std > 2.0` discrete shot-noise floor so `1 < mu < 2` UMI counts
+        # preserve bit-for-bit identical layouts), lift `v95` to `max(1 + 2.2 * (mu - 1), mu + 2.0 * std)`.
+        heavy = (~is_one) & (col_std > 2.0 * (mu - 1.0)) & (col_std > 2.0)
+        if np.any(heavy):
+            v95 = np.where(heavy, np.maximum(v95, mu + 2.0 * col_std), v95)
     return np.where(
         is_one,
         0,
@@ -310,7 +321,13 @@ def _val_act_from_prefix_oct(
 
 
 def _dense_bands_cost(
-    D: int, p_prefix: np.ndarray, mu_prefix: np.ndarray, band: int, m_row: int, vmax: int
+    D: int,
+    p_prefix: np.ndarray,
+    mu_prefix: np.ndarray,
+    band: int,
+    m_row: int,
+    vmax: int,
+    std_prefix: np.ndarray | None = None,
 ) -> tuple[int, float]:
     """Expected bits per non-empty row across dense bitmap bands covering `[0, D)`."""
     if D <= 0:
@@ -320,10 +337,12 @@ def _dense_bands_cost(
         ord_d = np.lexsort((np.arange(D, dtype=np.int64), -p_prefix[:D], -mu_prefix[:D]))
         p_d = p_prefix[ord_d]
         mu_d = mu_prefix[ord_d]
+        std_d = std_prefix[ord_d] if std_prefix is not None else None
     else:
         p_d = p_prefix[:D]
         mu_d = mu_prefix[:D]
-    oct_d = _gene_octaves(mu_d)
+        std_d = std_prefix[:D] if std_prefix is not None else None
+    oct_d = _gene_octaves(mu_d, std_d)
     n_oct_d = max(1, int(oct_d.max()) + 1)
 
     bounds = np.array([int(round(D * i / nb)) for i in range(nb + 1)], dtype=np.int64)
@@ -452,25 +471,35 @@ def _compute_scale_aware_order(
     n_ne: int,
     dense_p: float,
     vmax: int,
-) -> tuple[np.ndarray, int, np.ndarray, list[int]]:
+    col_sumsq: np.ndarray | None = None,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray | None, list[int]]:
     """Order active columns by `(occupancy_tier, -floor(2*log2(gene_mean)), -gene_nnz, col_id)` when heterogeneous."""
     G = int(len(gene_nnz))
     if gene_sum is not None and len(gene_sum) != G:
         raise ValueError(f"gene_sum length {len(gene_sum)} != G={G}")
+    if col_sumsq is not None and len(col_sumsq) != G:
+        raise ValueError(f"col_sumsq length {len(col_sumsq)} != G={G}")
 
     act = np.flatnonzero(gene_nnz > 0).astype(np.int32)
     dead = np.flatnonzero(gene_nnz == 0).astype(np.int32)
     Gnz = int(len(act))
     if Gnz == 0:
-        return np.arange(G, dtype=np.int32), 0, np.zeros(0, dtype=np.float64), []
+        return np.arange(G, dtype=np.int32), 0, np.zeros(0, dtype=np.float64), None, []
 
     gn_act = gene_nnz[act]
-    p_act_g = np.clip(gn_act.astype(np.float64) / max(1, n_ne), 1e-12, 1.0)
+    gn_act_f = gn_act.astype(np.float64)
+    p_act_g = np.clip(gn_act_f / max(1, n_ne), 1e-12, 1.0)
     if gene_sum is not None:
         gs_act = np.asarray(gene_sum, dtype=np.float64)[act]
-        mu_act = np.maximum(1.0, gs_act / gn_act.astype(np.float64))
+        mu_act = np.maximum(1.0, gs_act / gn_act_f)
+        if col_sumsq is not None:
+            ssq_act = np.asarray(col_sumsq, dtype=np.float64)[act]
+            std_act: np.ndarray | None = np.sqrt(np.maximum(0.0, ssq_act / gn_act_f - mu_act * mu_act))
+        else:
+            std_act = None
     else:
         mu_act = np.ones(Gnz, dtype=np.float64)
+        std_act = None
 
     # Activate scale stratification when expression scale genuinely varies across columns (`max(mu) > 3.2`
     # or >= 2 half-octaves between 10th and 99th percentile; preserves pure `-gene_nnz` on uniform ATAC matrices!).
@@ -510,6 +539,7 @@ def _compute_scale_aware_order(
             perm = np.lexsort((act, -gn_act, -scale_tier, occ_tier))
         act_ord = act[perm]
         mu_ord = mu_act[perm]
+        std_ord = std_act[perm] if std_act is not None else None
         occ_ord = occ_tier[perm]
         sc_ord = scale_tier[perm]
 
@@ -539,10 +569,11 @@ def _compute_scale_aware_order(
         perm = np.argsort(-gn_act, kind="stable")
         act_ord = act[perm]
         mu_ord = mu_act[perm]
+        std_ord = std_act[perm] if std_act is not None else None
         scale_cuts = []
 
     order = np.concatenate([act_ord, dead]).astype(np.int32)
-    return order, Gnz, mu_ord, scale_cuts
+    return order, Gnz, mu_ord, std_ord, scale_cuts
 
 
 def plan_segments(
@@ -555,6 +586,8 @@ def plan_segments(
     cuts: str = "dp",
     *,
     gene_sum: np.ndarray | None = None,
+    col_sum: np.ndarray | None = None,
+    col_sumsq: np.ndarray | None = None,
     band: int = 256,
     dense_p: float = 0.28,
     n_nonempty_rows: int | None = None,
@@ -567,6 +600,8 @@ def plan_segments(
     has_row_order: bool = False,
 ) -> Layout:
     """Choose dense cutoff `D >= 0` and sparse segment boundaries `[D .. Gnz]` via scale-aware backward DP."""
+    if gene_sum is None and col_sum is not None:
+        gene_sum = col_sum
     gene_nnz = np.asarray(gene_nnz, dtype=np.int64)
     G = int(len(gene_nnz))
     RG = max(1, int(RG))
@@ -593,7 +628,9 @@ def plan_segments(
 
     n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
     vmax = max(1, int(max_value)) if max_value is not None else 256
-    order, Gnz, mu_ord, scale_cuts = _compute_scale_aware_order(gene_nnz, gene_sum, n_ne, dense_p, vmax)
+    order, Gnz, mu_ord, std_ord, scale_cuts = _compute_scale_aware_order(
+        gene_nnz, gene_sum, n_ne, dense_p, vmax, col_sumsq=col_sumsq
+    )
     max_mu = float(np.max(mu_ord)) if len(mu_ord) > 0 else 1.0
 
     if Gnz == 0:
@@ -763,7 +800,7 @@ def plan_segments(
             d_start_mask[d_to_idx[d_val]] = True
 
     if gene_sum is not None:
-        oct_ord = _gene_octaves(mu_ord)
+        oct_ord = _gene_octaves(mu_ord, std_ord)
         n_oct = max(1, int(oct_ord.max()) + 1) if len(oct_ord) > 0 else 1
         n_iv = len(pts) - 1
         P_oct: np.ndarray | None = np.zeros((n_oct, len(pts)), dtype=np.float64)
@@ -804,7 +841,7 @@ def plan_segments(
 
     best: tuple[float, int, list[int]] | None = None
     for D in Ds:
-        nb, d_cost = _dense_bands_cost(D, p, mu_ord, band, m_row, vmax)
+        nb, d_cost = _dense_bands_cost(D, p, mu_ord, band, m_row, vmax, std_prefix=std_ord)
         if D == Gnz:
             if nb <= MAX_SEG:
                 total = d_cost
@@ -860,12 +897,13 @@ def plan_segments(
     )
 
 
-def plan_bands(
+def plan_layout(
     gene_nnz: np.ndarray,
     gene_sum: np.ndarray,
     n_rows: int,
     band: int = 256,
     *,
+    col_sumsq: np.ndarray | None = None,
     n_nonempty_rows: int | None = None,
     dense_p: float = 0.28,
     max_row_nnz: int | None = None,
@@ -882,6 +920,7 @@ def plan_bands(
         gene_nnz,
         n_rows,
         gene_sum=gene_sum,
+        col_sumsq=col_sumsq,
         band=band,
         dense_p=dense_p,
         n_nonempty_rows=n_nonempty_rows,
@@ -945,3 +984,6 @@ def plan_bands(
         gene_nnz_exact=gene_nnz_exact,
         has_row_order=has_row_order,
     )
+
+
+plan_bands = plan_layout

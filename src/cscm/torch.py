@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
@@ -30,6 +30,19 @@ from ._matrix import CSCMMatrix
 from ._threads import get_num_threads
 from .cuda._backend import CupyBackend, EmuBackend, get_backend, wrap_cuda_stream
 from .cuda._device_matrix import DeviceCSCMMatrix, decode_packed_batch
+
+
+class TokenBatch(NamedTuple):
+    """Jagged padded foundation-model token batch `(col_ids, values, lengths)` (`-1` / `0.0` pad)."""
+
+    col_ids: Any
+    values: Any
+    lengths: Any
+
+    @property
+    def gene_ids(self) -> Any:
+        """Backward-compatible single-cell alias for `col_ids`."""
+        return self.col_ids
 
 
 def _has_torch() -> bool:
@@ -138,12 +151,12 @@ class CSCMDataset:
             x_part, obs_part = batch
             obs_single = {k: v[0] for k, v in obs_part.items()}
             if self.mode == "tokens":
-                return (x_part[0][0], x_part[1][0], x_part[2][0]), obs_single
+                return TokenBatch(x_part[0][0], x_part[1][0], x_part[2][0]), obs_single
             if self.mode == "dense":
                 return x_part[0], obs_single
             return x_part, obs_single
         if self.mode == "tokens":
-            return batch[0][0], batch[1][0], batch[2][0]
+            return TokenBatch(batch[0][0], batch[1][0], batch[2][0])
         if self.mode == "dense":
             return batch[0]
         return batch
@@ -172,9 +185,9 @@ class CSCMDataset:
         elif self.mode == "tokens":
             ids, vals, lens = _cpu_pack_tokens(self.matrix, rows, self.max_tokens)
             if self.as_torch:
-                out_x = (_cupy_or_np_to_torch(ids), _cupy_or_np_to_torch(vals), _cupy_or_np_to_torch(lens))
+                out_x = TokenBatch(_cupy_or_np_to_torch(ids), _cupy_or_np_to_torch(vals), _cupy_or_np_to_torch(lens))
             else:
-                out_x = (ids, vals, lens)
+                out_x = TokenBatch(ids, vals, lens)
         else:
             raise ValueError(f"Unknown mode={self.mode!r}; expected 'dense', 'csr', or 'tokens'")
 
@@ -384,6 +397,9 @@ class CSCMDataLoader:
 
     def _wrap_output(self, raw_out: Any, nslot: int, *, non_blocking: bool = True) -> Any:
         if not self.as_torch:
+            if self.mode == "tokens":
+                ids, vals, lens = raw_out
+                return TokenBatch(ids, vals, lens)
             return raw_out
         torch = _import_torch()
         target_dev = torch.device(self.device_str) if self.device_str.startswith("cuda") else torch.device("cpu")
@@ -397,7 +413,7 @@ class CSCMDataLoader:
             t_iv = _cupy_or_np_to_torch(iv, device=target_dev, non_blocking=non_blocking)
             return torch.sparse_csr_tensor(t_ip, t_ix, t_iv, size=(nslot, self.out_vars))
         ids, vals, lens = raw_out
-        return (
+        return TokenBatch(
             _cupy_or_np_to_torch(ids, device=target_dev, non_blocking=non_blocking),
             _cupy_or_np_to_torch(vals, device=target_dev, non_blocking=non_blocking),
             _cupy_or_np_to_torch(lens, device=target_dev, non_blocking=non_blocking),
@@ -710,6 +726,7 @@ class CSCMDataLoader:
 
 
 __all__ = [
+    "TokenBatch",
     "CSCMDataset",
     "CSCMDataLoader",
     "EpochLoaderStats",

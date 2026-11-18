@@ -26,7 +26,7 @@ import scipy.sparse as sp
 
 from . import _memory
 from ._lib import HEADER_BYTES, PAD_BYTES, M
-from ._plan import Layout, compute_widths, plan_bands
+from ._plan import Layout, compute_widths, plan_bands, plan_layout
 from ._store import Store
 from ._threads import get_num_threads
 
@@ -147,9 +147,12 @@ def encode_csr(
     ctot = np.zeros(N, dtype=np.uint64)
     gnnz = np.zeros(G, dtype=np.uint64)
     gsum = np.zeros(G, dtype=np.uint64)
+    gsumsq = np.zeros(G, dtype=np.float64)
 
     try:
-        max_val = int(M.scan_csr_chunk(N, G, ip, ip_i64, idx, idx_i64, dat, dkind, nt, rnnz, ctot, gnnz, gsum))
+        max_val = int(
+            M.scan_csr_chunk(N, G, ip, ip_i64, idx, idx_i64, dat, dkind, nt, rnnz, ctot, gnnz, gsum, gsumsq)
+        )
     except ValueError as exc:
         msg = str(exc)
         if "non-negative" in msg or "non-integer" in msg:
@@ -160,12 +163,13 @@ def encode_csr(
     max_row_nnz = int(rnnz.max(initial=0))
     max_cell_exc = int((ctot - rnnz.astype(np.uint64)).max(initial=0))
 
-    lay = plan_bands(
+    lay = plan_layout(
         gnnz.astype(np.int64),
         gsum.astype(np.float64),
         N,
         band=band,
         RG=RG,
+        col_sumsq=gsumsq,
         dense_p=dense_p,
         S=S,
         n_nonempty_rows=n_ne,
@@ -295,6 +299,7 @@ def encode_csr_chunks(
     ctot_all = np.zeros(N_tot, dtype=np.uint64)
     gnnz = np.zeros(G, dtype=np.uint64)
     gsum = np.zeros(G, dtype=np.uint64)
+    gsumsq = np.zeros(G, dtype=np.float64)
     max_val = 0
 
     prepped = []
@@ -320,6 +325,7 @@ def encode_csr_chunks(
                         ctot_all[cur : cur + nr],
                         gnnz,
                         gsum,
+                        gsumsq,
                     )
                 )
             except ValueError as exc:
@@ -334,12 +340,13 @@ def encode_csr_chunks(
     n_ne = int(np.count_nonzero(rnnz_all))
     max_row_nnz = int(rnnz_all.max(initial=0))
     max_cell_exc = int((ctot_all - rnnz_all.astype(np.uint64)).max(initial=0))
-    lay = plan_bands(
+    lay = plan_layout(
         gnnz.astype(np.int64),
         gsum.astype(np.float64),
         N_tot,
         band=band,
         RG=RG,
+        col_sumsq=gsumsq,
         dense_p=dense_p,
         S=S,
         n_nonempty_rows=n_ne,
@@ -434,6 +441,7 @@ def encode_dense(
     ctot_all = np.zeros(N, dtype=np.uint64)
     gnnz = np.zeros(G, dtype=np.uint64)
     gsum = np.zeros(G, dtype=np.uint64)
+    gsumsq = np.zeros(G, dtype=np.float64)
     max_val = 0
 
     for r0 in range(0, N, step):
@@ -456,6 +464,7 @@ def encode_dense(
                     ctot_all[r0:r1],
                     gnnz,
                     gsum,
+                    gsumsq,
                 )
             )
         except ValueError as exc:
@@ -469,12 +478,13 @@ def encode_dense(
     n_ne = int(np.count_nonzero(rnnz_all))
     max_row_nnz = int(rnnz_all.max(initial=0))
     max_cell_exc = int((ctot_all - rnnz_all.astype(np.uint64)).max(initial=0))
-    lay = plan_bands(
+    lay = plan_layout(
         gnnz.astype(np.int64),
         gsum.astype(np.float64),
         N,
         band=band,
         RG=RG,
+        col_sumsq=gsumsq,
         dense_p=dense_p,
         S=S,
         n_nonempty_rows=n_ne,

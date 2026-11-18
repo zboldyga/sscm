@@ -1003,3 +1003,142 @@ def test_plan_wire_and_guard_constants_match_c_core():
                 lay, src_id, src_id, 1, ip, 0, src_id, 0, vals, M.IN_U32, None, 1, rlen, cnnz, ctot
             )
             assert len(bytes(payload)) == int(rlen[0]) > 0
+
+
+def test_heavy_tailed_zipf_dispersion_aware_planner_roundtrip():
+    """Encode/decode a heavy-tailed Zipf sparse matrix (`mean ~ 3`, outliers up to `250,000`) losslessly."""
+    import cscm
+    from cscm._plan import _gene_octaves, plan_layout
+
+    rng = np.random.default_rng(20261118)
+    N, G = 1600, 500
+    nnz_mask = rng.random((N, G)) < 0.16
+    rows, cols = np.nonzero(nnz_mask)
+    n_nz = len(rows)
+
+    # Zipf(`a = 2.45`) clamped to `250,000` with explicit `250,000` extreme outlier so conditional mean ~ 3!
+    raw_zipf = np.minimum(rng.zipf(2.45, size=n_nz), 250_000).astype(np.uint32)
+    raw_zipf[0] = 250_000
+    raw_zipf[1] = 40_000
+
+    csr = sp.csr_matrix((raw_zipf, (rows, cols)), shape=(N, G), dtype=np.uint32)
+    csr.sum_duplicates()
+    csr.data = np.minimum(csr.data, 250_000).astype(np.uint32)
+
+    cond_mean = float(csr.data.mean())
+    assert 2.0 <= cond_mean <= 5.0
+    assert int(csr.data.max()) == 250_000
+
+    # Verify `_gene_octaves` lifts octaves when `std > 2.0 * (mu - 1.0)` while leaving low-dispersion columns untouched
+    gnnz = np.asarray((csr > 0).sum(axis=0), dtype=np.int64).ravel()
+    gsum = np.asarray(csr.sum(axis=0), dtype=np.float64).ravel()
+    gssq = np.asarray(csr.power(2).sum(axis=0), dtype=np.float64).ravel()
+    act = gnnz > 0
+    mu_act = gsum[act] / gnnz[act]
+    std_act = np.sqrt(np.maximum(0.0, gssq[act] / gnnz[act] - mu_act * mu_act))
+    assert np.any(std_act > 2.0 * (mu_act - 1.0))
+    oct_plain = _gene_octaves(mu_act)
+    oct_disp = _gene_octaves(mu_act, std_act)
+    assert np.any(oct_disp > oct_plain)
+
+    # Verify `plan_layout` accepts `col_sumsq` directly
+    lay_disp = plan_layout(
+        gnnz,
+        gsum,
+        N,
+        col_sumsq=gssq,
+        max_row_nnz=int(np.diff(csr.indptr).max()),
+        max_value=250_000,
+    )
+    assert 1 <= lay_disp.S <= M.MAX_SEG
+
+    # Full encode + deep bitstream `validate_records` + independent Python reference decoder + GPU emu parity!
+    st = cscm.encode_csr(csr, validate=True)
+    st.validate_records()
+    assert st.max_value == 250_000
+
+    ref_dec = decode_store_ref(st.framed_data_view(), st.framed_aux_view())
+    expected = csr.toarray()
+    np.testing.assert_array_equal(ref_dec.csr.toarray(), expected)
+
+    X = cscm.CSCMMatrix(st, dtype=np.uint32)
+    np.testing.assert_array_equal(X.toarray(), expected)
+    np.testing.assert_array_equal(X.tocsr().toarray(), expected)
+    np.testing.assert_array_equal(X.to_device("emu").toarray(), expected.astype(np.float32))
+
+
+def test_wire_identity_matches_2codec_lean_golden_hashes():
+    """Verify encoded `CSCMDAT\\x01` & `CSCMAUX\\x01` streams match `exp/2codec-lean` (`0ee1b4f`) byte-for-byte."""
+    import hashlib
+    import cscm
+
+    def _sha(st: cscm.Store) -> tuple[str, str]:
+        return (
+            hashlib.sha256(st.framed_data_view()).hexdigest(),
+            hashlib.sha256(st.framed_aux_view()).hexdigest(),
+        )
+
+    rng = np.random.default_rng(42)
+    n_r, n_c = 1200, 500
+    probs = np.clip((np.arange(1, n_c + 1) / 20.0 + 1.0) ** -0.8, 0.002, 0.95)
+    scales = np.exp(rng.uniform(0.0, 4.5, size=n_c))
+    mask = rng.random((n_r, n_c)) < probs[None, :]
+    vals = (1 + rng.poisson(scales[None, :], size=(n_r, n_c))).astype(np.uint32)
+    csr_nb = sp.csr_matrix(np.where(mask, vals, 0))
+    st_nb = cscm.encode_csr(csr_nb)
+    assert _sha(st_nb) == (
+        "2837a7dd111ee9cbe7703fe54e9ae1792b9af0b99f254a36fbf97845d38283ab",
+        "0f5c01a9d3e4660b09e99d568848fe968415b3522ecb8d4819af919af6787655",
+    )
+
+    ro = rng.permutation(n_r).astype(np.int64)
+    st_ro = cscm.encode_csr(csr_nb, row_order=ro)
+    assert _sha(st_ro) == (
+        "0f8cde7230810c69b7f117783c7076feac52c914941a88f21ece8fc7b8d09285",
+        "bc36a9c756f0c288b89b698f69575ba63bc1d4a3560906e11c21a05303e7e354",
+    )
+
+    st_chunks = cscm.encode_csr_chunks([csr_nb[:400], csr_nb[400:900], csr_nb[900:]])
+    assert _sha(st_chunks) == _sha(st_nb)
+
+    sub_cols = np.sort(rng.choice(n_c, size=220, replace=False))
+    sub_rows = np.sort(rng.choice(n_r, size=600, replace=False))
+    st_sub = cscm.compact_store_subset(st_nb, sub_rows, sub_cols)
+    assert _sha(st_sub) == (
+        "93b0b8f3a5d68a591a60bb487b397828ffc6aea05470370802bab3dca89db7ec",
+        "75ae7a00b26becd26120be5081aff4fcd8c146d72745a70216ca9ff9d7ab5c21",
+    )
+
+    s1 = cscm.encode_csr(csr_nb[:500, :300])
+    s2 = cscm.encode_csr(csr_nb[500:, 100:400])
+    st_cat = cscm.concat_stores(
+        [s1, s2],
+        shard_cols=[np.arange(0, 300, dtype=np.int32), np.arange(100, 400, dtype=np.int32)],
+        n_cols=400,
+    )
+    assert _sha(st_cat) == (
+        "3b867e0b22699a036f076a41af72a950833d94d78345095f52b549c29cd0a6f6",
+        "4555d72f1ef9d265ebe798f45045b663a970924717b2e2727073036ba0ac54ba",
+    )
+
+    rng2 = np.random.default_rng(19)
+    ar, ac = 800, 2000
+    p_col = 0.18 * ((np.arange(1, ac + 1, dtype=np.float64) / 50.0 + 1.0) ** -0.85)
+    amask = rng2.random((ar, ac)) < p_col[None, :]
+    u = rng2.random((ar, ac))
+    avals = np.where(u < 0.61, 2, np.where(u < 0.72, 1, np.where(u < 0.88, 4, 3))).astype(np.uint32)
+    st_atac = cscm.encode_csr(sp.csr_matrix(np.where(amask, avals, 0)))
+    assert _sha(st_atac) == (
+        "5f72f1f58c29d25e1232da40b1253b53c835c7af1974f0214d87f96c54c3c342",
+        "99769026c96a2aa0e4728878a4f01eabee1ca4beb62c358f3cd1c5e6e68de22f",
+    )
+
+    rng3 = np.random.default_rng(7)
+    bg = rng3.negative_binomial(2, 0.30, size=(1000, 120)).astype(np.uint32)
+    pm = rng3.random((1000, 120)) < 0.14
+    fg = rng3.negative_binomial(4, 0.004, size=(1000, 120)).astype(np.uint32) + 128
+    st_adt = cscm.encode_dense(np.where(pm, fg, bg))
+    assert _sha(st_adt) == (
+        "5cf12dc22e2c42518d3e66ed20f176e80723ccb0f8171299ce02d57e1c310106",
+        "5f2b3a7946aafa3871722eea58a4076e9d8b6636fb2edc9d0cf920e6b050f587",
+    )

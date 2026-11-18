@@ -113,8 +113,12 @@ class Store:
         return int(self._info["pos_mode"])
 
     @property
-    def gene_nnz_exact(self) -> bool:
+    def col_nnz_exact(self) -> bool:
         return bool(self._info["gene_nnz_exact"])
+
+    @property
+    def gene_nnz_exact(self) -> bool:
+        return self.col_nnz_exact
 
     @property
     def has_row_order(self) -> bool:
@@ -203,40 +207,56 @@ class Store:
         return out
 
     @cached_property
-    def cell_nnz_stored(self) -> np.ndarray:
+    def row_nnz_stored(self) -> np.ndarray:
         out = np.empty(self.n_rows, dtype=np.uint32)
         if self.n_rows > 0:
             self._core.fill_metadata(None, out, None, None, None, None, None, None)
         out.setflags(write=False)
         return out
 
+    @property
+    def cell_nnz_stored(self) -> np.ndarray:
+        return self.row_nnz_stored
+
     @cached_property
-    def cell_total_stored(self) -> np.ndarray:
+    def row_sum_stored(self) -> np.ndarray:
         out = np.empty(self.n_rows, dtype=np.uint64)
         if self.n_rows > 0:
             self._core.fill_metadata(None, None, out, None, None, None, None, None)
         out.setflags(write=False)
         return out
 
+    @property
+    def cell_total_stored(self) -> np.ndarray:
+        return self.row_sum_stored
+
     @cached_property
-    def gene_nnz_stored(self) -> np.ndarray:
+    def col_nnz_stored(self) -> np.ndarray:
         out = np.empty(self.n_cols, dtype=np.uint64)
         if self.n_cols > 0:
             self._core.fill_metadata(None, None, None, out, None, None, None, None)
         out.setflags(write=False)
         return out
 
+    @property
+    def gene_nnz_stored(self) -> np.ndarray:
+        return self.col_nnz_stored
+
     @cached_property
-    def gene_nnz(self) -> np.ndarray:
+    def col_nnz(self) -> np.ndarray:
         """Per-column nonzero count in logical source column order (`uint64[G]`)."""
         G = self.n_cols
         if G == 0:
             out = np.empty(0, dtype=np.uint64)
         else:
             out = np.empty(G, dtype=np.uint64)
-            out[self.src_of_stored] = self.gene_nnz_stored
+            out[self.src_of_stored] = self.col_nnz_stored
         out.setflags(write=False)
         return out
+
+    @property
+    def gene_nnz(self) -> np.ndarray:
+        return self.col_nnz
 
     @cached_property
     def _row_perms(self) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -260,27 +280,35 @@ class Store:
         return self._row_perms[1]
 
     @cached_property
-    def cell_nnz(self) -> np.ndarray:
+    def row_nnz(self) -> np.ndarray:
         """Per-row nonzero count in logical row order (`uint32[N]`)."""
         sor = self.stored_of_row
         if sor is None:
-            return self.cell_nnz_stored
-        out = self.cell_nnz_stored[sor]
+            return self.row_nnz_stored
+        out = self.row_nnz_stored[sor]
         out.setflags(write=False)
         return out
 
+    @property
+    def cell_nnz(self) -> np.ndarray:
+        return self.row_nnz
+
     @cached_property
-    def cell_total(self) -> np.ndarray:
+    def row_sum(self) -> np.ndarray:
         """Per-row count sum in logical row order (`uint64[N]`)."""
         sor = self.stored_of_row
         if sor is None:
-            return self.cell_total_stored
-        out = self.cell_total_stored[sor]
+            return self.row_sum_stored
+        out = self.row_sum_stored[sor]
         out.setflags(write=False)
         return out
 
+    @property
+    def cell_total(self) -> np.ndarray:
+        return self.row_sum
+
     def scan_raw(self, col_mask: np.ndarray | None = None) -> dict[str, np.ndarray]:
-        """Single-pass raw count QC scanner returning exact per-row and per-column raw moments."""
+        """Single-pass raw count scanner returning domain-neutral keys plus zero-copy single-cell aliases."""
         G = self.n_cols
         N = self.n_rows
         mask_arr = None
@@ -290,17 +318,24 @@ class Store:
                 raise ValueError(f"col_mask must be a 1D boolean array of length {G}")
             mask_arr = np.ascontiguousarray(m.view(np.uint8))
 
-        gnnz = np.zeros(G, dtype=np.uint64)
-        gsum = np.zeros(G, dtype=np.uint64)
-        gsumsq = np.zeros(G, dtype=np.float64)
+        cnnz = np.zeros(G, dtype=np.uint64)
+        csum = np.zeros(G, dtype=np.uint64)
+        csumsq = np.zeros(G, dtype=np.float64)
         rmsum = np.zeros(N, dtype=np.uint64) if mask_arr is not None else None
-        M.scan_raw(self._core, mask_arr, get_num_threads(), gnnz, gsum, gsumsq, rmsum)
+        M.scan_raw(self._core, mask_arr, get_num_threads(), cnnz, csum, csumsq, rmsum)
+        rnnz = self.row_nnz.copy()
+        rsum = self.row_sum.copy()
         res: dict[str, np.ndarray] = {
-            "cell_nnz": self.cell_nnz.copy(),
-            "cell_total": self.cell_total.copy(),
-            "gene_nnz": gnnz,
-            "gene_sum": gsum,
-            "gene_sumsq": gsumsq,
+            "row_nnz": rnnz,
+            "row_sum": rsum,
+            "col_nnz": cnnz,
+            "col_sum": csum,
+            "col_sumsq": csumsq,
+            "cell_nnz": rnnz,
+            "cell_total": rsum,
+            "gene_nnz": cnnz,
+            "gene_sum": csum,
+            "gene_sumsq": csumsq,
         }
         if rmsum is not None:
             res["row_mask_sum"] = rmsum

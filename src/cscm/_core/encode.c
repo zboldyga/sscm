@@ -160,11 +160,14 @@ typedef struct {
     int n_slots;
     uint64_t *slot_gnnz;     /* [n_slots * G] when use_slot_hist, else shared atomic target */
     uint64_t *slot_gsum;     /* [n_slots * G] when use_slot_hist && want_gsum, else NULL/atomic */
+    double *slot_gsumsq;     /* [n_slots * G] when use_slot_hist && want_gsumsq, else NULL */
     uint32_t *slot_max;      /* [n_slots] */
     uint32_t *out_row_nnz;   /* [nrows] */
     uint64_t *out_cell_tot;  /* [nrows] */
     uint64_t *shared_gnnz;
     uint64_t *shared_gsum;
+    double *shared_gsumsq;
+    cscm_mutex merge_mu;
     atomic_i32 err;
 } cscm_scan_csr_ctx;
 
@@ -190,6 +193,13 @@ static void cscm_scan_csr_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     uint64_t *gsum = (ctx->use_slot_hist && ctx->slot_gsum && slot < ctx->n_slots)
                          ? (ctx->slot_gsum + (size_t)slot * (size_t)G)
                          : NULL;
+    double *gsumsq = (ctx->use_slot_hist && ctx->slot_gsumsq && slot < ctx->n_slots)
+                         ? (ctx->slot_gsumsq + (size_t)slot * (size_t)G)
+                         : NULL;
+    double *loc_gsumsq = (!ctx->use_slot_hist && ctx->shared_gsumsq && G > 0)
+                             ? (double *)sc->extra
+                             : NULL;
+    if (loc_gsumsq) memset(loc_gsumsq, 0, sizeof(double) * (size_t)G);
     uint32_t local_max = 0u;
 
     uint64_t *kv = NULL, *kv_tmp = NULL;
@@ -246,9 +256,17 @@ static void cscm_scan_csr_item(void *vctx, int64_t blk, cscm_scratch *sc) {
                 if (gnnz) {
                     gnnz[c]++;
                     if (gsum) gsum[c] += v;
+                    if (gsumsq) {
+                        double dv = (double)v;
+                        gsumsq[c] += dv * dv;
+                    }
                 } else {
                     atomic_add64((atomic_i64 *)&ctx->shared_gnnz[c], 1);
                     if (ctx->shared_gsum) atomic_add64((atomic_i64 *)&ctx->shared_gsum[c], (int64_t)v);
+                    if (loc_gsumsq) {
+                        double dv = (double)v;
+                        loc_gsumsq[c] += dv * dv;
+                    }
                 }
             }
         } else {
@@ -300,9 +318,17 @@ static void cscm_scan_csr_item(void *vctx, int64_t blk, cscm_scratch *sc) {
                 if (gnnz) {
                     gnnz[c]++;
                     if (gsum) gsum[c] += v;
+                    if (gsumsq) {
+                        double dv = (double)v;
+                        gsumsq[c] += dv * dv;
+                    }
                 } else {
                     atomic_add64((atomic_i64 *)&ctx->shared_gnnz[c], 1);
                     if (ctx->shared_gsum) atomic_add64((atomic_i64 *)&ctx->shared_gsum[c], (int64_t)v);
+                    if (loc_gsumsq) {
+                        double dv = (double)v;
+                        loc_gsumsq[c] += dv * dv;
+                    }
                 }
             }
             ctx->out_row_nnz[r] = uniq_m;
@@ -312,6 +338,11 @@ static void cscm_scan_csr_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     }
 
 done:
+    if (loc_gsumsq && !atomic_get32(&ctx->err)) {
+        mutex_lock(&ctx->merge_mu);
+        for (int32_t g = 0; g < G; g++) ctx->shared_gsumsq[g] += loc_gsumsq[g];
+        mutex_unlock(&ctx->merge_mu);
+    }
     if (slot < ctx->n_slots && local_max > ctx->slot_max[slot]) ctx->slot_max[slot] = local_max;
     free(kv);
     free(kv_tmp);
@@ -327,6 +358,7 @@ static int cscm_scan_csr_chunk(
     uint64_t *out_cell_tot,
     uint64_t *accum_gene_nnz,
     uint64_t *accum_gene_sum,
+    double *accum_gene_sumsq,
     uint32_t *accum_max_val
 ) {
     if (nrows < 0 || G < 0 || nnz_cap < 0) return CSCM_EINVAL;
@@ -341,7 +373,8 @@ static int cscm_scan_csr_chunk(
     int n_slots = nt + 2;
 
     size_t hist_elems = (size_t)n_slots * (size_t)(G > 0 ? G : 1);
-    int use_slot_hist = (G > 0 && hist_elems * sizeof(uint64_t) * (accum_gene_sum ? 2u : 1u) <= ((size_t)32 << 20));
+    unsigned n_arrs = 1u + (accum_gene_sum ? 1u : 0u) + (accum_gene_sumsq ? 1u : 0u);
+    int use_slot_hist = (G > 0 && hist_elems * sizeof(uint64_t) * n_arrs <= ((size_t)32 << 20));
 
     cscm_scan_csr_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -361,6 +394,7 @@ static int cscm_scan_csr_chunk(
     ctx.out_cell_tot = out_cell_tot;
     ctx.shared_gnnz = accum_gene_nnz;
     ctx.shared_gsum = accum_gene_sum;
+    ctx.shared_gsumsq = accum_gene_sumsq;
     ctx.slot_max = (uint32_t *)calloc((size_t)n_slots, sizeof(uint32_t));
     if (!ctx.slot_max) return CSCM_ENOMEM;
 
@@ -378,9 +412,21 @@ static int cscm_scan_csr_chunk(
                 return CSCM_ENOMEM;
             }
         }
+        if (accum_gene_sumsq) {
+            ctx.slot_gsumsq = (double *)calloc(hist_elems, sizeof(double));
+            if (!ctx.slot_gsumsq) {
+                free(ctx.slot_gsum);
+                free(ctx.slot_gnnz);
+                free(ctx.slot_max);
+                return CSCM_ENOMEM;
+            }
+        }
+    } else if (accum_gene_sumsq && G > 0) {
+        mutex_init(&ctx.merge_mu);
     }
 
-    int rc = cscm_parallel_for(n_blocks, nt, cscm_scan_csr_item, &ctx, NULL);
+    cscm_scratch_spec spec = {0u, (!use_slot_hist && accum_gene_sumsq && G > 0) ? (sizeof(double) * (size_t)G) : 0u};
+    int rc = cscm_parallel_for(n_blocks, nt, cscm_scan_csr_item, &ctx, &spec);
     int err = atomic_get32(&ctx.err);
     if (rc == 0 && err != 0) rc = err;
 
@@ -394,10 +440,15 @@ static int cscm_scan_csr_chunk(
                     const uint64_t *gs = ctx.slot_gsum + (size_t)s * (size_t)G;
                     for (int32_t g = 0; g < G; g++) accum_gene_sum[g] += gs[g];
                 }
+                if (accum_gene_sumsq && ctx.slot_gsumsq) {
+                    const double *gssq = ctx.slot_gsumsq + (size_t)s * (size_t)G;
+                    for (int32_t g = 0; g < G; g++) accum_gene_sumsq[g] += gssq[g];
+                }
             }
         }
     }
 
+    free(ctx.slot_gsumsq);
     free(ctx.slot_gsum);
     free(ctx.slot_gnnz);
     free(ctx.slot_max);

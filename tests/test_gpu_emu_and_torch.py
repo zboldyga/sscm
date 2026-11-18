@@ -270,7 +270,12 @@ def test_torch_dataset_and_dataloader_all_modes(residence: str, mode: str) -> No
             rebuilt = sp.csr_matrix((iv, ix, ip), shape=(B, ref_mat.shape[1])).toarray()
             np.testing.assert_allclose(rebuilt, ref_dense[cids], rtol=1e-5, atol=1e-6)
         else:
+            assert isinstance(batch_x, cscm.torch.TokenBatch)
             ids, vals, lens = batch_x
+            assert batch_x.col_ids is ids
+            assert batch_x.gene_ids is ids
+            assert batch_x.values is vals
+            assert batch_x.lengths is lens
             assert ids.shape == (B, 12)
             for b, cid in enumerate(cids):
                 L = int(lens[b])
@@ -293,3 +298,10 @@ def test_torch_dataset_and_dataloader_all_modes(residence: str, mode: str) -> No
     np.testing.assert_array_equal(b_obs["cell_id"], [0, 4, 12])
     if mode == "dense":
         np.testing.assert_allclose(b_x, ref_dense[[0, 4, 12]], rtol=1e-5, atol=1e-6)
+    elif mode == "tokens":
+        assert isinstance(b_x, cscm.torch.TokenBatch)
+        assert b_x.gene_ids is b_x.col_ids
+        s_x, s_obs = ds[0]
+        assert isinstance(s_x, cscm.torch.TokenBatch)
+        assert s_x.gene_ids is s_x.col_ids
+        assert s_obs["cell_id"] == 0

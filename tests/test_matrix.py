@@ -270,3 +270,39 @@ def test_vstack_shared_core_coalescing_and_interleaved_multi_formula_dispatch():
     h2 = cscm.CSCMMatrix(_rand_csr(702, (40, 25)))
     hs = cscm.hstack([h1, h2])
     np.testing.assert_allclose(hs.toarray(), np.hstack([h1.toarray(), h2.toarray()]), rtol=1e-12, atol=1e-12)
+
+
+def test_domain_neutral_store_properties_and_scan_raw_shared_aliases():
+    csr = _rand_csr(808, (60, 45), density=0.22)
+    perm_rows = np.random.default_rng(808).permutation(60)
+    X = cscm.CSCMMatrix(csr, row_order=perm_rows)
+    st = X.store
+    dense = csr.toarray()
+
+    # Primary neutral properties & zero-overhead backward-compatible aliases share the exact same array objects!
+    assert st.cell_nnz is st.row_nnz
+    assert st.cell_total is st.row_sum
+    assert st.gene_nnz is st.col_nnz
+    assert st.cell_nnz_stored is st.row_nnz_stored
+    assert st.cell_total_stored is st.row_sum_stored
+    assert st.gene_nnz_stored is st.col_nnz_stored
+    assert st.gene_nnz_exact == st.col_nnz_exact is True
+
+    np.testing.assert_array_equal(st.row_nnz, (dense > 0).sum(axis=1))
+    np.testing.assert_array_equal(st.row_sum, dense.sum(axis=1))
+    np.testing.assert_array_equal(st.col_nnz, (dense > 0).sum(axis=0))
+
+    col_mask = np.zeros(45, dtype=bool)
+    col_mask[::3] = True
+    sr = X.scan_raw(col_mask=col_mask)
+    assert sr["row_nnz"] is sr["cell_nnz"]
+    assert sr["row_sum"] is sr["cell_total"]
+    assert sr["col_nnz"] is sr["gene_nnz"]
+    assert sr["col_sum"] is sr["gene_sum"]
+    assert sr["col_sumsq"] is sr["gene_sumsq"]
+    np.testing.assert_array_equal(sr["row_nnz"], (dense > 0).sum(axis=1))
+    np.testing.assert_array_equal(sr["row_sum"], dense.sum(axis=1))
+    np.testing.assert_array_equal(sr["col_nnz"], (dense > 0).sum(axis=0))
+    np.testing.assert_array_equal(sr["col_sum"], dense.sum(axis=0))
+    np.testing.assert_allclose(sr["col_sumsq"], (dense.astype(np.float64) ** 2).sum(axis=0), rtol=1e-13, atol=1e-13)
+    np.testing.assert_array_equal(sr["row_mask_sum"], dense[:, col_mask].sum(axis=1))
