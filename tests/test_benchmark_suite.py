@@ -157,7 +157,8 @@ def test_make_mini_prepare_data_and_entropy_floor_invariants(tmp_path: Path) -> 
     assert bundle.has_perturbations is True
     assert bundle.has_donor_celltype is True
 
-    ef = bundle.meta["entropy_floor"]
+    ef = compute_entropy_floor(bundle.load_csr(), threads=2)
+    assert ef["column_enumerative_two_part"] >= ef["column_shannon_entropy"] > 0.0
     l0 = ef["level_0_global"]
     l1 = ef["level_1_per_feature"]
     l2 = ef["level_2_feature_plus_depth"]

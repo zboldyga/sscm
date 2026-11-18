@@ -143,6 +143,50 @@ def per_feature_positions(c: Counts) -> dict[str, float]:
     return {"positions": data_bits, "params": param_bits, "positions_in_sample_entropy": ent_bits}
 
 
+def per_feature_empirical_code(c: Counts) -> dict[str, float]:
+    """Distribution-free independent-column entropy & exact enumerative two-part code.
+
+    Requires zero parametric assumptions (applies identically to UMI RNA, Smart-seq2,
+    scATAC-seq, Spatial, and CITE-seq):
+      - Shannon plug-in: `sum_g N * H_2(k_g / N) + sum_{g, v>0} c_{g,v} log2(k_g / c_{g,v})`
+      - Enumerative two-part: `sum_g log2 C(N, k_g) + sum_g log2(k_g! / prod_v c_{g,v}!)`
+        plus explicit Elias codebook bits for column counts and distinct nonzero values.
+    """
+    if c.nnz == 0 or c.N == 0 or c.G == 0:
+        return {
+            "shannon_positions": 0.0,
+            "shannon_values": 0.0,
+            "shannon_total": 0.0,
+            "positions": 0.0,
+            "values": 0.0,
+            "params": float(c.G),
+        }
+    knz = c.k[c.k > 0]
+    shannon_pos = float((_bin_entropy(knz / c.N) * c.N).sum())
+    enum_pos = float(np.sum(log2_binom(c.N, knz)))
+    pos_hdr = float(c.G + len(knz) * np.log2(max(c.N, 2)))
+
+    vals_i64 = np.maximum(np.rint(c.x).astype(np.int64), 1)
+    stride = int(vals_i64.max()) + 1
+    uk, cnt = np.unique(c.idx * stride + vals_i64, return_counts=True)
+    ug, uv = np.divmod(uk, stride)
+    shannon_val = float((cnt * np.log2(c.k[ug] / cnt)).sum())
+
+    enum_val = float((gammaln(knz + 1.0).sum() - gammaln(cnt + 1.0).sum()) / LN2)
+    same_g = np.r_[False, ug[1:] == ug[:-1]]
+    v_gaps = np.maximum(np.where(same_g, uv - np.r_[np.int64(0), uv[:-1]], uv), 1)
+    val_hdr = float(elias_gamma(v_gaps).sum() + elias_delta(cnt).sum())
+
+    return {
+        "shannon_positions": shannon_pos,
+        "shannon_values": shannon_val,
+        "shannon_total": shannon_pos + shannon_val,
+        "positions": enum_pos,
+        "values": enum_val,
+        "params": pos_hdr + val_hdr,
+    }
+
+
 class NBParams:
     """Fitted Negative-Binomial parameters `NB(mean = mu[k, g] * s[i], theta[g])`."""
 
@@ -380,6 +424,8 @@ def compute_entropy_floor(
 
     r0 = _per_nnz(global_code(c), nnz)
     p1 = per_feature_positions(c)
+    emp = per_feature_empirical_code(c)
+    emp_two_part = _per_nnz(emp, nnz)
     r1 = _per_nnz(nb_in_sample(c, 1, depth=False, threads=nt), nnz)
     r2 = _per_nnz(nb_in_sample(c, 1, depth=True, threads=nt), nnz)
 
@@ -395,11 +441,19 @@ def compute_entropy_floor(
         "frac_values_eq_1": float((c.x == 1).mean()) if c.nnz > 0 else 0.0,
         "frac_values_le_3": float((c.x <= 3).mean()) if c.nnz > 0 else 0.0,
         "max_value": int(c.x.max()) if c.nnz > 0 else 0,
+        "column_shannon_entropy": float(emp["shannon_total"] / nnz),
+        "column_enumerative_two_part": emp_two_part["total_bits_per_nnz"],
         "level_0_global": r0["total_bits_per_nnz"],
         "level_1_per_feature": r1["total_bits_per_nnz"],
         "level_2_feature_plus_depth": r2["total_bits_per_nnz"],
         "per_feature_positions_enumerative": float((p1["positions"] + p1["params"]) / nnz),
         "models": {
+            "column_shannon": {
+                "positions": float(emp["shannon_positions"] / nnz),
+                "values": float(emp["shannon_values"] / nnz),
+                "total_bits_per_nnz": float(emp["shannon_total"] / nnz),
+            },
+            "column_enumerative_two_part": emp_two_part,
             "level_0_global": r0,
             "level_1_per_feature": r1,
             "level_2_feature_plus_depth": r2,

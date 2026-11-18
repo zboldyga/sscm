@@ -18,7 +18,7 @@ A common pitfall in file-format benchmarks is comparing a bare binary prototype 
 
 ## 2. Eager (`T2`) vs. Lazy On-the-Fly Normalization Disclosure
 
-Normalized single-cell values follow $n_{ij} = \ln(1 + x_{ij} \cdot 10^4 / s_i)$ where $s_i$ is cell $i$'s total count:
+Normalized single-cell values follow `n_{ij} = ln(1 + x_{ij} * 1e4 / s_i)` where `s_i` is cell `i`'s total count:
 
 - **`csr-*` and `csc-*` (Eager `float32` Copy):** Standard Scanpy workflows materialize a second `float32` normalized sparse matrix alongside raw integer counts (`storage.materialize_normalized`, computed in bounded `2^26`-nnz pieces). Every normalized task (`batch.epoch_hvg_256`, `stats.full_mean_var_norm`, `linalg.*`, `de.*`) reads this precomputed `float32` matrix without paying `log1p` arithmetic inside the task timer, while paying `2x` storage (`both_states_bits_per_nnz`).
 - **`cscm-*` and `bpcells-*` (Lazy On-the-Fly Normalization):** Hold only a **single** compressed integer count store (`storage.materialize_normalized = 0.0 s`, `0` extra bytes; in `cscm`, `adata.X` and `adata.layers["counts"]` hard-link / reference the identical `Store`) and evaluate normalization on the fly inside each operation.
@@ -51,10 +51,9 @@ When `--verify` is active (enabled by default), `ReferenceOracle` validates ever
 
 ## 5. Information-Theoretic Compression Floor (`cscm_bench/entropy.py`)
 
-To contextualize `bits/nnz` across datasets with differing sparsity, library-size dispersion, and count skew, `cscm_bench` computes three exact **realizable two-part code lengths** (`parameter bits + exact data bits`, divided by `nnz`):
+To contextualize `bits/nnz` across datasets with differing sparsity, library-size dispersion, and count skew, `cscm_bench` computes both **distribution-free independent-column entropy** (applicable across all discrete count modalities including scRNA, Smart-seq2, scATAC, Spatial, and CITE-seq) and **parametric Negative-Binomial two-part code lengths**:
 
-- **`level_0_global`:** Single matrix-wide detection probability (`log2 C(N*G, nnz)`) + global integer count histogram (`multinomial`).
-- **`level_1_per_feature`:** Per-feature presence + total counts (`Elias delta`) + per-feature ML Negative-Binomial dispersion `theta_g` (`1/16` log-grid) without cell depth offsets.
-- **`level_2_feature_plus_depth`:** Per-feature Negative-Binomial `NB(mean = mu_g * L_i, theta_g)` conditioned on explicit cell total counts `L_i` (`Elias delta`).
+- **`column_shannon_entropy` & `column_enumerative_two_part` (Primary Distribution-Free Reference):** Per-feature empirical Shannon entropy (`sum_g N * H_2(k_g / N) + sum_{g,v>0} c_{g,v} log2(k_g / c_{g,v})`) and its exact combinatorial two-part lossless equivalent (`log2 C(N, k_g) + log2(k_g! / prod_v c_{g,v}!)` plus Elias-coded histogram headers). Requires zero biological or parametric model assumptions.
+- **`level_0_global` / `level_1_per_feature` / `level_2_feature_plus_depth` (Generative NB Sensitivity Ladder):** Realizable two-part Negative-Binomial code lengths (`parameter bits + exact data bits`, divided by `nnz`), culminating in `NB(mean = mu_g * L_i, theta_g)` conditioned on explicit Elias-delta cell total counts `L_i`.
 
-Because an arithmetic coder approaches `sum(-log2 P)` within `< 2` bits over a stream, `level_2_feature_plus_depth` serves as a rigorous, domain-aware compression reference floor alongside general-purpose container compressors (`csr-h5ad-gzip4`, `csr-h5ad-lzf`, `csr-zarr-zstd`).
+Alongside these bounds, `cscm_bench` measures standard general-purpose container compressors (`csr-h5ad-gzip4`, `csr-h5ad-lzf`, `csr-zarr-zstd`).

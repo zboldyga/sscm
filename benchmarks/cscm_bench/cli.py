@@ -147,6 +147,8 @@ def _cmd_entropy(args: argparse.Namespace) -> int:
 
     print(
         f"[{ds_name}] N={ef['n_obs']:,} G={ef['n_vars']:,} nnz={ef['nnz']:,} | "
+        f"col_shannon={ef['column_shannon_entropy']:.3f} | "
+        f"col_enum={ef['column_enumerative_two_part']:.3f} | "
         f"level_0={ef['level_0_global']:.3f} | level_1={ef['level_1_per_feature']:.3f} | "
         f"level_2={ef['level_2_feature_plus_depth']:.3f} bits/nnz"
     )
