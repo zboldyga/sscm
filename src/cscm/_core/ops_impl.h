@@ -4282,6 +4282,7 @@ typedef struct {
     int64_t total_ranked_rows;/* N_out in vs_rest */
     const int64_t *grp_n;    /* [K] cells per group */
     int by_sid;              /* 1 = window over stored cols [c_lo, c_lo + M_win), 0 = output cols */
+    int pos_mono;            /* 1 = cscm_is_pos_monotone_chain(V) */
     int32_t c_lo;
     int32_t M_win;
     uint64_t win_want_mask;
@@ -4304,6 +4305,7 @@ static void cscm_wcx_row_pass(cscm_wcx_ctx *ctx, int64_t blk, cscm_scratch *sc) 
     const size_t M = (size_t)ctx->M_win;
     const int64_t r0 = blk * ctx->block_rows;
     const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
+    const int row_const_one = (!V->c_post && (V->eval_mode == CSCM_EVAL_RAW || V->eval_mode == CSCM_EVAL_LUT16));
 
     uint32_t *cnt = (ctx->pass == 0) ? (ctx->blk_cnt + (size_t)blk * M) : NULL;
     int64_t *cur = (ctx->pass == 1) ? (ctx->blk_cur + (size_t)blk * M) : NULL;
@@ -4316,10 +4318,41 @@ static void cscm_wcx_row_pass(cscm_wcx_ctx *ctx, int64_t blk, cscm_scratch *sc) 
         if (ctx->ref_group >= 0 && g < 0) continue;
 
         int64_t sr = cscm_view_stored_row(St, V, ro);
-        if (V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
         cscm_rec R;
         const uint8_t *buf = cscm_rec_open_mask(St, sr, ctx->win_want_mask, &R);
         uint64_t mk = R.seg_mask & ctx->win_want_mask;
+        if (!mk) continue;
+
+        /* Fast position-only pass 0 when strictly positive monotone chain holds on row `ro`! */
+        if (ctx->by_sid && ctx->pass == 0 && ctx->pos_mono && cscm_row_is_strictly_nonzero(V, &lut, ro)) {
+            for (; mk; mk &= mk - 1ULL) {
+                int s = ctz64(mk);
+                uint32_t glo = (uint32_t)St->L.seg_lo[s];
+                uint32_t U = cscm_seg_u(St, s);
+                uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, NULL, sc, NULL);
+                if (!V->col_of_stored) {
+                    for (uint32_t j = 0; j < m; j++) {
+                        int32_t sid = (int32_t)(glo + sc->ids[j]);
+                        if (sid >= c_lo && sid < c_hi) cnt[sid - c_lo]++;
+                    }
+                } else {
+                    for (uint32_t j = 0; j < m; j++) {
+                        int32_t sid = (int32_t)(glo + sc->ids[j]);
+                        if (sid >= c_lo && sid < c_hi && V->col_of_stored[sid] >= 0) cnt[sid - c_lo]++;
+                    }
+                }
+            }
+            if (cscm_job_stop_often(sc)) return;
+            continue;
+        }
+
+        if (V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
+        double y1 = 0.0;
+        uint64_t key1 = 0ULL;
+        if (row_const_one) {
+            y1 = (V->eval_mode == CSCM_EVAL_RAW) ? 1.0 : cscm_lut_eval_row(&lut, V, 1u);
+            if (ctx->pass == 1 && y1 != 0.0) key1 = cscm_f64_order_key(y1);
+        }
 
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
@@ -4333,6 +4366,18 @@ static void cscm_wcx_row_pass(cscm_wcx_ctx *ctx, int64_t blk, cscm_scratch *sc) 
                     if (sid < c_lo || sid >= c_hi) continue;
                     int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
                     if (co < 0) continue;
+                    if (row_const_one && rx == 1u) {
+                        if (y1 == 0.0) continue;
+                        if (ctx->pass == 0) {
+                            cnt[sid - c_lo]++;
+                        } else {
+                            int64_t pos = cur[sid - c_lo]++;
+                            ctx->entries[pos].key = key1;
+                            ctx->entries[pos].grp = g;
+                            ctx->entries[pos].pad = 0;
+                        }
+                        continue;
+                    }
                     double y = cscm_eval_entry(V, &lut, ro, co, sid, rx);
                     if (y == 0.0) continue;
                     if (ctx->pass == 0) {
@@ -4648,7 +4693,8 @@ static int cscm_wilcoxon(
 
     cscm_wcx_ent *entries = NULL;
     size_t ent_cap = 0u;
-    const uint64_t MAX_WIN_NNZ = 32000000ULL; /* <= 512 MiB `entries` buffer even at 1M+ cells */
+    const uint64_t MAX_WIN_NNZ = 72000000ULL; /* <= 1.15 GiB `entries` buffer (< 2 GB cap) even at 1M+ cells */
+    const int pos_mono = cscm_is_pos_monotone_chain(V);
     cscm_scratch_spec spec = {cscm_seg_buf_len(St), 0u};
     int rc = CSCM_OK;
 
@@ -4708,7 +4754,7 @@ static int cscm_wilcoxon(
         memset(blk_cnt, 0, (size_t)n_blocks * (size_t)M_win * sizeof(uint32_t));
         cscm_wcx_ctx ctx = {
             St, V, group_id, K, ref_group, tie_correct, N_out, grp_n,
-            by_sid, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
+            by_sid, pos_mono, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
             blk_cnt, col_off, blk_cur, NULL, 0, out_z, 0
         };
 
