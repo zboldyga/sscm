@@ -3193,9 +3193,44 @@ typedef struct {
     const cscm_store *St;
     const cscm_view *V;
     int nz_only;
+    int mono_chain;
     int64_t block_rows;
     int64_t *row_cnt; /* [n_out_rows] */
 } cscm_csr_cnt_ctx;
+
+static int cscm_is_pos_monotone_chain(const cscm_view *V) {
+    if (V->eval_mode != CSCM_EVAL_LUT16 || V->c_post != NULL) return 0;
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t c = V->op_codes[i];
+        double a = V->op_args[i];
+        switch (c) {
+        case CSCM_OP_ROWMUL:
+            if (!V->op_vecs[i]) return 0;
+            break;
+        case CSCM_OP_MUL:
+        case CSCM_OP_POW:
+            if (!(a > 0.0)) return 0;
+            break;
+        case CSCM_OP_LOG1P:
+        case CSCM_OP_EXPM1:
+        case CSCM_OP_SQRT:
+        case CSCM_OP_ASINH:
+        case CSCM_OP_ABS:
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int cscm_row_is_strictly_nonzero(const cscm_view *V, cscm_row_lut *lut, int64_t ro) {
+    if (V->r_post && !(V->r_post[ro] != 0.0)) return 0;
+    for (int32_t i = 0; i < V->nops; i++) {
+        if (V->op_codes[i] == CSCM_OP_ROWMUL && !(V->op_vecs[i][ro] > 0.0)) return 0;
+    }
+    return cscm_lut_eval_row(lut, V, 1u) != 0.0;
+}
 
 static void cscm_csr_cnt_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     cscm_csr_cnt_ctx *ctx = (cscm_csr_cnt_ctx *)vctx;
@@ -3212,6 +3247,11 @@ static void cscm_csr_cnt_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             continue;
         }
         if (ctx->nz_only && V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
+        int row_nz = (!ctx->nz_only) || (ctx->mono_chain && cscm_row_is_strictly_nonzero(V, &lut, ro));
+        if (row_nz && !V->col_of_stored) {
+            ctx->row_cnt[ro] = (int64_t)St->cell_nnz[sr];
+            continue;
+        }
         cscm_rec R;
         const uint8_t *buf = cscm_rec_open_mask(St, sr, V->want_mask, &R);
         uint64_t mk = R.seg_mask & V->want_mask;
@@ -3219,13 +3259,13 @@ static void cscm_csr_cnt_item(void *vctx, int64_t blk, cscm_scratch *sc) {
 
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            if (!ctx->nz_only && !V->has_dup_cols && (V->col_of_stored == NULL || V->seg_all[s])) {
+            if (row_nz && !V->has_dup_cols && (V->col_of_stored == NULL || V->seg_all[s])) {
                 cnt += (int64_t)R.m[s];
                 continue;
             }
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
-            uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, ctx->nz_only ? sc->vals : NULL, sc, NULL);
+            uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, (!row_nz) ? sc->vals : NULL, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 if (!V->col_of_stored) {
@@ -3235,10 +3275,10 @@ static void cscm_csr_cnt_item(void *vctx, int64_t blk, cscm_scratch *sc) {
                 } else if (!V->has_dup_cols) {
                     int32_t co = V->col_of_stored[sid];
                     if (co < 0) continue;
-                    if (!ctx->nz_only || cscm_eval_entry(V, &lut, ro, co, sid, sc->vals[j]) != 0.0) cnt++;
+                    if (row_nz || cscm_eval_entry(V, &lut, ro, co, sid, sc->vals[j]) != 0.0) cnt++;
                 } else {
                     int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
-                    if (!ctx->nz_only) {
+                    if (row_nz) {
                         cnt += (d1 - d0);
                     } else {
                         for (int64_t d = d0; d < d1; d++) {
@@ -3429,14 +3469,29 @@ static int cscm_to_csr_indptr(
         }
         return CSCM_OK;
     }
+    int mono_chain = nz_only ? cscm_is_pos_monotone_chain(V) : 0;
+    if (mono_chain && !V->col_of_stored && N_out <= 4096) {
+        cscm_row_lut lut = {0};
+        int64_t acc = 0;
+        int all_fast = 1;
+        for (int64_t ro = 0; ro < N_out; ro++) {
+            cscm_lut_init(&lut, V, ro);
+            if (!cscm_row_is_strictly_nonzero(V, &lut, ro)) { all_fast = 0; break; }
+            int64_t sr = cscm_view_stored_row(St, V, ro);
+            acc += (int64_t)St->cell_nnz[sr];
+            out_indptr[ro + 1] = acc;
+        }
+        if (all_fast) return CSCM_OK;
+    }
     int nt = nthreads < 1 ? 1 : (nthreads > CSCM_MAXT ? CSCM_MAXT : nthreads);
     int64_t block_rows = 1024;
     if (N_out / block_rows < (int64_t)nt * 2) {
-        block_rows = N_out / ((int64_t)nt * 4);
-        if (block_rows < 64) block_rows = 64;
+        block_rows = N_out / ((int64_t)nt * 2);
+        if (block_rows < 16) block_rows = 16;
     }
     int64_t n_blocks = (N_out + block_rows - 1) / block_rows;
-    cscm_csr_cnt_ctx ctx = {St, V, nz_only, block_rows, out_indptr + 1};
+    if ((int64_t)nt > n_blocks) nt = (int)(n_blocks > 0 ? n_blocks : 1);
+    cscm_csr_cnt_ctx ctx = {St, V, nz_only, mono_chain, block_rows, out_indptr + 1};
     cscm_scratch_spec spec = {cscm_seg_buf_len(St), 0u};
     int rc = cscm_parallel_for(n_blocks, nt, cscm_csr_cnt_item, &ctx, &spec);
     if (rc != CSCM_OK) return rc;
@@ -3453,10 +3508,11 @@ static int cscm_to_csr_fill(
     int nt = nthreads < 1 ? 1 : (nthreads > CSCM_MAXT ? CSCM_MAXT : nthreads);
     int64_t block_rows = 512;
     if (N_out / block_rows < (int64_t)nt * 2) {
-        block_rows = N_out / ((int64_t)nt * 4);
-        if (block_rows < 32) block_rows = 32;
+        block_rows = N_out / ((int64_t)nt * 2);
+        if (block_rows < 16) block_rows = 16;
     }
     int64_t n_blocks = (N_out + block_rows - 1) / block_rows;
+    if ((int64_t)nt > n_blocks) nt = (int)(n_blocks > 0 ? n_blocks : 1);
     cscm_csr_fill_ctx ctx = {St, V, nz_only, indptr, out_indices, idx_i64, out_data, out_kind, block_rows, 0};
     cscm_scratch_spec spec = {cscm_seg_buf_len(St), 0u};
     int rc = cscm_parallel_for(n_blocks, nt, cscm_csr_fill_item, &ctx, &spec);
