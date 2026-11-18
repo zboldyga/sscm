@@ -4222,6 +4222,7 @@ typedef struct {
     int tie_correct;
     int64_t total_ranked_rows;/* N_out in vs_rest */
     const int64_t *grp_n;    /* [K] cells per group */
+    int by_sid;              /* 1 = window over stored cols [c_lo, c_lo + M_win), 0 = output cols */
     int32_t c_lo;
     int32_t M_win;
     uint64_t win_want_mask;
@@ -4269,6 +4270,22 @@ static void cscm_wcx_row_pass(cscm_wcx_ctx *ctx, int64_t blk, cscm_scratch *sc) 
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t rx = sc->vals[j];
+                if (ctx->by_sid) {
+                    if (sid < c_lo || sid >= c_hi) continue;
+                    int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                    if (co < 0) continue;
+                    double y = cscm_eval_entry(V, &lut, ro, co, sid, rx);
+                    if (y == 0.0) continue;
+                    if (ctx->pass == 0) {
+                        cnt[sid - c_lo]++;
+                    } else {
+                        int64_t pos = cur[sid - c_lo]++;
+                        ctx->entries[pos].key = cscm_f64_order_key(y);
+                        ctx->entries[pos].grp = g;
+                        ctx->entries[pos].pad = 0;
+                    }
+                    continue;
+                }
                 int64_t d_cnt = 1;
                 const int32_t *dup_co = NULL;
                 int32_t single_co = 0;
@@ -4307,7 +4324,13 @@ static void cscm_wcx_score_col(cscm_wcx_ctx *ctx, int32_t w, cscm_scratch *sc) {
     if (atomic_get32(&ctx->err)) return;
     const int32_t K = ctx->K;
     const int64_t G_out = ctx->V->n_out_cols;
-    const int64_t col = (int64_t)ctx->c_lo + (int64_t)w;
+    int64_t col = (int64_t)ctx->c_lo + (int64_t)w;
+    if (ctx->by_sid) {
+        int32_t sid = ctx->c_lo + w;
+        int32_t co = ctx->V->col_of_stored ? ctx->V->col_of_stored[sid] : ctx->St->L.src_of_stored[sid];
+        if (co < 0) return;
+        col = (int64_t)co;
+    }
     int64_t p0 = ctx->col_off[w], p1 = ctx->col_off[w + 1];
     size_t nnz = (size_t)(p1 - p0);
 
@@ -4546,12 +4569,15 @@ static int cscm_wilcoxon(
     }
     int64_t n_blocks = (N_out + block_rows - 1) / block_rows;
 
-    /* Bound per-window `blk_cur` (`n_blocks * M_win * 8 B`) to `<= 20 MiB` (`M_win <= 4096`) */
+    /* Bound per-window `blk_cur` (`<= 20 MiB`) AND `entries` (`<= 512 MiB` = `32M` entries)! */
+    const int by_sid = (!V->has_dup_cols && St->L.G > 0);
+    const int64_t W_tot = by_sid ? (int64_t)St->L.G : G_out;
     int32_t M_max = 4096;
     size_t max_by_mem = ((size_t)20 << 20) / ((size_t)n_blocks * sizeof(int64_t));
     if (max_by_mem < 64u) max_by_mem = 64u;
     if ((int64_t)max_by_mem < (int64_t)M_max) M_max = (int32_t)max_by_mem;
-    if ((int64_t)M_max > G_out) M_max = (int32_t)G_out;
+    if ((int64_t)M_max > W_tot) M_max = (int32_t)W_tot;
+    if (M_max < 1) M_max = 1;
 
     uint32_t *blk_cnt = (uint32_t *)malloc((size_t)n_blocks * (size_t)M_max * sizeof(uint32_t));
     int64_t *blk_cur = (int64_t *)malloc((size_t)n_blocks * (size_t)M_max * sizeof(int64_t));
@@ -4563,39 +4589,67 @@ static int cscm_wilcoxon(
 
     cscm_wcx_ent *entries = NULL;
     size_t ent_cap = 0u;
+    const uint64_t MAX_WIN_NNZ = 32000000ULL; /* <= 512 MiB `entries` buffer even at 1M+ cells */
     cscm_scratch_spec spec = {cscm_seg_buf_len(St), 0u};
     int rc = CSCM_OK;
 
-    for (int64_t c0 = 0; c0 < G_out; c0 += M_max) {
-        int32_t M_win = (int32_t)((G_out - c0 < M_max) ? (G_out - c0) : M_max);
-        /* Compute tighter `win_want_mask` restricted to `[c0, c0 + M_win)`! */
+    int64_t c0 = 0;
+    while (c0 < W_tot) {
+        int32_t M_win = 0;
+        if (by_sid) {
+            uint64_t acc_nnz = 0ULL;
+            int64_t lim = (W_tot - c0 < M_max) ? (c0 + M_max) : W_tot;
+            int64_t cur_s = c0;
+            while (cur_s < lim) {
+                int32_t co = V->col_of_stored ? V->col_of_stored[cur_s] : St->L.src_of_stored[cur_s];
+                uint64_t g_nnz = (co >= 0 && St->gene_nnz_st) ? St->gene_nnz_st[cur_s] : 0ULL;
+                if (cur_s > c0 && acc_nnz + g_nnz > MAX_WIN_NNZ) break;
+                acc_nnz += g_nnz;
+                cur_s++;
+            }
+            M_win = (int32_t)(cur_s - c0);
+        } else {
+            M_win = (int32_t)((W_tot - c0 < M_max) ? (W_tot - c0) : M_max);
+        }
+
+        /* Compute tight `win_want_mask` restricted to `[c0, c0 + M_win)`! */
         uint64_t win_mask = 0ULL;
-        for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
-            int s = ctz64(mk);
-            int32_t glo = St->L.seg_lo[s], ghi = St->L.seg_lo[s + 1];
-            for (int32_t sid = glo; sid < ghi; sid++) {
+        if (by_sid) {
+            int32_t s_lo = (int32_t)c0, s_hi = (int32_t)c0 + M_win;
+            for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+                int s = ctz64(mk);
+                int32_t glo = St->L.seg_lo[s], ghi = St->L.seg_lo[s + 1];
+                if (ghi <= s_lo || glo >= s_hi) continue;
+                int32_t a = (glo > s_lo) ? glo : s_lo;
+                int32_t b = (ghi < s_hi) ? ghi : s_hi;
                 if (!V->col_of_stored) {
-                    int32_t co = St->L.src_of_stored[sid];
-                    if (co >= c0 && co < c0 + M_win) { win_mask |= 1ULL << s; break; }
-                } else if (!V->has_dup_cols) {
-                    int32_t co = V->col_of_stored[sid];
-                    if (co >= c0 && co < c0 + M_win) { win_mask |= 1ULL << s; break; }
+                    if (a < b) win_mask |= (1ULL << s);
                 } else {
+                    for (int32_t sid = a; sid < b; sid++) {
+                        if (V->col_of_stored[sid] >= 0) { win_mask |= (1ULL << s); break; }
+                    }
+                }
+            }
+        } else {
+            for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+                int s = ctz64(mk);
+                int32_t glo = St->L.seg_lo[s], ghi = St->L.seg_lo[s + 1];
+                for (int32_t sid = glo; sid < ghi; sid++) {
                     int hit = 0;
                     for (int64_t d = V->col_dup_ptr[sid]; d < V->col_dup_ptr[sid + 1]; d++) {
                         int32_t co = V->col_dup_out[d];
                         if (co >= c0 && co < c0 + M_win) { hit = 1; break; }
                     }
-                    if (hit) { win_mask |= 1ULL << s; break; }
+                    if (hit) { win_mask |= (1ULL << s); break; }
                 }
             }
         }
-        if (!win_mask) continue;
+        if (!win_mask) { c0 += M_win; continue; }
 
         memset(blk_cnt, 0, (size_t)n_blocks * (size_t)M_win * sizeof(uint32_t));
         cscm_wcx_ctx ctx = {
             St, V, group_id, K, ref_group, tie_correct, N_out, grp_n,
-            (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
+            by_sid, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
             blk_cnt, col_off, blk_cur, NULL, 0, out_z, 0
         };
 
@@ -4612,7 +4666,7 @@ static int cscm_wilcoxon(
             col_off[w + 1] = s;
         }
         size_t tot_nnz = (size_t)col_off[M_win];
-        if (tot_nnz == 0u) continue;
+        if (tot_nnz == 0u) { c0 += M_win; continue; }
         if (tot_nnz > ent_cap) {
             size_t nc = tot_nnz + (tot_nnz >> 2) + 1024u;
             cscm_wcx_ent *nb = (cscm_wcx_ent *)realloc(entries, sizeof(cscm_wcx_ent) * nc);
@@ -4630,6 +4684,7 @@ static int cscm_wilcoxon(
         int err = atomic_get32(&ctx.err);
         if (rc == 0 && err != 0) rc = err;
         if (rc != CSCM_OK) break;
+        c0 += M_win;
     }
 
     free(entries);
