@@ -74,6 +74,7 @@ typedef struct {
     const cscm_store *St;
     const uint8_t *col_mask_st; /* [G] in stored-col order, or NULL */
     uint64_t *out_row_mask_sum; /* [N] in logical row order, or NULL */
+    int64_t block_rows;
     int use_slot;
     int n_slots;
     uint64_t *slot_gnnz;        /* [n_slots * G] */
@@ -85,12 +86,12 @@ typedef struct {
     double *out_gsumsq_st;
 } cscm_scan_raw_ctx;
 
-static void cscm_scan_raw_item(void *vctx, int64_t rg, cscm_scratch *sc) {
+static void cscm_scan_raw_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     cscm_scan_raw_ctx *ctx = (cscm_scan_raw_ctx *)vctx;
     const cscm_store *St = ctx->St;
     const int32_t G = St->L.G;
-    const int64_t r0 = rg * St->L.RG;
-    const int64_t r1 = (r0 + St->L.RG < St->n_rows) ? (r0 + St->L.RG) : St->n_rows;
+    const int64_t r0 = blk * ctx->block_rows;
+    const int64_t r1 = (r0 + ctx->block_rows < St->n_rows) ? (r0 + ctx->block_rows) : St->n_rows;
 
     uint64_t *gnnz = NULL;
     uint64_t *gsum = NULL;
@@ -218,8 +219,16 @@ static int cscm_scan_raw(
         extra_bytes = (size_t)n_arrs * bg64;
     }
 
+    int64_t block_rows = St->L.RG;
+    if (N / block_rows < (int64_t)nt * 2) {
+        block_rows = N / ((int64_t)nt * 4);
+        if (block_rows < 64) block_rows = 64;
+    }
+    ctx.block_rows = block_rows;
+    int64_t n_blocks = (N + block_rows - 1) / block_rows;
+
     cscm_scratch_spec spec = {cscm_seg_buf_len(St), extra_bytes};
-    int rc = cscm_parallel_for(St->ng, nt, cscm_scan_raw_item, &ctx, &spec);
+    int rc = cscm_parallel_for(n_blocks, nt, cscm_scan_raw_item, &ctx, &spec);
     if (rc == 0) {
         if (use_slot) {
             for (int s = 0; s < n_slots; s++) {
@@ -2600,7 +2609,7 @@ static void cscm_csc_win_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
 
-            if (ctx->use_seek) {
+            if (ctx->use_seek && R.m[s] > 16u * (uint32_t)ctx->seek_plan->nw[s]) {
                 int need_v = (ctx->pass == 1 || ctx->nz_only);
                 uint32_t nf = cscm_seek_seg_entries(buf, &R, s, glo, U, ctx->seek_plan, need_v, sc,
                                                     seek_co, seek_sid, seek_v);
@@ -2809,7 +2818,7 @@ static void cscm_dense_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             int s = ctz64(mk);
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
-            if (ctx->use_seek) {
+            if (ctx->use_seek && R.m[s] > 16u * (uint32_t)ctx->seek_plan->nw[s]) {
                 uint32_t nf = cscm_seek_seg_entries(buf, &R, s, glo, U, ctx->seek_plan, 1, sc,
                                                     seek_co, seek_sid, seek_v);
                 for (uint32_t t = 0; t < nf; t++) {

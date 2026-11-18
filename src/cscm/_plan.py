@@ -495,7 +495,14 @@ def _compute_scale_aware_order(
         occ_tier = np.where(is_dense, t_dense, np.maximum(7, t_sparse))
 
         scale_tier = np.floor(2.0 * np.log2(mu_act)).astype(np.int64)
-        perm = np.lexsort((act, -gn_act, -scale_tier, occ_tier))
+        gn_max = int(gn_act.max())
+        if gn_max < (1 << 44):
+            sc_inv = 64 - np.clip(scale_tier, -15, 64)
+            occ_clamped = np.clip(occ_tier, 0, 255)
+            packed_key = (occ_clamped << 51) | (sc_inv << 44) | (gn_max - gn_act)
+            perm = np.argsort(packed_key, kind="stable")
+        else:
+            perm = np.lexsort((act, -gn_act, -scale_tier, occ_tier))
         act_ord = act[perm]
         mu_ord = mu_act[perm]
         occ_ord = occ_tier[perm]
@@ -524,12 +531,12 @@ def _compute_scale_aware_order(
         else:
             scale_cuts = chg.tolist()
     else:
-        perm = np.lexsort((act, -gn_act))
+        perm = np.argsort(-gn_act, kind="stable")
         act_ord = act[perm]
         mu_ord = mu_act[perm]
         scale_cuts = []
 
-    order = np.concatenate([act_ord, np.sort(dead)]).astype(np.int32)
+    order = np.concatenate([act_ord, dead]).astype(np.int32)
     return order, Gnz, mu_ord, scale_cuts
 
 
@@ -886,25 +893,35 @@ def plan_bands(
         return lay
 
     gene_nnz_arr = np.asarray(gene_nnz, dtype=np.int64)
-    n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
     vmax = max(1, int(max_value)) if max_value is not None else 256
-    order, _, _, _ = _compute_scale_aware_order(gene_nnz_arr, gene_sum, n_ne, dense_p, vmax)
 
     D = int(lay.seg_lo[1])
+    order_s = lay.src_of_stored.copy()
+    inv_s = lay.stored_of_src.copy()
     if D > 1:
-        s0 = order[:D]
+        # `lay.src_of_stored[:D]` is already sorted ascending by column ID, so stable lexsort on `(-gn0, -mu0)`
+        # preserves exact ascending column-ID tie-breaking without re-sorting all `G` columns!
+        s0 = order_s[:D]
         gn0 = np.maximum(1.0, gene_nnz_arr[s0].astype(np.float64))
         mu0 = np.asarray(gene_sum, dtype=np.float64)[s0] / gn0
-        order[:D] = s0[np.lexsort((np.arange(D, dtype=np.int64), -gn0, -mu0))]
-    nb = max(1, -(-D // band))
-    bands = [int(round(D * i / nb)) for i in range(nb + 1)]
+        d_sorted = s0[np.lexsort((-gn0, -mu0))]
+        nb = max(1, -(-D // band))
+        bands = [int(round(D * i / nb)) for i in range(nb + 1)]
+        for b_idx in range(nb):
+            a_b, b_b = bands[b_idx], bands[b_idx + 1]
+            if b_b - a_b > 1:
+                d_sorted[a_b:b_b] = np.sort(d_sorted[a_b:b_b])
+        order_s[:D] = d_sorted
+        inv_s[order_s[:D]] = np.arange(D, dtype=np.int32)
+    else:
+        nb = max(1, -(-D // band))
+        bands = [int(round(D * i / nb)) for i in range(nb + 1)]
     seg_lo = np.array(bands + [int(x) for x in lay.seg_lo[2:]], dtype=np.int32)
     nd = nb
 
     if len(seg_lo) - 1 > MAX_SEG:
         raise ValueError(f"Planned {len(seg_lo) - 1} segments, exceeding MAX_SEG={MAX_SEG}")
 
-    order_s, inv_s = _enforce_intrasegment_ascending(order, seg_lo, G)
     mv_out = max(0, int(max_value)) if max_value is not None else 0
     wm, wl = compute_widths(seg_lo, nd, max_row_nnz=max_row_nnz, max_value=vmax, max_cell_excess=max_cell_excess)
     return Layout(
