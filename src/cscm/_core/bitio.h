@@ -144,17 +144,40 @@ static inline void cscm_bitcopy(cscm_bw_t *w, const uint8_t *src, size_t sp, uin
     if (n) cscm_put_bits(w, cscm_get_bits(src, sp, (unsigned)n), (unsigned)n);
 }
 
-/* Elias-Fano low-bit width `l = max(0, floor(log2(u / m)))`, safe for all `m, u` including `m == 0` or `u <= m`. */
-static inline int cscm_ef_l(uint32_t m, uint32_t u) {
-    if (m == 0u || u <= m) return 0;
-    int b = cscm_bw32(u / m);
-    return b > 0 ? b - 1 : 0;
+/* Deterministic Strict Elias-Fano (`SEF-64`) low-bit width `l in 0..bw32(U - k)` (`0` header bits),
+   minimizing `k * l + (((Z >> l) == 0) ? 0 : (k + (Z >> l)))` for `Z = U - k` (lowest `l` on ties).
+   By discrete convexity of `k * (l + 1) + (Z >> l)` on `0 .. bw32(Z) - 1`, the lowest-`l` minimizer is
+   guaranteed to lie in `max(0, d - 1) .. min(max_l - 1, max(0, d + 1))` (`d = max_l - bw32(k)`) or `max_l`. */
+static inline int cscm_sef_l(uint32_t k, uint32_t U) {
+    if (k == 0u || k >= U) return 0;
+    uint32_t Z = U - k;
+    int max_l = cscm_bw32(Z);
+    int d = max_l - cscm_bw32(k);
+    int lo = (d > 1) ? (d - 1) : 0;
+    int hi = (d + 1 > 0) ? (d + 1) : 0;
+    if (hi >= max_l) hi = max_l - 1;
+    int best_l = lo;
+    uint64_t best_cost = ~0ULL;
+    for (int l = lo; l <= hi; l++) {
+        uint64_t cost = (uint64_t)k * (uint64_t)(l + 1) + ((uint64_t)Z >> l);
+        if (cost < best_cost) {
+            best_cost = cost;
+            best_l = l;
+        }
+    }
+    if ((uint64_t)k * (uint64_t)max_l < best_cost) best_l = max_l;
+    return best_l;
 }
 
-static inline uint64_t cscm_ef_bits(uint32_t m, uint32_t u) {
-    if (m == 0u || u == 0u) return 0ULL;
-    int l = cscm_ef_l(m, u);
-    return (uint64_t)m * (uint64_t)l + (uint64_t)m + (uint64_t)((u - 1u) >> l);
+static inline uint64_t cscm_sef_bits(uint32_t k, uint32_t U) {
+    if (k == 0u || k >= U) return 0ULL;
+    uint32_t Z = U - k;
+    int l = cscm_sef_l(k, U);
+    uint32_t max_hq = (uint32_t)((uint64_t)Z >> l);
+    if (max_hq == 0u) return (uint64_t)k * (uint64_t)l;
+    uint32_t ncp = (k - 1u) >> 6;
+    unsigned pcw = (k > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
+    return (uint64_t)k * (uint64_t)l + (uint64_t)ncp * (uint64_t)pcw + (uint64_t)k + (uint64_t)max_hq;
 }
 
 #endif /* CSCM_BITIO_H */

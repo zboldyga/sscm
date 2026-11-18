@@ -1,15 +1,18 @@
-"""Write-time adaptive segment & dense-band planner for `cscm` (`S2c` v1.0).
+"""Write-time scale-aware adaptive segment & dense-band planner for `cscm` (`2codec-lean`).
 
 Key properties:
-- Adaptive dense bitmap bands (`ndense >= 0`): features enter dense bitmap bands only when their detection rate
-  crosses `dense_p` (`~0.28`, where fixed bitmaps beat `CRice-64`/`EF-64`); ultra-sparse spatial and ATAC count
-  matrices automatically choose `ndense = 0` (`D = 0`).
-- Up to `MAX_SEG = 64` segments with sparse segment span capped so per-segment accumulators stay in L1/L2 cache
-  even at `300k–500k+` features.
-- Vectorized dynamic-programming cost model accounting for the `S`-bit `seg_mask`, conditional active-segment
-  headers, and `CRice-64` + `EF-64` + `Bitmap-64` + `Absent-EF-64` position coding.
-- Intra-segment ascending `src_of_stored` (`spec/FORMAT.md` §1.2) and store-wide tight header bit widths
-  `(wm[s], wl[s])` so compressed cell records are self-contained and zero-decode byte-relocatable.
+- Scale-aware column stratification: when expression scale varies across columns, high-occupancy (`p >= dense_p`)
+  and half-octave sparse (`p < dense_p`) tiers are sub-stratified by `floor(2 * log2(gene_mean))` descending
+  (`gene_mean = gene_sum / gene_nnz`), isolating expression octaves into tight bit-plane segments while preserving
+  occupancy homogeneity for `Bitmap-64`, `Present SEF-64`, and speed-guarded `Absent-SEF-64`.
+- Homogeneous-scale guard: when features share nearly uniform mean count (e.g., paired-end scATAC-seq around `2`),
+  pure descending occupancy order is preserved without noise-induced scale splits.
+- Micro-segment & segment-proliferation guard: enforces `U >= 64` across sparse segments (allowing `U >= 24` at
+  `a == 0` when `max_mu > 16` to isolate extreme housekeeping genes, and `[D, Gnz]` when `Gnz - D < 64`) plus a
+  `+6.0 * p_act` per-active-segment decode amortization cost across dense and sparse segments.
+- L2-resident octave-mass prefix DP + single-sink backward solver jointly accounting for `seg_mask`, 1-bit packed
+  sparse `tag_bits`, `(wm[s], wl[s])` headers, `{Bitmap-64, Minority-SEF-64}`, `k in 0..22` bit-planes, and
+  dual-mode `{sparse pairs, dense mask}` overflow.
 """
 
 from __future__ import annotations
@@ -20,6 +23,10 @@ from dataclasses import dataclass
 import numpy as np
 
 MAX_SEG = 64
+CSCM_MAX_K = 22
+_N_VAL_OCT = 25
+_K_CANDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, 22)
+_SEG_DECODE_AMORT_BITS = 6.0
 
 
 def _bw(x: int) -> int:
@@ -33,7 +40,7 @@ def compute_widths(
     max_value: int | None = None,
     max_cell_excess: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute provably safe, tight store-wide `(wm[S], wl[S])` bit widths for `S2c` cell headers."""
+    """Compute provably safe, tight store-wide `(wm[S], wl[S])` bit widths for `2codec-lean` cell headers."""
     seg_lo_arr = np.asarray(seg_lo, dtype=np.int64)
     S = max(0, len(seg_lo_arr) - 1)
     if S == 0:
@@ -42,37 +49,51 @@ def compute_widths(
     wm = np.zeros(S, dtype=np.uint8)
     wl = np.ones(S, dtype=np.uint8)
     m_row = max(1, int(max_row_nnz)) if max_row_nnz is not None else (1 << 30)
-    vmax = max(1, int(max_value)) if max_value is not None else (1 << 24)
+    vmax = max(1, int(max_value)) if max_value is not None else (1 << 30)
     emax = max(0, int(max_cell_excess)) if max_cell_excess is not None else (m_row * max(vmax - 1, 0))
+
+    base_cap = 1 << CSCM_MAX_K  # 4,194,304 at k=22, np_u=0
 
     for s in range(S):
         U = max(1, int(seg_lo_arr[s + 1] - seg_lo_arr[s]))
         M = min(U, m_row)
-        # Note: spec/FORMAT.md §1.2 requires U <= 2**wm[s], while m in 1..M fits in _bw(M - 1).
-        # Using _bw(U - 1) satisfies U <= 2**wm[s] and costs at most a couple bits on active headers,
-        # or if m_row < U, wait: validate.c checks U <= (1 << wm[s])!
         wm[s] = 0 if U <= 1 else _bw(U - 1)
 
-        bm_cp = ((M - 1) >> 6) * _bw(U - 1) if (M > 64 and U > 1024) else 0
+        ncp_m = (M - 1) >> 6
+        bm_cp = ncp_m * _bw(U - 1) if (M > 64 and U > 1024) else 0
         bm_max = U + bm_cp
         if s < ndense:
             pos_max = bm_max
         else:
-            ef_ub = M * _bw(U) + 2 * M + 2 + ((M - 1) >> 6) * _bw(U)
-            pos_max = min(bm_max, ef_ub)
+            bw_u1 = _bw(max(U - 1, 1))
+            sef_ub = M * bw_u1 + ncp_m * bw_u1
+            pos_max = min(bm_max, sef_ub)
 
         if vmax <= 1:
             val_max = 1
-        elif vmax <= 128:
-            k0 = _bw(vmax - 1)
-            val_max = 7 + M * k0
         else:
             idx_w = _bw(M - 1) if M > 1 else 0
-            raw_vw = _bw(vmax - 129)
-            # In encode.c, raw_vw == 31 promotes to 32-bit overflow width (vw_code == 31 -> val_w == 32).
-            val_w = 32 if raw_vw >= 31 else raw_vw
-            n_ovf_max = min(M, max(1, emax // 128))
-            val_max = 7 + 7 * M + idx_w + 5 + n_ovf_max * (idx_w + val_w)
+            # Candidate (k=0, np_u=0) with dual-mode overflow is always evaluated by `cscm_plan_vblock`
+            n_ovf0 = min(M, max(1, emax))
+            raw_vw0 = _bw(vmax - 2) if vmax >= 2 else 0
+            val_w0 = 32 if raw_vw0 >= 31 else raw_vw0
+            ocw0 = _bw(n_ovf0) if M > 64 else 0
+            ovf0_cost = 6 + idx_w + min(n_ovf0 * (idx_w + val_w0), M + ncp_m * ocw0 + n_ovf0 * val_w0)
+            c_k0 = 7 + ovf0_cost
+
+            if vmax <= base_cap:
+                k0 = _bw(vmax - 1)
+                hdr_k0 = 11 if k0 >= 7 else 7
+                val_max = min(c_k0, hdr_k0 + M * k0)
+            else:
+                # Candidate (k=22, np_u=0) with dual-mode overflow is always evaluated by `cscm_plan_vblock`
+                n_ovf22 = min(M, max(1, emax >> CSCM_MAX_K))
+                raw_vw22 = _bw(vmax - base_cap - 1)
+                val_w22 = 32 if raw_vw22 >= 31 else raw_vw22
+                ocw22 = _bw(n_ovf22) if M > 64 else 0
+                ovf22_cost = 6 + idx_w + min(n_ovf22 * (idx_w + val_w22), M + ncp_m * ocw22 + n_ovf22 * val_w22)
+                c_k22 = 11 + CSCM_MAX_K * M + ovf22_cost
+                val_max = min(c_k0, c_k22)
 
         wl[s] = min(32, max(1, _bw(pos_max + val_max)))
     return wm, wl
@@ -153,33 +174,210 @@ class Layout:
         )
 
 
-def _dense_bands_cost(D: int, mbar_total: float, band: int, m_row: int, vmax: int) -> tuple[int, float]:
+def _gene_octaves(mu: np.ndarray) -> np.ndarray:
+    """Map conditional nonzero gene mean `mu >= 1` to 95th-percentile count octave `0 .. 24`."""
+    is_one = mu <= 1.0 + 1e-12
+    v95 = np.where(is_one, 1.0, 1.0 + 2.2 * (mu - 1.0))
+    return np.where(
+        is_one,
+        0,
+        np.clip(np.ceil(np.log2(np.maximum(v95, 1.000001))).astype(np.int64), 1, _N_VAL_OCT - 1),
+    )
+
+
+def _val_act_from_oct_masses(m_oct: np.ndarray, m_act: np.ndarray, vmax: int) -> np.ndarray:
+    """Expected active value-block bits given `m_oct` of shape `(n_oct, ...)` and `m_act` of shape `(...)`."""
+    if vmax <= 1:
+        return np.ones_like(m_act, dtype=np.float64)
+
+    n_oct = int(m_oct.shape[0])
+    m_above = np.zeros((n_oct + 1,) + m_act.shape, dtype=np.float64)
+    for o in range(n_oct - 1, -1, -1):
+        m_above[o] = m_above[o + 1] + m_oct[o]
+
+    max_oct = np.zeros(m_act.shape, dtype=np.float64)
+    for o in range(1, n_oct):
+        max_oct = np.where(m_oct[o] > 1e-12, float(o), max_oct)
+
+    idx_w = np.where(m_act <= 1.0, 0.0, np.ceil(np.log2(np.maximum(m_act, 2.0))))
+    ncp_m = np.floor(np.maximum(0.0, m_act - 1.0) / 64.0)
+    val_w = np.maximum(1.0, max_oct + 1.0)
+    ovf_hdr = 6.0 + idx_w
+
+    def _ovf_min(n_ovf: np.ndarray) -> np.ndarray:
+        ovf0 = ovf_hdr + n_ovf * (idx_w + val_w)
+        ocw = np.where(m_act > 64.0, np.ceil(np.log2(np.maximum(n_ovf, 1.0) + 1.0)), 0.0)
+        ovf1 = ovf_hdr + m_act + ncp_m * ocw + n_ovf * val_w
+        return np.minimum(ovf0, ovf1)
+
+    n_ovf0 = m_above[min(n_oct, 1)]
+    p_ovf0 = -np.expm1(-np.maximum(n_ovf0, 0.0))
+    best = 7.0 + p_ovf0 * _ovf_min(n_ovf0)
+
+    k_cap = min(CSCM_MAX_K, _bw(vmax - 1))
+    for k in _K_CANDS:
+        if k > k_cap and k > 0:
+            break
+        hdr = 7.0 if k <= 6 else 11.0
+        base_c = hdr + m_act * (k + 1.0)
+        n_ovf = m_above[min(n_oct, k + 2)]
+        p_ovf = -np.expm1(-np.maximum(n_ovf, 0.0))
+        best = np.minimum(best, base_c + p_ovf * _ovf_min(n_ovf))
+
+        if k >= 1:
+            base_c0 = hdr + m_act * float(k)
+            n_ovf_k0 = m_above[min(n_oct, k + 1)]
+            p_ovf_k0 = -np.expm1(-np.maximum(n_ovf_k0, 0.0))
+            best = np.minimum(best, base_c0 + p_ovf_k0 * _ovf_min(n_ovf_k0))
+
+    p_ones = np.exp(-np.maximum(n_ovf0, 0.0))
+    return p_ones + (1.0 - p_ones) * best
+
+
+def _val_act_from_prefix_oct(
+    P_oct: np.ndarray, inv_p_act: np.ndarray, m_act: np.ndarray, vmax: int
+) -> np.ndarray:
+    """L2-resident 2D active value-block bit cost from `(n_oct, K)` prefix sums (zero 3D allocations)."""
+    if vmax <= 1:
+        return np.ones_like(m_act, dtype=np.float64)
+
+    n_oct, K = P_oct.shape
+    P_above = np.zeros((n_oct + 1, K), dtype=np.float64)
+    P_above[:n_oct] = np.cumsum(P_oct[::-1], axis=0)[::-1]
+
+    max_oct = np.zeros(m_act.shape, dtype=np.float64)
+    for o in range(1, n_oct):
+        po = P_oct[o]
+        max_oct = np.where((po[None, :] - po[:, None]) * inv_p_act > 1e-12, float(o), max_oct)
+
+    idx_w = np.where(m_act <= 1.0, 0.0, np.ceil(np.log2(np.maximum(m_act, 2.0))))
+    ncp_m = np.floor(np.maximum(0.0, m_act - 1.0) / 64.0)
+    val_w = np.maximum(1.0, max_oct + 1.0)
+    idx_plus_vw = idx_w + val_w
+    ovf_hdr = 6.0 + idx_w
+    ovf1_base = ovf_hdr + m_act
+
+    def _m_above_2d(o: int) -> np.ndarray | float:
+        if o >= n_oct:
+            return 0.0
+        pa = P_above[o]
+        return np.maximum(0.0, pa[None, :] - pa[:, None]) * inv_p_act
+
+    def _ovf_min_2d(n_ovf: np.ndarray) -> np.ndarray:
+        ocw = np.where(m_act > 64.0, np.ceil(np.log2(np.maximum(n_ovf, 1.0) + 1.0)), 0.0)
+        return np.minimum(ovf_hdr + n_ovf * idx_plus_vw, ovf1_base + ncp_m * ocw + n_ovf * val_w)
+
+    n_ovf0 = _m_above_2d(1)
+    if isinstance(n_ovf0, np.ndarray):
+        p_ovf0 = -np.expm1(-n_ovf0)
+        best = 7.0 + p_ovf0 * _ovf_min_2d(n_ovf0)
+    else:
+        best = np.full_like(m_act, 7.0, dtype=np.float64)
+
+    k_cap = min(CSCM_MAX_K, _bw(vmax - 1))
+    for k in _K_CANDS:
+        if k > k_cap and k > 0:
+            break
+        hdr = 7.0 if k <= 6 else 11.0
+        base_c = hdr + m_act * (k + 1.0)
+        o2 = k + 2
+        if o2 >= n_oct:
+            best = np.minimum(best, base_c)
+        else:
+            n_ovf = _m_above_2d(o2)
+            assert isinstance(n_ovf, np.ndarray)
+            p_ovf = -np.expm1(-n_ovf)
+            best = np.minimum(best, base_c + p_ovf * _ovf_min_2d(n_ovf))
+
+        if k >= 1:
+            base_c0 = hdr + m_act * float(k)
+            o1 = k + 1
+            if o1 >= n_oct:
+                best = np.minimum(best, base_c0)
+            else:
+                n_ovf_k0 = _m_above_2d(o1)
+                assert isinstance(n_ovf_k0, np.ndarray)
+                p_ovf_k0 = -np.expm1(-n_ovf_k0)
+                best = np.minimum(best, base_c0 + p_ovf_k0 * _ovf_min_2d(n_ovf_k0))
+
+    p_ones = np.exp(-n_ovf0) if isinstance(n_ovf0, np.ndarray) else np.ones_like(m_act, dtype=np.float64)
+    return p_ones + (1.0 - p_ones) * best
+
+
+def _dense_bands_cost(
+    D: int, p_prefix: np.ndarray, mu_prefix: np.ndarray, band: int, m_row: int, vmax: int
+) -> tuple[int, float]:
     """Expected bits per non-empty row across dense bitmap bands covering `[0, D)`."""
     if D <= 0:
         return 0, 0.0
     nb = max(1, -(-D // band))
-    val_b = 5 if vmax <= 1 else min(8, _bw(min(vmax, 128) - 1) + 2)
+    if D > 1:
+        ord_d = np.lexsort((np.arange(D, dtype=np.int64), -p_prefix[:D], -mu_prefix[:D]))
+        p_d = p_prefix[ord_d]
+        mu_d = mu_prefix[ord_d]
+    else:
+        p_d = p_prefix[:D]
+        mu_d = mu_prefix[:D]
+    oct_d = _gene_octaves(mu_d)
+    n_oct_d = max(1, int(oct_d.max()) + 1)
+
+    bounds = np.array([int(round(D * i / nb)) for i in range(nb + 1)], dtype=np.int64)
+    diffs = np.diff(bounds)
+    U_arr = np.maximum(1, diffs).astype(np.float64)
+    band_id = np.repeat(np.arange(nb, dtype=np.int64), diffs)
+    s_oct = np.bincount(oct_d * nb + band_id, weights=p_d, minlength=n_oct_d * nb).reshape(n_oct_d, nb)
+    mb_arr = s_oct.sum(axis=0)
+    p_act = np.where(mb_arr > 40.0, 1.0, -np.expm1(-np.maximum(mb_arr, 0.0)))
+    p_act_safe = np.maximum(p_act, 1e-12)
+    m_act = np.clip(mb_arr / p_act_safe, 1.0, U_arr)
+    m_oct = s_oct / p_act_safe[None, :]
+
+    val_act = _val_act_from_oct_masses(m_oct, m_act, vmax)
     tot = 0.0
+    val_b_ub = 1 if vmax <= 1 else min(24, _bw(min(vmax, 1 << CSCM_MAX_K) - 1) + 2)
     for i in range(nb):
-        b0 = int(round(D * i / nb))
-        b1 = int(round(D * (i + 1) / nb))
-        U = max(1, b1 - b0)
-        mb = mbar_total * (U / D)
-        p_act = 1.0 - math.exp(-mb) if mb < 40.0 else 1.0
+        U = int(U_arr[i])
+        ma = float(m_act[i])
+        bm_cp = math.floor(max(0.0, ma - 1.0) / 64.0) * _bw(U - 1) if (ma > 64.0 and U > 1024) else 0.0
         M = min(U, max(1, m_row))
         wm_est = 0 if U <= 1 else _bw(U - 1)
-        wl_est = max(1, _bw(U + val_b * M + 8))
-        tot += 1.0 + p_act * (U + wm_est + wl_est)
+        wl_est = max(1, _bw(U + int(bm_cp) + val_b_ub * M + 16))
+        tot += 1.0 + float(p_act[i]) * (U + bm_cp + float(val_act[i]) + wm_est + wl_est + _SEG_DECODE_AMORT_BITS)
     return nb, tot
 
 
 def _sparse_cost_matrix(
-    pts: np.ndarray, cp: np.ndarray, max_span: int, m_row: int, vmax: int, pos_mode: int
+    pts: np.ndarray,
+    cp: np.ndarray,
+    P_oct: np.ndarray | None,
+    max_span: int,
+    m_row: int,
+    vmax: int,
+    pos_mode: int = 0,
+    *,
+    max_mu: float = 1.0,
+    d_start_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Vectorized upper-triangular expected bit cost `C[a, b]` for sparse segment `[pts[a], pts[b])`."""
+    _ = pos_mode
     INF = np.inf
+    K_pts = len(pts)
     U = pts[None, :] - pts[:, None]
-    valid = (U > 0) & (U <= max_span)
+
+    # Segment proliferation & micro-segment guard:
+    # Enforce U >= 64 on sparse segments (allowing U >= 24 at `a == 0` when `max_mu > 16` so extreme
+    # housekeeping genes don't pollute `k`, and allowing `[D, Gnz]` when `0 < Gnz - D < 64`).
+    min_u = min(64, max(1, max_span // 3))
+    min_u_a0 = min(24, min_u) if max_mu > 16.0 else min_u
+    a_idx = np.arange(K_pts)[:, None]
+    b_idx = np.arange(K_pts)[None, :]
+    u_req = np.where(a_idx == 0, min_u_a0, min_u)
+    if d_start_mask is not None:
+        small_rem = d_start_mask[:, None] & (b_idx == (K_pts - 1)) & (U > 0)
+    else:
+        small_rem = (a_idx == 0) & (b_idx == (K_pts - 1)) & (U > 0)
+    valid = ((U >= u_req) | small_rem) & (U <= max_span)
+
     Uf = np.where(valid, U, 1).astype(np.float64)
     Ui = np.where(valid, U, 1).astype(np.int64)
     mbar = np.where(valid, cp[None, :] - cp[:, None], 0.0)
@@ -187,41 +385,152 @@ def _sparse_cost_matrix(
     p_act = np.where(mbar > 40.0, 1.0, -np.expm1(-np.maximum(mbar, 0.0)))
     p_act_safe = np.maximum(p_act, 1e-12)
     m_act = np.clip(mbar / p_act_safe, 1.0, Uf)
+    ncp_m = np.floor(np.maximum(0.0, m_act - 1.0) / 64.0)
 
-    # EF-64
-    q_ef = np.maximum(1.0, np.floor(Uf / m_act))
-    l_ef = np.maximum(0, np.floor(np.log2(q_ef)).astype(np.int64))
-    c_ef = m_act * l_ef + m_act + ((Ui - 1) >> l_ef)
+    # 1. Bitmap-64 (tbit == 0)
+    bw_u = np.where(Ui <= 1, 0.0, np.ceil(np.log2(np.maximum(Ui, 2).astype(np.float64))))
+    bm_cp = np.where((m_act > 64.0) & (Uf > 1024.0), ncp_m * bw_u, 0.0)
+    c_bm = Uf + bm_cp
 
-    # Bitmap-64
-    c_bm = Uf
+    # 2. Present SEF-64 (tbit == 1 when 2 * m <= U): Z = U - m
+    Z = np.maximum(0.0, Uf - m_act)
+    q_sef = np.maximum(1.0, np.floor(np.maximum(Z, 1.0) / m_act))
+    l_sef = np.maximum(0, np.floor(np.log2(q_sef)).astype(np.int64))
+    max_hq = np.floor(Z / np.ldexp(1.0, l_sef))
+    pcw_m = np.where((m_act > 64.0) & (max_hq >= 1.0), np.ceil(np.log2(max_hq + 1.0)), 0.0)
+    c_sef_plain = np.minimum(
+        m_act * bw_u,
+        m_act * l_sef + np.where(max_hq >= 1.0, ncp_m * pcw_m + m_act + max_hq, 0.0),
+    )
+    c_sef = np.where(Z < 0.5, 0.0, c_sef_plain)
 
-    # Absent-EF-64
-    z = np.maximum(0.0, Uf - m_act)
-    qz = np.maximum(1.0, np.floor(Uf / np.maximum(z, 1.0)))
+    # 3. Speed-Guarded Absent-SEF-64 (tbit == 1 when 2 * m > U): 5 * ab <= 4 * bmb
+    qz = np.maximum(1.0, np.floor(m_act / np.maximum(Z, 1.0)))
     lz = np.maximum(0, np.floor(np.log2(qz)).astype(np.int64))
-    c_aef = np.where((z >= 1.0) & (Ui <= 1024), z * lz + z + ((Ui - 1) >> lz), INF)
+    max_hq_z = np.floor(m_act / np.ldexp(1.0, lz))
+    ncp_z = np.floor(np.maximum(0.0, Z - 1.0) / 64.0)
+    pcw_z = np.where((Z > 64.0) & (max_hq_z >= 1.0), np.ceil(np.log2(max_hq_z + 1.0)), 0.0)
+    aef_cp = np.where(m_act > 64.0, ncp_m * bw_u, 0.0)
+    ab_sef = np.minimum(
+        Z * bw_u,
+        Z * lz + np.where(max_hq_z >= 1.0, ncp_z * pcw_z + Z + max_hq_z, 0.0),
+    )
+    ab_raw = np.where(Z < 0.5, 0.0, aef_cp + ab_sef)
+    c_aef = np.where(ab_raw * 5.0 <= c_bm * 4.0, ab_raw, INF)
 
-    pos_act = np.minimum(c_ef, np.minimum(c_bm, c_aef))
+    pos_act = np.where(2.0 * m_act <= Uf, np.minimum(c_bm, c_sef), np.minimum(c_bm, c_aef))
 
-    if pos_mode == 0:
-        gbar = np.maximum(0.0, (Uf - m_act) / m_act)
-        k_cr = np.clip(np.floor(np.log2(np.maximum(gbar, 1.0))).astype(np.int64), 0, 15)
-        ncp = np.floor(np.maximum(0.0, m_act - 1.0) / 64.0)
-        c_cr = 4.0 + 32.0 * ncp + m_act * (k_cr + 1.0) + np.maximum(0.0, Uf - m_act) / np.ldexp(1.0, k_cr)
-        pos_act = np.minimum(pos_act, np.where(Ui <= 65535, c_cr, INF))
+    if P_oct is not None:
+        inv_p_act = np.where(valid, 1.0 / p_act_safe, 0.0)
+        val_act = _val_act_from_prefix_oct(P_oct, inv_p_act, m_act, vmax)
+    else:
+        val_act = 1.0 if vmax <= 1 else (7.0 + m_act * float(min(6, _bw(vmax - 1))))
 
     M_ub = np.minimum(Ui, max(1, m_row))
-    wm = np.where(Ui <= 1, 0.0, np.ceil(np.log2(np.maximum(Ui, 2).astype(np.float64))))
-    pos_ub = np.minimum(
-        Uf, M_ub * np.maximum(0, np.floor(np.log2(np.maximum(1, Ui // np.maximum(M_ub, 1))))) + 2.0 * M_ub + 2.0
-    )
-    val_b = 5.0 if vmax <= 1 else float(min(9, _bw(min(vmax, 256) - 1) + 2))
-    wl = np.ceil(np.log2(np.maximum(2.0, pos_ub + val_b * M_ub + 8.0)))
-    hdr_act = wm + 2.0 + wl
+    wm = bw_u
+    pos_ub = np.minimum(Uf, M_ub * bw_u)
+    val_b = 1.0 if vmax <= 1 else float(min(24, _bw(min(vmax, 1 << CSCM_MAX_K) - 1) + 2))
+    wl = np.ceil(np.log2(np.maximum(2.0, pos_ub + val_b * M_ub + 16.0)))
+    hdr_act = wm + 1.0 + wl
 
-    cost = np.where(mbar <= 1e-15, 1.0, 1.0 + p_act * (pos_act + hdr_act))
+    cost = np.where(
+        mbar <= 1e-15,
+        1.0,
+        1.0 + p_act * (pos_act + val_act + hdr_act + _SEG_DECODE_AMORT_BITS),
+    )
     return np.where(valid, cost, INF)
+
+
+def _compute_scale_aware_order(
+    gene_nnz: np.ndarray,
+    gene_sum: np.ndarray | None,
+    n_ne: int,
+    dense_p: float,
+    vmax: int,
+) -> tuple[np.ndarray, int, np.ndarray, list[int]]:
+    """Order active columns by `(occupancy_tier, -floor(2*log2(gene_mean)), -gene_nnz, col_id)` when heterogeneous."""
+    G = int(len(gene_nnz))
+    if gene_sum is not None and len(gene_sum) != G:
+        raise ValueError(f"gene_sum length {len(gene_sum)} != G={G}")
+
+    act = np.flatnonzero(gene_nnz > 0).astype(np.int32)
+    dead = np.flatnonzero(gene_nnz == 0).astype(np.int32)
+    Gnz = int(len(act))
+    if Gnz == 0:
+        return np.arange(G, dtype=np.int32), 0, np.zeros(0, dtype=np.float64), []
+
+    gn_act = gene_nnz[act]
+    p_act_g = np.clip(gn_act.astype(np.float64) / max(1, n_ne), 1e-12, 1.0)
+    if gene_sum is not None:
+        gs_act = np.asarray(gene_sum, dtype=np.float64)[act]
+        mu_act = np.maximum(1.0, gs_act / gn_act.astype(np.float64))
+    else:
+        mu_act = np.ones(Gnz, dtype=np.float64)
+
+    # Activate scale stratification when expression scale genuinely varies across columns (`max(mu) > 3.2`
+    # or >= 2 half-octaves between 10th and 99th percentile; preserves pure `-gene_nnz` on uniform ATAC matrices!).
+    use_scale = False
+    if gene_sum is not None and vmax > 2:
+        max_mu = float(np.max(mu_act))
+        if max_mu > 3.2:
+            use_scale = True
+        elif max_mu > 1.5 and Gnz >= 4:
+            q10, q99 = np.percentile(mu_act, [10.0, 99.0])
+            if float(q99) / max(1.0, float(q10)) > 1.6:
+                use_scale = True
+
+    if use_scale:
+        dp_thr = float(np.clip(dense_p, 1e-6, 0.999999))
+        is_dense = p_act_g >= dp_thr
+        # High-occupancy tiers >= dense_p (tiers 0..6, keeping >= 0.84 together for Guarded Absent-SEF-64)
+        t_dense = np.full(Gnz, 6, dtype=np.int64)
+        t_dense = np.where(p_act_g >= max(dp_thr, 0.42), 5, t_dense)
+        t_dense = np.where(p_act_g >= max(dp_thr, 0.62), 4, t_dense)
+        t_dense = np.where(p_act_g >= max(dp_thr, 0.84), 3, t_dense)
+        t_dense = np.where(p_act_g >= max(dp_thr, 0.94), 2, t_dense)
+        t_dense = np.where(p_act_g >= max(dp_thr, 0.98), 1, t_dense)
+        t_dense = np.where(p_act_g >= 1.0 - 1e-12, 0, t_dense)
+        # Half-octave sparse tiers < dense_p (tiers >= 7)
+        t_sparse = 7 + np.floor(-2.0 * np.log2(np.maximum(p_act_g / dp_thr, 1e-12))).astype(np.int64)
+        occ_tier = np.where(is_dense, t_dense, np.maximum(7, t_sparse))
+
+        scale_tier = np.floor(2.0 * np.log2(mu_act)).astype(np.int64)
+        perm = np.lexsort((act, -gn_act, -scale_tier, occ_tier))
+        act_ord = act[perm]
+        mu_ord = mu_act[perm]
+        occ_ord = occ_tier[perm]
+        sc_ord = scale_tier[perm]
+
+        chg = np.flatnonzero((occ_ord[1:] != occ_ord[:-1]) | (sc_ord[1:] != sc_ord[:-1])) + 1
+        if len(chg) > 96:
+            occ_chg = set((np.flatnonzero(occ_ord[1:] != occ_ord[:-1]) + 1).tolist())
+            sc_only = [int(c) for c in chg if int(c) not in occ_chg]
+            if len(occ_chg) >= 96:
+                scale_cuts = sorted(occ_chg)[:96]
+            else:
+                bounds_all = np.array([0] + chg.tolist() + [Gnz], dtype=np.int64)
+                p_ord = p_act_g[perm]
+                cp_tmp = np.concatenate([[0.0], np.cumsum(p_ord)])
+                run_mass = cp_tmp[bounds_all[1:]] - cp_tmp[bounds_all[:-1]]
+                c_to_pos = {int(c): k for k, c in enumerate(chg.tolist())}
+                scored = []
+                for c in sc_only:
+                    k = c_to_pos[c]
+                    w = min(float(run_mass[k]), float(run_mass[k + 1])) * abs(int(sc_ord[c]) - int(sc_ord[c - 1]))
+                    scored.append((w, c))
+                scored.sort(reverse=True)
+                keep_n = 96 - len(occ_chg)
+                scale_cuts = sorted(occ_chg | {c for _, c in scored[:keep_n]})
+        else:
+            scale_cuts = chg.tolist()
+    else:
+        perm = np.lexsort((act, -gn_act))
+        act_ord = act[perm]
+        mu_ord = mu_act[perm]
+        scale_cuts = []
+
+    order = np.concatenate([act_ord, np.sort(dead)]).astype(np.int32)
+    return order, Gnz, mu_ord, scale_cuts
 
 
 def plan_segments(
@@ -233,6 +542,7 @@ def plan_segments(
     RG: int = 2048,
     cuts: str = "dp",
     *,
+    gene_sum: np.ndarray | None = None,
     band: int = 256,
     dense_p: float = 0.28,
     n_nonempty_rows: int | None = None,
@@ -244,7 +554,7 @@ def plan_segments(
     gene_nnz_exact: bool = True,
     has_row_order: bool = False,
 ) -> Layout:
-    """Choose dense cutoff `D >= 0` and sparse segment boundaries `[D .. Gnz]` via vectorized DP."""
+    """Choose dense cutoff `D >= 0` and sparse segment boundaries `[D .. Gnz]` via scale-aware backward DP."""
     gene_nnz = np.asarray(gene_nnz, dtype=np.int64)
     G = int(len(gene_nnz))
     RG = max(1, int(RG))
@@ -269,8 +579,11 @@ def plan_segments(
             has_row_order=has_row_order,
         )
 
-    order = np.lexsort((np.arange(G, dtype=np.int64), -gene_nnz)).astype(np.int32)
-    Gnz = int(np.sum(gene_nnz > 0))
+    n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
+    vmax = max(1, int(max_value)) if max_value is not None else 256
+    order, Gnz, mu_ord, scale_cuts = _compute_scale_aware_order(gene_nnz, gene_sum, n_ne, dense_p, vmax)
+    max_mu = float(np.max(mu_ord)) if len(mu_ord) > 0 else 1.0
+
     if Gnz == 0:
         inv = np.empty(G, dtype=np.int32)
         inv[order] = np.arange(G, dtype=np.int32)
@@ -291,13 +604,11 @@ def plan_segments(
             has_row_order=has_row_order,
         )
 
-    n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
     m_row = (
         max(1, int(max_row_nnz))
         if max_row_nnz is not None
         else min(max(Gnz, 1), max(1, int(round(float(gene_nnz.sum()) / n_ne * 4.0))))
     )
-    vmax = max(1, int(max_value)) if max_value is not None else 256
 
     p = gene_nnz[order][:Gnz] / n_ne
     cp = np.concatenate([[0.0], np.cumsum(p)])
@@ -348,7 +659,7 @@ def plan_segments(
             )
         Ds = [d for d in range(d0, min(d1, Gnz) + 1, max(1, D_step))] or [min(d0, Gnz)]
     else:
-        d_cross = int(np.searchsorted(-p, -dense_p, side="right"))
+        d_cross = int(np.sum(p >= dense_p))
         min_d = max(64, band // 2)
         max_d = min(Gnz, band * 24)
         if d_cross < min_d:
@@ -409,10 +720,20 @@ def plan_segments(
         else:
             span_cap = max(8192, math.ceil(Gnz / min_s_rem))
 
-    cand = set(Ds) | {Gnz}
+    cand = set(Ds) | {0, Gnz} | set(scale_cuts)
+    if max_mu > 16.0:
+        for c_hk in (24, 32, 48, 64):
+            if c_hk < Gnz:
+                cand.add(c_hk)
+    p_mono = np.minimum.accumulate(p)
     for i in range(1, 64):
-        cand.add(int(np.searchsorted(-p, -p[0] * (2.0 ** (-i / 2.0)), side="right")))
-    n_grid = min(160, max(48, 2 * math.ceil(Gnz / max(span_cap, 1)) + 4))
+        cand.add(int(np.searchsorted(-p_mono, -p_mono[0] * (2.0 ** (-i / 2.0)), side="right")))
+    n_absef = int(np.sum(p >= 0.84))
+    if n_absef > 512:
+        step_aef = 512 if n_absef <= 16384 else 1024
+        for c_aef in range(step_aef, n_absef + 1, step_aef):
+            cand.add(c_aef)
+    n_grid = min(Gnz, min(140, max(48, 2 * math.ceil(Gnz / max(span_cap, 1)) + 4)))
     for f in np.linspace(0.0, 1.0, n_grid + 1):
         cand.add(int(round(f * Gnz)))
     raw_pts = sorted(c for c in cand if 0 <= c <= Gnz)
@@ -424,12 +745,54 @@ def plan_segments(
             pts_list.append(c)
     pts = np.array(pts_list, dtype=np.int64)
     d_to_idx = {int(v): idx for idx, v in enumerate(pts_list)}
+    d_start_mask = np.zeros(len(pts_list), dtype=bool)
+    for d_val in Ds:
+        if d_val in d_to_idx:
+            d_start_mask[d_to_idx[d_val]] = True
 
-    C_full = _sparse_cost_matrix(pts, cp[pts], span_cap, m_row, vmax, pos_mode)
+    if gene_sum is not None:
+        oct_ord = _gene_octaves(mu_ord)
+        n_oct = max(1, int(oct_ord.max()) + 1) if len(oct_ord) > 0 else 1
+        n_iv = len(pts) - 1
+        P_oct: np.ndarray | None = np.zeros((n_oct, len(pts)), dtype=np.float64)
+        if n_iv > 0 and Gnz > 0:
+            iv_id = np.repeat(np.arange(n_iv, dtype=np.int64), np.diff(pts))
+            dP = np.bincount(oct_ord * n_iv + iv_id, weights=p, minlength=n_oct * n_iv).reshape(n_oct, n_iv)
+            P_oct[:, 1:] = np.cumsum(dP, axis=1)
+    else:
+        P_oct = None
+
+    C_full = _sparse_cost_matrix(
+        pts, cp[pts], P_oct, span_cap, m_row, vmax, pos_mode, max_mu=max_mu, d_start_mask=d_start_mask
+    )
+
+    # Single-sink backward DP to `K_pts - 1` (`Gnz`): solves all `D in Ds` in one O(max_s_rem * K^2) pass!
+    K_pts = len(pts)
+    max_s_rem = 0
+    for D in Ds:
+        if D < Gnz:
+            nb_d = max(1, -(-D // band)) if D > 0 else 0
+            sr_d = min(MAX_SEG - nb_d, S - (1 if D > 0 else 0)) if S is not None else (MAX_SEG - nb_d)
+            if sr_d > max_s_rem:
+                max_s_rem = sr_d
+
+    dp_rev = np.full((max_s_rem + 1, K_pts), np.inf, dtype=np.float64)
+    nxt_arg = np.full((max_s_rem + 1, K_pts), -1, dtype=np.int32)
+    dp_rev[0, K_pts - 1] = 0.0
+    if max_s_rem > 0:
+        scores = np.empty((K_pts, K_pts), dtype=np.float64)
+        row_idx = np.arange(K_pts)
+        for j in range(1, max_s_rem + 1):
+            np.add(C_full, dp_rev[j - 1, None, :], out=scores)
+            b_best = np.argmin(scores, axis=1)
+            v_best = scores[row_idx, b_best]
+            ok = np.isfinite(v_best)
+            dp_rev[j, ok] = v_best[ok]
+            nxt_arg[j, ok] = b_best[ok]
 
     best: tuple[float, int, list[int]] | None = None
     for D in Ds:
-        nb, d_cost = _dense_bands_cost(D, float(cp[D]), band, m_row, vmax)
+        nb, d_cost = _dense_bands_cost(D, p, mu_ord, band, m_row, vmax)
         if D == Gnz:
             if nb <= MAX_SEG:
                 total = d_cost
@@ -443,28 +806,17 @@ def plan_segments(
         if s_rem < 1:
             continue
         i0 = d_to_idx[D]
-        C = C_full[i0:, i0:]
-        m = C.shape[0]
-        dp = np.full((s_rem + 1, m), np.inf, dtype=np.float64)
-        arg = np.full((s_rem + 1, m), -1, dtype=np.int32)
-        dp[0, 0] = 0.0
-        for j in range(1, s_rem + 1):
-            scores = dp[j - 1, :, None] + C
-            a_best = np.argmin(scores, axis=0)
-            v_best = scores[a_best, np.arange(m)]
-            ok = np.isfinite(v_best)
-            dp[j, ok] = v_best[ok]
-            arg[j, ok] = a_best[ok]
-        jbest = int(np.argmin(dp[1:, m - 1])) + 1
-        if not np.isfinite(dp[jbest, m - 1]):
+        jbest = int(np.argmin(dp_rev[1 : s_rem + 1, i0])) + 1
+        if not np.isfinite(dp_rev[jbest, i0]):
             continue
-        total = d_cost + float(dp[jbest, m - 1])
+        total = d_cost + float(dp_rev[jbest, i0])
         if best is None or total < best[0]:
             cuts_out: list[int] = []
-            cur_i, cur_j = m - 1, jbest
-            while cur_j > 0 and cur_i > 0:
-                cuts_out.append(int(pts[i0 + cur_i]))
-                cur_i = int(arg[cur_j, cur_i])
+            cur_i, cur_j = i0, jbest
+            while cur_j > 0:
+                nxt_i = int(nxt_arg[cur_j, cur_i])
+                cuts_out.append(int(pts[nxt_i]))
+                cur_i = nxt_i
                 cur_j -= 1
             best = (total, D, sorted(cuts_out))
 
@@ -502,6 +854,8 @@ def plan_bands(
     n_rows: int,
     band: int = 256,
     *,
+    n_nonempty_rows: int | None = None,
+    dense_p: float = 0.28,
     max_row_nnz: int | None = None,
     max_value: int | None = None,
     max_cell_excess: int | None = None,
@@ -510,12 +864,15 @@ def plan_bands(
     has_row_order: bool = False,
     **kw,
 ) -> Layout:
-    """Plan `S2c` segments; if `D > 0`, sort `[0, D)` by mean count descending and split into `ceil(D / band)` bands."""
+    """Plan `2codec-lean` segments; if `D > 0`, sort `[0, D)` by conditional mean count descending and split into bands."""
     band = max(1, int(band))
     lay = plan_segments(
         gene_nnz,
         n_rows,
+        gene_sum=gene_sum,
         band=band,
+        dense_p=dense_p,
+        n_nonempty_rows=n_nonempty_rows,
         max_row_nnz=max_row_nnz,
         max_value=max_value,
         max_cell_excess=max_cell_excess,
@@ -525,31 +882,29 @@ def plan_bands(
         **kw,
     )
     G = lay.G
-    if lay.S == 0:
+    if lay.S == 0 or lay.ndense == 0:
         return lay
 
-    # Reconstruct rank order before dense band split so `[0, D)` can be sorted by `gene_sum`
     gene_nnz_arr = np.asarray(gene_nnz, dtype=np.int64)
-    order = np.lexsort((np.arange(G, dtype=np.int64), -gene_nnz_arr)).astype(np.int32)
-    if lay.ndense > 0:
-        D = int(lay.seg_lo[1])
-        if D > 1:
-            s0 = order[:D]
-            mean = np.asarray(gene_sum, dtype=np.float64)[s0]
-            order[:D] = s0[np.lexsort((np.arange(D, dtype=np.int64), -mean))]
-        nb = max(1, -(-D // band))
-        bands = [int(round(D * i / nb)) for i in range(nb + 1)]
-        seg_lo = np.array(bands + [int(x) for x in lay.seg_lo[2:]], dtype=np.int32)
-        nd = nb
-    else:
-        seg_lo = lay.seg_lo
-        nd = 0
+    n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
+    vmax = max(1, int(max_value)) if max_value is not None else 256
+    order, _, _, _ = _compute_scale_aware_order(gene_nnz_arr, gene_sum, n_ne, dense_p, vmax)
+
+    D = int(lay.seg_lo[1])
+    if D > 1:
+        s0 = order[:D]
+        gn0 = np.maximum(1.0, gene_nnz_arr[s0].astype(np.float64))
+        mu0 = np.asarray(gene_sum, dtype=np.float64)[s0] / gn0
+        order[:D] = s0[np.lexsort((np.arange(D, dtype=np.int64), -gn0, -mu0))]
+    nb = max(1, -(-D // band))
+    bands = [int(round(D * i / nb)) for i in range(nb + 1)]
+    seg_lo = np.array(bands + [int(x) for x in lay.seg_lo[2:]], dtype=np.int32)
+    nd = nb
 
     if len(seg_lo) - 1 > MAX_SEG:
         raise ValueError(f"Planned {len(seg_lo) - 1} segments, exceeding MAX_SEG={MAX_SEG}")
 
     order_s, inv_s = _enforce_intrasegment_ascending(order, seg_lo, G)
-    vmax = max(1, int(max_value)) if max_value is not None else 256
     mv_out = max(0, int(max_value)) if max_value is not None else 0
     wm, wl = compute_widths(seg_lo, nd, max_row_nnz=max_row_nnz, max_value=vmax, max_cell_excess=max_cell_excess)
     return Layout(

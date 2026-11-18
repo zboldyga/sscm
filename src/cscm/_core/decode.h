@@ -1,6 +1,7 @@
-/* decode.h: Memory-safe S2c cell-record & segment decoders (CRice-64, EF-64, Bitmap-64, Absent-EF-64,
-   transposed 2-plane + compact overflow value blocks, sub-segment seeks, and count=1 chunk factoring)
-   across Portable C11, ARM64 NEON, x86-64-v3 (AVX2+BMI2), and x86-64-v4 (AVX-512). */
+/* decode.h: Memory-safe 2codec-lean cell-record & segment decoders ({0: Bitmap-64, 1: Present SEF-64,
+   2: Absent SEF-64}, k <= 22 transposed planes + dual-mode sparse/checkpointed-mask overflow value blocks,
+   O(log) sub-chunk seeks, and count=1 chunk factoring) across Portable C11, ARM64 NEON, x86-64-v3 (AVX2+BMI2),
+   and x86-64-v4 (AVX-512). */
 #ifndef CSCM_DECODE_H
 #define CSCM_DECODE_H
 
@@ -41,7 +42,7 @@ static int cscm_scratch_carve(cscm_arena *a, const cscm_scratch_spec *spec, cscm
 typedef struct {
     uint64_t seg_mask;                /* bit s == 1 iff segment s is active */
     uint32_t m[CSCM_MAX_SEG];         /* 1 <= m[s] <= U_s */
-    uint8_t tag[CSCM_MAX_SEG];        /* CSCM_TAG_* */
+    uint8_t tag[CSCM_MAX_SEG];        /* CSCM_TAG_{BITMAP64=0, SEF64=1, ABSEF64=2} */
     uint32_t seg[CSCM_MAX_SEG];       /* payload start bit offset from record byte 0 */
     uint32_t seg_end[CSCM_MAX_SEG];   /* payload end bit offset from record byte 0 */
     uint32_t end_bit;                 /* total bits before 0..7 byte-alignment pad */
@@ -49,8 +50,8 @@ typedef struct {
 } cscm_rec;
 
 /* Open stored row `r` (`0 <= r < S->n_rows`), skipping Zone-0 parse completely if empty or disjoint
-   from `want_mask`. Enforces `1 <= m_s <= U_s` and `end_bit <= rec_bits` so downstream decoders can
-   never overflow `U_s` or read beyond the record. */
+   from `want_mask`. Reads all `n_sp` 1-bit sparse tags in a single 64-bit load and maps each sparse
+   segment tag branchlessly via `tbit + (tbit & (2*m > U))`. */
 CSCM_INLINE const uint8_t *cscm_rec_open_mask(const cscm_store *St, int64_t r, uint64_t want_mask, cscm_rec *R) {
     uint64_t b0 = St->row_byte_off[r], b1 = St->row_byte_off[r + 1];
     const uint8_t *buf = St->data + b0;
@@ -82,20 +83,42 @@ CSCM_INLINE const uint8_t *cscm_rec_open_mask(const cscm_store *St, int64_t r, u
         return buf;
     }
     R->seg_mask = mask;
-    size_t p = (size_t)S;
+
+    const uint64_t sp_mask = (nd >= 64) ? 0ULL : (mask & ~cscm_lowmask((unsigned)nd));
+    const unsigned n_sp = (unsigned)popcount64(sp_mask);
+    if ((size_t)n_sp > rec_bits - (size_t)S) {
+        R->seg_mask = 0ULL;
+        R->end_bit = 0u;
+        R->corrupt = 1;
+        return buf;
+    }
+    const uint64_t tag_bits = n_sp ? cscm_get_bits(buf, (size_t)S, n_sp) : 0ULL;
+    size_t p = (size_t)S + (size_t)n_sp;
+
+    unsigned j_sp = 0u;
     for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
         unsigned wm = L->wm[s];
         unsigned wl = L->wl[s];
-        size_t hdr_bits = (size_t)wm + (size_t)(s >= nd ? 2u : 0u) + (size_t)wl;
+        size_t hdr_bits = (size_t)wm + (size_t)wl;
         if (hdr_bits > rec_bits - p) {
             R->seg_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
-        uint32_t ms = wm ? ((uint32_t)cscm_get_bits(buf, p, wm) + 1u) : 1u;
-        p += wm;
+        uint32_t ms, Ls;
+        if (wm + wl <= 56u) {
+            uint64_t ml = cscm_get_bits(buf, p, wm + wl);
+            p += wm + wl;
+            ms = wm ? ((uint32_t)(ml & cscm_lowmask(wm)) + 1u) : 1u;
+            Ls = (uint32_t)((ml >> wm) & cscm_lowmask(wl));
+        } else {
+            ms = wm ? ((uint32_t)cscm_get_bits(buf, p, wm) + 1u) : 1u;
+            p += wm;
+            Ls = (uint32_t)cscm_get_bits(buf, p, wl);
+            p += wl;
+        }
         uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]);
         if (ms == 0u || ms > Us) {
             R->seg_mask = 0ULL;
@@ -104,17 +127,16 @@ CSCM_INLINE const uint8_t *cscm_rec_open_mask(const cscm_store *St, int64_t r, u
             return buf;
         }
         R->m[s] = ms;
+        R->seg[s] = Ls;
         if (s >= nd) {
-            unsigned dt = (unsigned)cscm_get_bits(buf, p, 2u);
-            p += 2u;
-            R->tag[s] = dt ? (uint8_t)dt : CSCM_TAG_CRICE64;
+            unsigned tbit = (unsigned)((tag_bits >> j_sp) & 1ULL);
+            j_sp++;
+            R->tag[s] = (uint8_t)(tbit + (tbit & (unsigned)(2ULL * (uint64_t)ms > (uint64_t)Us)));
         } else {
             R->tag[s] = CSCM_TAG_BITMAP64;
         }
-        uint32_t Ls = (uint32_t)cscm_get_bits(buf, p, wl);
-        p += wl;
-        R->seg[s] = Ls;
     }
+
     size_t cur = p;
     for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
@@ -137,199 +159,513 @@ CSCM_INLINE const uint8_t *cscm_rec_open(const cscm_store *St, int64_t r, cscm_r
     return cscm_rec_open_mask(St, r, ~0ULL, R);
 }
 
-/* ---------------------------------------------------------------- Plain EF(m, u) & EF-64(m, u) */
+/* ---------------------------------------------------------------- Strict-EF-64 (`SEF-64`) */
 
-static inline size_t cscm_ef_plain_decode(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t u,
-                                          uint32_t *x, uint8_t *corrupt) {
-    if (m == 0u) return pos;
-    int l = cscm_ef_l(m, u);
-    uint32_t max_hq = (u - 1u) >> l;
-    size_t hp = pos + (size_t)m * (size_t)l;
-    uint64_t len = (uint64_t)m + (uint64_t)max_hq;
-    if (hp > bit_limit || len > (uint64_t)(bit_limit - hp)) {
-        if (corrupt) *corrupt = 1;
-        for (uint32_t t = 0; t < m; t++) x[t] = t < u ? t : 0u;
-        return bit_limit;
+/* Vectorized `l`-bit low-stream unpacker (`AVX2` 8-wide, `ARM64 NEON` 2x4-wide, 4x/2x/1x scalar fallback). */
+static inline void cscm_ef_unpack_low(const uint8_t *buf, size_t low_pos, uint32_t cnt, int l, uint32_t *out) {
+    if (cnt == 0u) return;
+    if (l <= 0) {
+        memset(out, 0, sizeof(uint32_t) * (size_t)cnt);
+        return;
     }
-    if (l) {
-        for (uint32_t t = 0; t < m; t++) x[t] = (uint32_t)cscm_get_bits(buf, pos + (size_t)t * (size_t)l, (unsigned)l);
-    } else {
-        memset(x, 0, sizeof(uint32_t) * (size_t)m);
+    uint32_t t = 0u;
+    const uint32_t lmask = (uint32_t)cscm_lowmask((unsigned)l);
+#if defined(__AVX2__)
+    if (l <= 8 && cnt >= 8u) {
+        const __m256i vshift = _mm256_setr_epi32(0, l, 2 * l, 3 * l, 0, l, 2 * l, 3 * l);
+        const __m256i vmask = _mm256_set1_epi32((int)lmask);
+        for (; t + 8u <= cnt; t += 8u) {
+            uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(8 * l));
+            uint32_t w0 = (uint32_t)rw;
+            uint32_t w1 = (uint32_t)(rw >> (4 * l));
+            __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi32((int)w0)),
+                                                  _mm_set1_epi32((int)w1), 1);
+            __m256i lv = _mm256_and_si256(_mm256_srlv_epi32(raw, vshift), vmask);
+            _mm256_storeu_si256((__m256i *)(out + t), lv);
+        }
+    } else if (l <= 16 && cnt >= 8u) {
+        const __m256i vshift = _mm256_setr_epi32(0, l, 0, l, 0, l, 0, l);
+        const __m256i vmask = _mm256_set1_epi32((int)lmask);
+        for (; t + 8u <= cnt; t += 8u) {
+            uint64_t rw0 = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(4 * l));
+            uint64_t rw1 = cscm_get_bits(buf, low_pos + (size_t)(t + 4u) * (size_t)l, (unsigned)(4 * l));
+            int w00 = (int)(uint32_t)rw0, w01 = (int)(uint32_t)(rw0 >> (2 * l));
+            int w10 = (int)(uint32_t)rw1, w11 = (int)(uint32_t)(rw1 >> (2 * l));
+            __m256i raw = _mm256_setr_epi32(w00, w00, w01, w01, w10, w10, w11, w11);
+            __m256i lv = _mm256_and_si256(_mm256_srlv_epi32(raw, vshift), vmask);
+            _mm256_storeu_si256((__m256i *)(out + t), lv);
+        }
     }
-    uint32_t i = 0;
-    for (uint64_t off = 0; off < len && i < m; off += 64ULL) {
-        unsigned nb = len - off < 64ULL ? (unsigned)(len - off) : 64u;
+#elif CSCM_ARM64_NEON
+    if (l <= 8 && cnt >= 4u) {
+        const int32x4_t vshift = {0, -l, -2 * l, -3 * l};
+        const uint32x4_t vmask = vdupq_n_u32(lmask);
+        for (; t + 8u <= cnt; t += 8u) {
+            uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(8 * l));
+            uint32_t w0 = (uint32_t)rw;
+            uint32_t w1 = (uint32_t)(rw >> (4 * l));
+            uint32x4_t lv0 = vandq_u32(vshlq_u32(vdupq_n_u32(w0), vshift), vmask);
+            uint32x4_t lv1 = vandq_u32(vshlq_u32(vdupq_n_u32(w1), vshift), vmask);
+            vst1q_u32(out + t, lv0);
+            vst1q_u32(out + t + 4u, lv1);
+        }
+        if (t + 4u <= cnt) {
+            uint32_t w0 = (uint32_t)cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(4 * l));
+            uint32x4_t lv = vandq_u32(vshlq_u32(vdupq_n_u32(w0), vshift), vmask);
+            vst1q_u32(out + t, lv);
+            t += 4u;
+        }
+    } else if (l <= 16 && cnt >= 4u) {
+        const int32x4_t vshift = {0, -l, 0, -l};
+        const uint32x4_t vmask = vdupq_n_u32(lmask);
+        for (; t + 4u <= cnt; t += 4u) {
+            uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(4 * l));
+            uint32_t w0 = (uint32_t)rw;
+            uint32_t w1 = (uint32_t)(rw >> (2 * l));
+            uint32x4_t raw = vcombine_u32(vdup_n_u32(w0), vdup_n_u32(w1));
+            vst1q_u32(out + t, vandq_u32(vshlq_u32(raw, vshift), vmask));
+        }
+    }
+#endif
+    if (l <= 16) {
+        for (; t + 4u <= cnt; t += 4u) {
+            uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(4 * l));
+            out[t + 0u] = (uint32_t)rw & lmask;
+            out[t + 1u] = (uint32_t)(rw >> l) & lmask;
+            out[t + 2u] = (uint32_t)(rw >> (2 * l)) & lmask;
+            out[t + 3u] = (uint32_t)(rw >> (3 * l)) & lmask;
+        }
+    } else if (l <= 28) {
+        for (; t + 2u <= cnt; t += 2u) {
+            uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(2 * l));
+            out[t + 0u] = (uint32_t)rw & lmask;
+            out[t + 1u] = (uint32_t)(rw >> l) & lmask;
+        }
+    }
+    for (; t < cnt; t++) {
+        out[t] = (uint32_t)cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)l);
+    }
+}
+
+/* Scan unary high bit-array `hp[0..hlen)` of `SEF-64` (`max_hq > 0`, `0 <= l <= 31`) and combine
+   with pre-unpacked low bits in `seq[0..k)` (`seq[i] = y[i] + i`), using AVX-512 `vpcompressd` when available. */
+static inline void cscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hlen, uint32_t k, uint32_t Z,
+                                      int l, uint32_t *seq, unsigned *bad_out) {
+    unsigned bad = 0u;
+    uint32_t i = 0u;
+    uint64_t off = 0ULL;
+    const uint32_t max_hq = Z >> l;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i vZ = _mm512_set1_epi32((int)Z);
+    const __m512i vMaxHq = _mm512_set1_epi32((int)max_hq);
+    for (; off < hlen && i < k; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
         uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
-        while (w && i < m) {
-            uint64_t p = off + (uint64_t)ctz64(w);
-            uint64_t val64 = (uint64_t)x[i] | ((p - i) << l);
-            x[i] = val64 < (uint64_t)u ? (uint32_t)val64 : (u - 1u);
-            if (val64 >= (uint64_t)u && corrupt) *corrupt = 1;
-            i++;
-            w &= w - 1ULL;
-        }
-    }
-    if (i < m) {
-        if (corrupt) *corrupt = 1;
-        for (; i < m; i++) x[i] = u - 1u;
-    }
-    return hp + (size_t)len;
-}
-
-static inline uint32_t cscm_ef_plain_get(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t u,
-                                         uint32_t i) {
-    int l = cscm_ef_l(m, u);
-    uint32_t lo = l ? (uint32_t)cscm_get_bits(buf, pos + (size_t)i * (size_t)l, (unsigned)l) : 0u;
-    size_t hp = pos + (size_t)m * (size_t)l;
-    uint64_t len = (uint64_t)m + (uint64_t)((u - 1u) >> l);
-    if (hp > bit_limit) return 0u;
-    if (len > (uint64_t)(bit_limit - hp)) len = (uint64_t)(bit_limit - hp);
-    uint32_t need = i;
-    for (uint64_t o = 0; o < len; o += 64ULL) {
-        unsigned nb = len - o < 64ULL ? (unsigned)(len - o) : 64u;
-        uint64_t w = cscm_get_bits(buf, hp + (size_t)o, nb);
-        uint32_t c = (uint32_t)popcount64(w);
-        if (need < c) {
-            uint64_t p = o + (uint64_t)ctz64(pdep64(1ULL << need, w));
-            uint32_t v = (uint32_t)((p - i) << l) | lo;
-            return v < u ? v : (u - 1u);
-        }
-        need -= c;
-    }
-    return u - 1u;
-}
-
-static inline uint64_t cscm_ef64_bits(uint32_t m, uint32_t u) {
-    int l = cscm_ef_l(m, u);
-    uint32_t max_hq = (u - 1u) >> l;
-    uint32_t ncp = (m - 1u) >> 6;
-    unsigned pcw = (m > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
-    return (uint64_t)m * (uint64_t)l + (uint64_t)ncp * (uint64_t)pcw + (uint64_t)m + (uint64_t)max_hq;
-}
-
-static inline size_t cscm_ef64_decode(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t u,
-                                      uint32_t *x, uint8_t *corrupt) {
-    int l = cscm_ef_l(m, u);
-    uint32_t max_hq = (u - 1u) >> l;
-    uint32_t ncp = (m - 1u) >> 6;
-    unsigned pcw = (m > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
-    size_t hp = pos + (size_t)m * (size_t)l + (size_t)ncp * (size_t)pcw;
-    uint64_t len = (uint64_t)m + (uint64_t)max_hq;
-    if (hp > bit_limit || len > (uint64_t)(bit_limit - hp)) {
-        if (corrupt) *corrupt = 1;
-        for (uint32_t t = 0; t < m; t++) x[t] = t < u ? t : (u - 1u);
-        return bit_limit;
-    }
-    if (l) {
-        for (uint32_t t = 0; t < m; t++) x[t] = (uint32_t)cscm_get_bits(buf, pos + (size_t)t * (size_t)l, (unsigned)l);
-    } else {
-        memset(x, 0, sizeof(uint32_t) * (size_t)m);
-    }
-    uint32_t i = 0;
-    for (uint64_t off = 0; off < len && i < m; off += 64ULL) {
-        unsigned nb = len - off < 64ULL ? (unsigned)(len - off) : 64u;
-        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
-        while (w && i < m) {
-            uint64_t p = off + (uint64_t)ctz64(w);
-            uint64_t val64 = (uint64_t)x[i] | ((p - i) << l);
-            x[i] = val64 < (uint64_t)u ? (uint32_t)val64 : (u - 1u);
-            if (val64 >= (uint64_t)u && corrupt) *corrupt = 1;
-            i++;
-            w &= w - 1ULL;
-        }
-    }
-    if (i < m) {
-        if (corrupt) *corrupt = 1;
-        for (; i < m; i++) x[i] = u - 1u;
-    }
-    return hp + (size_t)len;
-}
-
-static inline uint32_t cscm_ef64_get(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t u,
-                                     uint32_t i) {
-    int l = cscm_ef_l(m, u);
-    uint32_t max_hq = (u - 1u) >> l;
-    uint32_t ncp = (m - 1u) >> 6;
-    unsigned pcw = (m > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
-    uint32_t lo = l ? (uint32_t)cscm_get_bits(buf, pos + (size_t)i * (size_t)l, (unsigned)l) : 0u;
-    size_t cp_pos = pos + (size_t)m * (size_t)l;
-    size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
-    uint64_t len = (uint64_t)m + (uint64_t)max_hq;
-    if (hp > bit_limit) return 0u;
-    if (len > (uint64_t)(bit_limit - hp)) len = (uint64_t)(bit_limit - hp);
-    uint32_t c = i >> 6;
-    uint32_t o_base = c << 6;
-    uint32_t q_base = (c == 0u || pcw == 0u) ? 0u
-                      : (uint32_t)cscm_get_bits(buf, cp_pos + (size_t)(c - 1u) * (size_t)pcw, pcw);
-    uint64_t start_bit = (uint64_t)q_base + (uint64_t)o_base;
-    uint32_t need = i - o_base;
-    for (uint64_t o = start_bit; o < len; o += 64ULL) {
-        unsigned nb = len - o < 64ULL ? (unsigned)(len - o) : 64u;
-        uint64_t w = cscm_get_bits(buf, hp + (size_t)o, nb);
-        uint32_t cnt = (uint32_t)popcount64(w);
-        if (need < cnt) {
-            uint64_t p = o + (uint64_t)ctz64(pdep64(1ULL << need, w));
-            uint32_t v = (uint32_t)((p - i) << l) | lo;
-            return v < u ? v : (u - 1u);
-        }
-        need -= cnt;
-    }
-    return u - 1u;
-}
-
-static inline size_t cscm_ef64_range(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t u,
-                                     uint32_t la, uint32_t lb, uint32_t *ids, uint32_t *j0_out, uint32_t *nsub_out) {
-    int l = cscm_ef_l(m, u);
-    uint32_t max_hq = (u - 1u) >> l;
-    uint32_t ncp = (m - 1u) >> 6;
-    unsigned pcw = (m > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
-    size_t hp = pos + (size_t)m * (size_t)l + (size_t)ncp * (size_t)pcw;
-    uint64_t len = (uint64_t)m + (uint64_t)max_hq;
-    if (hp > bit_limit || len > (uint64_t)(bit_limit - hp) || m == 0u || la >= lb) {
-        *j0_out = 0u;
-        *nsub_out = 0u;
-        return hp <= bit_limit ? (hp + (size_t)len <= bit_limit ? hp + (size_t)len : bit_limit) : bit_limit;
-    }
-    const uint32_t ba = la >> l, bb = (lb - 1u) >> l;
-    uint32_t ones = 0u, j0 = 0u, nsub = 0u;
-    for (uint64_t off = 0; off < len && ones < m; off += 64ULL) {
-        uint64_t zeros = off - ones;
-        if (zeros > bb) break;
-        unsigned nb = len - off < 64ULL ? (unsigned)(len - off) : 64u;
-        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        if (!w) continue;
         uint32_t c1 = (uint32_t)popcount64(w);
-        uint64_t c0 = (uint64_t)nb - c1;
-        if (zeros + c0 < ba) {
-            j0 += c1;
-            ones += c1;
+        if (i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL) {
+            uint64_t x = w;
+            for (int h = 0; h < 4 && x; h++, x >>= 16) {
+                __mmask16 km = (__mmask16)(x & 0xFFFFu);
+                if (!km) continue;
+                unsigned cnt16 = (unsigned)popcount32((uint32_t)km);
+                __mmask16 lmk = (__mmask16)((1u << cnt16) - 1u);
+                __m512i vp = _mm512_maskz_compress_epi32(
+                    km, _mm512_add_epi32(iota, _mm512_set1_epi32((int)((uint32_t)off + 16u * (uint32_t)h))));
+                __m512i vi = _mm512_add_epi32(iota, _mm512_set1_epi32((int)i));
+                __mmask16 under = _mm512_mask_cmplt_epu32_mask(lmk, vp, vi);
+                __m512i vhq = _mm512_sub_epi32(vp, vi);
+                __mmask16 over_hq = _mm512_mask_cmpgt_epu32_mask(lmk, vhq, vMaxHq);
+                __m512i vlo = _mm512_maskz_loadu_epi32(lmk, seq + i);
+                __m512i vy = _mm512_or_si512(_mm512_slli_epi32(vhq, (unsigned)l), vlo);
+                __mmask16 over_y = _mm512_mask_cmpgt_epu32_mask(lmk, vy, vZ);
+                __mmask16 clamp_m = under | over_hq | over_y;
+                if (clamp_m) {
+                    bad = 1u;
+                    vy = _mm512_mask_mov_epi32(vy, clamp_m, vZ);
+                }
+                _mm512_mask_storeu_epi32(seq + i, lmk, _mm512_add_epi32(vy, vi));
+                i += cnt16;
+            }
             continue;
         }
-        while (w && ones < m) {
+        while (w && i < k) {
             uint64_t p = off + (uint64_t)ctz64(w);
-            uint32_t b = (uint32_t)(p - ones);
-            if (b > bb) goto ef_range_done;
-            if (b < ba) {
-                j0++;
-                ones++;
-                w &= w - 1ULL;
-                continue;
-            }
-            uint32_t lo_v = l ? (uint32_t)cscm_get_bits(buf, pos + (size_t)ones * (size_t)l, (unsigned)l) : 0u;
-            uint32_t val = (b << l) | lo_v;
-            ones++;
+            uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+            if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+            seq[i] = (uint32_t)y64 + i;
+            i++;
             w &= w - 1ULL;
-            if (val < la) j0++;
-            else if (val < lb) ids[nsub++] = val;
-            else goto ef_range_done;
+        }
+        if (w) bad = 1u;
+    }
+    for (uint32_t t = 1u; t < i; t++) {
+        if (seq[t] <= seq[t - 1u]) { bad = 1u; break; }
+    }
+#else
+    uint32_t prev_y = 0u;
+    for (; off < hlen && i < k; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        if (!w) continue;
+        if (i + (uint32_t)popcount64(w) <= k) {
+            while (w) {
+                uint64_t p = off + (uint64_t)ctz64(w);
+                uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+                uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+                bad |= (unsigned)(y64 < (uint64_t)prev_y);
+                if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+                uint32_t y = (uint32_t)y64;
+                prev_y = y;
+                seq[i] = y + i;
+                i++;
+                w &= w - 1ULL;
+            }
+        } else {
+            while (w && i < k) {
+                uint64_t p = off + (uint64_t)ctz64(w);
+                uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+                uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+                bad |= (unsigned)(y64 < (uint64_t)prev_y);
+                if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+                uint32_t y = (uint32_t)y64;
+                prev_y = y;
+                seq[i] = y + i;
+                i++;
+                w &= w - 1ULL;
+            }
+            if (w) bad = 1u;
         }
     }
-ef_range_done:
-    *j0_out = j0;
-    *nsub_out = nsub;
-    return hp + (size_t)len;
+#endif
+    for (; off < hlen; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        if (cscm_get_bits(buf, hp + (size_t)off, nb)) { bad = 1u; break; }
+    }
+    if (i < k) {
+        bad = 1u;
+        for (; i < k; i++) seq[i] = Z + i;
+    }
+    *bad_out = bad;
 }
 
-/* ---------------------------------------------------------------- Bitmap-64 & Absent-EF-64 helpers */
+/* Decode checkpointed `SEF-64(ids, m, U)` (`0` bits when `m == U`). */
+static inline size_t cscm_sef64_decode(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t U,
+                                       uint32_t *ids, uint8_t *corrupt) {
+    if (m == 0u) return pos;
+    if (m >= U) {
+        if (m > U && corrupt) *corrupt = 1;
+        for (uint32_t i = 0; i < m; i++) ids[i] = (i < U) ? i : (U ? (U - 1u) : 0u);
+        return pos;
+    }
+    const uint32_t Z = U - m;
+    const int l = cscm_sef_l(m, U);
+    const uint32_t max_hq = (uint32_t)((uint64_t)Z >> l);
+    const size_t low_bits = (size_t)m * (size_t)l;
+
+    if (max_hq == 0u) {
+        if (pos > bit_limit || low_bits > bit_limit - pos) {
+            if (corrupt) *corrupt = 1;
+            for (uint32_t t = 0; t < m; t++) ids[t] = t;
+            return bit_limit;
+        }
+        cscm_ef_unpack_low(buf, pos, m, l, ids);
+        uint32_t prev_y = 0u;
+        unsigned bad = 0u;
+        for (uint32_t i = 0; i < m; i++) {
+            uint32_t y = ids[i];
+            bad |= (unsigned)(y < prev_y);
+            if (y > Z) { y = Z; bad = 1u; }
+            prev_y = y;
+            ids[i] = y + i;
+        }
+        if (bad && corrupt) *corrupt = 1;
+        return pos + low_bits;
+    }
+
+    const uint32_t ncp = (m - 1u) >> 6;
+    const unsigned pcw = (m > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
+    const size_t cp_bits = (size_t)ncp * (size_t)pcw;
+    const uint64_t hlen = (uint64_t)m + (uint64_t)max_hq;
+    if (pos > bit_limit || low_bits > bit_limit - pos || cp_bits > bit_limit - (pos + low_bits) ||
+        hlen > (uint64_t)(bit_limit - (pos + low_bits + cp_bits))) {
+        if (corrupt) *corrupt = 1;
+        for (uint32_t t = 0; t < m; t++) ids[t] = t;
+        return bit_limit;
+    }
+
+    const size_t hp = pos + low_bits + cp_bits;
+    cscm_ef_unpack_low(buf, pos, m, l, ids);
+    unsigned bad = 0u;
+    cscm_sef_high_scan(buf, hp, hlen, m, Z, l, ids, &bad);
+    if (bad && corrupt) *corrupt = 1;
+    return hp + (size_t)hlen;
+}
+
+static inline uint32_t cscm_sef64_cp_seq(const uint8_t *buf, size_t pos, size_t cp_pos, int l, unsigned pcw,
+                                         uint32_t c, uint32_t Z) {
+    uint32_t idx = 64u * (c + 1u);
+    uint32_t cp = pcw ? (uint32_t)cscm_get_bits(buf, cp_pos + (size_t)c * (size_t)pcw, pcw) : 0u;
+    uint32_t lo_v = l ? (uint32_t)cscm_get_bits(buf, pos + (size_t)idx * (size_t)l, (unsigned)l) : 0u;
+    uint64_t y64 = (cp <= (Z >> l)) ? (((uint64_t)cp << l) | (uint64_t)lo_v) : ((uint64_t)Z + 1ULL);
+    uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
+    return y + idx;
+}
+
+/* Locate the 64-element sub-chunk index `b in [b_lo, ncp]` containing `target` via `SEF-64` checkpoints. */
+static inline uint32_t cscm_sef_locate_chunk(const uint8_t *buf, size_t pos, size_t cp_pos, int l, unsigned pcw,
+                                             uint32_t ncp, uint32_t Z, uint32_t b_lo, uint32_t target) {
+    uint32_t lo = b_lo, hi = ncp;
+    while (lo < hi) {
+        uint32_t md = (lo + hi) >> 1;
+        if (cscm_sef64_cp_seq(buf, pos, cp_pos, l, pcw, md, Z) <= target) lo = md + 1u;
+        else hi = md;
+    }
+    return lo;
+}
+
+/* `O(1)` checkpointed point access `seq[idx]` (`0 <= idx < k`) on `SEF-64(seq, k, U)` (`1 <= k < U`). */
+static inline uint32_t cscm_sef64_get(const uint8_t *buf, size_t pos, uint32_t k, uint32_t Z, int l,
+                                      uint32_t max_hq, uint32_t ncp, unsigned pcw, uint32_t idx) {
+    uint32_t lo_v = l ? (uint32_t)cscm_get_bits(buf, pos + (size_t)idx * (size_t)l, (unsigned)l) : 0u;
+    if (max_hq == 0u) {
+        uint32_t y = (lo_v <= Z) ? lo_v : Z;
+        return y + idx;
+    }
+    const size_t cp_pos = pos + (size_t)k * (size_t)l;
+    const size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
+    const uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
+    const uint32_t b = idx >> 6;
+    const uint32_t base_idx = b << 6;
+    if (idx == base_idx && b > 0u) {
+        uint32_t cp = pcw ? (uint32_t)cscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw) : 0u;
+        uint64_t y64 = (cp <= max_hq) ? (((uint64_t)cp << l) | (uint64_t)lo_v) : (uint64_t)Z;
+        uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
+        return y + idx;
+    }
+    const uint32_t q_base = (b == 0u || pcw == 0u)
+                                ? 0u
+                                : (uint32_t)cscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
+    uint64_t start_bit = (uint64_t)q_base + (uint64_t)base_idx;
+    uint32_t need = idx - base_idx;
+    for (uint64_t off = start_bit; off < hlen; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        uint32_t c1 = (uint32_t)popcount64(w);
+        if (need < c1) {
+            uint64_t p = off + (uint64_t)ctz64(pdep64(1ULL << need, w));
+            uint64_t hq = (p >= (uint64_t)idx) ? (p - (uint64_t)idx) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((hq << l) | (uint64_t)lo_v) : (uint64_t)Z;
+            uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
+            return y + idx;
+        }
+        need -= c1;
+    }
+    return Z + idx;
+}
+
+static inline void cscm_sef64_subchunk(const uint8_t *buf, size_t pos, size_t cp_pos, uint32_t k, uint32_t Z,
+                                       int l, uint32_t max_hq, uint32_t ncp, unsigned pcw, uint32_t b,
+                                       uint32_t sub[64], uint32_t *cnt_out) {
+    uint32_t base_idx = 64u * b;
+    uint32_t cnt = (k - base_idx < 64u) ? (k - base_idx) : 64u;
+    *cnt_out = cnt;
+    cscm_ef_unpack_low(buf, pos + (size_t)base_idx * (size_t)l, cnt, l, sub);
+    if (max_hq == 0u) {
+        for (uint32_t j = 0; j < cnt; j++) {
+            uint32_t y = (sub[j] <= Z) ? sub[j] : Z;
+            sub[j] = y + base_idx + j;
+        }
+        return;
+    }
+    size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
+    uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
+    uint32_t q_base = (b == 0u || pcw == 0u) ? 0u
+                      : (uint32_t)cscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
+    uint64_t start_bit = (uint64_t)q_base + (uint64_t)base_idx;
+    uint32_t j = 0u;
+    for (uint64_t off = start_bit; off < hlen && j < cnt; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        while (w && j < cnt) {
+            uint64_t p = off + (uint64_t)ctz64(w);
+            uint32_t idx = base_idx + j;
+            uint64_t hq = (p >= (uint64_t)idx) ? (p - (uint64_t)idx) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)sub[j] | (hq << l)) : (uint64_t)Z;
+            uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
+            sub[j] = y + idx;
+            j++;
+            w &= w - 1ULL;
+        }
+    }
+    for (; j < cnt; j++) sub[j] = Z + base_idx + j;
+}
+
+static inline int cscm_sef64_find_in_subchunk(const uint8_t *buf, size_t pos, size_t cp_pos, uint32_t k, uint32_t Z,
+                                              int l, uint32_t max_hq, uint32_t ncp, unsigned pcw, uint32_t b,
+                                              uint32_t target, uint32_t *rank_out) {
+    const uint32_t base_idx = 64u * b;
+    const uint32_t cnt = (k - base_idx < 64u) ? (k - base_idx) : 64u;
+    const size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
+    const uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
+    const uint32_t q_base = (b == 0u || pcw == 0u) ? 0u
+                            : (uint32_t)cscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
+    const uint64_t start_bit = (uint64_t)q_base + (uint64_t)base_idx;
+    const uint64_t lmask = cscm_lowmask((unsigned)l);
+    uint32_t j = 0u;
+    for (uint64_t off = start_bit; off < hlen && j < cnt; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        if (!w) continue;
+        uint32_t c1 = (uint32_t)popcount64(w);
+        if (c1 <= cnt - j) {
+            uint64_t p_last = off + 63ULL - (uint64_t)clz64(w);
+            uint32_t idx_last = base_idx + j + c1 - 1u;
+            uint64_t hq_last = (p_last >= (uint64_t)idx_last) ? (p_last - (uint64_t)idx_last) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y_hi = (hq_last <= (uint64_t)max_hq) ? ((hq_last << l) | lmask) : (uint64_t)Z;
+            if (y_hi > (uint64_t)Z) y_hi = (uint64_t)Z;
+            if (y_hi + (uint64_t)idx_last < (uint64_t)target) {
+                j += c1;
+                continue;
+            }
+        }
+        while (w && j < cnt) {
+            uint64_t p = off + (uint64_t)ctz64(w);
+            uint32_t idx = base_idx + j;
+            if (p >= (uint64_t)idx && (p - (uint64_t)idx) <= (uint64_t)max_hq) {
+                uint64_t hq_sh = (p - (uint64_t)idx) << l;
+                if (hq_sh <= (uint64_t)Z) {
+                    if (hq_sh + (uint64_t)idx > (uint64_t)target) return 0;
+                    if (hq_sh + lmask + (uint64_t)idx >= (uint64_t)target) {
+                        uint32_t lo_v = l ? (uint32_t)cscm_get_bits(buf, pos + (size_t)idx * (size_t)l, (unsigned)l) : 0u;
+                        uint64_t y64 = hq_sh | (uint64_t)lo_v;
+                        uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
+                        uint32_t id = y + idx;
+                        if (id == target) { *rank_out = idx; return 1; }
+                        if (id > target) return 0;
+                    }
+                } else {
+                    if ((uint64_t)Z + (uint64_t)idx == (uint64_t)target) { *rank_out = idx; return 1; }
+                    if ((uint64_t)Z + (uint64_t)idx > (uint64_t)target) return 0;
+                }
+            } else {
+                if ((uint64_t)Z + (uint64_t)idx == (uint64_t)target) { *rank_out = idx; return 1; }
+                if ((uint64_t)Z + (uint64_t)idx > (uint64_t)target) return 0;
+            }
+            j++;
+            w &= w - 1ULL;
+        }
+    }
+    for (; j < cnt; j++) {
+        uint32_t idx = base_idx + j;
+        if (Z + idx == target) { *rank_out = idx; return 1; }
+        if (Z + idx > target) return 0;
+    }
+    return 0;
+}
+
+/* `O(log(m/64))` checkpointed sub-chunk seek across sorted `want_ids[0..nw)` for `Present SEF-64`. */
+static inline uint32_t cscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
+                                            uint32_t U, const uint32_t *want_ids, int nw, int need_vpos,
+                                            uint32_t *out_ranks, uint32_t *out_widx, size_t *vpos_out) {
+    if (nw <= 0 || m == 0u || m > U) return 0u;
+    if (m == U) {
+        if (seg_pos > bit_limit) return 0u;
+        if (need_vpos) *vpos_out = seg_pos;
+        for (int w = 0; w < nw; w++) {
+            out_ranks[w] = want_ids[w];
+            out_widx[w] = (uint32_t)w;
+        }
+        return (uint32_t)nw;
+    }
+    const uint32_t Z = U - m;
+    const int l = cscm_sef_l(m, U);
+    const uint32_t max_hq = (uint32_t)((uint64_t)Z >> l);
+    if (max_hq == 0u) {
+        const uint64_t pbits = (uint64_t)m * (uint64_t)l;
+        if (seg_pos > bit_limit || pbits > (uint64_t)(bit_limit - seg_pos)) return 0u;
+        if (need_vpos) *vpos_out = seg_pos + (size_t)pbits;
+        uint32_t idx_lo = 0u, nf = 0u;
+        for (int w = 0; w < nw && idx_lo < m; w++) {
+            uint32_t target = want_ids[w];
+            uint32_t lo = idx_lo, hi = m;
+            while (lo < hi) {
+                uint32_t md = (lo + hi) >> 1;
+                uint32_t y_md = l ? (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)md * (size_t)l, (unsigned)l) : 0u;
+                if (y_md > Z) y_md = Z;
+                if (y_md + md < target) lo = md + 1u;
+                else hi = md;
+            }
+            idx_lo = lo;
+            if (lo == m) break;
+            uint32_t y_lo = l ? (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)lo * (size_t)l, (unsigned)l) : 0u;
+            if (y_lo > Z) y_lo = Z;
+            if (y_lo + lo == target) {
+                out_ranks[nf] = lo;
+                out_widx[nf] = (uint32_t)w;
+                nf++;
+                idx_lo = lo + 1u;
+            }
+        }
+        return nf;
+    }
+
+    const uint32_t ncp = (m - 1u) >> 6;
+    const unsigned pcw = (m > 64u) ? (unsigned)cscm_bw32(max_hq) : 0u;
+    const uint64_t pbits = (uint64_t)m * (uint64_t)l + (uint64_t)ncp * (uint64_t)pcw + (uint64_t)m + (uint64_t)max_hq;
+    if (seg_pos > bit_limit || pbits > (uint64_t)(bit_limit - seg_pos)) return 0u;
+    if (need_vpos) *vpos_out = seg_pos + (size_t)pbits;
+    const size_t cp_pos = seg_pos + (size_t)m * (size_t)l;
+
+    int cur_b = -1;
+    uint32_t cur_cnt = 0u, b_lo = 0u, nf = 0u;
+    uint32_t sub[64];
+    for (int w = 0; w < nw; w++) {
+        uint32_t target = want_ids[w];
+        uint32_t lo = cscm_sef_locate_chunk(buf, seg_pos, cp_pos, l, pcw, ncp, Z, b_lo, target);
+        b_lo = lo;
+        if (lo > 0u && cscm_sef64_cp_seq(buf, seg_pos, cp_pos, l, pcw, lo - 1u, Z) == target) {
+            out_ranks[nf] = 64u * lo;
+            out_widx[nf] = (uint32_t)w;
+            nf++;
+            continue;
+        }
+        int b = (int)lo;
+        int multi_in_b = (b == cur_b) ||
+                         (w + 1 < nw && ((uint32_t)b == ncp ||
+                          want_ids[w + 1] < cscm_sef64_cp_seq(buf, seg_pos, cp_pos, l, pcw, (uint32_t)b, Z)));
+        if (!multi_in_b) {
+            uint32_t rk = 0u;
+            if (cscm_sef64_find_in_subchunk(buf, seg_pos, cp_pos, m, Z, l, max_hq, ncp, pcw, (uint32_t)b, target, &rk)) {
+                out_ranks[nf] = rk;
+                out_widx[nf] = (uint32_t)w;
+                nf++;
+            }
+            continue;
+        }
+        if (b != cur_b) {
+            cur_b = b;
+            cscm_sef64_subchunk(buf, seg_pos, cp_pos, m, Z, l, max_hq, ncp, pcw, (uint32_t)b, sub, &cur_cnt);
+        }
+        if ((uint32_t)b == ncp && target > sub[cur_cnt - 1u]) break;
+        uint32_t sl = 0u, sh = cur_cnt;
+        while (sl < sh) {
+            uint32_t sm = (sl + sh) >> 1;
+            if (sub[sm] < target) sl = sm + 1u;
+            else sh = sm;
+        }
+        if (sl < cur_cnt && sub[sl] == target) {
+            out_ranks[nf] = 64u * (uint32_t)b + sl;
+            out_widx[nf] = (uint32_t)w;
+            nf++;
+        }
+    }
+    return nf;
+}
+
+/* ---------------------------------------------------------------- Bitmap-64 & Absent-SEF-64 helpers */
 
 static inline size_t cscm_bitmap_bpos(size_t seg_pos, uint32_t m, uint32_t U) {
     if (m > 64u && U > 1024u) {
@@ -339,7 +675,7 @@ static inline size_t cscm_bitmap_bpos(size_t seg_pos, uint32_t m, uint32_t U) {
     return seg_pos;
 }
 
-static inline size_t cscm_absef_efpos(size_t seg_pos, uint32_t m, uint32_t U) {
+static inline size_t cscm_absef_sefpos(size_t seg_pos, uint32_t m, uint32_t U) {
     if (m < U && m > 64u) {
         uint32_t ncp = (m - 1u) >> 6;
         return seg_pos + (size_t)ncp * (size_t)cscm_bw32(U - 1u);
@@ -379,36 +715,14 @@ static inline uint32_t cscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
     return m;
 }
 
-static inline uint32_t cscm_words_to_ids(const uint64_t *bm, uint32_t nw, uint32_t max_m, uint32_t *ids) {
-    uint32_t m = 0u;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-    const __m512i iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    for (uint32_t w = 0; w < nw && m < max_m; w++) {
-        uint64_t x = bm[w];
-        uint32_t o = 64u * w;
-        if (m + (uint32_t)popcount64(x) <= max_m) {
-            for (int h = 0; h < 4 && x; h++, x >>= 16) {
-                __mmask16 k = (__mmask16)(x & 0xFFFFu);
-                if (!k) continue;
-                __m512i v = _mm512_add_epi32(iota, _mm512_set1_epi32((int)(o + 16u * (uint32_t)h)));
-                _mm512_mask_compressstoreu_epi32(ids + m, k, v);
-                m += (uint32_t)popcount32((uint32_t)k);
-            }
-        } else {
-            while (x && m < max_m) { ids[m++] = o + (uint32_t)ctz64(x); x &= x - 1ULL; }
-        }
+static inline uint32_t cscm_bitmap_pop_range(const uint8_t *buf, size_t bpos, uint32_t p0, uint32_t p1) {
+    uint32_t acc = 0u, cur = p0;
+    while (cur < p1) {
+        unsigned nb = (p1 - cur < 64u) ? (unsigned)(p1 - cur) : 64u;
+        acc += (uint32_t)popcount64(cscm_get_bits(buf, bpos + cur, nb));
+        cur += nb;
     }
-#else
-    for (uint32_t w = 0; w < nw && m < max_m; w++) {
-        uint64_t x = bm[w];
-        uint32_t o = 64u * w;
-        while (x && m < max_m) {
-            ids[m++] = o + (uint32_t)ctz64(x);
-            x &= x - 1ULL;
-        }
-    }
-#endif
-    return m;
+    return acc;
 }
 
 static inline uint32_t cscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
@@ -425,6 +739,36 @@ static inline uint32_t cscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
     }
     *m_out = m;
     if (!nf || !need_ranks) return nf;
+    if (m > 64u && U > 1024u) {
+        uint32_t ncp = (m - 1u) >> 6;
+        unsigned pcw = (unsigned)cscm_bw32(U - 1u);
+        uint32_t c_lo = 0u;
+        for (uint32_t t = 0u; t < nf; t++) {
+            uint32_t target = want_ids[out_widx[t]];
+            uint32_t lo = c_lo, hi = ncp;
+            while (lo < hi) {
+                uint32_t md = (lo + hi) >> 1;
+                uint32_t cp_v = (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)md * (size_t)pcw, pcw);
+                if (cp_v <= target) lo = md + 1u;
+                else hi = md;
+            }
+            c_lo = lo;
+            uint32_t rk;
+            if (lo == 0u) {
+                rk = cscm_bitmap_pop_range(buf, bpos, 0u, target);
+            } else {
+                uint32_t g0 = (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)(lo - 1u) * (size_t)pcw, pcw);
+                if (g0 >= U) g0 = U - 1u;
+                if (target <= g0) {
+                    rk = 64u * lo;
+                } else {
+                    rk = 64u * lo + 1u + cscm_bitmap_pop_range(buf, bpos, g0 + 1u, target);
+                }
+            }
+            out_ranks[t] = rk < m ? rk : (m - 1u);
+        }
+        return nf;
+    }
     uint32_t acc = 0u, t = 0u;
     for (uint32_t o = 0; o < U && t < nf; o += 64u) {
         unsigned e = U - o < 64u ? U - o : 64u;
@@ -440,256 +784,142 @@ static inline uint32_t cscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
     return nf;
 }
 
-/* ---------------------------------------------------------------- CRice-64 decode & sub-block seek */
+/* Checkpointed `O(log(m/64))` sub-chunk seek on `Absent-SEF-64` without materializing full segment!
+   Uses the `ncp = (m - 1) >> 6` present-column checkpoints to narrow `abs_ids` to `[a_start, a_end)`
+   (with `O(1)` 0-probe resolution whenever `a_start == a_end`!), then binary searches `SEF-64(abs_ids, z, U)`. */
+static inline uint32_t cscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
+                                              uint32_t U, const uint32_t *want_ids, int nw, int need_vpos,
+                                              uint32_t *out_ranks, uint32_t *out_widx, size_t *vpos_out) {
+    if (nw <= 0 || m == 0u || m > U) return 0u;
+    const uint32_t z = U - m;
+    if (z == 0u) {
+        if (seg_pos > bit_limit) return 0u;
+        if (need_vpos) *vpos_out = seg_pos;
+        for (int w = 0; w < nw; w++) {
+            out_ranks[w] = want_ids[w];
+            out_widx[w] = (uint32_t)w;
+        }
+        return (uint32_t)nw;
+    }
+    const size_t ef_pos = cscm_absef_sefpos(seg_pos, m, U);
+    const uint64_t pbits = cscm_sef_bits(z, U);
+    if (ef_pos > bit_limit || pbits > (uint64_t)(bit_limit - ef_pos)) return 0u;
+    if (need_vpos) *vpos_out = ef_pos + (size_t)pbits;
 
-static inline size_t cscm_after_nth_one(const uint8_t *buf, size_t u_pos, size_t bit_limit, uint32_t cnt) {
-    uint64_t off = 0ULL;
-    while (u_pos + (size_t)off < bit_limit) {
-        size_t rem_bits = bit_limit - (u_pos + (size_t)off);
-        unsigned nb = rem_bits < 64u ? (unsigned)rem_bits : 64u;
-        uint64_t w = cscm_get_bits(buf, u_pos + (size_t)off, nb);
-        if (w) {
-            uint32_t c = (uint32_t)popcount64(w);
-            if (cnt <= c) {
-                if (cnt < c) w = pdep64((1ULL << cnt) - 1ULL, w);
-                return u_pos + (size_t)off + (size_t)(64 - clz64(w));
-            }
-            cnt -= c;
-        }
-        off += 64ULL;
-    }
-    return bit_limit;
-}
+    const int l_a = cscm_sef_l(z, U);
+    const uint32_t max_hq_a = (uint32_t)((uint64_t)m >> l_a);
+    const uint32_t ncp_a = (z - 1u) >> 6;
+    const unsigned pcw_a = (z > 64u && max_hq_a > 0u) ? (unsigned)cscm_bw32(max_hq_a) : 0u;
+    const uint32_t ncp_p = (m - 1u) >> 6;
+    const unsigned pcw_p = (m > 64u) ? (unsigned)cscm_bw32(U - 1u) : 0u;
 
-static inline size_t cscm_crice_subblock(const uint8_t *buf, size_t low_pos, size_t u_pos, size_t bit_limit,
-                                         uint32_t cnt, int k, uint32_t prev_id, uint32_t U, uint32_t *out,
-                                         uint8_t *corrupt) {
-    if (low_pos > bit_limit || u_pos > bit_limit || (size_t)cnt * (size_t)k > u_pos - low_pos) {
-        if (corrupt) *corrupt = 1;
-        for (uint32_t z = 0; z < cnt; z++) out[z] = U ? (U - 1u) : 0u;
-        return bit_limit;
-    }
-    uint32_t i = 0u;
-    uint64_t off = 0ULL;
-    size_t u_end = u_pos;
-    const uint32_t k0_base = (k == 0) ? (prev_id + 1u) : 0u;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-    const __m512i iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    while (i < cnt && u_pos + (size_t)off < bit_limit) {
-        size_t rem_bits = bit_limit - (u_pos + (size_t)off);
-        unsigned nb = rem_bits < 64u ? (unsigned)rem_bits : 64u;
-        uint64_t w = cscm_get_bits(buf, u_pos + (size_t)off, nb);
-        if (!w) { off += 64ULL; continue; }
-        uint32_t c = (uint32_t)popcount64(w);
-        if (i + c >= cnt) {
-            uint32_t need = cnt - i;
-            if (need < c) w = pdep64((1ULL << need) - 1ULL, w);
-            u_end = u_pos + (size_t)off + (size_t)(64 - clz64(w));
-        }
-        uint64_t x = w;
-        for (int h = 0; h < 4 && x; h++, x >>= 16) {
-            __mmask16 km = (__mmask16)(x & 0xFFFFu);
-            if (!km) continue;
-            __m512i v = _mm512_add_epi32(iota, _mm512_set1_epi32((int)((uint32_t)off + 16u * (uint32_t)h + k0_base)));
-            _mm512_mask_compressstoreu_epi32(out + i, km, v);
-            i += (uint32_t)popcount32((uint32_t)km);
-        }
-        off += 64ULL;
-    }
-#else
-    while (i < cnt && u_pos + (size_t)off < bit_limit) {
-        size_t rem_bits = bit_limit - (u_pos + (size_t)off);
-        unsigned nb = rem_bits < 64u ? (unsigned)rem_bits : 64u;
-        uint64_t w = cscm_get_bits(buf, u_pos + (size_t)off, nb);
-        if (!w) { off += 64ULL; continue; }
-        uint32_t c = (uint32_t)popcount64(w);
-        if (i + c >= cnt) {
-            uint32_t need = cnt - i;
-            if (need < c) w = pdep64((1ULL << need) - 1ULL, w);
-            u_end = u_pos + (size_t)off + (size_t)(64 - clz64(w));
-        }
-        uint32_t base = (uint32_t)off + k0_base;
-        while (w) { out[i++] = base + (uint32_t)ctz64(w); w &= w - 1ULL; }
-        off += 64ULL;
-    }
-#endif
-    if (i < cnt) {
-        if (corrupt) *corrupt = 1;
-        for (; i < cnt; i++) out[i] = i;
-        u_end = bit_limit;
-    }
-    if (k > 0) {
-        uint32_t j = 0u;
-        uint32_t rsum = prev_id + 1u;
-        const uint32_t kmask = (1u << k) - 1u;
-#if defined(__AVX2__)
-        if (k <= 8 && cnt >= 8u) {
-            const __m256i vshift = _mm256_setr_epi32(0, k, 2 * k, 3 * k, 0, k, 2 * k, 3 * k);
-            const __m256i vmask = _mm256_set1_epi32((int)kmask);
-            const __m256i viota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-            const __m256i vzero = _mm256_setzero_si256();
-            for (; j + 8u <= cnt; j += 8u) {
-                uint32_t w0 = (uint32_t)cscm_get_bits(buf, low_pos + (size_t)j * (size_t)k, (unsigned)(4 * k));
-                uint32_t w1 = (uint32_t)cscm_get_bits(buf, low_pos + (size_t)(j + 4u) * (size_t)k, (unsigned)(4 * k));
-                __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi32((int)w0)),
-                                                      _mm_set1_epi32((int)w1), 1);
-                __m256i rv = _mm256_and_si256(_mm256_srlv_epi32(raw, vshift), vmask);
-                rv = _mm256_add_epi32(rv, _mm256_bslli_epi128(rv, 4));
-                rv = _mm256_add_epi32(rv, _mm256_bslli_epi128(rv, 8));
-                __m256i lo_sum = _mm256_shuffle_epi32(_mm256_permute2x128_si256(rv, rv, 0x00), 0xFF);
-                rv = _mm256_add_epi32(rv, _mm256_blend_epi32(vzero, lo_sum, 0xF0));
-                __m256i tv = _mm256_loadu_si256((const __m256i *)(out + j));
-                __m256i jv = _mm256_add_epi32(_mm256_set1_epi32((int)j), viota);
-                __m256i qv = _mm256_slli_epi32(_mm256_sub_epi32(tv, jv), k);
-                __m256i res = _mm256_add_epi32(_mm256_add_epi32(_mm256_set1_epi32((int)rsum), rv),
-                                               _mm256_add_epi32(jv, qv));
-                _mm256_storeu_si256((__m256i *)(out + j), res);
-                rsum += (uint32_t)_mm256_extract_epi32(rv, 7);
-            }
-        }
-#elif CSCM_ARM64_NEON
-        if (k <= 8 && cnt >= 4u) {
-            const int32x4_t vshift = {0, -k, -2 * k, -3 * k};
-            const uint32x4_t vmask = vdupq_n_u32(kmask);
-            const uint32x4_t viota = {0u, 1u, 2u, 3u};
-            const uint32x4_t vzero = vdupq_n_u32(0u);
-            for (; j + 4u <= cnt; j += 4u) {
-                uint32_t w0 = (uint32_t)cscm_get_bits(buf, low_pos + (size_t)j * (size_t)k, (unsigned)(4 * k));
-                uint32x4_t rv = vandq_u32(vshlq_u32(vdupq_n_u32(w0), vshift), vmask);
-                rv = vaddq_u32(rv, vextq_u32(vzero, rv, 3));
-                rv = vaddq_u32(rv, vextq_u32(vzero, rv, 2));
-                uint32x4_t tv = vld1q_u32(out + j);
-                uint32x4_t jv = vaddq_u32(vdupq_n_u32(j), viota);
-                uint32x4_t qv = vshlq_u32(vsubq_u32(tv, jv), vdupq_n_s32(k));
-                uint32x4_t res = vaddq_u32(vaddq_u32(vdupq_n_u32(rsum), rv), vaddq_u32(jv, qv));
-                vst1q_u32(out + j, res);
-                rsum += vgetq_lane_u32(rv, 3);
-            }
-        }
-#endif
-        for (; j + 4u <= cnt; j += 4u) {
-            uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)j * (size_t)k, (unsigned)(4 * k));
-            for (uint32_t u = 0; u < 4u; u++, rw >>= k) {
-                uint32_t idx = j + u;
-                rsum += (uint32_t)rw & kmask;
-                out[idx] = rsum + idx + ((out[idx] - idx) << k);
-            }
-        }
-        for (; j < cnt; j++) {
-            rsum += (uint32_t)cscm_get_bits(buf, low_pos + (size_t)j * (size_t)k, (unsigned)k);
-            out[j] = rsum + j + ((out[j] - j) << k);
-        }
-    }
-    for (uint32_t z = 0; z < cnt; z++) {
-        if (out[z] >= U) {
-            out[z] = U ? (U - 1u) : 0u;
-            if (corrupt) *corrupt = 1;
-        }
-    }
-    return u_end;
-}
+    uint32_t c_lo = 0u, a_lo = 0u, nf = 0u;
+    uint32_t cached_idx = ~0u, cached_val = 0u;
 
-static inline size_t cscm_crice_decode(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t U,
-                                       uint32_t *ids, uint8_t *corrupt) {
-    if (pos + 4u > bit_limit) {
-        if (corrupt) *corrupt = 1;
-        for (uint32_t z = 0; z < m; z++) ids[z] = U ? (U - 1u) : 0u;
-        return bit_limit;
-    }
-    int k = (int)cscm_get_bits(buf, pos, 4u);
-    uint32_t ncp = (m - 1u) >> 6;
-    size_t cp_pos = pos + 4u + (m > 64u ? 16u : 0u);
-    size_t low_pos = cp_pos + 32u * (size_t)ncp;
-    size_t u_pos = low_pos + (size_t)m * (size_t)k;
-    return cscm_crice_subblock(buf, low_pos, u_pos, bit_limit, m, k, (uint32_t)-1, U, ids, corrupt);
-}
-
-static inline uint32_t cscm_crice_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
-                                            uint32_t U, const uint32_t *want_ids, int nw, int need_vpos,
-                                            uint32_t *out_ranks, uint32_t *out_widx, size_t *vpos_out) {
-    if (seg_pos + 4u > bit_limit) return 0u;
-    int k = (int)cscm_get_bits(buf, seg_pos, 4u);
-    uint32_t u_tot = (m > 64u) ? (uint32_t)cscm_get_bits(buf, seg_pos + 4u, 16u) : 0u;
-    uint32_t ncp = (m - 1u) >> 6;
-    size_t cp_pos = seg_pos + 4u + (m > 64u ? 16u : 0u);
-    size_t low_pos = cp_pos + 32u * (size_t)ncp;
-    size_t u_pos = low_pos + (size_t)m * (size_t)k;
-    if (u_pos > bit_limit) return 0u;
-    int cur_b = -1;
-    uint32_t cur_cnt = 0u, b_lo = 0u, nf = 0u;
-    size_t last_u_end = 0u;
-    uint32_t sub[64];
-    uint8_t dummy_corrupt = 0;
     for (int w = 0; w < nw; w++) {
         uint32_t target = want_ids[w];
-        uint32_t lo = b_lo, hi = ncp;
+        uint32_t lo = a_lo, hi = z;
+
+        if (ncp_p > 0u && pcw_p > 0u) {
+            uint32_t cl = c_lo, ch = ncp_p;
+            while (cl < ch) {
+                uint32_t cm = (cl + ch) >> 1;
+                uint32_t cp_v = (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)cm * (size_t)pcw_p, pcw_p);
+                if (cp_v <= target) cl = cm + 1u;
+                else ch = cm;
+            }
+            c_lo = cl;
+            uint32_t g_lo = (cl == 0u)
+                                ? 0u
+                                : (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)(cl - 1u) * (size_t)pcw_p, pcw_p);
+            if (cl > 0u && g_lo == target) {
+                uint32_t rk = 64u * cl;
+                out_ranks[nf] = rk < m ? rk : (m - 1u);
+                out_widx[nf] = (uint32_t)w;
+                nf++;
+                continue;
+            }
+            uint32_t g_hi = (cl < ncp_p)
+                                ? (uint32_t)cscm_get_bits(buf, seg_pos + (size_t)cl * (size_t)pcw_p, pcw_p)
+                                : U;
+            uint32_t o_lo = 64u * cl;
+            uint32_t o_hi = (cl < ncp_p) ? (o_lo + 64u) : m;
+            if ((cl == 0u || g_lo >= o_lo) && g_hi >= o_hi && g_hi >= g_lo && g_hi <= U) {
+                uint32_t a_start = (cl == 0u) ? 0u : (g_lo - o_lo);
+                uint32_t a_end = (cl < ncp_p) ? (g_hi - o_hi) : z;
+                if (a_start <= a_end && a_end <= z) {
+                    if (a_start == a_end) {
+                        uint32_t rk = (target >= a_start) ? (target - a_start) : 0u;
+                        out_ranks[nf] = rk < m ? rk : (m - 1u);
+                        out_widx[nf] = (uint32_t)w;
+                        nf++;
+                        a_lo = a_start;
+                        continue;
+                    }
+                    if (a_start > lo) lo = a_start;
+                    if (a_end < hi) hi = a_end;
+                }
+            }
+        }
+
         while (lo < hi) {
             uint32_t md = (lo + hi) >> 1;
-            uint32_t p_md = (uint32_t)cscm_get_bits(buf, cp_pos + 32u * (size_t)md, 16u);
-            if (p_md < target) lo = md + 1u;
+            uint32_t vmd;
+            if (md == cached_idx) {
+                vmd = cached_val;
+            } else {
+                vmd = cscm_sef64_get(buf, ef_pos, z, m, l_a, max_hq_a, ncp_a, pcw_a, md);
+                cached_idx = md;
+                cached_val = vmd;
+            }
+            if (vmd < target) lo = md + 1u;
             else hi = md;
         }
-        b_lo = lo;
-        if (lo < ncp && (uint32_t)cscm_get_bits(buf, cp_pos + 32u * (size_t)lo, 16u) == target) {
-            out_ranks[nf] = 64u * (lo + 1u) - 1u;
-            out_widx[nf] = (uint32_t)w;
-            nf++;
-            continue;
-        }
-        int b = (int)lo;
-        if (b != cur_b) {
-            cur_b = b;
-            uint32_t base_idx = 64u * (uint32_t)b;
-            cur_cnt = m - base_idx < 64u ? m - base_idx : 64u;
-            uint32_t prev_id = (uint32_t)-1;
-            size_t u_sub = u_pos;
-            if (b > 0) {
-                uint32_t cp = (uint32_t)cscm_get_bits(buf, cp_pos + 32u * (size_t)(b - 1), 32u);
-                prev_id = cp & 0xFFFFu;
-                u_sub = u_pos + (cp >> 16);
+        a_lo = lo;
+        if (lo < z) {
+            uint32_t vlo;
+            if (lo == cached_idx) {
+                vlo = cached_val;
+            } else {
+                vlo = cscm_sef64_get(buf, ef_pos, z, m, l_a, max_hq_a, ncp_a, pcw_a, lo);
+                cached_idx = lo;
+                cached_val = vlo;
             }
-            size_t ue = cscm_crice_subblock(buf, low_pos + (size_t)base_idx * (size_t)k, u_sub, bit_limit,
-                                            cur_cnt, k, prev_id, U, sub, &dummy_corrupt);
-            if ((uint32_t)b == ncp) last_u_end = ue;
+            if (vlo == target) {
+                a_lo = lo + 1u;
+                continue;
+            }
         }
-        if ((uint32_t)b == ncp && target > sub[cur_cnt - 1u]) break;
-        uint32_t sl = 0u, sh = cur_cnt;
-        while (sl < sh) {
-            uint32_t sm = (sl + sh) >> 1;
-            if (sub[sm] < target) sl = sm + 1u;
-            else sh = sm;
-        }
-        if (sl < cur_cnt && sub[sl] == target) {
-            out_ranks[nf] = 64u * (uint32_t)b + sl;
-            out_widx[nf] = (uint32_t)w;
-            nf++;
-        }
-    }
-    if (nf && need_vpos) {
-        if (m > 64u) *vpos_out = u_pos + u_tot <= bit_limit ? u_pos + u_tot : bit_limit;
-        else if (last_u_end) *vpos_out = last_u_end;
-        else *vpos_out = cscm_after_nth_one(buf, u_pos, bit_limit, m);
+        uint32_t rk = (target >= lo) ? (target - lo) : 0u;
+        if (rk >= m) rk = m - 1u;
+        out_ranks[nf] = rk;
+        out_widx[nf] = (uint32_t)w;
+        nf++;
     }
     return nf;
 }
 
-/* ---------------------------------------------------------------- Unified S2c value block decoder */
+/* ---------------------------------------------------------------- Lean Multimodal Value Engine (`k <= 22`, `ovf_mode in {0, 1}`) */
 
 typedef struct {
     uint8_t all_ones;
     uint8_t k;
     uint8_t np_u;
+    uint8_t ovf_mode;   /* 0 = sparse (idx_w, val_w) pairs, 1 = dense m-bit mask + checkpoints + val_w values */
     uint8_t idx_w;
     uint8_t val_w;
     uint8_t qcw;
+    uint8_t ovf_cw;
     uint32_t q1_cnt;
     uint32_t n_ovf;
-    uint32_t vmax_base;
+    uint32_t vmax_base; /* (np_u + 1) << k */
     size_t rpos;
     size_t q1pos;
     size_t q2chk;
     size_t q2pos;
-    size_t pbase;
+    size_t pbase;       /* ovf_mode == 0: packed pairs; ovf_mode == 1: m-bit ovf_mask */
+    size_t ovf_chk;     /* ovf_mode == 1: ncp * ovf_cw checkpoints */
+    size_t ovf_vals;    /* ovf_mode == 1: n_ovf * val_w packed excess values */
 } cscm_vh;
 
 static inline size_t cscm_vhdr_fallback_ones(cscm_vh *H, size_t end_ret) {
@@ -701,7 +931,8 @@ static inline size_t cscm_vhdr_fallback_ones(cscm_vh *H, size_t end_ret) {
 
 static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, cscm_vh *H) {
     if (pos >= bit_limit) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
-    uint32_t vhdr = (uint32_t)cscm_get_bits(buf, pos, bit_limit - pos < 7u ? (unsigned)(bit_limit - pos) : 7u);
+    unsigned rem_hdr = (bit_limit - pos < 7u) ? (unsigned)(bit_limit - pos) : 7u;
+    unsigned vhdr = (unsigned)cscm_get_bits(buf, pos, rem_hdr);
     if (vhdr & 1u) {
         memset(H, 0, sizeof(*H));
         H->all_ones = 1;
@@ -711,18 +942,26 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit,
         return pos + 1u;
     }
     if (bit_limit - pos < 7u) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
-    unsigned k = (vhdr >> 1) & 7u;
+    unsigned k_hdr = (vhdr >> 1) & 7u;
     unsigned np_u = (vhdr >> 4) & 3u;
-    if (np_u > 2u) np_u = 2u;
+    if (np_u > 2u) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
     unsigned has_ovf = (vhdr >> 6) & 1u;
     unsigned idx_w = (m > 1u) ? (unsigned)cscm_bw32(m - 1u) : 0u;
+    unsigned k = k_hdr;
     size_t rpos = pos + 7u;
+    if (k_hdr == 7u) {
+        if (bit_limit - pos < 11u) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+        k = 7u + (unsigned)cscm_get_bits(buf, pos + 7u, 4u); /* 7 .. 22 */
+        rpos = pos + 11u;
+    }
     if ((size_t)k * (size_t)m > bit_limit - rpos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
     H->all_ones = 0;
     H->k = (uint8_t)k;
     H->np_u = (uint8_t)np_u;
+    H->ovf_mode = 0u;
     H->idx_w = (uint8_t)idx_w;
-    H->vmax_base = (uint32_t)(np_u + 1u) << k;
+    H->ovf_cw = 0u;
+    H->vmax_base = (uint32_t)((uint64_t)(np_u + 1u) << k);
     H->rpos = rpos;
     size_t qpos = rpos + (size_t)k * (size_t)m;
     size_t opos = qpos;
@@ -731,6 +970,8 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit,
     H->q1pos = 0u;
     H->q2chk = 0u;
     H->q2pos = 0u;
+    H->ovf_chk = 0u;
+    H->ovf_vals = 0u;
     if (np_u == 1u) {
         if ((size_t)m > bit_limit - qpos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         H->q1pos = qpos;
@@ -738,7 +979,7 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit,
     } else if (np_u == 2u) {
         if ((size_t)idx_w > bit_limit - qpos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         uint32_t q1_cnt = (idx_w ? (uint32_t)cscm_get_bits(buf, qpos, idx_w) : 0u) + 1u;
-        if (q1_cnt > m) q1_cnt = m;
+        if (q1_cnt > m) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
         size_t q1pos = qpos + idx_w;
         uint32_t ncp = (m - 1u) >> 6;
         unsigned qcw = (m > 64u) ? (unsigned)cscm_bw32(q1_cnt) : 0u;
@@ -754,19 +995,34 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit,
         opos = q2pos + (size_t)q1_cnt;
     }
     if (has_ovf) {
-        if ((size_t)idx_w + 5u > bit_limit - opos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
-        uint32_t n_ovf = (idx_w ? (uint32_t)cscm_get_bits(buf, opos, idx_w) : 0u) + 1u;
-        if (n_ovf > m) n_ovf = m;
-        unsigned vw_code = (unsigned)cscm_get_bits(buf, opos + idx_w, 5u);
+        if (1u + (size_t)idx_w + 5u > bit_limit - opos) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+        unsigned ovf_mode = (unsigned)cscm_get_bits(buf, opos, 1u);
+        uint32_t n_ovf = (idx_w ? (uint32_t)cscm_get_bits(buf, opos + 1u, idx_w) : 0u) + 1u;
+        if (n_ovf > m) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+        unsigned vw_code = (unsigned)cscm_get_bits(buf, opos + 1u + idx_w, 5u);
         unsigned val_w = (vw_code == 31u) ? 32u : vw_code;
-        size_t pbase = opos + idx_w + 5u;
-        if ((size_t)n_ovf * (size_t)(idx_w + val_w) > bit_limit - pbase) {
-            return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
-        }
+        size_t pbase = opos + 1u + idx_w + 5u;
+        H->ovf_mode = (uint8_t)ovf_mode;
         H->n_ovf = n_ovf;
         H->val_w = (uint8_t)val_w;
         H->pbase = pbase;
-        return pbase + (size_t)n_ovf * (size_t)(idx_w + val_w);
+        if (ovf_mode == 0u) {
+            size_t pay = (size_t)n_ovf * (size_t)(idx_w + val_w);
+            if (pay > bit_limit - pbase) return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+            return pbase + pay;
+        } else {
+            uint32_t ncp = (m - 1u) >> 6;
+            unsigned ovf_cw = (m > 64u) ? (unsigned)cscm_bw32(n_ovf) : 0u;
+            size_t meta = (size_t)m + (size_t)ncp * (size_t)ovf_cw;
+            size_t pay = (size_t)n_ovf * (size_t)val_w;
+            if (meta > bit_limit - pbase || pay > bit_limit - (pbase + meta)) {
+                return cscm_vhdr_fallback_ones(H, bit_limit + 1u);
+            }
+            H->ovf_cw = (uint8_t)ovf_cw;
+            H->ovf_chk = pbase + (size_t)m;
+            H->ovf_vals = H->ovf_chk + (size_t)ncp * (size_t)ovf_cw;
+            return H->ovf_vals + pay;
+        }
     }
     H->n_ovf = 0u;
     H->val_w = 0u;
@@ -775,16 +1031,24 @@ static inline size_t cscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit,
 }
 
 static inline uint32_t cscm_ovf_read(const uint8_t *buf, const cscm_vh *H, uint32_t p, uint32_t m, uint32_t *val_out) {
-    unsigned pe = (unsigned)H->idx_w + (unsigned)H->val_w;
-    uint64_t raw = pe ? cscm_get_bits(buf, H->pbase + (size_t)p * (size_t)pe, pe) : 0ULL;
-    uint32_t li = H->idx_w ? (uint32_t)(raw & cscm_lowmask(H->idx_w)) : 0u;
-    uint32_t ex = H->val_w ? (uint32_t)((raw >> H->idx_w) & cscm_lowmask(H->val_w)) : 0u;
-    *val_out = H->vmax_base + 1u + ex;
+    unsigned iw = H->idx_w, vw = H->val_w;
+    size_t bit_p = H->pbase + (size_t)p * (size_t)(iw + vw);
+    uint32_t li, ex;
+    if (iw + vw <= 56u) {
+        uint64_t raw = (iw + vw) ? cscm_get_bits(buf, bit_p, iw + vw) : 0ULL;
+        li = iw ? (uint32_t)(raw & cscm_lowmask(iw)) : 0u;
+        ex = vw ? (uint32_t)((raw >> iw) & cscm_lowmask(vw)) : 0u;
+    } else {
+        li = iw ? (uint32_t)cscm_get_bits(buf, bit_p, iw) : 0u;
+        ex = vw ? (uint32_t)cscm_get_bits(buf, bit_p + iw, vw) : 0u;
+    }
+    uint64_t v64 = (uint64_t)H->vmax_base + 1ULL + (uint64_t)ex;
+    *val_out = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
     return li < m ? li : (m - 1u);
 }
 
 static inline uint32_t cscm_ovf_lower_bound(const uint8_t *buf, const cscm_vh *H, uint32_t target_idx) {
-    if (!H->n_ovf || target_idx == 0u) return 0u;
+    if (!H->n_ovf || H->ovf_mode != 0u || target_idx == 0u) return 0u;
     unsigned pe = (unsigned)H->idx_w + (unsigned)H->val_w;
     uint32_t lo = 0u, hi = H->n_ovf;
     while (lo < hi) {
@@ -794,6 +1058,143 @@ static inline uint32_t cscm_ovf_lower_bound(const uint8_t *buf, const cscm_vh *H
         else hi = mid;
     }
     return lo;
+}
+
+/* Reconstruct `v[0..e)` from transposed planes `R[0..k-1]`, `E1`, `E2` with baseline `base_init` (`1u`).
+   Uses 16-wide SIMD transpose across AVX-512, AVX2 (`k >= 4`), and ARM64 NEON (`k >= 4`), and tight bit-scan for `k < 4`. */
+static inline void cscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uint64_t E2, unsigned e,
+                                      uint32_t base_init, uint32_t *v) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i vinit = _mm512_set1_epi32((int)base_init);
+    const __m512i inc = _mm512_set1_epi32((int)(1u << k));
+    for (unsigned h = 0; h < e; h += 16u) {
+        __m512i x = vinit;
+        for (int b = 0; b < k; b++) {
+            __mmask16 mb = (__mmask16)(R[b] >> h);
+            if (mb) x = _mm512_mask_add_epi32(x, mb, x, _mm512_set1_epi32((int)(1u << b)));
+        }
+        if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
+        if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
+        if (e - h >= 16u) _mm512_storeu_si512((void *)(v + h), x);
+        else _mm512_mask_storeu_epi32((void *)(v + h), (__mmask16)cscm_lowmask(e - h), x);
+    }
+#elif defined(__AVX2__)
+    if (k >= 4 && e >= 16u) {
+        const __m256i bsel0 = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        const __m256i bsel1 = _mm256_setr_epi32(256, 512, 1024, 2048, 4096, 8192, 16384, 32768);
+        const __m256i vinit = _mm256_set1_epi32((int)base_init);
+        const __m256i vinc = _mm256_set1_epi32((int)(1u << k));
+        unsigned h = 0u;
+        for (; h + 16u <= e; h += 16u) {
+            __m256i x0 = _mm256_setzero_si256();
+            __m256i x1 = _mm256_setzero_si256();
+            for (int b = 0; b < k; b++) {
+                uint32_t m16 = (uint32_t)((R[b] >> h) & 0xFFFFu);
+                if (!m16) continue;
+                __m256i vm = _mm256_set1_epi32((int)m16);
+                __m256i vb = _mm256_set1_epi32((int)(1u << b));
+                x0 = _mm256_or_si256(x0, _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(vm, bsel0), bsel0), vb));
+                x1 = _mm256_or_si256(x1, _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(vm, bsel1), bsel1), vb));
+            }
+            x0 = _mm256_add_epi32(x0, vinit);
+            x1 = _mm256_add_epi32(x1, vinit);
+            uint32_t e1_16 = (uint32_t)((E1 >> h) & 0xFFFFu);
+            if (e1_16) {
+                __m256i vm = _mm256_set1_epi32((int)e1_16);
+                x0 = _mm256_add_epi32(x0, _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(vm, bsel0), bsel0), vinc));
+                x1 = _mm256_add_epi32(x1, _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(vm, bsel1), bsel1), vinc));
+            }
+            uint32_t e2_16 = (uint32_t)((E2 >> h) & 0xFFFFu);
+            if (e2_16) {
+                __m256i vm = _mm256_set1_epi32((int)e2_16);
+                x0 = _mm256_add_epi32(x0, _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(vm, bsel0), bsel0), vinc));
+                x1 = _mm256_add_epi32(x1, _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(vm, bsel1), bsel1), vinc));
+            }
+            _mm256_storeu_si256((__m256i *)(v + h), x0);
+            _mm256_storeu_si256((__m256i *)(v + h + 8u), x1);
+        }
+        if (h < e) {
+            for (unsigned i = h; i < e; i++) v[i] = base_init;
+            for (int b = 0; b < k; b++) {
+                uint32_t w = (uint32_t)(R[b] >> h);
+                while (w) { v[h + (unsigned)ctz32(w)] += 1u << b; w &= w - 1u; }
+            }
+            if (E1) { uint32_t w = (uint32_t)(E1 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
+            if (E2) { uint32_t w = (uint32_t)(E2 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
+        }
+        return;
+    }
+    for (unsigned i = 0; i < e; i++) v[i] = base_init;
+    for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
+    if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+    if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+#elif CSCM_ARM64_NEON
+    if (k >= 4 && e >= 16u) {
+        const uint32x4_t bsel0 = {1u, 2u, 4u, 8u};
+        const uint32x4_t bsel1 = {16u, 32u, 64u, 128u};
+        const uint32x4_t bsel2 = {256u, 512u, 1024u, 2048u};
+        const uint32x4_t bsel3 = {4096u, 8192u, 16384u, 32768u};
+        const uint32x4_t vinit = vdupq_n_u32(base_init);
+        const uint32x4_t vinc = vdupq_n_u32(1u << k);
+        unsigned h = 0u;
+        for (; h + 16u <= e; h += 16u) {
+            uint32x4_t x0 = vdupq_n_u32(0u), x1 = vdupq_n_u32(0u), x2 = vdupq_n_u32(0u), x3 = vdupq_n_u32(0u);
+            for (int b = 0; b < k; b++) {
+                uint32_t m16 = (uint32_t)((R[b] >> h) & 0xFFFFu);
+                if (!m16) continue;
+                uint32x4_t vm = vdupq_n_u32(m16);
+                uint32x4_t vb = vdupq_n_u32(1u << b);
+                x0 = vorrq_u32(x0, vandq_u32(vtstq_u32(vm, bsel0), vb));
+                x1 = vorrq_u32(x1, vandq_u32(vtstq_u32(vm, bsel1), vb));
+                x2 = vorrq_u32(x2, vandq_u32(vtstq_u32(vm, bsel2), vb));
+                x3 = vorrq_u32(x3, vandq_u32(vtstq_u32(vm, bsel3), vb));
+            }
+            x0 = vaddq_u32(x0, vinit);
+            x1 = vaddq_u32(x1, vinit);
+            x2 = vaddq_u32(x2, vinit);
+            x3 = vaddq_u32(x3, vinit);
+            uint32_t e1_16 = (uint32_t)((E1 >> h) & 0xFFFFu);
+            if (e1_16) {
+                uint32x4_t vm = vdupq_n_u32(e1_16);
+                x0 = vaddq_u32(x0, vandq_u32(vtstq_u32(vm, bsel0), vinc));
+                x1 = vaddq_u32(x1, vandq_u32(vtstq_u32(vm, bsel1), vinc));
+                x2 = vaddq_u32(x2, vandq_u32(vtstq_u32(vm, bsel2), vinc));
+                x3 = vaddq_u32(x3, vandq_u32(vtstq_u32(vm, bsel3), vinc));
+            }
+            uint32_t e2_16 = (uint32_t)((E2 >> h) & 0xFFFFu);
+            if (e2_16) {
+                uint32x4_t vm = vdupq_n_u32(e2_16);
+                x0 = vaddq_u32(x0, vandq_u32(vtstq_u32(vm, bsel0), vinc));
+                x1 = vaddq_u32(x1, vandq_u32(vtstq_u32(vm, bsel1), vinc));
+                x2 = vaddq_u32(x2, vandq_u32(vtstq_u32(vm, bsel2), vinc));
+                x3 = vaddq_u32(x3, vandq_u32(vtstq_u32(vm, bsel3), vinc));
+            }
+            vst1q_u32(v + h, x0);
+            vst1q_u32(v + h + 4u, x1);
+            vst1q_u32(v + h + 8u, x2);
+            vst1q_u32(v + h + 12u, x3);
+        }
+        if (h < e) {
+            for (unsigned i = h; i < e; i++) v[i] = base_init;
+            for (int b = 0; b < k; b++) {
+                uint32_t w = (uint32_t)(R[b] >> h);
+                while (w) { v[h + (unsigned)ctz32(w)] += 1u << b; w &= w - 1u; }
+            }
+            if (E1) { uint32_t w = (uint32_t)(E1 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
+            if (E2) { uint32_t w = (uint32_t)(E2 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
+        }
+        return;
+    }
+    for (unsigned i = 0; i < e; i++) v[i] = base_init;
+    for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
+    if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+    if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+#else
+    for (unsigned i = 0; i < e; i++) v[i] = base_init;
+    for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
+    if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+    if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+#endif
 }
 
 static inline size_t cscm_values(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t *vals) {
@@ -807,7 +1208,7 @@ static inline size_t cscm_values(const uint8_t *buf, size_t pos, size_t bit_limi
     const size_t rpos = H.rpos;
     uint32_t rk = 0u;
     uint32_t ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
-    if (H.n_ovf) next_ov_idx = cscm_ovf_read(buf, &H, 0u, m, &next_ov_val);
+    if (H.n_ovf && H.ovf_mode == 0u) next_ov_idx = cscm_ovf_read(buf, &H, 0u, m, &next_ov_val);
 
     for (uint32_t o = 0; o < m; o += 64u) {
         unsigned e = m - o < 64u ? m - o : 64u;
@@ -825,27 +1226,26 @@ static inline size_t cscm_values(const uint8_t *buf, size_t pos, size_t bit_limi
             rk += n1;
         }
         uint32_t *v = vals + o;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-        const __m512i inc = _mm512_set1_epi32(1 << k);
-        for (unsigned h = 0; h < e; h += 16u) {
-            __m512i x = _mm512_set1_epi32(1);
-            for (int b = 0; b < k; b++)
-                x = _mm512_mask_add_epi32(x, (__mmask16)(R[b] >> h), x, _mm512_set1_epi32(1 << b));
-            if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
-            if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
-            if (e - h >= 16u) _mm512_storeu_si512((void *)(v + h), x);
-            else _mm512_mask_storeu_epi32((void *)(v + h), (__mmask16)cscm_lowmask(e - h), x);
-        }
-#else
-        for (unsigned i = 0; i < e; i++) v[i] = 1u;
-        for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
-        if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
-        if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
-#endif
-        while (ov_cur < H.n_ovf && next_ov_idx < o + e) {
-            if (next_ov_idx >= o) vals[next_ov_idx] = next_ov_val;
-            ov_cur++;
-            next_ov_idx = (ov_cur < H.n_ovf) ? cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val) : ~0u;
+        cscm_planes_to_u32(R, k, E1, E2, e, 1u, v);
+        if (H.n_ovf) {
+            if (H.ovf_mode == 1u) {
+                uint64_t M_ov = cscm_get_bits(buf, H.pbase + o, e);
+                const unsigned vw = H.val_w;
+                const uint64_t vmb1 = (uint64_t)H.vmax_base + 1ULL;
+                for (uint64_t w = M_ov; w && ov_cur < H.n_ovf; w &= w - 1ULL) {
+                    unsigned bi = (unsigned)ctz64(w);
+                    uint64_t ex = vw ? cscm_get_bits(buf, H.ovf_vals + (size_t)ov_cur * (size_t)vw, vw) : 0ULL;
+                    uint64_t v64 = vmb1 + ex;
+                    v[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
+                    ov_cur++;
+                }
+            } else {
+                while (ov_cur < H.n_ovf && next_ov_idx < o + e) {
+                    if (next_ov_idx >= o) vals[next_ov_idx] = next_ov_val;
+                    ov_cur++;
+                    next_ov_idx = (ov_cur < H.n_ovf) ? cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val) : ~0u;
+                }
+            }
         }
     }
     return end_pos;
@@ -873,8 +1273,14 @@ static inline const uint32_t *cscm_values_sub(const uint8_t *buf, size_t vpos, s
                       : 0u;
     uint32_t ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
     if (H.n_ovf) {
-        ov_cur = cscm_ovf_lower_bound(buf, &H, c0);
-        if (ov_cur < H.n_ovf) next_ov_idx = cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val);
+        if (H.ovf_mode == 1u) {
+            ov_cur = (c_idx > 0u && H.ovf_cw > 0u)
+                         ? (uint32_t)cscm_get_bits(buf, H.ovf_chk + (size_t)(c_idx - 1u) * H.ovf_cw, H.ovf_cw)
+                         : 0u;
+        } else {
+            ov_cur = cscm_ovf_lower_bound(buf, &H, c0);
+            if (ov_cur < H.n_ovf) next_ov_idx = cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val);
+        }
     }
     for (uint32_t o = c0; o < j1; o += 64u) {
         unsigned e = m - o < 64u ? m - o : 64u;
@@ -892,68 +1298,91 @@ static inline const uint32_t *cscm_values_sub(const uint8_t *buf, size_t vpos, s
             rk += n1;
         }
         uint32_t *v = vals + (o - c0);
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-        const __m512i inc = _mm512_set1_epi32(1 << vk);
-        for (unsigned h = 0; h < e; h += 16u) {
-            __m512i x = _mm512_set1_epi32(1);
-            for (int b = 0; b < vk; b++)
-                x = _mm512_mask_add_epi32(x, (__mmask16)(Rb[b] >> h), x, _mm512_set1_epi32(1 << b));
-            if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
-            if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
-            if (e - h >= 16u) _mm512_storeu_si512((void *)(v + h), x);
-            else _mm512_mask_storeu_epi32((void *)(v + h), (__mmask16)cscm_lowmask(e - h), x);
-        }
-#else
-        for (unsigned i = 0; i < e; i++) v[i] = 1u;
-        for (int b = 0; b < vk; b++) { uint64_t w = Rb[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
-        if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
-        if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
-#endif
-        while (ov_cur < H.n_ovf && next_ov_idx < o + e) {
-            if (next_ov_idx >= o) v[next_ov_idx - o] = next_ov_val;
-            ov_cur++;
-            next_ov_idx = (ov_cur < H.n_ovf) ? cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val) : ~0u;
+        cscm_planes_to_u32(Rb, vk, E1, E2, e, 1u, v);
+        if (H.n_ovf) {
+            if (H.ovf_mode == 1u) {
+                uint64_t M_ov = cscm_get_bits(buf, H.pbase + o, e);
+                const unsigned vw = H.val_w;
+                const uint64_t vmb1 = (uint64_t)H.vmax_base + 1ULL;
+                for (uint64_t w = M_ov; w && ov_cur < H.n_ovf; w &= w - 1ULL) {
+                    unsigned bi = (unsigned)ctz64(w);
+                    uint64_t ex = vw ? cscm_get_bits(buf, H.ovf_vals + (size_t)ov_cur * (size_t)vw, vw) : 0ULL;
+                    uint64_t v64 = vmb1 + ex;
+                    v[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
+                    ov_cur++;
+                }
+            } else {
+                while (ov_cur < H.n_ovf && next_ov_idx < o + e) {
+                    if (next_ov_idx >= o) v[next_ov_idx - o] = next_ov_val;
+                    ov_cur++;
+                    next_ov_idx = (ov_cur < H.n_ovf) ? cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val) : ~0u;
+                }
+            }
         }
     }
     return vals + (j0 - c0);
 }
 
-static inline uint32_t cscm_value_at(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t i) {
-    cscm_vh H;
-    cscm_vhdr(buf, pos, bit_limit, m, &H);
-    if (H.all_ones) return 1u;
-    if (H.n_ovf) {
-        uint32_t p = cscm_ovf_lower_bound(buf, &H, i);
-        if (p < H.n_ovf) {
-            uint32_t ov_val = 0u;
-            uint32_t ov_idx = cscm_ovf_read(buf, &H, p, m, &ov_val);
-            if (ov_idx == i) return ov_val;
+/* Point value decode at rank `i` (`0 <= i < m`) given a pre-parsed `cscm_vh *H` (amortizes `cscm_vhdr` across `nf` hits!). */
+static inline uint32_t cscm_value_at_vh(const uint8_t *buf, const cscm_vh *H, uint32_t m, uint32_t i) {
+    if (H->all_ones) return 1u;
+    if (H->n_ovf) {
+        if (H->ovf_mode == 1u) {
+            if (cscm_get_bits(buf, H->pbase + i, 1u)) {
+                uint32_t c = i >> 6;
+                uint32_t o = c << 6;
+                uint32_t ov_rk = (c == 0u || H->ovf_cw == 0u)
+                                     ? 0u
+                                     : (uint32_t)cscm_get_bits(buf, H->ovf_chk + (size_t)(c - 1u) * H->ovf_cw, H->ovf_cw);
+                if (i > o) {
+                    ov_rk += (uint32_t)popcount64(cscm_get_bits(buf, H->pbase + o, i - o));
+                }
+                uint64_t ex = (H->val_w && ov_rk < H->n_ovf)
+                                  ? cscm_get_bits(buf, H->ovf_vals + (size_t)ov_rk * (size_t)H->val_w, H->val_w)
+                                  : 0ULL;
+                uint64_t v64 = (uint64_t)H->vmax_base + 1ULL + ex;
+                return (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
+            }
+        } else {
+            uint32_t p = cscm_ovf_lower_bound(buf, H, i);
+            if (p < H->n_ovf) {
+                uint32_t ov_val = 0u;
+                uint32_t ov_idx = cscm_ovf_read(buf, H, p, m, &ov_val);
+                if (ov_idx == i) return ov_val;
+            }
         }
     }
     uint32_t r = 0u;
-    for (int b = 0; b < (int)H.k; b++) r |= (uint32_t)cscm_get_bits(buf, H.rpos + (size_t)b * (size_t)m + i, 1u) << b;
+    for (int b = 0; b < (int)H->k; b++) r |= (uint32_t)cscm_get_bits(buf, H->rpos + (size_t)b * (size_t)m + i, 1u) << b;
     uint32_t q = 0u;
-    if (H.np_u == 1u) {
-        q = (uint32_t)cscm_get_bits(buf, H.q1pos + i, 1u);
-    } else if (H.np_u == 2u) {
-        if (cscm_get_bits(buf, H.q1pos + i, 1u)) {
+    if (H->np_u == 1u) {
+        q = (uint32_t)cscm_get_bits(buf, H->q1pos + i, 1u);
+    } else if (H->np_u == 2u) {
+        if (cscm_get_bits(buf, H->q1pos + i, 1u)) {
             uint32_t c = i >> 6;
             uint32_t o = c << 6;
-            uint32_t rk = (c == 0u || H.qcw == 0u)
+            uint32_t rk = (c == 0u || H->qcw == 0u)
                               ? 0u
-                              : (uint32_t)cscm_get_bits(buf, H.q2chk + (size_t)(c - 1u) * H.qcw, H.qcw);
+                              : (uint32_t)cscm_get_bits(buf, H->q2chk + (size_t)(c - 1u) * H->qcw, H->qcw);
             if (i > o) {
-                uint64_t w1 = cscm_get_bits(buf, H.q1pos + o, i - o);
+                uint64_t w1 = cscm_get_bits(buf, H->q1pos + o, i - o);
                 rk += (uint32_t)popcount64(w1);
             }
-            q = 1u + (rk < H.q1_cnt ? (uint32_t)cscm_get_bits(buf, H.q2pos + rk, 1u) : 0u);
+            q = 1u + (rk < H->q1_cnt ? (uint32_t)cscm_get_bits(buf, H->q2pos + rk, 1u) : 0u);
         }
     }
-    return 1u + r + (q << H.k);
+    return 1u + r + (q << H->k);
+}
+
+static inline uint32_t cscm_value_at(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t i) {
+    cscm_vh H;
+    cscm_vhdr(buf, pos, bit_limit, m, &H);
+    return cscm_value_at_vh(buf, &H, m, i);
 }
 
 /* Decode one 64-element value chunk `[o, o + e)` for `count == 1` algebraic factoring (`matmul` / `rmatmul`):
-   returns bitmask `gt1` (`bits in 0..e-1` where `count >= 2`), filling `vv[bi]` ONLY for set bits `bi` of `gt1`. */
+   returns bitmask `gt1` (`bits in 0..e-1` where `count >= 2`), filling `vv[bi]` ONLY for set bits `bi` of `gt1`.
+   Guard #2: uses parallel SIMD `cscm_planes_to_u32` when `H->k >= 5` and fast sparse bit-scan when `H->k < 5`. */
 static inline uint64_t cscm_vchunk_gt1(const uint8_t *buf, const cscm_vh *H, uint32_t m, uint32_t o, unsigned e,
                                        uint32_t *rk, uint32_t *ov_cur, uint32_t *next_ov_idx, uint32_t *next_ov_val,
                                        uint32_t vv[64]) {
@@ -977,35 +1406,55 @@ static inline uint64_t cscm_vchunk_gt1(const uint8_t *buf, const cscm_vh *H, uin
         *rk += n1;
     }
     uint64_t gt1 = (r_or | E1) & emask;
-    const int has_ov = (*ov_cur < H->n_ovf && *next_ov_idx < o + e);
-    if (!gt1 && !has_ov) return 0ULL;
+    uint64_t M_ov = (H->n_ovf && H->ovf_mode == 1u) ? (cscm_get_bits(buf, H->pbase + o, e) & emask) : 0ULL;
+    const int has_ov0 = (H->n_ovf && H->ovf_mode == 0u && *ov_cur < H->n_ovf && *next_ov_idx < o + e);
+    if (!gt1 && !M_ov && !has_ov0) return 0ULL;
+
     if (gt1) {
+        if (vk >= 5) {
+            cscm_planes_to_u32(Rb, vk, E1, E2, e, 1u, vv);
+        } else {
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-        const __m512i inc = _mm512_set1_epi32(1 << vk);
-        for (unsigned h = 0; h < e; h += 16u) {
-            if (!((gt1 >> h) & 0xFFFFu)) continue;
-            __m512i x = _mm512_set1_epi32(1);
-            for (int b = 0; b < vk; b++)
-                x = _mm512_mask_add_epi32(x, (__mmask16)(Rb[b] >> h), x, _mm512_set1_epi32(1 << b));
-            if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
-            if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
-            _mm512_storeu_si512((void *)(vv + h), x);
-        }
+            const __m512i inc = _mm512_set1_epi32(1 << vk);
+            for (unsigned h = 0; h < e; h += 16u) {
+                if (!((gt1 >> h) & 0xFFFFu)) continue;
+                __m512i x = _mm512_set1_epi32(1);
+                for (int b = 0; b < vk; b++)
+                    x = _mm512_mask_add_epi32(x, (__mmask16)(Rb[b] >> h), x, _mm512_set1_epi32(1 << b));
+                if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
+                if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
+                _mm512_storeu_si512((void *)(vv + h), x);
+            }
 #else
-        for (uint64_t w = gt1; w; w &= w - 1ULL) vv[ctz64(w)] = 1u;
-        for (int b = 0; b < vk; b++) { uint64_t w = Rb[b]; while (w) { vv[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
-        if (E1) { uint64_t w = E1; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
-        if (E2) { uint64_t w = E2; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
+            for (uint64_t w = gt1; w; w &= w - 1ULL) vv[ctz64(w)] = 1u;
+            for (int b = 0; b < vk; b++) { uint64_t w = Rb[b]; while (w) { vv[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
+            if (E1) { uint64_t w = E1; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
+            if (E2) { uint64_t w = E2; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
 #endif
-    }
-    while (*ov_cur < H->n_ovf && *next_ov_idx < o + e) {
-        if (*next_ov_idx >= o) {
-            unsigned bi = (unsigned)(*next_ov_idx - o);
-            vv[bi] = *next_ov_val;
-            gt1 |= (1ULL << bi);
         }
-        (*ov_cur)++;
-        *next_ov_idx = (*ov_cur < H->n_ovf) ? cscm_ovf_read(buf, H, *ov_cur, m, next_ov_val) : ~0u;
+    }
+
+    if (M_ov) {
+        const unsigned vw = H->val_w;
+        const uint64_t vmb1 = (uint64_t)H->vmax_base + 1ULL;
+        gt1 |= M_ov;
+        for (uint64_t w = M_ov; w && *ov_cur < H->n_ovf; w &= w - 1ULL) {
+            unsigned bi = (unsigned)ctz64(w);
+            uint64_t ex = vw ? cscm_get_bits(buf, H->ovf_vals + (size_t)(*ov_cur) * (size_t)vw, vw) : 0ULL;
+            uint64_t v64 = vmb1 + ex;
+            vv[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
+            (*ov_cur)++;
+        }
+    } else if (has_ov0) {
+        while (*ov_cur < H->n_ovf && *next_ov_idx < o + e) {
+            if (*next_ov_idx >= o) {
+                unsigned bi = (unsigned)(*next_ov_idx - o);
+                vv[bi] = *next_ov_val;
+                gt1 |= (1ULL << bi);
+            }
+            (*ov_cur)++;
+            *next_ov_idx = (*ov_cur < H->n_ovf) ? cscm_ovf_read(buf, H, *ov_cur, m, next_ov_val) : ~0u;
+        }
     }
     return gt1 & emask;
 }
@@ -1023,7 +1472,7 @@ static inline uint32_t cscm_seg(const uint8_t *buf, cscm_rec *R, int s, uint32_t
     int tag = R->tag[s];
     if (tag == CSCM_TAG_BITMAP64) {
         size_t bpos = cscm_bitmap_bpos(pos, m, U);
-        if (bpos + U > limit) {
+        if (bpos > limit || (size_t)U > limit - bpos) {
             R->corrupt = 1;
             if (vpos) *vpos = limit;
             return 0u;
@@ -1034,29 +1483,47 @@ static inline uint32_t cscm_seg(const uint8_t *buf, cscm_rec *R, int s, uint32_t
             for (; got < m; got++) ids[got] = U - 1u;
         }
         pos = bpos + U;
-    } else if (tag == CSCM_TAG_CRICE64) {
-        pos = cscm_crice_decode(buf, pos, limit, m, U, ids, &R->corrupt);
-    } else if (tag == CSCM_TAG_EF64) {
-        pos = cscm_ef64_decode(buf, pos, limit, m, U, ids, &R->corrupt);
+    } else if (tag == CSCM_TAG_SEF64) {
+        pos = cscm_sef64_decode(buf, pos, limit, m, U, ids, &R->corrupt);
     } else if (tag == CSCM_TAG_ABSEF64) {
         uint32_t z = U - m;
         if (z == 0u) {
             for (uint32_t g = 0; g < U; g++) ids[g] = g;
         } else {
-            pos = cscm_absef_efpos(pos, m, U);
-            pos = cscm_ef_plain_decode(buf, pos, limit, z, U, sc->x, &R->corrupt);
-            uint32_t nw = (U + 63u) >> 6;
-            uint64_t *bm = sc->qbm;
-            for (uint32_t w = 0; w < nw; w++) bm[w] = ~0ULL;
-            if (U & 63u) bm[nw - 1u] = cscm_lowmask(U & 63u);
-            for (uint32_t a = 0; a < z; a++) {
-                uint32_t xa = sc->x[a];
-                if (xa < U) bm[xa >> 6] &= ~(1ULL << (xa & 63u));
+            pos = cscm_absef_sefpos(pos, m, U);
+            uint8_t abs_corrupt = 0;
+            pos = cscm_sef64_decode(buf, pos, limit, z, U, sc->x, &abs_corrupt);
+            if (!abs_corrupt) {
+                /* Bitmap-free contiguous ascending run emission (`[cur, xa)` between sorted absent IDs) */
+                const uint32_t *ax = sc->x;
+                uint32_t cur = 0u, got = 0u;
+                for (uint32_t a = 0; a < z; a++) {
+                    uint32_t xa = ax[a];
+                    if (xa >= U || xa < cur) {
+                        abs_corrupt = 1;
+                        break;
+                    }
+                    uint32_t run = xa - cur;
+                    if (run > m - got) {
+                        abs_corrupt = 1;
+                        break;
+                    }
+                    for (uint32_t t = 0; t < run; t++) ids[got + t] = cur + t;
+                    got += run;
+                    cur = xa + 1u;
+                }
+                if (!abs_corrupt) {
+                    uint32_t tail = U - cur;
+                    if (tail != m - got) {
+                        abs_corrupt = 1;
+                    } else {
+                        for (uint32_t t = 0; t < tail; t++) ids[got + t] = cur + t;
+                    }
+                }
             }
-            uint32_t got = cscm_words_to_ids(bm, nw, m, ids);
-            if (got < m) {
+            if (abs_corrupt) {
                 R->corrupt = 1;
-                for (; got < m; got++) ids[got] = U - 1u;
+                for (uint32_t g = 0; g < m; g++) ids[g] = g;
             }
         }
     } else {

@@ -40,15 +40,13 @@
 #define CSCM_AUX_SEC_OFFSET   544
 #define CSCM_PAD              64
 #define CSCM_MAX_SEG          64
-#define CSCM_MAX_K            7
+#define CSCM_MAX_K            22
 #define CSCM_MAX_OPS          32
 
-/* In-memory segment container tags (0 means inactive segment in `cscm_rec`) */
-#define CSCM_TAG_EMPTY        0
-#define CSCM_TAG_EF64         1
-#define CSCM_TAG_BITMAP64     2
-#define CSCM_TAG_ABSEF64      3
-#define CSCM_TAG_CRICE64      4  /* disk_tag == 0 */
+/* In-memory segment container tags (active segments gated by `R->seg_mask`) */
+#define CSCM_TAG_BITMAP64     0
+#define CSCM_TAG_SEF64        1  /* Present Strict-EF-64 (`2 * m <= U`, 0 bits when `m == U`) */
+#define CSCM_TAG_ABSEF64      2  /* Absent Strict-EF-64 (`2 * m > U`, 0 bits when `m == U`) */
 
 /* Stream header flags (`spec/FORMAT.md` §1.1 & §1.2) */
 #define CSCM_FLAG_POS_MODE        0x01u
@@ -149,13 +147,15 @@ typedef struct {
     uint64_t tab_tag[CSCM_MAX_SEG];
     uint64_t tab_L[CSCM_MAX_SEG];
     uint64_t pos_bits[CSCM_MAX_SEG];
-    uint64_t crice_cp_bits[CSCM_MAX_SEG];
     uint64_t val_bits[CSCM_MAX_SEG];
     uint64_t seg_nnz[CSCM_MAX_SEG];
-    uint64_t n_tag[CSCM_MAX_SEG][4];
+    uint64_t n_tag[CSCM_MAX_SEG][3];
     uint64_t pad_bits;
     uint64_t n_vblocks;
     uint64_t n_all_ones;
+    uint64_t n_k_ext;
+    uint64_t n_ovf_mode0;
+    uint64_t n_ovf_mode1;
     uint64_t n_ovf_entries;
 } cscm_enc_stats;
 

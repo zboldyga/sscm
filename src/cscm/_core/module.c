@@ -1111,17 +1111,16 @@ static PyObject *cscm_enc_stats_to_dict(const cscm_enc_stats *st, int S) {
     PyObject *d = PyDict_New();
     if (!d) return NULL;
     uint64_t tab_m_sum = 0, tab_tag_sum = 0, tab_L_sum = 0;
-    uint64_t pos_sum = 0, cp_sum = 0, val_sum = 0, nnz_sum = 0;
-    uint64_t n_tag_tot[4] = {0, 0, 0, 0};
+    uint64_t pos_sum = 0, val_sum = 0, nnz_sum = 0;
+    uint64_t n_tag_tot[3] = {0, 0, 0};
     for (int s = 0; s < S; s++) {
         tab_m_sum += st->tab_m[s];
         tab_tag_sum += st->tab_tag[s];
         tab_L_sum += st->tab_L[s];
         pos_sum += st->pos_bits[s];
-        cp_sum += st->crice_cp_bits[s];
         val_sum += st->val_bits[s];
         nnz_sum += st->seg_nnz[s];
-        for (int t = 0; t < 4; t++) n_tag_tot[t] += st->n_tag[s][t];
+        for (int t = 0; t < 3; t++) n_tag_tot[t] += st->n_tag[s][t];
     }
     #define ST_SET(k, v) do { \
         PyObject *_o = PyLong_FromUnsignedLongLong((unsigned long long)(v)); \
@@ -1133,17 +1132,21 @@ static PyObject *cscm_enc_stats_to_dict(const cscm_enc_stats *st, int S) {
     ST_SET("tab_tag_bits", tab_tag_sum);
     ST_SET("tab_L_bits", tab_L_sum);
     ST_SET("pos_bits", pos_sum);
-    ST_SET("crice_cp_bits", cp_sum);
+    ST_SET("crice_cp_bits", 0ULL);
     ST_SET("val_bits", val_sum);
     ST_SET("pad_bits", st->pad_bits);
     ST_SET("seg_nnz", nnz_sum);
     ST_SET("n_vblocks", st->n_vblocks);
     ST_SET("n_all_ones", st->n_all_ones);
+    ST_SET("n_k_ext", st->n_k_ext);
+    ST_SET("n_ovf_mode0", st->n_ovf_mode0);
+    ST_SET("n_ovf_mode1", st->n_ovf_mode1);
     ST_SET("n_ovf_entries", st->n_ovf_entries);
-    ST_SET("n_crice64", n_tag_tot[0]);
+    ST_SET("n_bitmap64", n_tag_tot[0]);
+    ST_SET("n_sef64", n_tag_tot[1]);
     ST_SET("n_ef64", n_tag_tot[1]);
-    ST_SET("n_bitmap64", n_tag_tot[2]);
-    ST_SET("n_absef64", n_tag_tot[3]);
+    ST_SET("n_absef64", n_tag_tot[2]);
+    ST_SET("n_crice64", 0ULL);
     #undef ST_SET
     return d;
 }

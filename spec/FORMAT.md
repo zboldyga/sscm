@@ -1,10 +1,10 @@
-# CSCM Binary Format Specification (`v1.0`)
+# CSCM Binary Format Specification (`v1.0` — `2codec-lean`)
 
-Status: **Frozen for `v1.0.x`** (`version_major = 1`, `version_minor = 0`).
+Status: **Finalized `2codec-lean` Wire Specification** (`version_major = 1`, `version_minor = 0`).
 
 A Compressed Sparse Count Matrix (`CSCM`) store represents an immutable `N x G` 2D non-negative integer count matrix (`0 <= count <= 2^32 - 1`) in two self-contained little-endian byte streams:
 
-1. **`data` (`CSCMDAT\x01`)**: 64-byte framed header followed by `N` concatenated, byte-aligned `S2c` compressed row records.
+1. **`data` (`CSCMDAT\x01`)**: 64-byte framed header followed by `N` concatenated, byte-aligned `2codec-lean` compressed row records.
 2. **`aux` (`CSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 `FOR-256`/Rice-compressed metadata sections (`row_byte_len`, `cell_nnz`, `cell_excess`, `gene_nnz_st`, `src_of_stored`, and optional `row_order`).
 
 All multi-byte integers are unsigned or two's-complement signed **little-endian**. All bitstreams are **LSB-first** within bytes (`bit_pos` resides at byte `bit_pos >> 3`, bit `bit_pos & 7`).
@@ -23,7 +23,7 @@ All multi-byte integers are unsigned or two's-complement signed **little-endian*
 | `12..13` | `uint8` | `endianness` | `1` = little-endian (readers MUST reject `!= 1`). |
 | `13..14` | `uint8` | `S` | Active feature segments (`0 <= S <= 64`; `S == 0` iff `total_nnz == 0`). |
 | `14..15` | `uint8` | `ndense` | Dense bitmap segments `[0, ndense)` (`0 <= ndense <= S`). |
-| `15..16` | `uint8` | `flags` | Bit `0`: `pos_mode` (`0` = CRice-64 enabled, `1` = disabled). Bits `1..7` MUST be `0`. |
+| `15..16` | `uint8` | `flags` | Bit `0`: legacy `pos_mode` flag (preserved across `data` and `aux`). Bits `1..7` MUST be `0`. |
 | `16..24` | `uint64` | `n_rows` | Logical row count `N` (`0 <= N <= 2^62`). |
 | `24..32` | `uint64` | `n_cols` | Logical column count `G` (`0 <= G <= 2^31 - 1`). |
 | `32..40` | `uint64` | `total_nnz` | Total stored nonzeros across all `N` rows (`0 <= total_nnz <= N * G`). |
@@ -102,48 +102,66 @@ Given `n` `uint32` integers (`0` bytes when `n == 0`), values are partitioned in
 
 ---
 
-## 3. `S2c` Cell Record Bitstream (`data[64 + row_byte_off[r] : 64 + row_byte_off[r+1]]`)
+## 3. `2codec-lean` Cell Record Bitstream (`data[64 + row_byte_off[r] : 64 + row_byte_off[r+1]]`)
 
 Let `b0 = row_byte_off[r]`, `b1 = row_byte_off[r+1]`, `rec_bytes = b1 - b0`:
 
 - **Empty Row (`cell_nnz[r] == 0`):** `rec_bytes == 0` (`0` bits).
 - **Non-Empty Row (`cell_nnz[r] >= 1`):** `rec_bytes >= 1`, starting at bit `0` of `rec = data + 64 + b0`:
-  1. **`seg_mask` (`S` bits):** Bit `s` (`0 <= s < S`) is `1` iff segment `s` has `m_s >= 1` nonzeros in row `r` (`seg_mask != 0`).
-  2. **Zone 0 — Active Segment Headers** (for each set bit `s` of `seg_mask` in ascending order):
-     - `(m_s - 1)` in `wm[s]` bits (`m_s = 1` when `wm[s] == 0`). Readers MUST verify `1 <= m_s <= U_s = seg_lo[s+1] - seg_lo[s]`.
-     - If `s >= ndense`: `disk_tag` in `2` bits (`0` = `CRice-64`, `1` = `EF-64`, `2` = `Bitmap-64`, `3` = `Absent-EF-64`). If `s < ndense`, `disk_tag` is implicitly `2` (`Bitmap-64`) and `0` tag bits are stored.
-     - `L_s` in `wl[s]` bits: exact bit length of segment `s`'s payload in Zone 1.
+  1. **Zone 0 — Record Mask, Packed 1-Bit Sparse Tags, & Active Segment Table:**
+     - **`seg_mask` (`S` bits):** Bit `s` (`0 <= s < S`) is `1` iff segment `s` has `m_s >= 1` nonzeros in row `r` (`seg_mask != 0`).
+     - **`tag_bits` (`n_sp` bits, where `n_sp = popcount(seg_mask & ~((1 << ndense) - 1)) <= 64`):** A single contiguous `n_sp`-bit word (`0` bits when `n_sp == 0`). Bit `j` (`0 <= j < n_sp`) corresponds to the `j`-th active sparse segment `s >= ndense` in ascending order:
+       - `tbit == 0`: **`Bitmap-64`** (`CSCM_TAG_BITMAP64 = 0`).
+       - `tbit == 1`: **`Minority-SEF-64`**, whose polarity is implied by `(m_s, U_s)` with `0` extra bits:
+         - `2 * m_s <= U_s`: **`Present SEF-64`** (`CSCM_TAG_SEF64 = 1`).
+         - `2 * m_s > U_s`: **`Absent SEF-64`** (`CSCM_TAG_ABSEF64 = 2`).
+       - Dense bands (`s < ndense`) store `0` tag bits and always use **`Bitmap-64`** (`0`).
+     - **Active Segment `(m_s, L_s)` Entries** (for each set bit `s` of `seg_mask` in ascending order):
+       - `(m_s - 1)` in `wm[s]` bits (`m_s = 1` when `wm[s] == 0`). Readers MUST verify `1 <= m_s <= U_s = seg_lo[s+1] - seg_lo[s]`.
+       - `L_s` in `wl[s]` bits: exact bit length of segment `s`'s payload in Zone 1.
+
+  2. **Strict Elias-Fano Primitive (`SEF-64(seq, k, U)` for strictly ascending `0 <= seq[0] < ... < seq[k-1] < U`):**
+     - If `k == 0` or `k == U`: **`0` bits** (`seq[i] = i` when `k == U`).
+     - If `0 < k < U`: transform to non-decreasing `y[i] = seq[i] - i` in `[0, Z]` where `Z = U - k`:
+       - Deterministic low-bit width `l in 0 .. bit_length(Z)` (`0` header bits): let `max_l = bit_length(Z)`, `d = max_l - bit_length(k)`, `lo = max(0, d - 1)`, `hi = min(max_l - 1, max(0, d + 1))`; choose the smallest `l in lo .. hi` minimizing `k * (l + 1) + (Z >> l)`, or `max_l` if `k * max_l` is strictly smaller.
+       - Let `max_hq = Z >> l`.
+       - `k` consecutive `l`-bit low parts `y[i] & ((1 << l) - 1)` (`0` bits when `l == 0`).
+       - If `max_hq > 0`:
+         - Let `ncp = (k - 1) >> 6` and `pcw = bit_length(max_hq)` if `k > 64` else `0`.
+         - `ncp` consecutive `pcw`-bit checkpoints storing `y[64 * (c + 1)] >> l` (`0 <= c < ncp`).
+         - `(k + max_hq)`-bit unary high bit-array with `1` bits at `(y[i] >> l) + i` for `i = 0 .. k - 1` (`0`s elsewhere).
+
   3. **Zone 1 — Active Segment Payloads** (for each set bit `s` of `seg_mask` in ascending order, `L_s` bits total; let `m = m_s`, `U = U_s`, `ncp = (m - 1) >> 6`):
      - **Position Container (`0 <= ids[0] < ... < ids[m-1] < U`):**
-       - `disk_tag == 0` (**`CRice-64`**, valid only when `s >= ndense && pos_mode == 0 && U <= 65535`):
-         - `k` (`4` bits, `0..15`).
-         - If `m > 64`: `u_tot` (`16` bits).
-         - If `m > 64`: `ncp` 32-bit checkpoints `(ids[64*c + 63] & 0xFFFF) | (u_acc << 16)`.
-         - If `k > 0`: `m` `k`-bit gap remainders (`gaps[0] = ids[0]`, `gaps[i] = ids[i] - ids[i-1] - 1`).
-         - Unary gap quotients (`u_tot` bits): `(gaps[i] >> k)` zero bits + `1` bit for `i = 0..m-1`.
-       - `disk_tag == 1` (**`EF-64`**):
-         - `l = max(0, bit_length(U // m) - 1)`, `max_hq = (U - 1) >> l`, `pcw = bit_length(max_hq)` if `m > 64` else `0`.
-         - `m` `l`-bit low parts `ids[i] & ((1 << l) - 1)`.
-         - `ncp` `pcw`-bit checkpoints `ids[64*(c+1)] >> l` (when `m > 64 && pcw > 0`).
-         - `(m + max_hq)`-bit high unary bitvector with `1`s at `(ids[i] >> l) + i`.
-       - `disk_tag == 2` (**`Bitmap-64`**):
-         - If `m > 64 && U > 1024`: `ncp` checkpoints of `bit_length(U - 1)` bits storing `ids[64*(c+1)]`.
-         - `U`-bit presence bitmap (`bit g == 1` iff `g` is present).
-       - `disk_tag == 3` (**`Absent-EF-64`**, valid when `s >= ndense` and every 64-present-entry window spans `<= 1024` local IDs):
-         - If `m == U`: `0` bits (`ids[i] = i`).
-         - If `m < U` (`z = U - m`): if `m > 64`, `ncp` checkpoints of `bit_length(U - 1)` bits storing `ids[64*(c+1)]`, followed by uncheckpointed `EF(z, U)` over the `z` absent local IDs.
-     - **Value Block (`vals[0..m-1] >= 1`):**
+       - **`Bitmap-64`** (`tag == 0`):
+         - If `m > 64 && U > 1024`: `ncp` checkpoints of `bit_length(U - 1)` bits storing `ids[64 * (c + 1)]`.
+         - `U`-bit presence bitmap (`bit g == 1` iff `g` is present; `popcount == m`).
+       - **`Present SEF-64`** (`tag == 1`, `s >= ndense && 2 * m <= U`):
+         - `SEF-64(ids, m, U)`.
+       - **`Absent SEF-64`** (`tag == 2`, `s >= ndense && 2 * m > U`):
+         - If `m == U`: **`0` bits** (`ids[i] = i`).
+         - If `m < U` (`z = U - m`):
+           - If `m > 64`: `ncp` present-column checkpoints of `bit_length(U - 1)` bits storing `ids[64 * (c + 1)]`.
+           - `SEF-64(abs_ids, z, U)` over the `z` strictly ascending absent local IDs `[0, U) \ ids` (note: encoder selects `Absent SEF-64` iff `ab_bits * 5 <= bm_bits * 4`).
+     - **Value Block (`1 <= vals[0..m-1] <= max_value`):**
        - Bit `0` == `1`: **All-ones fast path** (`vals[0..m-1] = 1`, `1` bit total).
-       - Bit `0` == `0`: **7-bit header `vhdr`** (`k = (vhdr >> 1) & 7`, `np_u = (vhdr >> 4) & 3`, `has_ovf = (vhdr >> 6) & 1`, `np_u <= 2`, `vmax_base = (np_u + 1) << k`, `idx_w = bit_length(m - 1)` if `m > 1` else `0`):
-         - `k` transposed remainder bit-planes `R[0..k-1]` of `m` bits each.
+       - Bit `0` == `0`: **7-bit base header `vhdr`** (`k_hdr = (vhdr >> 1) & 7`, `np_u = (vhdr >> 4) & 3`, `has_ovf = (vhdr >> 6) & 1`):
+         - Readers MUST reject `np_u > 2` as `CSCM_ECORRUPT`.
+         - **Escape-uncapped `k in 0..22`:** if `k_hdr < 7`, `k = k_hdr` (`0` extra bits); if `k_hdr == 7`, read `4`-bit `k_ext` (`0..15`) immediately after `vhdr` and set `k = 7 + k_ext` (`7..22`).
+         - Let `vmax_base = (np_u + 1) << k` and `idx_w = bit_length(m - 1)` if `m > 1` else `0`.
+         - `k` transposed remainder bit-planes `R[0..k-1]` of `m` bits each (overflow positions MUST store `0` across all base remainder and quotient planes).
          - Quotient planes:
-           - `np_u == 0`: `0` bits.
-           - `np_u == 1`: `E1` bitmap (`m` bits).
-           - `np_u == 2`: `(q1_cnt - 1)` in `idx_w` bits (`1 <= q1_cnt <= m`), `E1` (`m` bits), `ncp` checkpoints of `bit_length(q1_cnt)` bits (if `m > 64`), and `X2` (`q1_cnt` bits).
-         - Overflow patch table (iff `has_ovf == 1`):
-           - `(n_ovf - 1)` in `idx_w` bits (`1 <= n_ovf <= m`), `vw_code` in `5` bits (`val_w = 32` if `vw_code == 31` else `vw_code`).
-           - `n_ovf` strictly ascending `(ov_idx, ov_ext)` pairs of `idx_w + val_w` bits each, setting `vals[ov_idx] = vmax_base + 1 + ov_ext`.
-  4. **Record Padding:** `(8 - (end_bit & 7)) & 7` zero bits; `((end_bit + 7) >> 3)` MUST equal `rec_bytes` and `sum_s m_s` MUST equal `cell_nnz[r]`.
+           - `np_u == 0`: `0` bits (`q[i] = 0`).
+           - `np_u == 1`: `E1` bitmap (`m` bits, `q[i] = E1[i]`).
+           - `np_u == 2`: `(q1_cnt - 1)` in `idx_w` bits (`1 <= q1_cnt <= m`), `E1` (`m` bits, `popcount(E1) == q1_cnt`), `ncp` checkpoints of `bit_length(q1_cnt)` bits (if `m > 64`), and `X2` (`q1_cnt` bits). Base values are `1 + r[i] + (q[i] << k)`.
+         - **Dual-Mode Overflow Table** (iff `has_ovf == 1`):
+           - `ovf_mode` (`1` bit), `(n_ovf - 1)` (`idx_w` bits, `1 <= n_ovf <= m`), and `vw_code` (`5` bits, `val_w = 32` if `vw_code == 31` else `vw_code`).
+           - `ovf_mode == 0` (**Sparse `(idx_w, val_w)` pairs**): `n_ovf` strictly ascending `(ov_idx, ov_ext)` pairs of `idx_w + val_w` bits each, setting `vals[ov_idx] = vmax_base + 1 + ov_ext` (`< 2^32`).
+           - `ovf_mode == 1` (**Dense bitmask + checkpoints + packed excesses**):
+             - `ovf_mask` (`m` bits, `popcount(ovf_mask) == n_ovf`).
+             - If `m > 64`: `ncp` checkpoints of `bit_length(n_ovf)` bits storing cumulative `popcount(ovf_mask[0 : 64 * (c + 1)])`.
+             - `n_ovf` consecutive `val_w`-bit unsigned `ov_ext` values (`0` bits when `val_w == 0`), setting `vals[i] = vmax_base + 1 + ov_ext[rank]` (`< 2^32`) at each set bit `i` of `ovf_mask`.
+  4. **Record Padding:** `(8 - (end_bit & 7)) & 7` zero bits; `((end_bit + 7) >> 3)` MUST equal `rec_bytes`, `sum_s m_s` MUST equal `cell_nnz[r]`, and `sum_{s, j} vals_{s, j}` MUST equal `cell_total[r]`.
 
 ---
 
