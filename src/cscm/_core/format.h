@@ -48,6 +48,10 @@
 #define CSCM_TAG_SEF64        1  /* Present Strict-EF-64 (`2 * m <= U`, 0 bits when `m == U`) */
 #define CSCM_TAG_ABSEF64      2  /* Absent Strict-EF-64 (`2 * m > U`, 0 bits when `m == U`) */
 
+/* Speed guard for `Absent-SEF-64`: selected iff `ab * CSCM_ABSEF_GUARD_NUM <= bmb * CSCM_ABSEF_GUARD_DEN` */
+#define CSCM_ABSEF_GUARD_NUM  5
+#define CSCM_ABSEF_GUARD_DEN  4
+
 /* Stream header flags (`spec/FORMAT.md` §1.1 & §1.2) */
 #define CSCM_FLAG_POS_MODE        0x01u
 #define CSCM_FLAG_GENE_NNZ_EXACT  0x02u

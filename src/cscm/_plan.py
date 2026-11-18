@@ -22,10 +22,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
-MAX_SEG = 64
-CSCM_MAX_K = 22
-_N_VAL_OCT = 25
-_K_CANDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, 22)
+from ._lib import M as _cscm
+
+MAX_SEG: int = _cscm.MAX_SEG
+MAX_K: int = _cscm.MAX_K
+CSCM_MAX_K: int = MAX_K
+ABSEF_GUARD_NUM: int = _cscm.ABSEF_GUARD_NUM
+ABSEF_GUARD_DEN: int = _cscm.ABSEF_GUARD_DEN
+_N_VAL_OCT = CSCM_MAX_K + 3
+_K_CANDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, CSCM_MAX_K)
 _SEG_DECODE_AMORT_BITS = 6.0
 
 
@@ -404,7 +409,7 @@ def _sparse_cost_matrix(
     )
     c_sef = np.where(Z < 0.5, 0.0, c_sef_plain)
 
-    # 3. Speed-Guarded Absent-SEF-64 (tbit == 1 when 2 * m > U): 5 * ab <= 4 * bmb
+    # 3. Speed-Guarded Absent-SEF-64 (tbit == 1 when 2 * m > U): ABSEF_GUARD_NUM * ab <= ABSEF_GUARD_DEN * bmb
     qz = np.maximum(1.0, np.floor(m_act / np.maximum(Z, 1.0)))
     lz = np.maximum(0, np.floor(np.log2(qz)).astype(np.int64))
     max_hq_z = np.floor(m_act / np.ldexp(1.0, lz))
@@ -416,7 +421,7 @@ def _sparse_cost_matrix(
         Z * lz + np.where(max_hq_z >= 1.0, ncp_z * pcw_z + Z + max_hq_z, 0.0),
     )
     ab_raw = np.where(Z < 0.5, 0.0, aef_cp + ab_sef)
-    c_aef = np.where(ab_raw * 5.0 <= c_bm * 4.0, ab_raw, INF)
+    c_aef = np.where(ab_raw * float(ABSEF_GUARD_NUM) <= c_bm * float(ABSEF_GUARD_DEN), ab_raw, INF)
 
     pos_act = np.where(2.0 * m_act <= Uf, np.minimum(c_bm, c_sef), np.minimum(c_bm, c_aef))
 

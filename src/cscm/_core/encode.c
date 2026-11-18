@@ -938,7 +938,7 @@ static int cscm_encode_row_from_sorted_st(
             }
         } else {
             uint64_t ab = cscm_absef64_bits(m, U);
-            if (ab * 5ULL <= bmb * 4ULL) {
+            if (ab * (uint64_t)CSCM_ABSEF_GUARD_NUM <= bmb * (uint64_t)CSCM_ABSEF_GUARD_DEN) {
                 P->tag = CSCM_TAG_ABSEF64;
                 P->pos_bits = ab;
             } else {

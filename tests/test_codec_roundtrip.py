@@ -968,3 +968,38 @@ def test_validate_and_ref_decoder_reject_corrupt_kext_and_ovf_mode1():
                 _ = fn()
             except (CorruptFormatError, ValueError):
                 pass
+
+
+def test_plan_wire_and_guard_constants_match_c_core():
+    """Verify `_plan.py` imports wire & speed-guard constants from `_cscm` and `compute_widths` respects C bounds."""
+    from cscm import _plan
+
+    assert _plan.MAX_SEG == M.MAX_SEG == 64
+    assert _plan.MAX_K == _plan.CSCM_MAX_K == M.MAX_K == 22
+    assert _plan.ABSEF_GUARD_NUM == M.ABSEF_GUARD_NUM == 5
+    assert _plan.ABSEF_GUARD_DEN == M.ABSEF_GUARD_DEN == 4
+    assert _plan._K_CANDS[-1] == M.MAX_K
+
+    # Verify `compute_widths` bounds never trigger `CSCM_EOVERFLOW` in `cscm_encode_csr_payload`
+    # across boundary values (`1`, `1 << MAX_K`, `(1 << MAX_K) + 1`, `0xFFFFFFFF`).
+    for vmax in (1, 1 << M.MAX_K, (1 << M.MAX_K) + 1, 0xFFFFFFFF):
+        U = 128
+        vals = np.ones(U, dtype=np.uint32)
+        vals[0] = np.uint32(vmax)
+        vals[1::3] = np.uint32(min(vmax, (1 << M.MAX_K) + 7))
+        seg_lo = np.array([0, U], dtype=np.int32)
+        emax = int((vals.astype(np.uint64) - 1).sum())
+        for ndense in (0, 1):
+            wm, wl = _plan.compute_widths(seg_lo, ndense, max_row_nnz=U, max_value=vmax, max_cell_excess=emax)
+            assert 1 <= int(wl[0]) <= 32
+            assert int(wm[0]) == _bw(U - 1)
+            src_id = np.arange(U, dtype=np.int32)
+            lay = (U, 1, ndense, 256, 256, vmax, 0, 1, 0, (0, U), (int(wm[0]),), (int(wl[0]),))
+            ip = np.array([0, U], dtype=np.int32)
+            rlen = np.zeros(1, dtype=np.uint32)
+            cnnz = np.zeros(1, dtype=np.uint32)
+            ctot = np.zeros(1, dtype=np.uint64)
+            payload = M.encode_csr_payload(
+                lay, src_id, src_id, 1, ip, 0, src_id, 0, vals, M.IN_U32, None, 1, rlen, cnnz, ctot
+            )
+            assert len(bytes(payload)) == int(rlen[0]) > 0
