@@ -806,6 +806,29 @@ static inline uint32_t cscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos
     if (ef_pos > bit_limit || pbits > (uint64_t)(bit_limit - ef_pos)) return 0u;
     if (need_vpos) *vpos_out = ef_pos + (size_t)pbits;
 
+    /* Fast path when `z <= 64`: decode all `z` absent positions in one SIMD pass and merge in O(nw + z)! */
+    if (z <= 64u) {
+        uint32_t abs_ids[64];
+        uint8_t cor = 0u;
+        cscm_sef64_decode(buf, ef_pos, bit_limit, z, U, abs_ids, &cor);
+        if (cor) return 0u;
+        uint32_t a = 0u, nf_fast = 0u;
+        for (int w = 0; w < nw; w++) {
+            uint32_t target = want_ids[w];
+            while (a < z && abs_ids[a] < target) a++;
+            if (a < z && abs_ids[a] == target) {
+                a++;
+                continue;
+            }
+            uint32_t rk = (target >= a) ? (target - a) : 0u;
+            if (rk >= m) rk = m - 1u;
+            out_ranks[nf_fast] = rk;
+            out_widx[nf_fast] = (uint32_t)w;
+            nf_fast++;
+        }
+        return nf_fast;
+    }
+
     const int l_a = cscm_sef_l(z, U);
     const uint32_t max_hq_a = (uint32_t)((uint64_t)m >> l_a);
     const uint32_t ncp_a = (z - 1u) >> 6;

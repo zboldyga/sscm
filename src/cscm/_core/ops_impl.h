@@ -2609,7 +2609,7 @@ static void cscm_csc_win_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
 
-            if (ctx->use_seek && R.m[s] > 16u * (uint32_t)ctx->seek_plan->nw[s]) {
+            if (ctx->use_seek) {
                 int need_v = (ctx->pass == 1 || ctx->nz_only);
                 uint32_t nf = cscm_seek_seg_entries(buf, &R, s, glo, U, ctx->seek_plan, need_v, sc,
                                                     seek_co, seek_sid, seek_v);
@@ -2818,7 +2818,7 @@ static void cscm_dense_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             int s = ctz64(mk);
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
-            if (ctx->use_seek && R.m[s] > 16u * (uint32_t)ctx->seek_plan->nw[s]) {
+            if (ctx->use_seek) {
                 uint32_t nf = cscm_seek_seg_entries(buf, &R, s, glo, U, ctx->seek_plan, 1, sc,
                                                     seek_co, seek_sid, seek_v);
                 for (uint32_t t = 0; t < nf; t++) {
