@@ -4598,7 +4598,7 @@ static int cscm_wilcoxon(
         int32_t M_win = 0;
         if (by_sid) {
             uint64_t acc_nnz = 0ULL;
-            int64_t lim = (W_tot - c0 < M_max) ? (c0 + M_max) : W_tot;
+            int64_t lim = (W_tot - c0 > M_max) ? (c0 + M_max) : W_tot;
             int64_t cur_s = c0;
             while (cur_s < lim) {
                 int32_t co = V->col_of_stored ? V->col_of_stored[cur_s] : St->L.src_of_stored[cur_s];
