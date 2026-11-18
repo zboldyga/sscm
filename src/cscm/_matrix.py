@@ -1809,7 +1809,63 @@ class CSCMMatrix:
 
         return out[:, 0] if is_1d else out
 
+    def _layer1_matmul_sparse(self, W: sp.spmatrix | sp.sparray) -> np.ndarray:
+        """Compute dense `[R, k]` Layer-1 product `Z @ W_sparse` (`P6` `score_genes`) without materializing `Z`."""
+        assert not self._T
+        w_csr = W.tocsr()
+        if w_csr.shape[0] != self._base_cols:
+            raise ValueError(f"Dimension mismatch in matmul_sparse: {self.shape} @ {w_csr.shape}")
+        R, C = self._base_rows, self._base_cols
+        k = int(w_csr.shape[1])
+        d_dt = np.dtype("float32") if (w_csr.dtype == np.float32 and self.dtype == np.float32 and not self.has_offset) else np.dtype("float64")
+        out = np.zeros((R, k), dtype=d_dt)
+        if R == 0 or C == 0 or k == 0 or w_csr.nnz == 0:
+            return out
+
+        ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
+        idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
+        dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
+        w_nnz = int(len(dat))
+        tag = M.OK_F32 if d_dt == np.dtype("float32") else M.OK_F64
+        nt = get_num_threads()
+
+        if self._multi is not None:
+            for sub, out_r in self._iter_partitions():
+                y_sub = np.zeros((len(out_r), k), dtype=d_dt)
+                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64")))
+                M.matmul_sparse(cv, ip, idx, dat, w_nnz, k, tag, nt, y_sub, k)
+                out[out_r] = y_sub
+        else:
+            cv = self._core_view(force_f64=(d_dt == np.dtype("float64")))
+            M.matmul_sparse(cv, ip, idx, dat, w_nnz, k, tag, nt, out, k)
+        return out
+
+    def matmul_sparse(self, other: sp.spmatrix | sp.sparray) -> np.ndarray:
+        """Compute dense `self @ W_sparse` directly from compressed records without materializing `self.tocsr()`."""
+        if not sp.issparse(other):
+            return self.__matmul__(other)
+        if other.shape[0] != self.shape[1]:
+            raise ValueError(f"matmul shape mismatch: {self.shape} @ {other.shape}")
+        out_dt = (
+            np.dtype("float32")
+            if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
+            else np.dtype("float64")
+        )
+        if self._T:
+            # `(Z.T) @ W_sparse = (W_sparse.T @ Z).T`: dense if small `other.shape[1]`
+            return self.__matmul__(other.toarray())
+        res = self._layer1_matmul_sparse(other)
+        if self.has_offset:
+            w_dense = other.toarray().astype(np.float64, copy=False)
+            res = res.astype(np.float64, copy=False)
+            for sub, out_r in self._iter_partitions():
+                if sub._pipe.offset is not None:
+                    res[out_r, :] += sub._pipe.offset.matmat(w_dense)
+        return res.astype(out_dt, copy=False)
+
     def __matmul__(self, other) -> np.ndarray:
+        if sp.issparse(other):
+            return self.matmul_sparse(other)
         arr = np.asarray(other)
         if arr.ndim not in (1, 2):
             raise ValueError(f"CSCMMatrix @ other requires a 1D or 2D array, got {arr.ndim}D")

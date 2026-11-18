@@ -2024,6 +2024,305 @@ static int cscm_matmul(
     return rc;
 }
 
+/* Sparse-RHS SpMM (`Y_dense = V @ W_csr`, `P6` `score_genes`): pre-permutes `W_csr` into stored-column CSR `W_st`
+   (`~0.8 MB` in L2 cache for `512` pathways) + active-segment pruning + `all_ones` / `gt1` factoring. */
+typedef struct {
+    const cscm_store *St;
+    const cscm_view *V;
+    int dtype_tag;
+    int ncols;
+    int fast_gt1;
+    uint64_t w_mask;
+    const int64_t *w_indptr;
+    const int32_t *w_indices;
+    const double *w_data;
+    const int64_t *st_ptr;
+    const int32_t *st_col;
+    const double *st_val_d;
+    const float *st_val_f;
+    void *Y;
+    int64_t ldy;
+    int64_t block_rows;
+} cscm_sp_matmul_ctx;
+
+static void cscm_matmul_sparse_item(void *vctx, int64_t blk, cscm_scratch *sc) {
+    cscm_sp_matmul_ctx *ctx = (cscm_sp_matmul_ctx *)vctx;
+    const cscm_store *St = ctx->St;
+    const cscm_view *V = ctx->V;
+    const int K = ctx->ncols;
+    const int64_t r0 = blk * ctx->block_rows;
+    const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
+    cscm_row_lut lut = {0};
+    uint32_t vv[64];
+
+    if (ctx->fast_gt1) {
+        const int64_t *st_ptr = ctx->st_ptr;
+        const int32_t *st_col = ctx->st_col;
+        for (int64_t ro = r0; ro < r1; ro++) {
+            int64_t sr = cscm_view_stored_row(St, V, ro);
+            if (ctx->dtype_tag == CSCM_OK_F32) {
+                memset((float *)ctx->Y + ro * ctx->ldy, 0, sizeof(float) * (size_t)K);
+            } else {
+                memset((double *)ctx->Y + ro * ctx->ldy, 0, sizeof(double) * (size_t)K);
+            }
+            cscm_rec R;
+            const uint8_t *buf = cscm_rec_open_mask(St, sr, ctx->w_mask, &R);
+            uint64_t mk = R.seg_mask & ctx->w_mask;
+            if (!mk) continue;
+
+            double w1_d = 1.0;
+            if (V->eval_mode != CSCM_EVAL_RAW) {
+                cscm_lut_init(&lut, V, ro);
+                w1_d = cscm_lut_eval_row(&lut, V, 1u);
+            }
+
+            if (ctx->dtype_tag == CSCM_OK_F32) {
+                float *yr = (float *)ctx->Y + ro * ctx->ldy;
+                const float *sv = ctx->st_val_f;
+                float w1f = (float)w1_d;
+                for (; mk; mk &= mk - 1ULL) {
+                    int s = ctz64(mk);
+                    uint32_t glo = (uint32_t)St->L.seg_lo[s];
+                    uint32_t U = cscm_seg_u(St, s);
+                    size_t vpos = 0u;
+                    uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                    if (!m) continue;
+                    cscm_vh H;
+                    cscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+
+                    if (H.all_ones) {
+                        for (uint32_t j = 0; j < m; j++) {
+                            uint32_t sid = glo + sc->ids[j];
+                            for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1f * sv[p];
+                        }
+                        continue;
+                    }
+                    uint32_t rk = 0u, ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
+                    if (H.n_ovf && H.ovf_mode == 0u) next_ov_idx = cscm_ovf_read(buf, &H, 0u, m, &next_ov_val);
+                    for (uint32_t o = 0; o < m; o += 64u) {
+                        unsigned e = (m - o < 64u) ? (m - o) : 64u;
+                        const uint32_t *id = sc->ids + o;
+                        uint64_t gt1 = cscm_vchunk_gt1(buf, &H, m, o, e, &rk, &ov_cur, &next_ov_idx, &next_ov_val, vv);
+                        if (gt1 == 0ULL) {
+                            for (unsigned j = 0; j < e; j++) {
+                                uint32_t sid = glo + id[j];
+                                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1f * sv[p];
+                            }
+                        } else {
+                            uint64_t eq = (~gt1) & cscm_lowmask(e);
+                            for (; eq; eq &= eq - 1ULL) {
+                                uint32_t sid = glo + id[(unsigned)ctz64(eq)];
+                                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1f * sv[p];
+                            }
+                            for (; gt1; gt1 &= gt1 - 1ULL) {
+                                unsigned u = (unsigned)ctz64(gt1);
+                                uint32_t sid = glo + id[u];
+                                float wv = (V->eval_mode == CSCM_EVAL_RAW) ? (float)vv[u] : (float)cscm_lut_eval_row(&lut, V, vv[u]);
+                                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += wv * sv[p];
+                            }
+                        }
+                    }
+                }
+            } else {
+                double *yr = (double *)ctx->Y + ro * ctx->ldy;
+                const double *sv = ctx->st_val_d;
+                for (; mk; mk &= mk - 1ULL) {
+                    int s = ctz64(mk);
+                    uint32_t glo = (uint32_t)St->L.seg_lo[s];
+                    uint32_t U = cscm_seg_u(St, s);
+                    size_t vpos = 0u;
+                    uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                    if (!m) continue;
+                    cscm_vh H;
+                    cscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+
+                    if (H.all_ones) {
+                        for (uint32_t j = 0; j < m; j++) {
+                            uint32_t sid = glo + sc->ids[j];
+                            for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1_d * sv[p];
+                        }
+                        continue;
+                    }
+                    uint32_t rk = 0u, ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
+                    if (H.n_ovf && H.ovf_mode == 0u) next_ov_idx = cscm_ovf_read(buf, &H, 0u, m, &next_ov_val);
+                    for (uint32_t o = 0; o < m; o += 64u) {
+                        unsigned e = (m - o < 64u) ? (m - o) : 64u;
+                        const uint32_t *id = sc->ids + o;
+                        uint64_t gt1 = cscm_vchunk_gt1(buf, &H, m, o, e, &rk, &ov_cur, &next_ov_idx, &next_ov_val, vv);
+                        if (gt1 == 0ULL) {
+                            for (unsigned j = 0; j < e; j++) {
+                                uint32_t sid = glo + id[j];
+                                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1_d * sv[p];
+                            }
+                        } else {
+                            uint64_t eq = (~gt1) & cscm_lowmask(e);
+                            for (; eq; eq &= eq - 1ULL) {
+                                uint32_t sid = glo + id[(unsigned)ctz64(eq)];
+                                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1_d * sv[p];
+                            }
+                            for (; gt1; gt1 &= gt1 - 1ULL) {
+                                unsigned u = (unsigned)ctz64(gt1);
+                                uint32_t sid = glo + id[u];
+                                double wv = (V->eval_mode == CSCM_EVAL_RAW) ? (double)vv[u] : cscm_lut_eval_row(&lut, V, vv[u]);
+                                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += wv * sv[p];
+                            }
+                        }
+                    }
+                }
+            }
+            if (cscm_job_stop_often(sc)) return;
+        }
+        return;
+    }
+
+    for (int64_t ro = r0; ro < r1; ro++) {
+        int64_t sr = cscm_view_stored_row(St, V, ro);
+        if (ctx->dtype_tag == CSCM_OK_F32) memset((float *)ctx->Y + ro * ctx->ldy, 0, sizeof(float) * (size_t)K);
+        else memset((double *)ctx->Y + ro * ctx->ldy, 0, sizeof(double) * (size_t)K);
+        if (V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
+        cscm_rec R;
+        const uint8_t *buf = cscm_rec_open_mask(St, sr, V->want_mask, &R);
+        uint64_t mk = R.seg_mask & V->want_mask;
+        for (; mk; mk &= mk - 1ULL) {
+            int s = ctz64(mk);
+            uint32_t glo = (uint32_t)St->L.seg_lo[s];
+            uint32_t U = cscm_seg_u(St, s);
+            uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            for (uint32_t j = 0; j < m; j++) {
+                int32_t sid = (int32_t)(glo + sc->ids[j]);
+                uint32_t rx = sc->vals[j];
+                int64_t d_cnt = 1;
+                const int32_t *dup_co = NULL;
+                int32_t single_co = 0;
+                if (!V->col_of_stored) single_co = St->L.src_of_stored[sid];
+                else if (!V->has_dup_cols) { single_co = V->col_of_stored[sid]; if (single_co < 0) continue; }
+                else {
+                    int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                    d_cnt = d1 - d0;
+                    if (d_cnt <= 0) continue;
+                    dup_co = V->col_dup_out + d0;
+                }
+                for (int64_t d = 0; d < d_cnt; d++) {
+                    int32_t co = dup_co ? dup_co[d] : single_co;
+                    double vd = cscm_eval_entry(V, &lut, ro, co, sid, rx);
+                    int64_t p0 = ctx->w_indptr[co], p1 = ctx->w_indptr[co + 1];
+                    if (ctx->dtype_tag == CSCM_OK_F32) {
+                        float *yr = (float *)ctx->Y + ro * ctx->ldy;
+                        float vf = (float)vd;
+                        for (int64_t p = p0; p < p1; p++) yr[ctx->w_indices[p]] += vf * (float)ctx->w_data[p];
+                    } else {
+                        double *yr = (double *)ctx->Y + ro * ctx->ldy;
+                        for (int64_t p = p0; p < p1; p++) yr[ctx->w_indices[p]] += vd * ctx->w_data[p];
+                    }
+                }
+            }
+        }
+        if (cscm_job_stop_often(sc)) return;
+    }
+}
+
+static int cscm_matmul_sparse(
+    const cscm_store *St, const cscm_view *V,
+    const int64_t *w_indptr, const int32_t *w_indices, const double *w_data, int64_t w_nnz,
+    int ncols, int dtype_tag, int nthreads,
+    void *Y, int64_t ldy
+) {
+    const int64_t M = V->n_out_rows;
+    const int64_t K_cols = V->n_out_cols;
+    if (M <= 0 || ncols <= 0) return CSCM_OK;
+    size_t elem_sz = (dtype_tag == CSCM_OK_F32) ? 4u : 8u;
+    if (K_cols <= 0 || w_nnz <= 0 || St->total_nnz == 0ULL || V->want_mask == 0ULL) {
+        for (int64_t r = 0; r < M; r++) memset((char *)Y + (size_t)(r * ldy) * elem_sz, 0, elem_sz * (size_t)ncols);
+        return CSCM_OK;
+    }
+    if (w_indptr[0] < 0 || w_indptr[K_cols] > w_nnz) return CSCM_EINVAL;
+    for (int64_t c = 0; c < K_cols; c++) {
+        if (w_indptr[c] > w_indptr[c + 1]) return CSCM_EINVAL;
+    }
+    int64_t used_nnz = w_indptr[K_cols];
+    for (int64_t p = 0; p < used_nnz; p++) {
+        if (w_indices[p] < 0 || w_indices[p] >= ncols) return CSCM_EINVAL;
+    }
+
+    int fast_gt1 = (!V->has_dup_cols &&
+                    V->eval_mode != CSCM_EVAL_INLINE &&
+                    (dtype_tag == CSCM_OK_F32 || dtype_tag == CSCM_OK_F64) &&
+                    (V->vt == CSCM_VT_F64 || V->vt == CSCM_VT_INT || (V->vt == CSCM_VT_F32 && !V->c_post)));
+
+    int64_t *st_ptr = NULL;
+    int32_t *st_col = NULL;
+    double *st_val_d = NULL;
+    float *st_val_f = NULL;
+    uint64_t w_mask = V->want_mask;
+
+    if (fast_gt1) {
+        const int32_t G = St->L.G;
+        st_ptr = (int64_t *)calloc((size_t)(G + 1), sizeof(int64_t));
+        if (!st_ptr) return CSCM_ENOMEM;
+        int64_t tot = 0;
+        for (int32_t sid = 0; sid < G; sid++) {
+            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+            int64_t deg = (co >= 0) ? (w_indptr[co + 1] - w_indptr[co]) : 0;
+            st_ptr[sid] = tot;
+            tot += deg;
+        }
+        st_ptr[G] = tot;
+        if (tot == 0) {
+            free(st_ptr);
+            for (int64_t r = 0; r < M; r++) memset((char *)Y + (size_t)(r * ldy) * elem_sz, 0, elem_sz * (size_t)ncols);
+            return CSCM_OK;
+        }
+        st_col = (int32_t *)malloc(sizeof(int32_t) * (size_t)tot);
+        if (dtype_tag == CSCM_OK_F32) st_val_f = (float *)malloc(sizeof(float) * (size_t)tot);
+        else st_val_d = (double *)malloc(sizeof(double) * (size_t)tot);
+        if (!st_col || (dtype_tag == CSCM_OK_F32 ? !st_val_f : !st_val_d)) {
+            free(st_ptr); free(st_col); free(st_val_d); free(st_val_f);
+            return CSCM_ENOMEM;
+        }
+        for (int32_t sid = 0; sid < G; sid++) {
+            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+            if (co < 0) continue;
+            int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
+            if (p0 >= p1) continue;
+            double cm = V->c_post ? V->c_post_st[sid] : 1.0;
+            int64_t dst = st_ptr[sid];
+            for (int64_t p = p0; p < p1; p++, dst++) {
+                st_col[dst] = w_indices[p];
+                if (dtype_tag == CSCM_OK_F32) st_val_f[dst] = (float)(w_data[p] * cm);
+                else st_val_d[dst] = w_data[p] * cm;
+            }
+        }
+        w_mask = 0ULL;
+        for (int s = 0; s < St->L.S; s++) {
+            if (st_ptr[St->L.seg_lo[s + 1]] > st_ptr[St->L.seg_lo[s]]) w_mask |= (1ULL << s);
+        }
+        w_mask &= V->want_mask;
+    }
+
+    int nt = nthreads < 1 ? 1 : (nthreads > CSCM_MAXT ? CSCM_MAXT : nthreads);
+    int64_t block_rows = 256;
+    if (M / block_rows < (int64_t)nt * 2) {
+        block_rows = ((M / ((int64_t)nt * 4)) + 63) & ~(int64_t)63;
+        if (block_rows < 64) block_rows = 64;
+    }
+    int64_t n_blocks = (M + block_rows - 1) / block_rows;
+
+    cscm_sp_matmul_ctx ctx = {
+        St, V, dtype_tag, ncols, fast_gt1, w_mask,
+        w_indptr, w_indices, w_data,
+        st_ptr, st_col, st_val_d, st_val_f,
+        Y, ldy, block_rows
+    };
+    cscm_scratch_spec spec = {cscm_seg_buf_len(St), 0u};
+    int rc = cscm_parallel_for(n_blocks, nt, cscm_matmul_sparse_item, &ctx, &spec);
+
+    free(st_ptr);
+    free(st_col);
+    free(st_val_d);
+    free(st_val_f);
+    return rc;
+}
+
 /* RMatmul (`Z = V^T @ U_mat`): panel-tiled across `ncols` so thread-local `Z_slot` stays bounded `<= 48 MiB`. */
 typedef struct {
     const cscm_store *St;

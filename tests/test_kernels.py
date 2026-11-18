@@ -459,3 +459,29 @@ def test_wilcoxon_vs_rest_and_single_pass_vs_reference(ref_group, tie_correct):
 
     expected = _scanpy_wilcoxon_ref(X_ref, group_id, K, ref_group, tie_correct)
     np.testing.assert_allclose(out_z, expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("dt,rtol", [(np.float64, 1e-11), (np.float32, 1e-5)])
+def test_matmul_sparse_all_paths(dt, rtol):
+    import cscm
+
+    _, dense, rng = _build_fixture(seed=91, N=90, G=120, density=0.22)
+    X = cscm.CSCMMatrix(sp.csr_matrix(dense))
+    sf = rng.uniform(0.5, 2.0, size=90).astype(dt)
+    Xn = X.astype(dt).multiply(sf[:, None]).log1p()
+
+    W_sp = sp.random(120, 48, density=0.08, format="csr", dtype=dt, random_state=3)
+    got = Xn @ W_sp
+    ref = Xn.toarray().astype(np.float64) @ W_sp.toarray().astype(np.float64)
+    assert got.dtype == dt
+    np.testing.assert_allclose(got, ref, rtol=rtol, atol=rtol)
+
+    # Subsetted + duplicate columns + Offset
+    cols = np.array([5, 0, 5, 77, 119, 12], dtype=np.int64)
+    rows = rng.choice(90, size=40, replace=False)
+    W_sub = sp.random(len(cols), 16, density=0.25, format="csr", dtype=dt, random_state=9)
+    X_sub = (Xn[rows][:, cols] - 0.25)
+    got_sub = X_sub @ W_sub
+    ref_sub = X_sub.toarray().astype(np.float64) @ W_sub.toarray().astype(np.float64)
+    np.testing.assert_allclose(got_sub, ref_sub, rtol=1e-5 if dt == np.float32 else 1e-11, atol=1e-5)
+
