@@ -997,6 +997,44 @@ static size_t cscm_out_elem_size(int kind) {
     }
 }
 
+static int cscm_getattr_i32(PyObject *obj, const char *name, int *out) {
+    PyObject *o = PyObject_GetAttrString(obj, name);
+    if (!o) return -1;
+    long v = PyLong_AsLong(o);
+    Py_DECREF(o);
+    if (v == -1 && PyErr_Occurred()) return -1;
+    if (v < -2147483647L - 1L || v > 2147483647L) {
+        PyErr_Format(PyExc_ValueError, "Layout.%s out of int32 range", name);
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static int cscm_getattr_u32(PyObject *obj, const char *name, unsigned long long *out) {
+    PyObject *o = PyObject_GetAttrString(obj, name);
+    if (!o) return -1;
+    long long v = PyLong_AsLongLong(o);
+    Py_DECREF(o);
+    if (v == -1 && PyErr_Occurred()) return -1;
+    if (v < 0 || v > 0xFFFFFFFFLL) {
+        PyErr_Format(PyExc_ValueError, "Layout.%s out of uint32 range", name);
+        return -1;
+    }
+    *out = (unsigned long long)v;
+    return 0;
+}
+
+static int cscm_getattr_bool_int(PyObject *obj, const char *name, int *out) {
+    PyObject *o = PyObject_GetAttrString(obj, name);
+    if (!o) return -1;
+    int t = PyObject_IsTrue(o);
+    Py_DECREF(o);
+    if (t < 0) return -1;
+    *out = t;
+    return 0;
+}
+
 static int cscm_parse_layout(
     PyObject *layout_obj, PyObject *src_obj, PyObject *st_obj,
     cscm_layout *L, Py_buffer *b_src, int *h_src, Py_buffer *b_st, int *h_st
@@ -1011,16 +1049,62 @@ static int cscm_parse_layout(
     unsigned long long max_val_ull = 0ULL;
     int pos_mode = 0, gene_nnz_exact = 0, has_row_order = 0;
     PyObject *seg_lo_seq = NULL, *wm_seq = NULL, *wl_seq = NULL;
+    PyObject *owned_seg_lo = NULL, *owned_wm = NULL, *owned_wl = NULL;
+    PyObject *owned_src = NULL, *owned_st = NULL;
 
-    if (!PyArg_ParseTuple(layout_obj, "iiiiiKiiiOOO",
-                          &G, &S, &ndense, &RG, &band, &max_val_ull,
-                          &pos_mode, &gene_nnz_exact, &has_row_order,
-                          &seg_lo_seq, &wm_seq, &wl_seq)) {
-        return -1;
+    if (PyTuple_Check(layout_obj)) {
+        if (!PyArg_ParseTuple(layout_obj, "iiiiiKiiiOOO",
+                              &G, &S, &ndense, &RG, &band, &max_val_ull,
+                              &pos_mode, &gene_nnz_exact, &has_row_order,
+                              &seg_lo_seq, &wm_seq, &wl_seq)) {
+            return -1;
+        }
+    } else {
+        if (cscm_getattr_i32(layout_obj, "G", &G) != 0 ||
+            cscm_getattr_i32(layout_obj, "S", &S) != 0 ||
+            cscm_getattr_i32(layout_obj, "ndense", &ndense) != 0 ||
+            cscm_getattr_i32(layout_obj, "RG", &RG) != 0 ||
+            cscm_getattr_i32(layout_obj, "band", &band) != 0 ||
+            cscm_getattr_u32(layout_obj, "max_value", &max_val_ull) != 0 ||
+            cscm_getattr_i32(layout_obj, "pos_mode", &pos_mode) != 0 ||
+            cscm_getattr_bool_int(layout_obj, "gene_nnz_exact", &gene_nnz_exact) != 0 ||
+            cscm_getattr_bool_int(layout_obj, "has_row_order", &has_row_order) != 0) {
+            return -1;
+        }
+        owned_seg_lo = PyObject_GetAttrString(layout_obj, "seg_lo");
+        owned_wm = PyObject_GetAttrString(layout_obj, "wm");
+        owned_wl = PyObject_GetAttrString(layout_obj, "wl");
+        if (!owned_seg_lo || !owned_wm || !owned_wl) {
+            Py_XDECREF(owned_seg_lo); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
+            return -1;
+        }
+        seg_lo_seq = owned_seg_lo;
+        wm_seq = owned_wm;
+        wl_seq = owned_wl;
+        if (src_obj == NULL || src_obj == Py_None) {
+            owned_src = PyObject_GetAttrString(layout_obj, "src_of_stored");
+            if (!owned_src) {
+                Py_DECREF(owned_seg_lo); Py_DECREF(owned_wm); Py_DECREF(owned_wl);
+                return -1;
+            }
+            src_obj = owned_src;
+        }
+        if (st_obj == NULL || st_obj == Py_None) {
+            owned_st = PyObject_GetAttrString(layout_obj, "stored_of_src");
+            if (!owned_st) {
+                Py_XDECREF(owned_src);
+                Py_DECREF(owned_seg_lo); Py_DECREF(owned_wm); Py_DECREF(owned_wl);
+                return -1;
+            }
+            st_obj = owned_st;
+        }
     }
+
     if (G < 0 || S < 0 || S > CSCM_MAX_SEG || ndense < 0 || ndense > S ||
         RG <= 0 || band <= 0 || max_val_ull > 0xFFFFFFFFULL ||
         (G == 0 && S != 0)) {
+        Py_XDECREF(owned_seg_lo); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
+        Py_XDECREF(owned_src); Py_XDECREF(owned_st);
         PyErr_SetString(PyExc_ValueError, "Invalid cscm_layout parameters");
         return -1;
     }
@@ -1028,14 +1112,19 @@ static int cscm_parse_layout(
     PyObject *t_seg = PySequence_Tuple(seg_lo_seq);
     PyObject *t_wm = PySequence_Tuple(wm_seq);
     PyObject *t_wl = PySequence_Tuple(wl_seq);
+    Py_XDECREF(owned_seg_lo);
+    Py_XDECREF(owned_wm);
+    Py_XDECREF(owned_wl);
     if (!t_seg || !t_wm || !t_wl) {
         Py_XDECREF(t_seg); Py_XDECREF(t_wm); Py_XDECREF(t_wl);
+        Py_XDECREF(owned_src); Py_XDECREF(owned_st);
         return -1;
     }
     if (PyTuple_Size(t_seg) != (Py_ssize_t)(S + 1) ||
         PyTuple_Size(t_wm) != (Py_ssize_t)S ||
         PyTuple_Size(t_wl) != (Py_ssize_t)S) {
         Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
+        Py_XDECREF(owned_src); Py_XDECREF(owned_st);
         PyErr_SetString(PyExc_ValueError, "Layout segment tuple lengths do not match S");
         return -1;
     }
@@ -1044,6 +1133,7 @@ static int cscm_parse_layout(
         long v = PyLong_AsLong(PyTuple_GetItem(t_seg, i));
         if (v == -1 && PyErr_Occurred()) {
             Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
+            Py_XDECREF(owned_src); Py_XDECREF(owned_st);
             return -1;
         }
         L->seg_lo[i] = (int32_t)v;
@@ -1053,10 +1143,12 @@ static int cscm_parse_layout(
         long wl = PyLong_AsLong(PyTuple_GetItem(t_wl, s));
         if ((wm == -1 || wl == -1) && PyErr_Occurred()) {
             Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
+            Py_XDECREF(owned_src); Py_XDECREF(owned_st);
             return -1;
         }
         if (wm < 0 || wm > 32 || wl < 1 || wl > 32) {
             Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
+            Py_XDECREF(owned_src); Py_XDECREF(owned_st);
             PyErr_SetString(PyExc_ValueError, "Invalid segment bit width wm/wl");
             return -1;
         }
@@ -1066,6 +1158,7 @@ static int cscm_parse_layout(
         uint64_t max_m = (wm == 32) ? 0xFFFFFFFFULL : (1ULL << wm);
         if (U <= 0 || (uint64_t)U > max_m) {
             Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
+            Py_XDECREF(owned_src); Py_XDECREF(owned_st);
             PyErr_SetString(PyExc_ValueError, "Invalid segment boundaries seg_lo vs wm");
             return -1;
         }
@@ -1075,16 +1168,24 @@ static int cscm_parse_layout(
     Py_DECREF(t_wl);
 
     if (L->seg_lo[0] != 0 || L->seg_lo[S] > G) {
+        Py_XDECREF(owned_src); Py_XDECREF(owned_st);
         PyErr_SetString(PyExc_ValueError, "seg_lo[0] != 0 or seg_lo[S] > G");
         return -1;
     }
 
-    if (cscm_get_opt_ro_buf(src_obj, b_src, h_src, (size_t)G * 4u, "src_of_stored") != 0) return -1;
+    if (cscm_get_opt_ro_buf(src_obj, b_src, h_src, (size_t)G * 4u, "src_of_stored") != 0) {
+        Py_XDECREF(owned_src); Py_XDECREF(owned_st);
+        return -1;
+    }
     if (cscm_get_opt_ro_buf(st_obj, b_st, h_st, (size_t)G * 4u, "stored_of_src") != 0) {
         cscm_rel_buf(b_src, *h_src);
         *h_src = 0;
+        Py_XDECREF(owned_src); Py_XDECREF(owned_st);
         return -1;
     }
+    Py_XDECREF(owned_src);
+    Py_XDECREF(owned_st);
+
     if ((G > 0) && (!*h_src || !*h_st)) {
         cscm_rel_buf(b_src, *h_src);
         cscm_rel_buf(b_st, *h_st);
@@ -1991,16 +2092,22 @@ done:
     Py_RETURN_NONE;
 }
 
-static PyObject *py_reduce(PyObject *Py_UNUSED(self), PyObject *args) {
+static PyObject *py_reduce(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {
+        "view", "nz_only", "nthreads",
+        "row_sum", "row_sumsq", "row_nnz", "row_min", "row_max",
+        "col_sum", "col_sumsq", "col_nnz", "col_min", "col_max",
+        NULL
+    };
     PyObject *view_obj = NULL;
     int nz_only = 0, nthreads = 1;
     PyObject *o_rs = Py_None, *o_rss = Py_None, *o_rn = Py_None, *o_rmin = Py_None, *o_rmax = Py_None;
     PyObject *o_cs = Py_None, *o_css = Py_None, *o_cn = Py_None, *o_cmin = Py_None, *o_cmax = Py_None;
 
-    if (!PyArg_ParseTuple(args, "OpiOOOOOOOOOO",
-                          &view_obj, &nz_only, &nthreads,
-                          &o_rs, &o_rss, &o_rn, &o_rmin, &o_rmax,
-                          &o_cs, &o_css, &o_cn, &o_cmin, &o_cmax)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|piOOOOOOOOOO", kwlist,
+                                     &view_obj, &nz_only, &nthreads,
+                                     &o_rs, &o_rss, &o_rn, &o_rmin, &o_rmax,
+                                     &o_cs, &o_css, &o_cn, &o_cmin, &o_cmax)) {
         return NULL;
     }
     CoreViewObject *vo = NULL;
@@ -2049,16 +2156,22 @@ done:
     Py_RETURN_NONE;
 }
 
-static PyObject *py_reduce_u64(PyObject *Py_UNUSED(self), PyObject *args) {
+static PyObject *py_reduce_u64(PyObject *Py_UNUSED(self), PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {
+        "view", "nthreads",
+        "row_sum", "row_nnz", "row_min", "row_max",
+        "col_sum", "col_nnz", "col_min", "col_max",
+        NULL
+    };
     PyObject *view_obj = NULL;
     int nthreads = 1;
     PyObject *o_rs = Py_None, *o_rn = Py_None, *o_rmin = Py_None, *o_rmax = Py_None;
     PyObject *o_cs = Py_None, *o_cn = Py_None, *o_cmin = Py_None, *o_cmax = Py_None;
 
-    if (!PyArg_ParseTuple(args, "OiOOOOOOOO",
-                          &view_obj, &nthreads,
-                          &o_rs, &o_rn, &o_rmin, &o_rmax,
-                          &o_cs, &o_cn, &o_cmin, &o_cmax)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|iOOOOOOOO", kwlist,
+                                     &view_obj, &nthreads,
+                                     &o_rs, &o_rn, &o_rmin, &o_rmax,
+                                     &o_cs, &o_cn, &o_cmin, &o_cmax)) {
         return NULL;
     }
     CoreViewObject *vo = NULL;
@@ -2787,8 +2900,8 @@ static PyMethodDef cscm_module_methods[] = {
     {"scan_store_subset", py_scan_store_subset, METH_VARARGS, "Scan compressed Store subset for column stats and max_value."},
     {"transcode_rows", py_transcode_rows, METH_VARARGS, "Transcode compressed rows/cols directly into a new framed CSCMDAT\\x01 stream."},
     {"scan_raw", py_scan_raw, METH_VARARGS, "Single-pass raw store scanner for QC metrics and gene moments."},
-    {"reduce", py_reduce, METH_VARARGS, "Fused row/column sum, sumsq, nnz, min, and max over a CoreView."},
-    {"reduce_u64", py_reduce_u64, METH_VARARGS, "Exact uint64/uint32 reductions over an untransformed CoreView."},
+    {"reduce", (PyCFunction)(void (*)(void))py_reduce, METH_VARARGS | METH_KEYWORDS, "Fused row/column sum, sumsq, nnz, min, and max over a CoreView."},
+    {"reduce_u64", (PyCFunction)(void (*)(void))py_reduce_u64, METH_VARARGS | METH_KEYWORDS, "Exact uint64/uint32 reductions over an untransformed CoreView."},
     {"row_topn", py_row_topn, METH_VARARGS, "Top-N values per row (exact 64-bin L1 histogram on raw counts)."},
     {"group_reduce", py_group_reduce, METH_VARARGS, "Grouped per-column nnz, sum, and sumsq with automatic RAM cap."},
     {"matmul", py_matmul, METH_VARARGS, "SpMM / SpMV: Y = View @ D."},

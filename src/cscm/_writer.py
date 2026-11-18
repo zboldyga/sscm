@@ -180,11 +180,10 @@ def encode_csr(
     rlen = np.zeros(N, dtype=np.uint32)
     cnnz_st = np.zeros(N, dtype=np.uint32)
     ctot_st = np.zeros(N, dtype=np.uint64)
-    lt = lay.c_tuple()
 
     # Encode CSR rows (in `ro` physical row order if requested) in bounded batches when huge, or single call
     payload = M.encode_csr_payload(
-        lt,
+        lay,
         lay.src_of_stored,
         lay.stored_of_src,
         N,
@@ -210,12 +209,9 @@ def encode_csr(
 
     if had_dups:
         # Duplicate CSR indices were merged; max_value could have grown up to max(ctot_st)
-        # Note: compute_widths already sized `wl` using `max_cell_excess`, and if `max_val` increased
-        # we update `lay.max_value` and mark `gene_nnz_exact` accurately (or scan once to keep exact).
         lay.max_value = max(lay.max_value, int(ctot_st.max(initial=0)))
-        lt = lay.c_tuple()
 
-    framed_data = M.frame_data_chunks(lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (payload,))
+    framed_data = M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (payload,))
     del payload
 
     gnnz_st = np.ascontiguousarray(gnnz[lay.src_of_stored], dtype=np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
@@ -237,12 +233,11 @@ def encode_csr(
             gene_nnz_exact=False,
             has_row_order=ro is not None,
         )
-        lt_tmp = lay_tmp.c_tuple()
         framed_tmp = M.frame_data_chunks(
-            lt_tmp, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (memoryview(framed_data)[HEADER_BYTES:],)
+            lay_tmp, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (memoryview(framed_data)[HEADER_BYTES:],)
         )
         aux_tmp = M.build_aux(
-            lt_tmp, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen, cnnz_st, ctot_st, np.minimum(gnnz_st, N), ro
+            lay_tmp, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen, cnnz_st, ctot_st, np.minimum(gnnz_st, N), ro
         )
         st_tmp = Store(framed_tmp, aux_tmp, verify_checksum=False)
         gnnz_exact = np.zeros(G, dtype=np.uint64)
@@ -251,13 +246,12 @@ def encode_csr(
         exact_mv = int(M.scan_store_subset(st_tmp.core, None, N, None, want_all, nt, gnnz_exact, gsum_exact))
         del st_tmp, framed_tmp, aux_tmp
         lay.max_value = exact_mv
-        lt = lay.c_tuple()
         framed_data = M.frame_data_chunks(
-            lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (memoryview(framed_data)[HEADER_BYTES:],)
+            lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (memoryview(framed_data)[HEADER_BYTES:],)
         )
         gnnz_st = gnnz_exact
 
-    aux = M.build_aux(lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen, cnnz_st, ctot_st, gnnz_st, ro)
+    aux = M.build_aux(lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen, cnnz_st, ctot_st, gnnz_st, ro)
     return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
 
 
@@ -356,8 +350,6 @@ def encode_csr_chunks(
         gene_nnz_exact=True,
         has_row_order=False,
     )
-    lt = lay.c_tuple()
-
     rlen_all = np.zeros(N_tot, dtype=np.uint32)
     cnnz_all = np.zeros(N_tot, dtype=np.uint32)
     ctot_st = np.zeros(N_tot, dtype=np.uint64)
@@ -367,7 +359,7 @@ def encode_csr_chunks(
         if nr == 0:
             continue
         pay = M.encode_csr_payload(
-            lt,
+            lay,
             lay.src_of_stored,
             lay.stored_of_src,
             nr,
@@ -392,15 +384,14 @@ def encode_csr_chunks(
     if had_dups:
         lay.gene_nnz_exact = False
         lay.max_value = max(lay.max_value, int(ctot_st.max(initial=0)))
-        lt = lay.c_tuple()
 
-    framed_data = M.frame_data_chunks(lt, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, payloads)
+    framed_data = M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, payloads)
     del payloads
     gnnz_st = (
         np.minimum(gnnz[lay.src_of_stored], N_tot).astype(np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
     )
     aux = M.build_aux(
-        lt, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
+        lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
     )
     return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
 
@@ -494,8 +485,6 @@ def encode_dense(
         gene_nnz_exact=True,
         has_row_order=False,
     )
-    lt = lay.c_tuple()
-
     rlen_all = np.zeros(N, dtype=np.uint32)
     cnnz_all = np.zeros(N, dtype=np.uint32)
     ctot_st = np.zeros(N, dtype=np.uint64)
@@ -505,7 +494,7 @@ def encode_dense(
         csr_c = sp.csr_array(a[r0:r1])
         nr, _, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
         pay = M.encode_csr_payload(
-            lt,
+            lay,
             lay.src_of_stored,
             lay.stored_of_src,
             nr,
@@ -525,11 +514,11 @@ def encode_dense(
         payloads.append(pay)
 
     total_nnz = int(cnnz_all.sum(dtype=np.uint64))
-    framed_data = M.frame_data_chunks(lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, payloads)
+    framed_data = M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, payloads)
     del payloads
     gnnz_st = np.ascontiguousarray(gnnz[lay.src_of_stored], dtype=np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
     aux = M.build_aux(
-        lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
+        lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
     )
     return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
 
@@ -647,14 +636,13 @@ def slice_store_rows(
         gene_nnz_exact=gene_nnz_exact,
         has_row_order=False,
     )
-    lt = dst_lay.c_tuple()
     nt = get_num_threads()
 
     framed_data = M.shuffle_frame_rows(
-        lt, dst_lay.src_of_stored, dst_lay.stored_of_src, total_nnz, store.core, None, st_idx, dst_off, nt
+        dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, total_nnz, store.core, None, st_idx, dst_off, nt
     )
     aux = M.build_aux(
-        lt,
+        dst_lay,
         dst_lay.src_of_stored,
         dst_lay.stored_of_src,
         M_out,
@@ -728,14 +716,13 @@ def compact_store_subset(
             max_value=0,
             pos_mode=store.pos_mode,
         )
-        lt = empty_lay.c_tuple()
         rlen = np.zeros(M_out, dtype=np.uint32)
         cnnz = np.zeros(M_out, dtype=np.uint32)
         ctot = np.zeros(M_out, dtype=np.uint64)
         gnnz_st = np.zeros(NewG, dtype=np.uint64)
-        framed = M.frame_data_chunks(lt, empty_lay.src_of_stored, empty_lay.stored_of_src, M_out, 0, ())
+        framed = M.frame_data_chunks(empty_lay, empty_lay.src_of_stored, empty_lay.stored_of_src, M_out, 0, ())
         aux = M.build_aux(
-            lt, empty_lay.src_of_stored, empty_lay.stored_of_src, M_out, 0, rlen, cnnz, ctot, gnnz_st, None
+            empty_lay, empty_lay.src_of_stored, empty_lay.stored_of_src, M_out, 0, rlen, cnnz, ctot, gnnz_st, None
         )
         return Store(framed, aux, verify_checksum=validate, validate_records=validate)
 
@@ -780,7 +767,6 @@ def compact_store_subset(
         gene_nnz_exact=True,
         has_row_order=False,
     )
-    lt_dst = dst_lay.c_tuple()
 
     # Build `new_st_of_old` (`int32[OldG]`) and optional duplicate-column tables
     new_st_for_out = dst_lay.stored_of_src  # int32 [NewG]: output col co -> new stored sid
@@ -804,7 +790,7 @@ def compact_store_subset(
 
     framed_data = M.transcode_rows(
         store.core,
-        lt_dst,
+        dst_lay,
         dst_lay.src_of_stored,
         dst_lay.stored_of_src,
         st_rows,
@@ -821,7 +807,7 @@ def compact_store_subset(
     total_nnz = int(cnnz.sum(dtype=np.uint64))
     dst_gnnz_st = np.ascontiguousarray(new_gnnz[dst_lay.src_of_stored], dtype=np.uint64)
     aux = M.build_aux(
-        lt_dst,
+        dst_lay,
         dst_lay.src_of_stored,
         dst_lay.stored_of_src,
         M_out,
@@ -933,13 +919,12 @@ def concat_stores(
                 gene_nnz_exact=exact_all,
                 has_row_order=False,
             )
-            lt = dst_lay.c_tuple()
             framed_data = M.frame_data_chunks(
-                lt, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, total_nnz, payload_views
+                dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, total_nnz, payload_views
             )
             del payload_views, kept_refs
             aux = M.build_aux(
-                lt,
+                dst_lay,
                 dst_lay.src_of_stored,
                 dst_lay.stored_of_src,
                 N_u,
@@ -1021,8 +1006,6 @@ def concat_stores(
         gene_nnz_exact=True,
         has_row_order=False,
     )
-    lt_dst = dst_lay.c_tuple()
-
     rlen_u = np.zeros(N_u, dtype=np.uint32)
     cnnz_u = np.zeros(N_u, dtype=np.uint32)
     ctot_u = np.zeros(N_u, dtype=np.uint64)
@@ -1045,7 +1028,7 @@ def concat_stores(
         srows = np.ascontiguousarray(sh.stored_of_row, dtype=np.int64) if sh.stored_of_row is not None else None
         fr_k = M.transcode_rows(
             sh.core,
-            lt_dst,
+            dst_lay,
             dst_lay.src_of_stored,
             dst_lay.stored_of_src,
             srows,
@@ -1065,7 +1048,7 @@ def concat_stores(
 
     total_nnz = int(cnnz_u.sum(dtype=np.uint64))
     framed_data = M.frame_data_chunks(
-        lt_dst, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, total_nnz, payload_views
+        dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, total_nnz, payload_views
     )
     del payload_views, framed_shards
     dst_gnnz_st = (
@@ -1074,7 +1057,7 @@ def concat_stores(
         else np.zeros(0, dtype=np.uint64)
     )
     aux = M.build_aux(
-        lt_dst,
+        dst_lay,
         dst_lay.src_of_stored,
         dst_lay.stored_of_src,
         N_u,
