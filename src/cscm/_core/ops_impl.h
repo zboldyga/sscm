@@ -220,7 +220,7 @@ static int cscm_scan_raw(
     }
 
     int64_t block_rows = St->L.RG;
-    if (N / block_rows < (int64_t)nt * 2) {
+    if (use_slot && N / block_rows < (int64_t)nt * 2) {
         block_rows = N / ((int64_t)nt * 4);
         if (block_rows < 64) block_rows = 64;
     }
