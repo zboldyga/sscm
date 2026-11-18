@@ -1,0 +1,469 @@
+"""End-to-end verification tests for `cscm_bench` (`benchmarks/cscm_bench/`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+
+# Ensure `cscm/benchmarks` is importable even when running `pytest` without setting `PYTHONPATH=benchmarks`
+_BENCH_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+
+from cscm_bench.adapters import ALL_SYSTEM_NAMES, BPCellsAdapter, probe_all_systems, resolve_systems  # noqa: E402
+from cscm_bench.cli import main as bench_cli_main  # noqa: E402
+from cscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather  # noqa: E402
+from cscm_bench.data import DatasetBundle, make_mini_bundle, prepare_dataset_bundle  # noqa: E402
+from cscm_bench.entropy import compute_entropy_floor, measure_archival_containers  # noqa: E402
+from cscm_bench.measure import PeakRSSMonitor  # noqa: E402
+from cscm_bench.registry import FAMILIES, OPERATIONS, filter_operations  # noqa: E402
+from cscm_bench.report import compile_summary  # noqa: E402
+from cscm_bench.runner import BenchmarkConfig, run_benchmark  # noqa: E402
+
+EXPECTED_52_OPERATIONS = {
+    # storage
+    "storage.ingest_chunks",
+    "storage.footprint_and_open",
+    "storage.materialize_normalized",
+    # batch
+    "batch.epoch_hvg_256",
+    "batch.epoch_all_4096",
+    "batch.perturbation_sets",
+    # subset
+    "subset.sample_block",
+    "subset.cluster_raw",
+    "subset.cluster_norm_hvg",
+    "subset.perturbation_raw",
+    "subset.perturbation_norm_hvg",
+    "subset.random_4096",
+    "subset.random_1000",
+    "subset.all_perturbations_sweep",
+    "subset.all_obs_norm_hvg",
+    # gpu_loader & gpu_train
+    "gpu_loader.dense_hvg_256",
+    "gpu_loader.dense_hvg_4096",
+    "gpu_loader.dense_hvg_4096_stream",
+    "gpu_loader.dense_all_4096",
+    "gpu_loader.perturbation_sets",
+    "gpu_loader.sparse_csr_4096",
+    "gpu_loader.tokens_4096",
+    "gpu_train.count_vae_epoch",
+    "gpu_train.token_transformer",
+    # curation
+    "curation.shuffle_subset_80pct",
+    "curation.concat_8_shards_union",
+    # stats
+    "stats.subset_0p1pct_raw",
+    "stats.subset_0p1pct_norm",
+    "stats.subset_cluster_norm",
+    "stats.grouped_all_perturbations",
+    "stats.full_qc_raw",
+    "stats.full_mean_var_norm",
+    "stats.grouped_clusters",
+    "stats.grouped_pseudobulk_sum",
+    "stats.grouped_markers_64",
+    # linalg
+    "linalg.spmm_right_all_64",
+    "linalg.spmm_left_all_64",
+    "linalg.spmm_left_subset_0p1pct",
+    "linalg.spmm_left_subset_cluster",
+    "linalg.pca_hvg_50",
+    "linalg.pathway_scores_512",
+    "linalg.spmm_left_hvg_64",
+    # de
+    "de.wilcoxon_cluster_vs_rest",
+    "de.wilcoxon_pert_vs_control",
+    "de.wilcoxon_pert_vs_rest",
+    # feature_read
+    "feature_read.single_high",
+    "feature_read.single_med",
+    "feature_read.single_low",
+    "feature_read.markers_64_dense_norm",
+    "feature_read.markers_64_sparse_raw",
+    # diagnostic
+    "diagnostic.random_1pct_rows",
+    "diagnostic.all_features_blocks_256",
+}
+
+
+def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.CaptureFixture[str]) -> None:
+    assert set(OPERATIONS.keys()) == EXPECTED_52_OPERATIONS
+    for name, spec in OPERATIONS.items():
+        assert "." in name
+        assert spec.family in FAMILIES
+
+    # Glob & tier filtering
+    batch_and_pca = filter_operations(ops="batch.*,linalg.pca_hvg_50")
+    assert [s.name for s in batch_and_pca] == [
+        "batch.epoch_hvg_256",
+        "batch.epoch_all_4096",
+        "batch.perturbation_sets",
+        "linalg.pca_hvg_50",
+    ]
+    diag_only = filter_operations(tiers="diagnostic")
+    assert {s.name for s in diag_only} == {"diagnostic.random_1pct_rows", "diagnostic.all_features_blocks_256"}
+
+    # ATAC skips dense_all_4096 on GPU
+    atac_gpu = {s.name for s in filter_operations(ops="gpu_loader.*", modality="atac")}
+    assert "gpu_loader.dense_all_4096" not in atac_gpu
+    assert "gpu_loader.tokens_4096" in atac_gpu
+
+    with pytest.raises(ValueError, match="matched 0 registered operations"):
+        filter_operations(ops="B1")  # Legacy cryptic code must fail cleanly
+
+    # System resolution & CLI list commands
+    assert set(ALL_SYSTEM_NAMES) == {
+        "cscm-h5ad",
+        "cscm-zarr",
+        "csr-mem",
+        "csr-gather",
+        "csr-h5ad",
+        "csr-zarr",
+        "csc-mem",
+        "csc-h5ad",
+        "csc-zarr",
+        "bpcells-cell",
+        "bpcells-feature",
+        "bpcells-cell-h5",
+        "bpcells-feature-h5",
+    }
+    assert resolve_systems("cscm-*,csr-mem") == ["cscm-h5ad", "cscm-zarr", "csr-mem"]
+
+    assert bench_cli_main(["list-ops", "--tiers", "A,B", "--no-gpu"]) == 0
+    out_ops = capsys.readouterr().out
+    assert "batch.epoch_hvg_256" in out_ops
+    assert "linalg.pca_hvg_50" in out_ops
+
+    assert bench_cli_main(["list-systems"]) == 0
+    out_sys = capsys.readouterr().out
+    assert "cscm-h5ad" in out_sys
+    assert "bpcells-cell-h5" in out_sys
+
+
+def test_make_mini_prepare_data_and_entropy_floor_invariants(tmp_path: Path) -> None:
+    mini_dir = tmp_path / "mini_screen"
+    assert bench_cli_main(["make-mini", "--out", str(mini_dir), "--modality", "screen", "--n-obs", "240", "--n-vars", "120"]) == 0
+
+    bundle = DatasetBundle.load(mini_dir)
+    assert bundle.n_obs == 240
+    assert bundle.n_vars == 120
+    assert bundle.has_perturbations is True
+    assert bundle.has_donor_celltype is True
+
+    ef = bundle.meta["entropy_floor"]
+    l0 = ef["level_0_global"]
+    l1 = ef["level_1_per_feature"]
+    l2 = ef["level_2_feature_plus_depth"]
+    assert l0 >= l1 >= l2 > 0.0, f"Expected level_0 >= level_1 >= level_2 > 0, got {l0}, {l1}, {l2}"
+
+    # Verify CLI `entropy` command + archival container builders (cscm, uncompressed, gzip4, lzf, zstd)
+    ent_json = tmp_path / "entropy_out.json"
+    assert bench_cli_main(["entropy", str(mini_dir), "--out", str(ent_json), "--threads", "2"]) == 0
+    ent_data = json.loads(ent_json.read_text(encoding="utf-8"))
+    cont = ent_data["containers"]
+    for req_key in ("cscm-h5ad", "cscm-zarr", "csr-h5ad", "csr-h5ad-gzip4", "csr-h5ad-lzf", "csr-zarr", "csr-zarr-zstd"):
+        assert req_key in cont
+        assert cont[req_key]["bytes"] > 0
+        assert cont[req_key]["bits_per_nnz"] > 0.0
+        assert cont[req_key]["ratio_to_level2_floor"] > 0.0
+    # Uncompressed Zarr must be larger than Blosc-Zstd Zarr on non-trivial counts
+    assert cont["csr-zarr"]["bytes"] > cont["csr-zarr-zstd"]["bytes"]
+
+    # Also test `prepare-data` from an `.h5ad` file
+    src_h5 = tmp_path / "custom_input.h5ad"
+    csr_in = bundle.load_csr()
+    obs_in = pd.DataFrame(
+        {
+            "donor": [f"d{i % 3}" for i in range(bundle.n_obs)],
+            "cell_type": [f"ct{i % 4}" for i in range(bundle.n_obs)],
+            "pert": ["control" if i < 30 else f"p{i % 6}" for i in range(bundle.n_obs)],
+        },
+        index=[f"cell_{i}" for i in range(bundle.n_obs)],
+    )
+    var_in = pd.DataFrame(index=[f"MT-g{j}" if j < 3 else f"g{j}" for j in range(bundle.n_vars)])
+    ad.AnnData(X=csr_in, obs=obs_in, var=var_in).write_h5ad(src_h5)
+
+    prep_dir = tmp_path / "prepped_bundle"
+    rc = bench_cli_main(
+        [
+            "prepare-data",
+            "--input",
+            str(src_h5),
+            "--out",
+            str(prep_dir),
+            "--modality",
+            "screen",
+            "--sample-col",
+            "donor",
+            "--cluster-col",
+            "cell_type",
+            "--perturbation-col",
+            "pert",
+            "--control-label",
+            "control",
+            "--donor-col",
+            "donor",
+        ]
+    )
+    assert rc == 0
+    b_prep = DatasetBundle.load(prep_dir)
+    assert b_prep.n_obs == 240 and b_prep.n_vars == 120
+    assert len(b_prep.mt_indices) == 3
+    assert b_prep.has_perturbations and b_prep.has_donor_celltype
+
+
+def test_compiled_c_csr_gather_kernel() -> None:
+    assert has_compiled_csr_gather()
+    rng = np.random.default_rng(19)
+    X = sp.random(180, 90, density=0.22, format="csr", random_state=rng, dtype=np.float32)
+    X.sort_indices()
+    rows = np.array([179, 0, 44, 12, 44, 88], dtype=np.int64)
+    cols = np.array([1, 15, 42, 89], dtype=np.int64)
+    np.testing.assert_array_equal(gather_csr_rows(X, rows, threads=4).toarray(), X[rows].toarray())
+    np.testing.assert_array_equal(gather_csr_rows(X, rows, cols=cols, threads=4).toarray(), X[rows][:, cols].toarray())
+
+
+def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_path: Path) -> None:
+    """Run all 9 Python adapters across all 52 ops (43 CPU executed + 9 GPU cleanly handled) on 240 x 120."""
+    mini_dir = tmp_path / "mini_240x120"
+    make_mini_bundle(mini_dir, modality="screen", n_obs=240, n_vars=120, seed=2026)
+
+    python_systems = [
+        "cscm-h5ad",
+        "cscm-zarr",
+        "csr-mem",
+        "csr-gather",
+        "csr-h5ad",
+        "csr-zarr",
+        "csc-mem",
+        "csc-h5ad",
+        "csc-zarr",
+    ]
+    out_json = tmp_path / "e2e_results.json"
+
+    cfg = BenchmarkConfig(
+        dataset_paths=[mini_dir],
+        systems=python_systems,
+        tiers="all",
+        modes="warm",
+        threads=2,
+        warm_warmup=0,
+        warm_reps=1,
+        call_timeout_s=30.0,
+        pca_gram_dtype="float64",
+        verify=True,
+        include_gpu=False,
+        include_archival_sizes=True,
+        output_json=out_json,
+        seed=2026,
+    )
+    payload = run_benchmark(cfg)
+    recs = payload["records"]
+    assert len(recs) > 0
+
+    # Zero failures or verification errors allowed across the entire matrix!
+    bad = [r for r in recs if r["status"] in ("verify_failed", "error", "oom")]
+    assert bad == [], f"Unexpected benchmark failures: {bad[:3]}"
+
+    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 43 CPU ops with `verified == True`!
+    full_systems = [s for s in python_systems if s != "csr-gather"]
+    for sys_name in full_systems:
+        ok_sys = [r for r in recs if r["system"] == sys_name and r["status"] == "ok"]
+        assert len(ok_sys) == 43, f"Expected 43 ok CPU ops for {sys_name}, got {len(ok_sys)}"
+        assert all(r["verified"] is True for r in ok_sys), f"Unverified op in {sys_name}"
+
+    # `csr-gather` must pass storage(3) + batch(3) + subset(9) + diagnostic.random_1pct_rows(1) = 16 ops, rest `unsupported`
+    gather_ok = [r for r in recs if r["system"] == "csr-gather" and r["status"] == "ok"]
+    assert len(gather_ok) == 16
+    assert all(r["verified"] is True for r in gather_ok)
+
+    # Check derived ratios (`ratio_to_csr_mem`, `subset_vs_full_time_ratio`, `right_over_left_symmetry_ratio`, PCA `subspace_min_cosine`)
+    by_key = {(r["system"], r["operation"]): r for r in recs if r["mode"] == "warm"}
+    for sys_name in ("cscm-h5ad", "cscm-zarr", "csr-h5ad", "csc-h5ad"):
+        assert by_key[(sys_name, "batch.epoch_hvg_256")]["ratio_to_csr_mem"] > 0.0
+        assert by_key[(sys_name, "stats.subset_0p1pct_norm")]["metrics"]["subset_vs_full_time_ratio"] > 0.0
+        assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["right_over_left_symmetry_ratio"] > 0.0
+        assert by_key[(sys_name, "linalg.pca_hvg_50")]["metrics"]["subspace_min_cosine"] >= 0.999
+
+    # Also test matched `float32` PCA gram_dtype on `cscm-h5ad` and `csr-mem`
+    f32_json = tmp_path / "pca_f32.json"
+    res_f32 = run_benchmark(
+        BenchmarkConfig(
+            dataset_paths=[mini_dir],
+            systems=["csr-mem", "cscm-h5ad"],
+            ops="linalg.pca_hvg_50",
+            warm_warmup=0,
+            warm_reps=1,
+            pca_gram_dtype="float32",
+            verify=True,
+            output_json=f32_json,
+        )
+    )
+    for r in res_f32["records"]:
+        if r["operation"] == "linalg.pca_hvg_50":
+            assert r["status"] == "ok" and r["verified"] is True
+            assert r["metrics"]["gram_dtype_used"] == "float32"
+
+    # Test `--resume` checkpoint reuse (completes instantaneously without re-running completed keys)
+    cfg_resume = BenchmarkConfig(
+        dataset_paths=[mini_dir],
+        systems=["csr-mem", "cscm-h5ad"],
+        ops="batch.epoch_hvg_256",
+        warm_warmup=0,
+        warm_reps=1,
+        verify=True,
+        output_json=out_json,
+        resume=True,
+    )
+    resumed = run_benchmark(cfg_resume)
+    assert len(resumed["records"]) == len(recs)
+
+    # Test `summarize` CLI compiling Markdown + CSV reports
+    out_md = tmp_path / "summary.md"
+    out_csv = tmp_path / "summary.csv"
+    assert bench_cli_main(["summarize", str(out_json), "--out-md", str(out_md), "--out-csv", str(out_csv)]) == 0
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "Tier A — Decisive CPU/Disk Operations" in md_text
+    assert "Tier B — Tie-Breakers" in md_text
+    assert "Tier C — Guardrails" in md_text
+    assert "Diagnostic Operations" in md_text
+    assert "csr-zarr-zstd" in md_text
+    assert out_csv.is_file() and len(out_csv.read_text(encoding="utf-8").splitlines()) > 100
+
+
+def test_bpcells_graceful_skip_strict_flag_and_mock_ipc_bridge(tmp_path: Path) -> None:
+    mini_dir = tmp_path / "mini_bp"
+    bundle = make_mini_bundle(mini_dir, modality="atlas", n_obs=60, n_vars=32, seed=99)
+
+    probed = {str(r["name"]): r for r in probe_all_systems()}
+    bp_avail = bool(probed["bpcells-cell"]["available"])
+
+    if not bp_avail:
+        # 1. Without `--strict-systems`, unavailable BPCells records clean `"skipped"` rows
+        res_skip = run_benchmark(
+            BenchmarkConfig(
+                dataset_paths=[mini_dir],
+                systems=["bpcells-cell", "bpcells-feature-h5"],
+                ops="storage.footprint_and_open,stats.full_mean_var_norm",
+                warm_warmup=0,
+                warm_reps=1,
+                strict_systems=False,
+                output_json=tmp_path / "bp_skip.json",
+            )
+        )
+        assert all(r["status"] == "skipped" and "unavailable" in r["skip_reason"] for r in res_skip["records"])
+
+        # 2. With `--strict-systems`, unavailable BPCells raises RuntimeError immediately
+        with pytest.raises(RuntimeError, match="unavailable"):
+            run_benchmark(
+                BenchmarkConfig(
+                    dataset_paths=[mini_dir],
+                    systems=["bpcells-cell"],
+                    ops="stats.full_mean_var_norm",
+                    strict_systems=True,
+                    output_json=tmp_path / "bp_strict.json",
+                )
+            )
+
+    # 3. Test `BPCellsWorkerBridge` + `BPCellsAdapter` JSON-line stdin/stdout + binary scratch file + child RSS protocol
+    #    using a lightweight Python mock worker subprocess (runs on every OS even without R installed!).
+    mock_worker = tmp_path / "mock_bpcells_worker.py"
+    mock_worker.write_text(
+        """
+import json, os, pathlib, sys
+import numpy as np
+
+shm = pathlib.Path(sys.argv[1])
+tokens = {}
+
+def rd(spec):
+    dt = {"i32": np.int32, "f32": np.float32, "f64": np.float64}[spec["dtype"]]
+    arr = np.frombuffer(pathlib.Path(spec["file"]).read_bytes(), dtype=dt).copy()
+    sh = tuple(spec["shape"])
+    return arr.reshape(sh, order="F") if len(sh) == 2 else arr
+
+def wr(name, arr, dtype="f64"):
+    a = np.asfortranarray(arr, dtype=np.int32 if dtype == "i32" else np.float64)
+    f = shm / f"{name}.bin"
+    f.write_bytes(a.tobytes(order="F"))
+    return {"file": str(f), "dtype": dtype, "shape": list(a.shape), "order": "F"}
+
+state = {}
+for line in sys.stdin:
+    msg = json.loads(line)
+    cmd = msg["cmd"]
+    if cmd == "quit":
+        break
+    if cmd == "ping":
+        ans = {"ok": True, "pid": os.getpid(), "threads": 1, "bpcells": "mock-0.3", "r": "mock"}
+    elif cmd in ("threads", "ctx"):
+        if cmd == "ctx":
+            state["sf"] = rd(msg["sf"])
+        ans = {"ok": True}
+    elif cmd == "stage_source":
+        ip, idx, dat = rd(msg["indptr"]), rd(msg["indices"]), rd(msg["data"])
+        N, G = int(msg["n_obs"]), int(msg["n_vars"])
+        mat = np.zeros((N, G), dtype=np.float64)
+        for r in range(N):
+            mat[r, idx[ip[r]:ip[r+1]]] = dat[ip[r]:ip[r+1]]
+        state["raw"] = mat
+        ans = {"ok": True}
+    elif cmd == "prepare":
+        tokens[msg["token"]] = (msg["op"], msg["args"])
+        ans = {"ok": True}
+    elif cmd == "run":
+        op, a = tokens[msg["token"]]
+        if op == "write":
+            p = pathlib.Path(a["dst"])
+            p.mkdir(parents=True, exist_ok=True)
+            np.save(p / "mat.npy", state["raw"])
+            tokens[msg["token"]] = (op, a, {})
+        elif op == "open":
+            p = pathlib.Path(a["path"])
+            raw = np.load(p / "mat.npy")
+            state["nrm"] = np.log1p(raw / (state["sf"][:, None] / 1e4))
+            tokens[msg["token"]] = (op, a, {})
+        elif op == "scan_norm":
+            nrm = state["nrm"]
+            tokens[msg["token"]] = (op, a, {"mean": nrm.mean(axis=0), "var": nrm.var(axis=0)})
+        ans = {"ok": True, "elapsed": 0.0025, "cpu": 0.0020, "path": f"mock:{op}", "partial": False}
+    elif cmd == "fetch":
+        op, a, res = tokens[msg["token"]]
+        outs = {k: wr(k, v) for k, v in res.items()}
+        ans = {"ok": True, "outputs": outs}
+    elif cmd == "release":
+        tokens.pop(msg["token"], None)
+        ans = {"ok": True}
+    sys.stdout.write(json.dumps(ans) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    adp = BPCellsAdapter("bpcells-cell", worker_cmd=[sys.executable, str(mock_worker)])
+    try:
+        st_dir = tmp_path / "bp_mock_store"
+        r_ing = adp.ingest_chunks(bundle, st_dir)
+        assert r_ing.output.raw_bytes > 0
+        assert len(adp.worker_pids()) == 1
+
+        with PeakRSSMonitor(adp.worker_pids()) as mon:
+            r_open = adp.open_store(bundle, st_dir)
+            r_mv = adp.run_operation("stats.full_mean_var_norm", bundle, params={})
+        assert mon.baseline_bytes > 0
+        assert r_open.override_elapsed_s == pytest.approx(0.0025)
+        assert r_mv.override_elapsed_s == pytest.approx(0.0025)
+
+        from cscm_bench.oracle import ReferenceOracle
+
+        vr = ReferenceOracle(bundle).verify("stats.full_mean_var_norm", r_mv.output, params={}, holds_norm32=False)
+        assert vr.verified is True
+    finally:
+        adp.close()

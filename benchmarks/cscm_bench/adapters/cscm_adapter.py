@@ -1,0 +1,692 @@
+"""`AnnData`-first adapters for `cscm-h5ad` and `cscm-zarr` (`IOSpec("cscm_matrix", "1.0.0")`).
+
+All operations execute through `anndata.AnnData`, `scanpy`, `fast-array-utils`, and `cscm`
+(`cscm.scverse.register_all()` enabled), sharing 100% identical `obs`/`var` metadata framing and
+container layout with the `csr-*` and `csc-*` baselines.
+"""
+
+from __future__ import annotations
+
+import time
+import warnings
+from pathlib import Path
+from typing import Any, Literal
+
+import anndata as ad
+import h5py
+import numpy as np
+import pandas as pd
+import scanpy as sc
+import scipy.sparse as sp
+import zarr
+
+import cscm
+
+from ..data import DatasetBundle, ShardSpec
+from ..entropy import fsync_tree, path_total_bytes
+from ..measure import total_rss_mb
+from .base import (
+    AdapterCallResult,
+    BatchStreamOutput,
+    CurationOutput,
+    FeatureBlocksOutput,
+    FeatureReadOutput,
+    FootprintOpenOutput,
+    GroupedStatsOutput,
+    IngestOutput,
+    MaterializeNormOutput,
+    MeanVarOutput,
+    PCAOutput,
+    RawQCOutput,
+    SpMMOutput,
+    SubsetOutput,
+    SweepOutput,
+    SystemAdapter,
+    UnsupportedOperationError,
+    WilcoxonOutput,
+)
+
+
+def _has_fau() -> bool:
+    try:
+        import fast_array_utils  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+class _CSCMContainerBase(SystemAdapter):
+    """Shared implementation for `cscm-h5ad` and `cscm-zarr`."""
+
+    family = "cscm"
+    in_memory_only = False
+    holds_materialized_norm32 = False
+    container_ext: Literal["h5ad", "zarr"] = "h5ad"
+
+    def __init__(self) -> None:
+        super().__init__()
+        cscm.scverse.register_all()
+        self.adata: ad.AnnData | None = None
+        self.container_path: Path | None = None
+        self._cold_mode_active: bool = False
+
+    def set_threads(self, nthreads: int) -> None:
+        super().set_threads(nthreads)
+        cscm.set_num_threads(self.threads)
+        try:
+            from threadpoolctl import threadpool_limits
+
+            self._blas_lim = threadpool_limits(limits=self.threads, user_api="blas")
+        except Exception:
+            pass
+
+    def _target_file(self, store_dir: Path) -> Path:
+        return store_dir / f"dataset.{self.container_ext}"
+
+    def _write_adata(self, adata: ad.AnnData, dst: Path, *, sync: bool = True) -> None:
+        if self.container_ext == "h5ad":
+            adata.write_h5ad(dst)
+        else:
+            adata.write_zarr(dst)
+        if sync:
+            fsync_tree(dst)
+
+    def _read_adata(self, src: Path) -> ad.AnnData:
+        # Clear weak store cache before timed open so open measures true container read
+        import cscm._io as _cscm_io
+
+        _cscm_io._H5_READ_CACHE.clear()
+        _cscm_io._ZARR_READ_CACHE.clear()
+        if self.container_ext == "h5ad":
+            return ad.read_h5ad(src)
+        return ad.read_zarr(src)
+
+    def prepare_call(self, op_name: str, *, mode: str = "warm") -> None:
+        self._cold_mode_active = mode == "cold"
+        if mode == "warm" and self.adata is None and self.container_path is not None and not op_name.startswith("storage."):
+            self.adata = self._read_adata(self.container_path)
+
+    def reopen_for_cold(self) -> float:
+        # For cold subset/batch/feature_read calls, release in-RAM `adata` so `cscm.read_rows`
+        # (or `ad.read_h5ad` for full-matrix ops) hits disk directly without pre-loaded RAM!
+        self.adata = None
+        return 0.0
+
+    def close(self) -> None:
+        self.adata = None
+
+    # ---- Storage Lifecycle ----
+
+    def ingest_chunks(self, bundle: DatasetBundle, store_dir: Path) -> AdapterCallResult:
+        store_dir.mkdir(parents=True, exist_ok=True)
+        dst = self._target_file(store_dir)
+        self.store_dir = store_dir
+        self.container_path = dst
+        self.bundle = bundle
+
+        chunks = list(bundle.iter_csr_chunks(10_000))
+        raw_mat = cscm.from_csr_chunks(chunks, dtype=np.int32)
+        obs = bundle.make_obs_df()
+        var = bundle.make_var_df()
+
+        adata = ad.AnnData(X=raw_mat.astype(np.float64), obs=obs, var=var, layers={"counts": raw_mat})
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            sc.pp.normalize_total(adata, target_sum=1e4)
+            sc.pp.log1p(adata)
+        adata.X = adata.X.astype(np.float32)
+
+        self._write_adata(adata, dst)
+        sz = path_total_bytes(dst)
+        bpn = 8.0 * sz / max(bundle.nnz, 1)
+        return AdapterCallResult(
+            output=IngestOutput(store_path=dst, raw_bytes=sz, bits_per_nnz=bpn),
+            impl_detail=f"cscm.from_csr_chunks + AnnData.write_{self.container_ext} (1x Store deduplicated) + fsync",
+        )
+
+    def materialize_normalized(self, bundle: DatasetBundle, store_dir: Path) -> AdapterCallResult:
+        dst = self._target_file(store_dir)
+        sz = path_total_bytes(dst)
+        return AdapterCallResult(
+            output=MaterializeNormOutput(norm_policy="lazy_on_the_fly", norm_bytes=0, total_bytes_with_norm=sz),
+            impl_detail="lazy two-layer TransformPipeline (0 extra bytes, 0.0 s)",
+            override_elapsed_s=0.0,
+            override_cpu_s=0.0,
+        )
+
+    def open_store(self, bundle: DatasetBundle, store_dir: Path) -> AdapterCallResult:
+        dst = self._target_file(store_dir)
+        self.store_dir = store_dir
+        self.container_path = dst
+        self.bundle = bundle
+        rss_before = total_rss_mb()
+        self.adata = self._read_adata(dst)
+        rss_after = total_rss_mb()
+        sz = path_total_bytes(dst)
+        bpn = 8.0 * sz / max(bundle.nnz, 1)
+        l2 = bundle.level2_floor_bits_per_nnz
+        ratio = bpn / l2 if l2 > 0 else 0.0
+        return AdapterCallResult(
+            output=FootprintOpenOutput(
+                raw_bytes=sz,
+                norm_bytes=0,
+                total_bytes=sz,
+                bits_per_nnz=bpn,
+                both_states_bits_per_nnz=bpn,
+                ratio_to_level2_floor=ratio,
+                open_rss_growth_mb=max(0.0, rss_after - rss_before),
+            ),
+            impl_detail=f"ad.read_{self.container_ext} (CSCMMatrix X & layers['counts'] share 1 Store)",
+        )
+
+    # ---- Helpers ----
+
+    def _ensure_adata(self) -> ad.AnnData:
+        if self.adata is None:
+            assert self.container_path is not None
+            self.adata = self._read_adata(self.container_path)
+        return self.adata
+
+    def _slice_rows(self, rows: np.ndarray, *, mode: Literal["raw", "norm"], cols: np.ndarray | None) -> sp.csr_matrix:
+        if self._cold_mode_active and self.container_path is not None:
+            elem = "layers/counts" if mode == "raw" else "X"
+            sub_m = cscm.read_rows(self.container_path, rows, elem_path=elem)
+            if cols is not None:
+                sub_m = sub_m[:, cols]
+            return sub_m.tocsr()
+
+        a = self._ensure_adata()
+        sub_a = a[rows] if cols is None else a[rows, cols]
+        mat = sub_a.layers["counts"] if mode == "raw" else sub_a.X
+        return mat.tocsr()
+
+    # ---- W4 Shards Setup ----
+
+    def prepare_w4_shards(
+        self, bundle: DatasetBundle, shard_specs: list[ShardSpec], shards_root: Path
+    ) -> list[Path]:
+        shards_root.mkdir(parents=True, exist_ok=True)
+        csr_full = bundle.load_csr(mmap=False)
+        paths: list[Path] = []
+        for idx, sp_spec in enumerate(shard_specs):
+            sub_csr = csr_full[sp_spec.row_start : sp_spec.row_stop][:, sp_spec.union_cols]
+            sub_csr.sort_indices()
+            m_sh = cscm.CSCMMatrix(sub_csr, dtype=np.int32)
+            obs_sh = pd.DataFrame(index=[f"obs_{r}" for r in range(sp_spec.row_start, sp_spec.row_stop)])
+            var_sh = pd.DataFrame(index=[f"var_{int(c):07d}" for c in sp_spec.union_cols])
+            sh_path = shards_root / f"shard_{idx}.{self.container_ext}"
+            self._write_adata(ad.AnnData(X=m_sh, obs=obs_sh, var=var_sh), sh_path, sync=False)
+            paths.append(sh_path)
+        return paths
+
+    def _load_raw_store_from_container(self, path: Path) -> cscm.Store:
+        if self.container_ext == "h5ad":
+            with h5py.File(path, "r") as f:
+                grp = f["layers/counts"] if "layers" in f and "counts" in f["layers"] else f["X"]
+                return cscm.read_elem(grp).store
+        zg = zarr.open_group(str(path), mode="r")
+        grp = zg["layers/counts"] if "layers" in zg and "counts" in zg["layers"] else zg["X"]
+        return cscm.read_elem(grp).store
+
+    # ---- Operations ----
+
+    def run_operation(
+        self,
+        op_name: str,
+        bundle: DatasetBundle,
+        *,
+        params: dict[str, Any],
+        pca_gram_dtype: str = "float64",
+        deadline_s: float | None = None,
+    ) -> AdapterCallResult:
+        # ---- GPU ----
+        if op_name.startswith(("gpu_loader.", "gpu_train.")):
+            from ..gpu import run_cscm_gpu_operation
+
+            a = self._ensure_adata()
+            return run_cscm_gpu_operation(
+                op_name,
+                bundle,
+                mat_raw=a.layers["counts"],
+                mat_norm=a.X,
+                seed=int(params.get("seed", 0)),
+            )
+
+        # ---- batch.* ----
+        if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096", "batch.perturbation_sets"):
+            batch_rows: list[np.ndarray] = params["batches"]
+            is_raw = op_name == "batch.epoch_all_4096"
+            cols = None if is_raw else bundle.hvg_indices
+            mode_str: Literal["raw", "norm"] = "raw" if is_raw else "norm"
+
+            # Pre-slice column view once on AnnData (`adata[:, hvg]`) when warm
+            a_col = None
+            if not self._cold_mode_active:
+                a_full = self._ensure_adata()
+                a_col = a_full if cols is None else a_full[:, cols]
+
+            sums: list[float] = []
+            sample_csr: sp.csr_matrix | None = None
+            t0 = time.perf_counter()
+            partial = False
+            for bi, br in enumerate(batch_rows):
+                if self._cold_mode_active:
+                    sub_csr = self._slice_rows(br, mode=mode_str, cols=cols)
+                else:
+                    assert a_col is not None
+                    mat_b = a_col[br].layers["counts"] if is_raw else a_col[br].X
+                    sub_csr = mat_b.tocsr()
+                sums.append(float(sub_csr.data.sum(dtype=np.float64)))
+                if bi == 0:
+                    sample_csr = sub_csr
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial = True
+                    break
+            consumer_s = time.perf_counter() - t0
+
+            # Measure producer-only cost on warm runs when not capped
+            prod_s: float | None = None
+            if not self._cold_mode_active and not partial and a_col is not None:
+                tp0 = time.perf_counter()
+                for br in batch_rows:
+                    mat_b = a_col[br].layers["counts"] if is_raw else a_col[br].X
+                    _ = mat_b.tocsr()
+                prod_s = time.perf_counter() - tp0
+
+            return AdapterCallResult(
+                output=BatchStreamOutput(
+                    batch_rows=batch_rows[: len(sums)],
+                    batch_sums=np.array(sums, dtype=np.float64),
+                    sample_batch_idx=0,
+                    sample_batch_csr=sample_csr,
+                    completed_batches=len(sums),
+                    total_batches=len(batch_rows),
+                    partial=partial,
+                    producer_time_s=prod_s,
+                ),
+                impl_detail=(
+                    f"cscm.read_rows({self.container_ext})" if self._cold_mode_active else "AnnData[batch_rows].X.tocsr()"
+                ),
+                override_elapsed_s=consumer_s,
+            )
+
+        # ---- subset.* & diagnostic.random_1pct_rows ----
+        if op_name == "subset.all_perturbations_sweep":
+            a = self._ensure_adata()
+            a_hvg = a[:, bundle.hvg_indices]
+            pert = bundle.perturbation
+            u_grps = np.unique(pert[pert >= 0])
+            order = np.argsort(pert, kind="mergesort")
+            sorted_p = pert[order]
+            lo_idx = np.searchsorted(sorted_p, u_grps, side="left")
+            hi_idx = np.searchsorted(sorted_p, u_grps, side="right")
+
+            g_sums: list[float] = []
+            g_done: list[int] = []
+            sample_grps: dict[int, sp.csr_matrix] = {}
+            t0 = time.perf_counter()
+            partial = False
+            for gi, g_val in enumerate(u_grps):
+                g_rows = np.sort(order[lo_idx[gi] : hi_idx[gi]]).astype(np.int64)
+                sub_csr = a_hvg[g_rows].X.tocsr()
+                g_sums.append(float(sub_csr.data.sum(dtype=np.float64)))
+                g_done.append(int(g_val))
+                if len(sample_grps) < 8 and len(g_rows) <= 300:
+                    sample_grps[int(g_val)] = sub_csr
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial = True
+                    break
+
+            return AdapterCallResult(
+                output=SweepOutput(
+                    group_ids=np.array(g_done, dtype=np.int32),
+                    group_sums=np.array(g_sums, dtype=np.float64),
+                    sample_groups=sample_grps,
+                    completed_groups=len(g_done),
+                    total_groups=len(u_grps),
+                    partial=partial,
+                ),
+                impl_detail="AnnData[:, hvg][group_rows].X.tocsr()",
+            )
+
+        if op_name.startswith("subset.") or op_name == "diagnostic.random_1pct_rows":
+            rows = params["rows"]
+            is_norm_hvg = op_name in ("subset.cluster_norm_hvg", "subset.perturbation_norm_hvg", "subset.all_obs_norm_hvg")
+            cols = bundle.hvg_indices if is_norm_hvg else None
+            m_mode: Literal["raw", "norm"] = "norm" if is_norm_hvg else "raw"
+            if op_name == "subset.all_obs_norm_hvg":
+                if self._cold_mode_active and self.container_path is not None:
+                    a_c = self._read_adata(self.container_path)
+                    sub_csr = a_c[:, cols].X.tocsr()
+                else:
+                    sub_csr = self._ensure_adata()[:, cols].X.tocsr()
+            else:
+                sub_csr = self._slice_rows(rows, mode=m_mode, cols=cols)
+            return AdapterCallResult(
+                output=SubsetOutput(rows=rows, cols=cols, matrix=sub_csr, mode=m_mode),
+                impl_detail=f"cscm.read_rows({self.container_ext})" if self._cold_mode_active else "AnnData[rows, cols]",
+            )
+
+        # ---- curation.* ----
+        if op_name == "curation.shuffle_subset_80pct":
+            assert self.container_path is not None
+            rows_w3: np.ndarray = params["rows"]
+            out_dir: Path = params["out_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dst_w3 = out_dir / f"w3_shuffled.{self.container_ext}"
+
+            t0 = time.perf_counter()
+            src_st = self._load_raw_store_from_container(self.container_path)
+            sub_st = cscm.slice_store_rows(src_st, rows_w3)
+            m_out = cscm.CSCMMatrix(sub_st, dtype=np.int32)
+            obs_w3 = bundle.make_obs_df().iloc[rows_w3].copy()
+            var_w3 = bundle.make_var_df()
+            self._write_adata(ad.AnnData(X=m_out, obs=obs_w3, var=var_w3), dst_w3)
+            el_s = time.perf_counter() - t0
+
+            # Sample 16 rows outside timer for oracle verification
+            samp_idx = np.linspace(0, len(rows_w3) - 1, min(16, len(rows_w3)), dtype=np.int64)
+            samp_csr = cscm.read_rows(dst_w3, samp_idx, elem_path="X").tocsr()
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_w3,
+                    bytes_written=path_total_bytes(dst_w3),
+                    n_rows=sub_st.n_rows,
+                    n_cols=sub_st.n_cols,
+                    nnz=sub_st.nnz,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                ),
+                impl_detail=f"cscm.slice_store_rows (zero-decode) + AnnData.write_{self.container_ext} + fsync",
+                override_elapsed_s=el_s,
+            )
+
+        if op_name == "curation.concat_8_shards_union":
+            shard_paths: list[Path] = params["shard_paths"]
+            shard_specs: list[ShardSpec] = params["shard_specs"]
+            out_dir_w4: Path = params["out_dir"]
+            out_dir_w4.mkdir(parents=True, exist_ok=True)
+            dst_w4 = out_dir_w4 / f"w4_concat.{self.container_ext}"
+
+            t0 = time.perf_counter()
+            sh_stores = [self._load_raw_store_from_container(p) for p in shard_paths]
+            merged_st = cscm.concat_stores(
+                sh_stores,
+                shard_cols=[s.union_cols for s in shard_specs],
+                n_cols=bundle.n_vars,
+            )
+            m_merged = cscm.CSCMMatrix(merged_st, dtype=np.int32)
+            self._write_adata(ad.AnnData(X=m_merged, obs=bundle.make_obs_df(), var=bundle.make_var_df()), dst_w4)
+            el_s = time.perf_counter() - t0
+
+            samp_idx = np.linspace(0, merged_st.n_rows - 1, min(24, merged_st.n_rows), dtype=np.int64)
+            samp_csr = cscm.read_rows(dst_w4, samp_idx, elem_path="X").tocsr()
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_w4,
+                    bytes_written=path_total_bytes(dst_w4),
+                    n_rows=merged_st.n_rows,
+                    n_cols=merged_st.n_cols,
+                    nnz=merged_st.nnz,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                ),
+                impl_detail=f"cscm.concat_stores (CSR-free union transcode) + AnnData.write_{self.container_ext} + fsync",
+                override_elapsed_s=el_s,
+            )
+
+        # ---- stats.* ----
+        if op_name == "stats.full_qc_raw":
+            if self._cold_mode_active and self.container_path is not None:
+                a_src = self._read_adata(self.container_path)
+            else:
+                a_src = self._ensure_adata()
+            a_raw = ad.AnnData(X=a_src.layers["counts"], obs=a_src.obs[[]], var=a_src.var[["mt"]].copy())
+            obs_qc, var_qc = sc.pp.calculate_qc_metrics(
+                a_raw, qc_vars=["mt"], percent_top=None, log1p=False, inplace=False
+            )
+            if _has_fau():
+                from fast_array_utils import stats as fau_stats
+
+                g_mean, g_var = fau_stats.mean_var(a_raw.X, axis=0, correction=0)
+            else:
+                g_mean, g_var = a_raw.X.mean_var(axis=0, correction=0)
+            return AdapterCallResult(
+                output=RawQCOutput(
+                    cell_total=obs_qc["total_counts"].to_numpy(np.float64),
+                    cell_nnz=obs_qc["n_genes_by_counts"].to_numpy(np.float64),
+                    cell_mt=obs_qc["total_counts_mt"].to_numpy(np.float64),
+                    gene_nnz=var_qc["n_cells_by_counts"].to_numpy(np.float64),
+                    gene_sum=np.asarray(g_mean, dtype=np.float64) * bundle.n_obs,
+                    gene_var=np.asarray(g_var, dtype=np.float64),
+                ),
+                impl_detail="sc.pp.calculate_qc_metrics + fast_array_utils.stats.mean_var on CSCMMatrix",
+            )
+
+        if op_name == "stats.full_mean_var_norm":
+            a = self._ensure_adata()
+            if _has_fau():
+                from fast_array_utils import stats as fau_stats
+
+                m, v = fau_stats.mean_var(a.X, axis=0, correction=0)
+            else:
+                m, v = a.X.mean_var(axis=0, correction=0)
+            return AdapterCallResult(
+                output=MeanVarOutput(mean=np.asarray(m, np.float64), var=np.asarray(v, np.float64), mode="norm"),
+                impl_detail="fast_array_utils.stats.mean_var(adata.X)",
+            )
+
+        if op_name in ("stats.subset_0p1pct_raw", "stats.subset_0p1pct_norm", "stats.subset_cluster_norm"):
+            rows_s = params["rows"]
+            is_raw = op_name == "stats.subset_0p1pct_raw"
+            a = self._ensure_adata()
+            sub_x: cscm.CSCMMatrix = a[rows_s].layers["counts"] if is_raw else a[rows_s].X
+            # Single fused C pass for col_nnz + col_sum + col_sumsq without CSR materialization!
+            red = sub_x.reduce(col_nnz=True, col_sum=True, col_sumsq=True)
+            nr = max(len(rows_s), 1)
+            mean = red["col_sum"] / nr
+            var = np.maximum(red["col_sumsq"] / nr - mean * mean, 0.0)
+            return AdapterCallResult(
+                output=MeanVarOutput(
+                    mean=mean,
+                    var=var,
+                    nnz=red["col_nnz"],
+                    n_rows=len(rows_s),
+                    rows=rows_s,
+                    mode="raw" if is_raw else "norm",
+                ),
+                impl_detail="AnnData[rows].X.reduce(col_nnz, col_sum, col_sumsq) (zero CSR materialization)",
+            )
+
+        if op_name in (
+            "stats.grouped_all_perturbations",
+            "stats.grouped_clusters",
+            "stats.grouped_pseudobulk_sum",
+            "stats.grouped_markers_64",
+        ):
+            a = self._ensure_adata()
+            labels_g: np.ndarray = params["labels"]
+            n_groups_g = int(params["n_groups"])
+            cols_g = bundle.marker_indices if op_name == "stats.grouped_markers_64" else None
+
+            if op_name == "stats.grouped_pseudobulk_sum":
+                x_raw: cscm.CSCMMatrix = a.layers["counts"]
+                valid = (labels_g >= 0) & (labels_g < n_groups_g)
+                n_cells = np.bincount(labels_g[valid], minlength=n_groups_g)[:n_groups_g].astype(np.int64)
+                red_g = x_raw.group_reduce(labels_g, n_groups_g, nnz=False, sum=True, sumsq=False)
+                return AdapterCallResult(
+                    output=GroupedStatsOutput(n_cells=n_cells, mode="raw_sum", sum=red_g["sum"]),
+                    impl_detail="AnnData.layers['counts'].group_reduce(sum=True)",
+                )
+
+            x_nrm: cscm.CSCMMatrix = a[:, cols_g].X if cols_g is not None else a.X
+            valid = (labels_g >= 0) & (labels_g < n_groups_g)
+            n_cells = np.bincount(labels_g[valid], minlength=n_groups_g)[:n_groups_g].astype(np.int64)
+            red_g = x_nrm.group_reduce(labels_g, n_groups_g, nnz=True, sum=True, sumsq=True)
+            s1, s2 = red_g["sum"], red_g["sumsq"]
+            denom = n_cells[:, None].astype(np.float64)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                mean_g = np.where(denom > 0.0, s1 / denom, 0.0)
+                var_g = np.where(denom > 0.0, np.maximum(s2 - s1 * mean_g, 0.0) / denom, 0.0)
+            return AdapterCallResult(
+                output=GroupedStatsOutput(
+                    n_cells=n_cells, mode="norm_mean_var", cols=cols_g, nnz=red_g["nnz"], mean=mean_g, var=var_g
+                ),
+                impl_detail="AnnData.X.group_reduce(nnz, sum, sumsq)",
+            )
+
+        # ---- linalg.* ----
+        if op_name == "linalg.spmm_right_all_64":
+            a = self._ensure_adata()
+            y = np.asarray(a.X @ bundle.W_all_64)
+            return AdapterCallResult(
+                output=SpMMOutput(result=y, orientation="right"),
+                impl_detail="AnnData.X @ W_64",
+            )
+
+        if op_name == "linalg.spmm_left_all_64":
+            a = self._ensure_adata()
+            z = np.asarray(a.X.T @ bundle.U_all_64)
+            return AdapterCallResult(
+                output=SpMMOutput(result=z, orientation="left"),
+                impl_detail="AnnData.X.T @ U_64 (identical single Store, zero transpose copy)",
+            )
+
+        if op_name in ("linalg.spmm_left_subset_0p1pct", "linalg.spmm_left_subset_cluster"):
+            a = self._ensure_adata()
+            rows_p10: np.ndarray = params["rows"]
+            u_sub = bundle.U_all_64[rows_p10]
+            z = np.asarray(a[rows_p10].X.T @ u_sub)
+            return AdapterCallResult(
+                output=SpMMOutput(result=z, orientation="left_subset", rows=rows_p10),
+                impl_detail="AnnData[rows].X.T @ U_S (non-materializing subset left kernel)",
+            )
+
+        if op_name == "linalg.spmm_left_hvg_64":
+            a = self._ensure_adata()
+            z = np.asarray(a[:, bundle.hvg_indices].X.T @ bundle.U_all_64)
+            return AdapterCallResult(
+                output=SpMMOutput(result=z, orientation="left", cols=bundle.hvg_indices),
+                impl_detail="AnnData[:, hvg].X.T @ U_64",
+            )
+
+        if op_name == "linalg.pathway_scores_512":
+            a = self._ensure_adata()
+            y = np.asarray(a.X @ bundle.pathway_W)
+            return AdapterCallResult(
+                output=SpMMOutput(result=y, orientation="pathway"),
+                impl_detail="AnnData.X @ W_512_sparse",
+            )
+
+        if op_name == "linalg.pca_hvg_50":
+            a = self._ensure_adata()
+            x_hvg: cscm.CSCMMatrix = a[:, bundle.hvg_indices].X
+            k_pca = min(50, x_hvg.shape[0] - 1, x_hvg.shape[1] - 1)
+            gram_dt = pca_gram_dtype if pca_gram_dtype in ("float32", "float64", "auto") else "float64"
+            res_pca = cscm.pca(
+                x_hvg,
+                n_components=k_pca,
+                zero_center=True,
+                svd_solver="covariance_eigh",
+                gram_dtype=gram_dt,  # type: ignore[arg-type]
+                dtype=np.float64 if gram_dt == "float64" else np.float32,
+            )
+            eff_dt = ("float32" if x_hvg.dtype == np.float32 else "float64") if gram_dt == "auto" else gram_dt
+            return AdapterCallResult(
+                output=PCAOutput(
+                    scores=np.asarray(res_pca.X_pca),
+                    components=np.asarray(res_pca.components),
+                    variance=np.asarray(res_pca.variance),
+                    singular_values=np.asarray(res_pca.singular_values),
+                    gram_dtype_used=eff_dt,
+                ),
+                impl_detail=f"cscm.pca(covariance_eigh, gram_dtype={eff_dt})",
+            )
+
+        # ---- de.* ----
+        if op_name.startswith("de.wilcoxon_"):
+            a = self._ensure_adata()
+            labels_w: np.ndarray = params["labels"]
+            n_groups_w = int(params["n_groups"])
+            ref_w = int(params["ref_group"])
+            if op_name == "de.wilcoxon_pert_vs_rest":
+                keep_m = (labels_w >= 0) & (labels_w != bundle.control_group)
+                x_sub: cscm.CSCMMatrix = a[keep_m].X
+                z_w = x_sub.wilcoxon(labels_w[keep_m], n_groups_w, ref_group=-1, tie_correct=True, rank_dtype="float64")
+                z_w[bundle.control_group] = 0.0
+            else:
+                valid_m = labels_w >= 0
+                x_sub = a[valid_m].X if not np.all(valid_m) else a.X
+                gid_use = labels_w[valid_m] if not np.all(valid_m) else labels_w
+                z_w = x_sub.wilcoxon(gid_use, n_groups_w, ref_group=ref_w, tie_correct=True, rank_dtype="float64")
+            return AdapterCallResult(
+                output=WilcoxonOutput(z_scores=z_w, u_stat=None, rank_precision="float64"),
+                impl_detail="AnnData.X.wilcoxon (native bounded-RAM C11 parallel tie-corrected kernel)",
+            )
+
+        # ---- feature_read.* & diagnostic.all_features_blocks_256 ----
+        if op_name.startswith("feature_read."):
+            if self._cold_mode_active and self.container_path is not None:
+                a = self._read_adata(self.container_path)
+            else:
+                a = self._ensure_adata()
+            cols_f: np.ndarray = params["cols"]
+            if op_name == "feature_read.markers_64_sparse_raw":
+                sub_csc = a[:, cols_f].layers["counts"].tocsc()
+                return AdapterCallResult(
+                    output=FeatureReadOutput(cols=cols_f, mode="raw", sparse_csc=sub_csc),
+                    impl_detail="AnnData[:, cols].layers['counts'].tocsc()",
+                )
+            dense_f = a[:, cols_f].X.toarray().astype(np.float32, copy=False)
+            return AdapterCallResult(
+                output=FeatureReadOutput(cols=cols_f, mode="norm", dense=dense_f),
+                impl_detail="AnnData[:, cols].X.toarray() (segment-skipping column decode)",
+            )
+
+        if op_name == "diagnostic.all_features_blocks_256":
+            if self._cold_mode_active and self.container_path is not None:
+                a = self._read_adata(self.container_path)
+            else:
+                a = self._ensure_adata()
+            G = bundle.n_vars
+            total_b = (G + 255) // 256
+            b_sums: list[float] = []
+            samp_csc: sp.csc_matrix | None = None
+            samp_cols: np.ndarray | None = None
+            t0 = time.perf_counter()
+            partial = False
+            for bi, c0 in enumerate(range(0, G, 256)):
+                cols_b = np.arange(c0, min(G, c0 + 256), dtype=np.int64)
+                csc_b = a[:, cols_b].X.tocsc()
+                b_sums.append(float(csc_b.data.sum(dtype=np.float64)))
+                if bi == 0:
+                    samp_csc = csc_b
+                    samp_cols = cols_b
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial = True
+                    break
+            return AdapterCallResult(
+                output=FeatureBlocksOutput(
+                    block_sums=np.array(b_sums, dtype=np.float64),
+                    completed_blocks=len(b_sums),
+                    total_blocks=total_b,
+                    partial=partial,
+                    sample_block_idx=0,
+                    sample_block_csc=samp_csc,
+                    sample_block_cols=samp_cols,
+                ),
+                impl_detail="AnnData[:, c0:c1].X.tocsc()",
+            )
+
+        raise UnsupportedOperationError(f"{self.name} does not support {op_name!r}")
+
+
+class CSCMH5ADAdapter(_CSCMContainerBase):
+    name = "cscm-h5ad"
+    container_ext = "h5ad"
+
+
+class CSCMZarrAdapter(_CSCMContainerBase):
+    name = "cscm-zarr"
+    container_ext = "zarr"
