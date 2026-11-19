@@ -167,8 +167,8 @@ def per_feature_empirical_code(c: Counts) -> dict[str, float]:
     pos_hdr = float(c.G + len(knz) * np.log2(max(c.N, 2)))
 
     vals_i64 = np.maximum(np.rint(c.x).astype(np.int64), 1)
-    stride = int(vals_i64.max()) + 1
-    uk, cnt = np.unique(c.idx * stride + vals_i64, return_counts=True)
+    stride = np.int64(int(vals_i64.max()) + 1)
+    uk, cnt = np.unique(c.idx.astype(np.int64) * stride + vals_i64, return_counts=True)
     ug, uv = np.divmod(uk, stride)
     shannon_val = float((cnt * np.log2(c.k[ug] / cnt)).sum())
 
@@ -183,7 +183,217 @@ def per_feature_empirical_code(c: Counts) -> dict[str, float]:
         "shannon_total": shannon_pos + shannon_val,
         "positions": enum_pos,
         "values": enum_val,
+        "val_hdr": val_hdr,
         "params": pos_hdr + val_hdr,
+    }
+
+
+def _sort_rows_by_state_and_depth(c: Counts, *, k_clusters: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    """Order cells deterministically by `(PCA+k-means cluster along PC1, row_nnz)` and return natural cutpoints.
+
+    Scale-guarded for `N > 50,000`: fits PCA `Vt` + `k`-means centroids on a deterministic `32,768`-row
+    subsample (`< 250 MB` RAM), then projects all `N` rows in `32,768`-row sparse chunks.
+    """
+    N, G = c.N, c.G
+    row_nnz = np.diff(c.ptr)
+    if N < 4 or G < 2 or c.nnz == 0:
+        r_ord = np.argsort(row_nnz, kind="stable")
+        return r_ord, np.array([0, N], dtype=np.int64)
+
+    K = min(int(k_clusters), max(1, N // 64))
+    if K <= 1:
+        r_ord = np.argsort(row_nnz, kind="stable")
+        return r_ord, np.array([0, N], dtype=np.int64)
+
+    top_k = min(2000, G)
+    top_g = np.argsort(c.k)[-top_k:]
+    csr_all = sp.csr_matrix((c.x.astype(np.float32), c.idx.astype(np.int32), c.ptr), shape=(N, G))
+    X_top = csr_all[:, top_g]
+    inv_sf = (1e4 / np.maximum(c.L, 1.0)).astype(np.float32)
+
+    rng = np.random.default_rng(0)
+    if N <= 50_000:
+        X_sub = X_top.multiply(inv_sf[:, None]).tocsr()
+        X_sub.data = np.log1p(X_sub.data)
+        Xd = X_sub.toarray()
+        mu_col = Xd.mean(axis=0, keepdims=True)
+        Xd -= mu_col
+        nc = max(1, min(24, Xd.shape[0] - 1, Xd.shape[1] - 1))
+        Q_mat, _ = np.linalg.qr(Xd @ rng.standard_normal((Xd.shape[1], min(Xd.shape[1], nc + 8))).astype(np.float32))
+        Q_mat, _ = np.linalg.qr(Xd @ (Xd.T @ Q_mat))
+        _, _, Vt = np.linalg.svd(Q_mat.T @ Xd, full_matrices=False)
+        Vt_nc = Vt[:nc]
+        Z = Xd @ Vt_nc.T
+        Z_fit = Z
+    else:
+        sub_rows = np.sort(rng.choice(N, size=32_768, replace=False))
+        X_sub = X_top[sub_rows].multiply(inv_sf[sub_rows, None]).tocsr()
+        X_sub.data = np.log1p(X_sub.data)
+        Xd = X_sub.toarray()
+        mu_col = Xd.mean(axis=0, keepdims=True)
+        Xd -= mu_col
+        nc = max(1, min(24, Xd.shape[0] - 1, Xd.shape[1] - 1))
+        Q_mat, _ = np.linalg.qr(Xd @ rng.standard_normal((Xd.shape[1], min(Xd.shape[1], nc + 8))).astype(np.float32))
+        Q_mat, _ = np.linalg.qr(Xd @ (Xd.T @ Q_mat))
+        _, _, Vt = np.linalg.svd(Q_mat.T @ Xd, full_matrices=False)
+        Vt_nc = Vt[:nc]
+        Z_fit = Xd @ Vt_nc.T
+        del Xd
+
+    # Deterministic k-means++ initialization + 20 Lloyd iterations on `Z_fit`
+    n_fit = Z_fit.shape[0]
+    C = [Z_fit[int(rng.integers(n_fit))].copy()]
+    d2 = ((Z_fit - C[0]) ** 2).sum(axis=1)
+    for _ in range(1, K):
+        d2_sum = float(d2.sum())
+        if d2_sum <= 0.0:
+            C.append(Z_fit[int(rng.integers(n_fit))].copy())
+        else:
+            C.append(Z_fit[int(rng.choice(n_fit, p=d2 / d2_sum))].copy())
+        d2 = np.minimum(d2, ((Z_fit - C[-1]) ** 2).sum(axis=1))
+    C_mat = np.asarray(C, dtype=np.float32)
+    for _ in range(20):
+        lab_fit = (((Z_fit ** 2).sum(axis=1)[:, None] - 2.0 * (Z_fit @ C_mat.T) + (C_mat ** 2).sum(axis=1)[None, :])).argmin(axis=1)
+        for j in range(K):
+            m_j = lab_fit == j
+            if np.any(m_j):
+                C_mat[j] = Z_fit[m_j].mean(axis=0)
+
+    if N <= 50_000:
+        lab = (((Z ** 2).sum(axis=1)[:, None] - 2.0 * (Z @ C_mat.T) + (C_mat ** 2).sum(axis=1)[None, :])).argmin(axis=1)
+    else:
+        lab = np.empty(N, dtype=np.int64)
+        shift_z = (mu_col @ Vt_nc.T).astype(np.float32)
+        c_norm2 = (C_mat ** 2).sum(axis=1)[None, :]
+        step = 32_768
+        for r0 in range(0, N, step):
+            r1 = min(N, r0 + step)
+            Xc = X_top[r0:r1].multiply(inv_sf[r0:r1, None]).tocsr()
+            Xc.data = np.log1p(Xc.data)
+            Zc = np.asarray(Xc @ Vt_nc.T, dtype=np.float32) - shift_z
+            lab[r0:r1] = (((Zc ** 2).sum(axis=1)[:, None] - 2.0 * (Zc @ C_mat.T) + c_norm2)).argmin(axis=1)
+
+    cl_ord = np.argsort(C_mat[:, 0], kind="stable")
+    cl_rank = np.empty(K, dtype=np.int64)
+    cl_rank[cl_ord] = np.arange(K, dtype=np.int64)
+    cl_sorted = cl_rank[lab]
+    row_ord = np.lexsort((row_nnz, cl_sorted))
+    cs = cl_sorted[row_ord]
+    cuts = np.r_[0, np.flatnonzero(cs[1:] != cs[:-1]) + 1, N].astype(np.int64)
+    return row_ord, cuts
+
+
+def compute_stratified_enumerative_bounds(c: Counts, emp: dict[str, float]) -> dict[str, Any]:
+    """Compute Cover (1973) stratified lossless two-part combinatorial bounds (`bits/nnz`):
+      1. `sparsity_uniform_band_two_part` (`Sparsity-Unif`): rows sorted by `row_nnz`, uniform power-of-2 band `w`.
+      2. `sparsity_dp_band_two_part` (`Sparsity-DP`): rows sorted by `row_nnz`, optimal variable-height DP bands.
+      3. `cluster_dp_band_two_part` (`Cluster-DP`): rows sorted by `(PCA+k-means cluster, row_nnz)`, exact 1D DP.
+      4. `stratified_enumerative_best`: `min(Sparsity-Unif, Cluster-DP) + 1/nnz`.
+    All bounds include full row-order restoration `log2(N! / prod_b n_b!)` so the exact original unsorted
+    `[N, G]` count matrix is losslessly reconstructed.
+    """
+    N, G, nnz = c.N, c.G, c.nnz
+    if nnz == 0 or N == 0 or G == 0:
+        return {
+            "sparsity_uniform_band_two_part": 0.0,
+            "sparsity_uniform_best_w": 0,
+            "sparsity_dp_band_two_part": 0.0,
+            "sparsity_dp_best_B": 0,
+            "cluster_dp_band_two_part": 0.0,
+            "cluster_dp_best_B": 0,
+            "stratified_enumerative_best": 0.0,
+        }
+
+    act = np.flatnonzero(c.k > 0)
+    Ga = len(act)
+    gm = np.full(G, -1, dtype=np.int64)
+    gm[act] = np.arange(Ga, dtype=np.int64)
+    ca = gm[c.idx]
+    kg_act = c.k[act]
+    val_bits = float(emp["values"] + emp["val_hdr"])
+    base_const = float(G + elias_delta(kg_act).sum()) + val_bits
+    logN_fact = float(gammaln(N + 1.0) / LN2)
+    grid_step = 64 if N <= 4096 else max(256, N // 128)
+
+    def _solve_dp(sorted_rows_of_nz: np.ndarray, extra_cuts: np.ndarray | None) -> tuple[float, int]:
+        raw_pts = set(range(0, N, grid_step)) | {0, N}
+        if extra_cuts is not None:
+            raw_pts.update(int(x) for x in extra_cuts if 0 <= int(x) <= N)
+        pts = np.array(sorted(raw_pts), dtype=np.int64)
+        Q = len(pts) - 1
+        seg_id = np.searchsorted(pts[1:], sorted_rows_of_nz, side="right")
+        seg_cnt = np.bincount(seg_id * Ga + ca, minlength=Q * Ga).reshape(Q, Ga)
+        P = np.zeros((Q + 1, Ga), dtype=np.int32)
+        np.cumsum(seg_cnt, axis=0, out=P[1:])
+
+        Edge = np.full((Q + 1, Q + 1), np.inf, dtype=np.float64)
+        for p in range(Q):
+            widths = (pts[p + 1 :] - pts[p])[:, None]
+            ks = P[p + 1 :] - P[p]
+            nz_m = ks > 0
+            w_broad = np.broadcast_to(widths, ks.shape)
+            c_mat = np.zeros(ks.shape, dtype=np.float64)
+            c_mat[nz_m] = log2_binom(w_broad[nz_m], ks[nz_m])
+            row_fact = gammaln(widths[:, 0] + 1.0) / LN2
+            Edge[p, p + 1 :] = c_mat.sum(axis=1) - row_fact
+
+        dp_prev = Edge[0].copy()
+        best_bits = (dp_prev[Q] + logN_fact + base_const + 4.0) / nnz
+        best_B = 1
+        for B in range(2, Q + 1):
+            cand = dp_prev[:, None] + Edge
+            p_best = np.argmin(cand, axis=0)
+            dp_curr = cand[p_best, np.arange(Q + 1)]
+            hdr_B = float(np.log2(N + 1.0) + log2_binom(N - 1, B - 1) + np.sum(log2_binom(kg_act + B - 1, B - 1)))
+            tot_B = (dp_curr[Q] + logN_fact + base_const + hdr_B) / nnz
+            if tot_B < best_bits:
+                best_bits = tot_B
+                best_B = B
+            dp_prev = dp_curr
+        return float(best_bits), int(best_B)
+
+    # 1. Sparsity-sorted (`row_nnz`) uniform power-of-2 bands + variable-band DP
+    r_sp = np.argsort(np.diff(c.ptr), kind="stable")
+    inv_sp = np.empty(N, dtype=np.int64)
+    inv_sp[r_sp] = np.arange(N, dtype=np.int64)
+    s_rows_sp = inv_sp[c.rows]
+
+    cands_u = sorted({b for b in (64, 128, 256, 512, 1024, 2048, 4096, N) if 1 <= b <= N} | {N})
+    best_u_bits = float("inf")
+    best_u_w = N
+    for br in cands_u:
+        u_pts = np.r_[np.arange(0, N, br, dtype=np.int64), N]
+        nb = len(u_pts) - 1
+        b_id = s_rows_sp // br
+        k_bg = np.bincount(b_id * Ga + ca, minlength=nb * Ga).reshape(nb, Ga)
+        n_b = np.diff(u_pts)
+        nz_m = k_bg > 0
+        pos_data = float(np.sum(log2_binom(np.broadcast_to(n_b[:, None], k_bg.shape)[nz_m], k_bg[nz_m])))
+        split_hdr = 0.0 if nb == 1 else float(np.sum(log2_binom(kg_act + nb - 1, nb - 1)))
+        row_restore = 0.0 if nb == 1 else float((gammaln(N + 1.0) - gammaln(n_b + 1.0).sum()) / LN2)
+        tot_u = (pos_data + base_const + 4.0 + split_hdr + row_restore) / nnz
+        if tot_u < best_u_bits:
+            best_u_bits = float(tot_u)
+            best_u_w = int(br)
+
+    sp_dp_bits, sp_dp_B = _solve_dp(s_rows_sp, None)
+
+    # 2. Cell-state + depth (`(cluster, row_nnz)`) variable-band DP
+    r_cl, cl_cuts = _sort_rows_by_state_and_depth(c, k_clusters=32)
+    inv_cl = np.empty(N, dtype=np.int64)
+    inv_cl[r_cl] = np.arange(N, dtype=np.int64)
+    s_rows_cl = inv_cl[c.rows]
+    cl_dp_bits, cl_dp_B = _solve_dp(s_rows_cl, cl_cuts)
+
+    strat_best = min(best_u_bits, cl_dp_bits) + 1.0 / float(nnz)
+    return {
+        "sparsity_uniform_band_two_part": float(best_u_bits),
+        "sparsity_uniform_best_w": int(best_u_w),
+        "sparsity_dp_band_two_part": float(sp_dp_bits),
+        "sparsity_dp_best_B": int(sp_dp_B),
+        "cluster_dp_band_two_part": float(cl_dp_bits),
+        "cluster_dp_best_B": int(cl_dp_B),
+        "stratified_enumerative_best": float(strat_best),
     }
 
 
@@ -426,6 +636,7 @@ def compute_entropy_floor(
     p1 = per_feature_positions(c)
     emp = per_feature_empirical_code(c)
     emp_two_part = _per_nnz(emp, nnz)
+    strat = compute_stratified_enumerative_bounds(c, emp)
     r1 = _per_nnz(nb_in_sample(c, 1, depth=False, threads=nt), nnz)
     r2 = _per_nnz(nb_in_sample(c, 1, depth=True, threads=nt), nnz)
 
@@ -443,6 +654,10 @@ def compute_entropy_floor(
         "max_value": int(c.x.max()) if c.nnz > 0 else 0,
         "column_shannon_entropy": float(emp["shannon_total"] / nnz),
         "column_enumerative_two_part": emp_two_part["total_bits_per_nnz"],
+        "sparsity_uniform_band_two_part": strat["sparsity_uniform_band_two_part"],
+        "sparsity_dp_band_two_part": strat["sparsity_dp_band_two_part"],
+        "cluster_dp_band_two_part": strat["cluster_dp_band_two_part"],
+        "stratified_enumerative_best": strat["stratified_enumerative_best"],
         "level_0_global": r0["total_bits_per_nnz"],
         "level_1_per_feature": r1["total_bits_per_nnz"],
         "level_2_feature_plus_depth": r2["total_bits_per_nnz"],
@@ -454,6 +669,7 @@ def compute_entropy_floor(
                 "total_bits_per_nnz": float(emp["shannon_total"] / nnz),
             },
             "column_enumerative_two_part": emp_two_part,
+            "stratified_enumerative": strat,
             "level_0_global": r0,
             "level_1_per_feature": r1,
             "level_2_feature_plus_depth": r2,
@@ -550,6 +766,126 @@ def write_anndata_zarr_controlled(adata: Any, path: str | os.PathLike[str], *, c
     ad.experimental.write_dispatched(zg, "/", adata, callback=_cb)
 
 
+def _byteshuffle_4b(arr: np.ndarray) -> bytes:
+    """Byte-transpose a 1D `int32`/`uint32`/`float32` array (`[n, 4] -> [4, n]`) before entropy coding."""
+    c = np.ascontiguousarray(arr)
+    if c.size == 0:
+        return b""
+    return c.view(np.uint8).reshape(-1, c.dtype.itemsize).T.tobytes()
+
+
+def _zstd22_compress(buf: bytes) -> bytes:
+    """Standalone Zstandard `--ultra` `level=22` (bypasses C-Blosc's `clevel <= 9` clamp)."""
+    if not buf:
+        return b""
+    try:
+        import numcodecs
+
+        return bytes(numcodecs.Zstd(level=22).encode(buf))
+    except Exception:
+        import zstandard as zstd
+
+        return zstd.ZstdCompressor(level=22).compress(buf)
+
+
+def _measure_max_compression_codecs(
+    csr_i32: sp.csr_matrix,
+    *,
+    level2_bits_per_nnz: float | None = None,
+    threads: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Measure aggressive max-effort compression baselines (`ByteShuffle + Zstd-22` and `LZMA-9e`)
+    on standard `int32` CSR and CSC sparse arrays (`data: int32, indices: int32, indptr: int32`).
+    """
+    import lzma
+
+    nt = max(1, int(threads or min(16, os.cpu_count() or 4)))
+    n_obs, n_vars = csr_i32.shape
+    full_nnz = max(int(csr_i32.nnz), 1)
+
+    sampled_rows: int | None = None
+    if csr_i32.nnz > 130_000_000 and n_obs > 20_480:
+        csr_work = csr_i32[:20_480].tocsr()
+        csr_work.sort_indices()
+        sampled_rows = int(csr_work.shape[0])
+    else:
+        csr_work = csr_i32
+
+    work_nnz = max(int(csr_work.nnz), 1)
+    scale_factor = float(full_nnz) / float(work_nnz)
+    csc_work = csr_work.tocsc()
+    csc_work.sort_indices()
+
+    def _build_nnz_chunks(mat: sp.spmatrix, n_major: int, target_nnz: int = 262_144) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        ip = mat.indptr
+        chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        i0 = 0
+        while i0 < max(n_major, 1):
+            if n_major == 0:
+                break
+            target_end = int(ip[i0]) + target_nnz
+            i1 = int(np.searchsorted(ip, target_end, side="left"))
+            i1 = min(n_major, max(i0 + 1, i1))
+            p0, p1 = int(ip[i0]), int(ip[i1])
+            sub_ip = (ip[i0 : i1 + 1] - p0).astype(np.int32)
+            chunks.append(
+                (
+                    mat.data[p0:p1].astype(np.int32, copy=False),
+                    mat.indices[p0:p1].astype(np.int32, copy=False),
+                    sub_ip,
+                )
+            )
+            i0 = i1
+        return chunks
+
+    # Build ~262,144-nnz (~3.1 MB) row-stripe CSR chunks and column-stripe CSC chunks for even multi-core scaling
+    csr_chunks = _build_nnz_chunks(csr_work, csr_work.shape[0], target_nnz=262_144)
+    csc_chunks = _build_nnz_chunks(csc_work, csc_work.shape[1], target_nnz=262_144)
+
+    def _zstd22_chunk(trip: tuple[np.ndarray, np.ndarray, np.ndarray]) -> int:
+        d, idx, ip = trip
+        return (
+            len(_zstd22_compress(_byteshuffle_4b(d)))
+            + len(_zstd22_compress(_byteshuffle_4b(idx)))
+            + len(_zstd22_compress(_byteshuffle_4b(ip)))
+            + 24  # 3 x uint64 chunk framing lengths
+        )
+
+    def _lzma9e_chunk(trip: tuple[np.ndarray, np.ndarray, np.ndarray]) -> int:
+        d, idx, ip = trip
+        raw = np.ascontiguousarray(d).tobytes() + np.ascontiguousarray(idx).tobytes() + np.ascontiguousarray(ip).tobytes()
+        if not raw:
+            return 8
+        return len(lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME)) + 8
+
+    res: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(nt) as ex:
+        for cname, chunks_in, fn, desc in (
+            ("csr-byteshuffle-zstd22", csr_chunks, _zstd22_chunk, "CSR int32 + 4B ByteShuffle + standalone Zstd(level=22)"),
+            ("csc-byteshuffle-zstd22", csc_chunks, _zstd22_chunk, "CSC int32 + 4B ByteShuffle + standalone Zstd(level=22)"),
+            ("csr-lzma-9e", csr_chunks, _lzma9e_chunk, "CSR int32 + LZMA(preset=9|PRESET_EXTREME)"),
+            ("csc-lzma-9e", csc_chunks, _lzma9e_chunk, "CSC int32 + LZMA(preset=9|PRESET_EXTREME)"),
+        ):
+            t0 = time.perf_counter()
+            comp_work_bytes = sum(ex.map(fn, chunks_in)) if chunks_in else 0
+            el = time.perf_counter() - t0
+            bpn = 8.0 * comp_work_bytes / work_nnz
+            est_bytes = int(round(comp_work_bytes * scale_factor))
+            entry: dict[str, Any] = {
+                "bytes": est_bytes,
+                "bits_per_nnz": bpn,
+                "write_s": el * scale_factor,
+                "array_dtypes": "int32 data + int32 indices + int32 indptr",
+                "codec_detail": desc,
+            }
+            if sampled_rows is not None:
+                entry["sampled_rows"] = sampled_rows
+            if level2_bits_per_nnz and level2_bits_per_nnz > 0:
+                entry["ratio_to_level2_floor"] = bpn / level2_bits_per_nnz
+            res[cname] = entry
+    return res
+
+
 def measure_archival_containers(
     csr_counts: sp.csr_matrix,
     *,
@@ -558,6 +894,8 @@ def measure_archival_containers(
     level2_bits_per_nnz: float | None = None,
     include_cscm: bool = True,
     include_bpcells: bool = False,
+    include_max_codecs: bool = True,
+    threads: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build and measure on-disk container sizes (`bytes`, `bits/nnz`, `ratio_to_level2`, `write_s`)."""
     import anndata as ad
@@ -640,6 +978,15 @@ def measure_archival_containers(
         write_anndata_zarr_controlled(a_csr, p_zstd, compression="zstd")
         fsync_tree(p_zstd)
         _rec("csr-zarr-zstd", p_zstd, time.perf_counter() - t0)
+
+        if include_max_codecs:
+            out.update(
+                _measure_max_compression_codecs(
+                    csr_i32,
+                    level2_bits_per_nnz=level2_bits_per_nnz,
+                    threads=threads,
+                )
+            )
 
         if include_bpcells:
             from .adapters.bpcells import BPCellsAdapter, probe_bpcells_runtime

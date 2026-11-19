@@ -107,8 +107,20 @@ def compile_summary(
         # ---- Table 1: Compression Floor & Container Footprint ----
         lines.append("### 2.1 Compression Floor & Storage Footprint (`storage.footprint_and_open`)")
         lines.append("")
+        c_sh = float(ef.get("column_shannon_entropy", 0.0))
+        c_en = float(ef.get("column_enumerative_two_part", 0.0))
+        sp_u = float(ef.get("sparsity_uniform_band_two_part", 0.0))
+        cl_dp = float(ef.get("cluster_dp_band_two_part", 0.0))
+        st_best = float(ef.get("stratified_enumerative_best", 0.0))
+        if st_best > 0.0:
+            lines.append(
+                f"- **Cover (1973) Lossless Combinatorial Two-Part Bounds (`bits/nnz`):** "
+                f"`1D-Col = {c_en:.3f}` (`Shannon = {c_sh:.3f}`), "
+                f"`Sparsity-Unif = {sp_u:.3f}`, `Cluster-DP = {cl_dp:.3f}`, "
+                f"**`Stratified-Best = {st_best:.3f}`**"
+            )
         lines.append(
-            f"- **Empirical Two-Part Code-Length Floor (`bits/nnz`):** "
+            f"- **Generative NB Two-Part Code-Length Floor (`bits/nnz`):** "
             f"`level_0_global = {l0:.3f}`, `level_1_per_feature = {l1:.3f}`, **`level_2_feature_plus_depth = {l2:.3f}`**"
         )
         lines.append("")

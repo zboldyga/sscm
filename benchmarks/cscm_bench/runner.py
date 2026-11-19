@@ -352,6 +352,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                     var=bundle.make_var_df(),
                     level2_bits_per_nnz=bundle.level2_floor_bits_per_nnz,
                     include_cscm=True,
+                    threads=config.threads,
                 )
 
             # Determine requested operations (including GPU ops so we can record clean skip status if no GPU)

@@ -169,17 +169,34 @@ def test_make_mini_prepare_data_and_entropy_floor_invariants(tmp_path: Path) -> 
 
     ef = compute_entropy_floor(bundle.load_csr(), threads=2)
     assert ef["column_enumerative_two_part"] >= ef["column_shannon_entropy"] > 0.0
+    assert ef["sparsity_uniform_band_two_part"] > 0.0
+    assert ef["cluster_dp_band_two_part"] > 0.0
+    assert ef["stratified_enumerative_best"] == pytest.approx(
+        min(ef["sparsity_uniform_band_two_part"], ef["cluster_dp_band_two_part"]) + 1.0 / max(bundle.nnz, 1)
+    )
     l0 = ef["level_0_global"]
     l1 = ef["level_1_per_feature"]
     l2 = ef["level_2_feature_plus_depth"]
     assert l0 >= l1 >= l2 > 0.0, f"Expected level_0 >= level_1 >= level_2 > 0, got {l0}, {l1}, {l2}"
 
-    # Verify CLI `entropy` command + archival container builders (cscm, uncompressed, gzip4, lzf, zstd)
+    # Verify CLI `entropy` command + archival container builders (cscm, uncompressed, gzip4, lzf, zstd, zstd22, lzma9e)
     ent_json = tmp_path / "entropy_out.json"
     assert bench_cli_main(["entropy", str(mini_dir), "--out", str(ent_json), "--threads", "2"]) == 0
     ent_data = json.loads(ent_json.read_text(encoding="utf-8"))
     cont = ent_data["containers"]
-    for req_key in ("cscm-h5ad", "cscm-zarr", "csr-h5ad", "csr-h5ad-gzip4", "csr-h5ad-lzf", "csr-zarr", "csr-zarr-zstd"):
+    for req_key in (
+        "cscm-h5ad",
+        "cscm-zarr",
+        "csr-h5ad",
+        "csr-h5ad-gzip4",
+        "csr-h5ad-lzf",
+        "csr-zarr",
+        "csr-zarr-zstd",
+        "csr-byteshuffle-zstd22",
+        "csc-byteshuffle-zstd22",
+        "csr-lzma-9e",
+        "csc-lzma-9e",
+    ):
         assert req_key in cont
         assert cont[req_key]["bytes"] > 0
         assert cont[req_key]["bits_per_nnz"] > 0.0

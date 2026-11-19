@@ -149,6 +149,7 @@ def _cmd_entropy(args: argparse.Namespace) -> int:
             level2_bits_per_nnz=ef["level_2_feature_plus_depth"],
             include_cscm=True,
             include_bpcells=args.include_bpcells,
+            threads=args.threads,
         )
         if not args.no_containers
         else {}
@@ -163,7 +164,9 @@ def _cmd_entropy(args: argparse.Namespace) -> int:
         f"[{ds_name}] N={ef['n_obs']:,} G={ef['n_vars']:,} nnz={ef['nnz']:,} | "
         f"col_shannon={ef['column_shannon_entropy']:.3f} | "
         f"col_enum={ef['column_enumerative_two_part']:.3f} | "
-        f"level_0={ef['level_0_global']:.3f} | level_1={ef['level_1_per_feature']:.3f} | "
+        f"sparsity_unif={ef['sparsity_uniform_band_two_part']:.3f} | "
+        f"cluster_dp={ef['cluster_dp_band_two_part']:.3f} | "
+        f"strat_best={ef['stratified_enumerative_best']:.3f} | "
         f"level_2={ef['level_2_feature_plus_depth']:.3f} bits/nnz"
     )
     for cname, cinfo in containers.items():
