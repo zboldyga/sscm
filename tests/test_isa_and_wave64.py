@@ -19,7 +19,7 @@ def test_cpu_features_and_isa_env_dispatch() -> None:
     feats = cscm.cpu_features()
     assert {"arch", "compiled_isa", "neon", "sve", "v3", "v4", "abi_version", "active_isa"}.issubset(feats.keys())
     assert isinstance(feats["sve"], bool)
-    assert feats["compiled_isa"] in ("portable", "neon", "sve", "avx2", "avx512")
+    assert feats["compiled_isa"] in ("portable", "neon", "sve", "v3", "v4", "avx2", "avx512")
 
     # Unknown CSCM_CPU value warns cleanly and falls back to automatic ISA detection
     env_bad = dict(os.environ, CSCM_CPU="invalid_isa_target")

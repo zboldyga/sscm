@@ -83,13 +83,16 @@ def register_anndata() -> bool:
     if not find_spec("anndata"):
         return False
 
+    import anndata._core.index as _ad_index
     import h5py
     import zarr
-    from anndata._core.index import _ensure_numpy_idx, _subset_dispatch
     from anndata._core.merge import equal
     from anndata._core.views import _ViewMixin, as_view
     from anndata._io.specs.registry import _REGISTRY, IOSpec
     from anndata.utils import asarray, to_df
+
+    _ensure_numpy_idx = getattr(_ad_index, "_ensure_numpy_idx", lambda fn: fn)
+    _sub_disp = getattr(_ad_index, "_subset_dispatch", getattr(_ad_index, "_subset", None))
 
     spec = IOSpec(ENCODING_TYPE, ENCODING_VERSION)
 
@@ -104,15 +107,29 @@ def register_anndata() -> bool:
     else:
         CSCMMatrixView = type(as_view(CSCMMatrix(np.zeros((1, 1), dtype=np.uint32)), None))  # type: ignore[assignment]
 
-    if CSCMMatrix not in _subset_dispatch.registry:
+    try:
+        from anndata import types as _ad_types
 
-        @_subset_dispatch.register(CSCMMatrix)
+        _sab = getattr(_ad_types, "SupportsArrayApiBase", None)
+        if _sab is not None and hasattr(_sab, "register"):
+            _sab.register(CSCMMatrix)
+            _sab.register(CSCMMatrixView)
+    except Exception:
+        pass
+
+    if _sub_disp is not None and hasattr(_sub_disp, "registry") and CSCMMatrix not in _sub_disp.registry:
+
+        @_sub_disp.register(CSCMMatrix)
         @_ensure_numpy_idx
         def _subset_cscm(a: CSCMMatrix, subset_idx):
             if len(subset_idx) == 1:
                 return a[subset_idx[0]]
             rows, cols = subset_idx
-            return a[rows][:, cols]
+            if isinstance(rows, slice) and rows == slice(None):
+                return a[:, cols]
+            if isinstance(cols, slice) and cols == slice(None):
+                return a[rows, :]
+            return a[rows, :][:, cols]
 
     if CSCMMatrix not in equal.registry:
 

@@ -22,6 +22,7 @@ def test_register_all_idempotent() -> None:
 
 
 def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
+    cscm.scverse.register_all()
     rng = np.random.default_rng(77)
     rates = np.full((120, 64), 0.3, dtype=np.float64)
     rates[:40, :16] = 6.0
