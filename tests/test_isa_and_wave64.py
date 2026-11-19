@@ -45,8 +45,9 @@ def test_cpu_features_and_isa_env_dispatch() -> None:
             assert proc_u.returncode != 0
             assert f"CSCM_CPU={hw_isa} requested" in proc_u.stderr
 
-    # Valid portable/neon overrides import cleanly and decode identically
-    for target in ("portable", "neon"):
+    # Valid host-supported ISA overrides import cleanly and decode identically
+    valid_targets = ["portable"] + [t for t in ("neon", "sve", "v3", "v4") if feats.get(t)]
+    for target in valid_targets:
         env_ok = dict(os.environ, CSCM_CPU=target)
         code = (
             "import numpy as np, cscm; "

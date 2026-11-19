@@ -1172,34 +1172,43 @@ def _merge_section_offsets(
         v_all = np.hstack(v_parts) if v_parts else np.zeros((n_cols, 0), dtype=np.float64)
         return LowRankOffset(u_all, v_all)
 
-    # Mixed GroupOffset + general LowRankOffset across sections: split into GroupOffset part + LowRankOffset part
-    grp_part: list[OffsetTerm | None] = []
+    # Mixed GroupOffset + general LowRankOffset / CompositeOffset across sections:
+    # Decompose each section into its list of GroupOffsets and a single combined LowRankOffset,
+    # merge each GroupOffset slot + the LowRankOffset slot across sections, and sum all terms.
+    sec_groups: list[list[OffsetTerm]] = []
     lr_part: list[OffsetTerm | None] = []
     for o in offsets:
         if o is None:
-            grp_part.append(None)
+            sec_groups.append([])
             lr_part.append(None)
         elif isinstance(o, GroupOffset):
-            grp_part.append(o)
+            sec_groups.append([o])
             lr_part.append(None)
         elif isinstance(o, LowRankOffset):
             if o.is_constant_across_rows() is not None:
-                grp_part.append(o)
+                sec_groups.append([o])
                 lr_part.append(None)
             else:
-                grp_part.append(None)
+                sec_groups.append([])
                 lr_part.append(o)
         else:
-            for sub in o.terms:
-                pass
-            g_sub = [t for t in o.terms if isinstance(t, GroupOffset)]
-            l_sub = [t for t in o.terms if isinstance(t, LowRankOffset)]
-            grp_part.append(g_sub[0] if len(g_sub) == 1 else None)
-            lr_part.append(l_sub[0] if len(l_sub) == 1 else None)
-    return add_offsets(
-        _merge_section_offsets(grp_part, row_counts, n_cols),
-        _merge_section_offsets(lr_part, row_counts, n_cols),
-    )
+            g_sub: list[OffsetTerm] = []
+            l_acc: OffsetTerm | None = None
+            for t in o.terms:
+                if isinstance(t, GroupOffset) or (isinstance(t, LowRankOffset) and t.is_constant_across_rows() is not None):
+                    g_sub.append(t)
+                else:
+                    l_acc = add_offsets(l_acc, t)
+            sec_groups.append(g_sub)
+            lr_part.append(l_acc)
+
+    max_g = max((len(gs) for gs in sec_groups), default=0)
+    merged_acc: OffsetTerm | None = None
+    for j in range(max_g):
+        slot_j: list[OffsetTerm | None] = [gs[j] if j < len(gs) else None for gs in sec_groups]
+        merged_acc = add_offsets(merged_acc, _merge_section_offsets(slot_j, row_counts, n_cols))
+    merged_acc = add_offsets(merged_acc, _merge_section_offsets(lr_part, row_counts, n_cols))
+    return merged_acc
 
 
 def coalesce_stacked_pipelines(

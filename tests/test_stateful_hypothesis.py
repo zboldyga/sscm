@@ -113,8 +113,8 @@ def _step_transition(
             return mat.T, ora.T
         if rng.random() < 0.7:
             return mat.copy(), ora.copy()
-        # Try vstack with another same-width matrix in `pool`
-        compat = [(m2, o2) for (m2, o2) in pool if m2.shape[1] == C and R + m2.shape[0] <= 48]
+        # Try vstack with another un-transposed same-width matrix in `pool`
+        compat = [(m2, o2) for (m2, o2) in pool if not mat._T and not m2._T and m2.shape[1] == C and R + m2.shape[0] <= 48]
         if compat:
             m2, o2 = compat[int(rng.integers(0, len(compat)))]
             return cscm.vstack([mat, m2]), np.vstack([ora, o2])

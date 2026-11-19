@@ -108,12 +108,11 @@ def register_anndata() -> bool:
         CSCMMatrixView = type(as_view(CSCMMatrix(np.zeros((1, 1), dtype=np.uint32)), None))  # type: ignore[assignment]
 
     try:
-        from anndata import types as _ad_types
+        import anndata.typing as _ad_typing
 
-        _sab = getattr(_ad_types, "SupportsArrayApiBase", None)
-        if _sab is not None and hasattr(_sab, "register"):
-            _sab.register(CSCMMatrix)
-            _sab.register(CSCMMatrixView)
+        _adt = getattr(_ad_typing, "_ArrayDataStructureTypes", None)
+        if _adt is not None and "CSCMMatrix" not in str(_adt):
+            _ad_typing._ArrayDataStructureTypes = _adt | CSCMMatrix  # type: ignore[attr-defined]
     except Exception:
         pass
 
