@@ -682,7 +682,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                             config.call_timeout_s,
                                             enabled=use_watchdog,
                                             on_timeout=adapter.kill_workers_on_timeout,
-                                        ),
+                                        ) as watchdog,
                                     ):
                                         t_call0 = time.perf_counter()
                                         res_call = adapter.run_operation(
@@ -705,6 +705,11 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     err_msg = "out_of_memory"
                                     break
                                 except Exception as exc:
+                                    if watchdog.triggered:
+                                        capped = True
+                                        timed_s.append(float(config.call_timeout_s))
+                                        peak_mbs.append(rss_mon.peak_working_mb(0))
+                                        break
                                     err_msg = f"{type(exc).__name__}: {exc}"
                                     break
 

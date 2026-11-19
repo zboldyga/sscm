@@ -247,13 +247,20 @@ class BPCellsAdapter(SystemAdapter):
     def is_available(cls) -> tuple[bool, str]:
         return probe_bpcells_runtime()
 
-    def _ensure_bridge(self, bundle: DatasetBundle) -> BPCellsWorkerBridge:
+    def _ensure_bridge(self, bundle: DatasetBundle, *, reopen_store: bool = True) -> BPCellsWorkerBridge:
         if self._bridge is None:
             self._bridge = BPCellsWorkerBridge(worker_cmd=self._worker_cmd, threads=self.threads)
             sf = np.where(bundle.size_factors > 0.0, bundle.size_factors, 1e4)
             sf_spec = self._bridge.write_bin("sf", sf)
             mt_spec = self._bridge.write_bin("mt", bundle.mt_indices.astype(np.int32)) if len(bundle.mt_indices) > 0 else None
-            self._bridge.request({"cmd": "ctx", "sf": sf_spec, "mt": mt_spec})
+            try:
+                self._bridge.request({"cmd": "ctx", "sf": sf_spec, "mt": mt_spec})
+            finally:
+                Path(sf_spec["file"]).unlink(missing_ok=True)
+                if mt_spec is not None:
+                    Path(mt_spec["file"]).unlink(missing_ok=True)
+            if reopen_store and self._target_path is not None and self._target_path.exists():
+                self._bridge.run_timed("open", {"path": str(self._target_path), "backend": self.backend_kind})
         return self._bridge
 
     def set_threads(self, nthreads: int) -> None:
@@ -285,7 +292,7 @@ class BPCellsAdapter(SystemAdapter):
         store_dir.mkdir(parents=True, exist_ok=True)
         self.store_dir = store_dir
         self.bundle = bundle
-        br = self._ensure_bridge(bundle)
+        br = self._ensure_bridge(bundle, reopen_store=False)
 
         # Stage uncompressed source matrix outside the write timer (matching sparsebench protocol).
         # Reuse pre-built `src_bp` or shared per-dataset `_bpcells_unpacked_src` across the 4 BPCells variants,
@@ -378,7 +385,7 @@ class BPCellsAdapter(SystemAdapter):
     def open_store(self, bundle: DatasetBundle, store_dir: Path) -> AdapterCallResult:
         self.store_dir = store_dir
         self.bundle = bundle
-        br = self._ensure_bridge(bundle)
+        br = self._ensure_bridge(bundle, reopen_store=False)
         dst = self._store_target(store_dir)
         self._target_path = dst
 
@@ -405,9 +412,10 @@ class BPCellsAdapter(SystemAdapter):
         )
 
     def reopen_for_cold(self) -> float:
-        if self._bridge is None or self._target_path is None:
+        if self.bundle is None or self._target_path is None:
             return 0.0
-        _, el, _, _, _ = self._bridge.run_timed(
+        br = self._ensure_bridge(self.bundle, reopen_store=False)
+        _, el, _, _, _ = br.run_timed(
             "open", {"path": str(self._target_path), "backend": self.backend_kind}
         )
         return el
@@ -416,35 +424,47 @@ class BPCellsAdapter(SystemAdapter):
         self, bundle: DatasetBundle, shard_specs: list[ShardSpec], shards_root: Path
     ) -> list[Path]:
         shards_root.mkdir(parents=True, exist_ok=True)
-        br = self._ensure_bridge(bundle)
-        csr_full = bundle.load_csr(mmap=False)
+        br = self._ensure_bridge(bundle, reopen_store=True)
+        csr_full = bundle.load_csr(mmap=True)
         paths: list[Path] = []
         for idx, sp_spec in enumerate(shard_specs):
             sub = csr_full[sp_spec.row_start : sp_spec.row_stop][:, sp_spec.union_cols]
             sub.sort_indices()
             unp = shards_root / f"_unp_{idx}"
-            br.request(
-                {
-                    "cmd": "stage_source",
-                    "src_dir": str(unp),
-                    "indptr": br.write_bin(f"sip_{idx}", sub.indptr.astype(np.int32)),
-                    "indices": br.write_bin(f"sidx_{idx}", sub.indices.astype(np.int32)),
-                    "data": br.write_bin(f"sdat_{idx}", sub.data.astype(np.float64)),
-                    "n_obs": sub.shape[0],
-                    "n_vars": sub.shape[1],
-                }
-            )
+            sip_s = br.write_bin(f"sip_{idx}", sub.indptr.astype(np.int32))
+            sidx_s = br.write_bin(f"sidx_{idx}", sub.indices.astype(np.int32))
+            sdat_s = br.write_bin(f"sdat_{idx}", sub.data.astype(np.float64))
+            try:
+                br.request(
+                    {
+                        "cmd": "stage_source",
+                        "src_dir": str(unp),
+                        "indptr": sip_s,
+                        "indices": sidx_s,
+                        "data": sdat_s,
+                        "n_obs": sub.shape[0],
+                        "n_vars": sub.shape[1],
+                    }
+                )
+            finally:
+                for tmp_s in (sip_s, sidx_s, sdat_s):
+                    Path(tmp_s["file"]).unlink(missing_ok=True)
             sh_dst = shards_root / (f"shard_{idx}.h5" if self.backend_kind == "h5" else f"shard_{idx}_dir")
-            br.run_timed(
-                "write",
-                {
-                    "src_dir": str(unp),
-                    "dst": str(sh_dst),
-                    "orient": self.orient,
-                    "backend": self.backend_kind,
-                    "tmp_dir": str(shards_root / f"_tmp_sh_{idx}"),
-                },
-            )
+            tmp_sh = shards_root / f"_tmp_sh_{idx}"
+            try:
+                br.run_timed(
+                    "write",
+                    {
+                        "src_dir": str(unp),
+                        "dst": str(sh_dst),
+                        "orient": self.orient,
+                        "backend": self.backend_kind,
+                        "tmp_dir": str(tmp_sh),
+                    },
+                )
+            finally:
+                shutil.rmtree(unp, ignore_errors=True)
+                shutil.rmtree(tmp_sh, ignore_errors=True)
             paths.append(sh_dst)
         return paths
 
