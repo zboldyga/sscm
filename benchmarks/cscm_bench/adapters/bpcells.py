@@ -425,30 +425,39 @@ class BPCellsAdapter(SystemAdapter):
     ) -> list[Path]:
         shards_root.mkdir(parents=True, exist_ok=True)
         br = self._ensure_bridge(bundle, reopen_store=True)
-        csr_full = bundle.load_csr(mmap=True)
+        shared_unp_root = (
+            shards_root.parents[2] / "_bpcells_w4_unp"
+            if len(shards_root.parents) >= 3
+            else shards_root / "_bpcells_w4_unp"
+        )
+        shared_unp_root.mkdir(parents=True, exist_ok=True)
+        csr_full = None
         paths: list[Path] = []
         for idx, sp_spec in enumerate(shard_specs):
-            sub = csr_full[sp_spec.row_start : sp_spec.row_stop][:, sp_spec.union_cols]
-            sub.sort_indices()
-            unp = shards_root / f"_unp_{idx}"
-            sip_s = br.write_bin(f"sip_{idx}", sub.indptr.astype(np.int32))
-            sidx_s = br.write_bin(f"sidx_{idx}", sub.indices.astype(np.int32))
-            sdat_s = br.write_bin(f"sdat_{idx}", sub.data.astype(np.float64))
-            try:
-                br.request(
-                    {
-                        "cmd": "stage_source",
-                        "src_dir": str(unp),
-                        "indptr": sip_s,
-                        "indices": sidx_s,
-                        "data": sdat_s,
-                        "n_obs": sub.shape[0],
-                        "n_vars": sub.shape[1],
-                    }
-                )
-            finally:
-                for tmp_s in (sip_s, sidx_s, sdat_s):
-                    Path(tmp_s["file"]).unlink(missing_ok=True)
+            unp = shared_unp_root / f"_unp_{idx}"
+            if not (unp.is_dir() and any(unp.iterdir())):
+                if csr_full is None:
+                    csr_full = bundle.load_csr(mmap=True)
+                sub = csr_full[sp_spec.row_start : sp_spec.row_stop][:, sp_spec.union_cols]
+                sub.sort_indices()
+                sip_s = br.write_bin(f"sip_{idx}", sub.indptr.astype(np.int32))
+                sidx_s = br.write_bin(f"sidx_{idx}", sub.indices.astype(np.int32))
+                sdat_s = br.write_bin(f"sdat_{idx}", sub.data.astype(np.float64))
+                try:
+                    br.request(
+                        {
+                            "cmd": "stage_source",
+                            "src_dir": str(unp),
+                            "indptr": sip_s,
+                            "indices": sidx_s,
+                            "data": sdat_s,
+                            "n_obs": sub.shape[0],
+                            "n_vars": sub.shape[1],
+                        }
+                    )
+                finally:
+                    for tmp_s in (sip_s, sidx_s, sdat_s):
+                        Path(tmp_s["file"]).unlink(missing_ok=True)
             sh_dst = shards_root / (f"shard_{idx}.h5" if self.backend_kind == "h5" else f"shard_{idx}_dir")
             tmp_sh = shards_root / f"_tmp_sh_{idx}"
             try:
@@ -463,7 +472,6 @@ class BPCellsAdapter(SystemAdapter):
                     },
                 )
             finally:
-                shutil.rmtree(unp, ignore_errors=True)
                 shutil.rmtree(tmp_sh, ignore_errors=True)
             paths.append(sh_dst)
         return paths
