@@ -681,7 +681,15 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     snap_before = cold_ctrl.snapshot_io(sys_store_dir, adapter.worker_pids())
 
                                 clean_gc(full=bundle.n_obs >= 5000)
-                                use_watchdog = not spec.uncapped and not spec.is_stream and not spec.gpu_only
+                                is_curation = spec.name.startswith("curation.")
+                                use_watchdog = (is_curation and config.call_timeout_s > 0) or (
+                                    not spec.uncapped and not spec.is_stream and not spec.gpu_only
+                                )
+                                eff_watchdog_s = (
+                                    max(180.0, float(config.call_timeout_s) * 6.0)
+                                    if is_curation
+                                    else float(config.call_timeout_s)
+                                )
                                 stream_deadline = (
                                     config.call_timeout_s
                                     if ((spec.is_stream or spec.gpu_only or spec.name.startswith("de.wilcoxon_")) and config.call_timeout_s > 0)
@@ -692,7 +700,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     with (
                                         PeakRSSMonitor(adapter.worker_pids()) as rss_mon,
                                         CallWatchdog(
-                                            config.call_timeout_s,
+                                            eff_watchdog_s,
                                             enabled=use_watchdog,
                                             on_timeout=adapter.kill_workers_on_timeout,
                                         ) as watchdog,
@@ -711,7 +719,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     break
                                 except CallTimeoutError:
                                     capped = True
-                                    timed_s.append(float(config.call_timeout_s))
+                                    timed_s.append(eff_watchdog_s)
                                     peak_mbs.append(rss_mon.peak_working_mb(0))
                                     break
                                 except MemoryError:
@@ -720,7 +728,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 except Exception as exc:
                                     if watchdog.triggered:
                                         capped = True
-                                        timed_s.append(float(config.call_timeout_s))
+                                        timed_s.append(eff_watchdog_s)
                                         peak_mbs.append(rss_mon.peak_working_mb(0))
                                         break
                                     err_msg = f"{type(exc).__name__}: {exc}"
