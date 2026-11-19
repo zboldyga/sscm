@@ -84,8 +84,12 @@ def csr_chunks_to_csr_preallocated(
     total_nnz_hint: int | None = None,
 ) -> sp.csr_matrix:
     """Assemble 10,000-row CSR chunks into a single pre-allocated `sp.csr_matrix` without `sp.vstack` copies."""
-    chunks = list(chunks_iter)
-    nnz = sum(int(c.nnz) for c in chunks) if total_nnz_hint is None else int(total_nnz_hint)
+    if total_nnz_hint is None:
+        chunks_seq: Iterable[sp.csr_matrix] = list(chunks_iter)
+        nnz = sum(int(c.nnz) for c in chunks_seq)
+    else:
+        chunks_seq = chunks_iter
+        nnz = int(total_nnz_hint)
     ip_dt = np.int32 if nnz <= BIG_NNZ else np.int64
     idx_dt = np.int32 if (nnz <= BIG_NNZ and n_cols <= BIG_NNZ) else np.int64
     indptr = np.empty(n_rows + 1, dtype=ip_dt)
@@ -95,7 +99,7 @@ def csr_chunks_to_csr_preallocated(
 
     r_pos = 0
     v_pos = 0
-    for ch in chunks:
+    for ch in chunks_seq:
         nr = ch.shape[0]
         cnnz = int(ch.nnz)
         indptr[r_pos + 1 : r_pos + nr + 1] = ch.indptr[1 : nr + 1].astype(ip_dt) + v_pos
