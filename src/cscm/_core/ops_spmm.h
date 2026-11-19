@@ -130,7 +130,7 @@ static void cscm_matmul_item(void *vctx, int64_t blk, cscm_scratch *sc) {
                     w1_d[bi] = 1.0;
                 } else {
                     cscm_lut_init(&luts[bi], V, ro);
-                    w1_d[bi] = cscm_lut_eval_row(&luts[bi], V, 1u);
+                    w1_d[bi] = luts[bi].w1;
                 }
                 if (ctx->dtype_tag == CSCM_OK_F32) {
                     memset((float *)ctx->Y + ro * ctx->ldy, 0, sizeof(float) * (size_t)K);
@@ -307,7 +307,7 @@ static void cscm_matmul_sparse_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             double w1_d = 1.0;
             if (V->eval_mode != CSCM_EVAL_RAW) {
                 cscm_lut_init(&lut, V, ro);
-                w1_d = cscm_lut_eval_row(&lut, V, 1u);
+                w1_d = lut.w1;
             }
 
             if (ctx->dtype_tag == CSCM_OK_F32) {
@@ -495,7 +495,7 @@ static void cscm_rmatmul_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             double w1_d = 1.0;
             if (V->eval_mode != CSCM_EVAL_RAW) {
                 cscm_lut_init(&lut, V, ro);
-                w1_d = cscm_lut_eval_row(&lut, V, 1u);
+                w1_d = lut.w1;
             }
 
             if (ctx->dtype_tag == CSCM_OK_F32) {
@@ -595,7 +595,7 @@ static void cscm_rmm_open_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             ctx->win_w1[i] = 1.0;
         } else {
             cscm_lut_init(&lut, V, ro);
-            ctx->win_w1[i] = cscm_lut_eval_row(&lut, V, 1u);
+            ctx->win_w1[i] = lut.w1;
         }
     }
     ctx->blk_masks[blk] = m_or;
@@ -858,6 +858,8 @@ static void cscm_shifted_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     const cscm_store *St = ctx->St;
     const cscm_view *V = ctx->V;
     const int64_t G_out = V->n_out_cols;
+    const int row_uniform_one = (V->eval_mode != CSCM_EVAL_INLINE && !V->c_post);
+    const int is_raw = (V->eval_mode == CSCM_EVAL_RAW);
     const int64_t ro0 = ctx->r_start + blk * ctx->block_rows;
     const int64_t ro1 = (ro0 + ctx->block_rows < ctx->r_end) ? (ro0 + ctx->block_rows) : ctx->r_end;
     double *csum = (ctx->slot_csum && sc->slot < ctx->n_slots) ? (ctx->slot_csum + (size_t)sc->slot * (size_t)G_out) : NULL;
@@ -872,6 +874,8 @@ static void cscm_shifted_item(void *vctx, int64_t blk, cscm_scratch *sc) {
         }
         int64_t sr = cscm_view_stored_row(St, V, ro);
         if (V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
+        double w1_d = is_raw ? 1.0 : lut.w1;
+        float w1_f32 = is_raw ? 1.0f : lut.w1_f32;
         cscm_rec R;
         const uint8_t *buf = cscm_rec_open_mask(St, sr, V->want_mask, &R);
         uint64_t mk = R.seg_mask & V->want_mask;
@@ -879,6 +883,87 @@ static void cscm_shifted_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             int s = ctz64(mk);
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
+            if (row_uniform_one) {
+                size_t vpos = 0u;
+                uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                if (!m) continue;
+                cscm_vh H;
+                cscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                if (H.all_ones) {
+                    if (!V->col_of_stored) {
+                        const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t sid = (int32_t)(glo + sc->ids[j]);
+                            row_p[sos[sid]] += w1_f32;
+                            if (csum) csum[sid] += w1_d;
+                        }
+                    } else if (!V->has_dup_cols) {
+                        const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t co = cos[glo + sc->ids[j]];
+                            if (co < 0) continue;
+                            row_p[co] += w1_f32;
+                            if (csum) csum[co] += w1_d;
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t sid = (int32_t)(glo + sc->ids[j]);
+                            for (int64_t d = V->col_dup_ptr[sid]; d < V->col_dup_ptr[sid + 1]; d++) {
+                                int32_t co = V->col_dup_out[d];
+                                row_p[co] += w1_f32;
+                                if (csum) csum[co] += w1_d;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                cscm_values_from_vh(buf, &H, m, sc->vals);
+                if (!V->col_of_stored) {
+                    const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                    if (!csum) {
+                        for (uint32_t j = 0; j < m; j++) {
+                            uint32_t rx = sc->vals[j];
+                            float vf = (rx == 1u) ? w1_f32 : (is_raw ? (float)rx : cscm_lut_eval_row_f32(&lut, V, rx));
+                            row_p[sos[glo + sc->ids[j]]] += vf;
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t sid = (int32_t)(glo + sc->ids[j]);
+                            uint32_t rx = sc->vals[j];
+                            double vd = (rx == 1u) ? w1_d : (is_raw ? (double)rx : cscm_lut_eval_row(&lut, V, rx));
+                            row_p[sos[sid]] += (float)vd;
+                            csum[sid] += vd;
+                        }
+                    }
+                } else if (!V->has_dup_cols) {
+                    const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                    for (uint32_t j = 0; j < m; j++) {
+                        int32_t co = cos[glo + sc->ids[j]];
+                        if (co < 0) continue;
+                        uint32_t rx = sc->vals[j];
+                        if (!csum) {
+                            float vf = (rx == 1u) ? w1_f32 : (is_raw ? (float)rx : cscm_lut_eval_row_f32(&lut, V, rx));
+                            row_p[co] += vf;
+                        } else {
+                            double vd = (rx == 1u) ? w1_d : (is_raw ? (double)rx : cscm_lut_eval_row(&lut, V, rx));
+                            row_p[co] += (float)vd;
+                            csum[co] += vd;
+                        }
+                    }
+                } else {
+                    for (uint32_t j = 0; j < m; j++) {
+                        int32_t sid = (int32_t)(glo + sc->ids[j]);
+                        uint32_t rx = sc->vals[j];
+                        double vd = (rx == 1u) ? w1_d : (is_raw ? (double)rx : cscm_lut_eval_row(&lut, V, rx));
+                        for (int64_t d = V->col_dup_ptr[sid]; d < V->col_dup_ptr[sid + 1]; d++) {
+                            int32_t co = V->col_dup_out[d];
+                            row_p[co] += (float)vd;
+                            if (csum) csum[co] += vd;
+                        }
+                    }
+                }
+                continue;
+            }
             uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);

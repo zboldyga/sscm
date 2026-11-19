@@ -38,6 +38,7 @@ class DatasetBundle:
     perturbation: np.ndarray  # int32[N] (-1 if no perturbations)
     donor_celltype: np.ndarray  # int32[N] (-1 if no donor_celltype)
     pathway_W: sp.csc_matrix  # float64[G, n_pathways]
+    _transform_stats_cache: dict[str, np.ndarray] | None = None
 
     @property
     def name(self) -> str:
@@ -86,7 +87,30 @@ class DatasetBundle:
     @property
     def level2_floor_bits_per_nnz(self) -> float:
         ef = self.meta.get("entropy_floor", {})
-        return float(ef.get("level_2_feature_plus_depth", 0.0))
+        val = float(ef.get("level_2_feature_plus_depth", 0.0))
+        if val > 0.0:
+            return val
+        eb = self.meta.get("entropy_bits", {})
+        if isinstance(eb, dict) and eb.get("total") and self.nnz > 0:
+            return float(eb["total"]) / float(self.nnz)
+        return 0.0
+
+    def count_rows_nnz(self, rows: np.ndarray) -> int:
+        """Count nonzeros in `rows` by reading only `X.indptr.npy` (O(len(rows)), zero data/indices load)."""
+        indptr = np.load(self.root / "X.indptr.npy", mmap_mode="r")
+        try:
+            r = np.asarray(rows, dtype=np.int64)
+            if len(r) == 0:
+                return 0
+            return int(np.sum(np.asarray(indptr[r + 1], dtype=np.int64) - np.asarray(indptr[r], dtype=np.int64)))
+        finally:
+            mm = getattr(indptr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            del indptr
 
     def load_csr(self, *, mmap: bool = False) -> sp.csr_matrix:
         # On Windows, holding open `np.memmap` views prevents temporary directory cleanup; load cleanly unless huge.
@@ -95,12 +119,13 @@ class DatasetBundle:
         indptr = np.load(self.root / "X.indptr.npy", mmap_mode=mode)
         indices = np.load(self.root / "X.indices.npy", mmap_mode=mode)
         data = np.load(self.root / "X.data.npy", mmap_mode=mode)
+        indptr = np.asarray(indptr, dtype=np.int64)
         if use_mmap:
-            indptr = np.asarray(indptr, dtype=np.int64)
             indices = np.asarray(indices)
             data = np.asarray(data)
-        else:
-            indptr = np.asarray(indptr, dtype=np.int64)
+        elif data.dtype.kind == "f":
+            max_v = float(data.max()) if len(data) > 0 else 0.0
+            data = np.rint(data).astype(np.int32 if max_v <= 0x7FFFFFFF else np.int64)
         return sp.csr_matrix((data, indices, indptr), shape=(self.n_obs, self.n_vars))
 
     def iter_csr_chunks(self, chunk_rows: int = 10_000) -> Iterator[sp.csr_matrix]:
@@ -119,6 +144,9 @@ class DatasetBundle:
                 sub_ip = np.asarray(indptr[r0 : r1 + 1], dtype=np.int64) - p0
                 sub_idx = np.array(indices[p0:p1], copy=True)
                 sub_dat = np.array(data[p0:p1], copy=True)
+                if sub_dat.dtype.kind == "f":
+                    max_v = float(sub_dat.max()) if len(sub_dat) > 0 else 0.0
+                    sub_dat = np.rint(sub_dat).astype(np.int32 if max_v <= 0x7FFFFFFF else np.int64)
                 if p1 - p0 < 0x7FFFFFFF and sub_idx.dtype != np.int32:
                     sub_idx = sub_idx.astype(np.int32)
                     sub_ip = sub_ip.astype(np.int32)
@@ -132,6 +160,101 @@ class DatasetBundle:
                     except Exception:
                         pass
             del indptr, indices, data
+
+    def transform_stats(self) -> dict[str, np.ndarray]:
+        """Return cached streaming feature/control statistics for `transforms.*` (`O(G)` RAM even at 1M cells):
+        `idf`, `ctrl_rows`, `mu_ctrl64`, `mu_ctrl32`, `mu_g64`, `std_g64`, `mu_g32`, `std_g32`.
+        """
+        if self._transform_stats_cache is not None:
+            return self._transform_stats_cache
+
+        N, G = self.n_obs, self.n_vars
+        if self.has_perturbations:
+            ctrl_mask = self.perturbation == self.control_group
+        else:
+            ctrl_mask = self.sample_block == 0
+        if not np.any(ctrl_mask):
+            ctrl_mask = np.zeros(N, dtype=bool)
+            ctrl_mask[: min(N, 64)] = True
+        ctrl_rows = np.flatnonzero(ctrl_mask).astype(np.int64)
+        n_ctrl = max(len(ctrl_rows), 1)
+
+        col_nnz = np.zeros(G, dtype=np.int64)
+        s1_64 = np.zeros(G, dtype=np.float64)
+        s2_64 = np.zeros(G, dtype=np.float64)
+        c1_64 = np.zeros(G, dtype=np.float64)
+        s1_32 = np.zeros(G, dtype=np.float64)
+        s2_32 = np.zeros(G, dtype=np.float64)
+        c1_32 = np.zeros(G, dtype=np.float64)
+
+        indptr = np.load(self.root / "X.indptr.npy", mmap_mode="r")
+        indices = np.load(self.root / "X.indices.npy", mmap_mode="r")
+        data = np.load(self.root / "X.data.npy", mmap_mode="r")
+        try:
+            totals = np.asarray(self.size_factors, dtype=np.float64)
+            inv_sf64 = np.where(totals > 0.0, 1e4 / totals, 1.0)
+            sf32 = np.where(totals > 0.0, (totals.astype(np.float32) / np.float32(1e4)), np.float32(1.0))
+            step = 50_000
+            for r0 in range(0, N, step):
+                r1 = min(N, r0 + step)
+                p0, p1 = int(indptr[r0]), int(indptr[r1])
+                if p1 == p0:
+                    continue
+                sub_ip = np.asarray(indptr[r0 : r1 + 1], dtype=np.int64) - p0
+                sub_idx = np.asarray(indices[p0:p1], dtype=np.int64)
+                sub_raw = np.asarray(data[p0:p1])
+                row_nnz = np.diff(sub_ip)
+                r_loc = np.repeat(np.arange(r1 - r0, dtype=np.int64), row_nnz)
+
+                col_nnz += np.bincount(sub_idx, minlength=G)
+                v64 = np.log1p(sub_raw.astype(np.float64) * inv_sf64[r0 + r_loc])
+                v32 = np.log1p(sub_raw.astype(np.float32) / sf32[r0 + r_loc]).astype(np.float32).astype(np.float64)
+
+                s1_64 += np.bincount(sub_idx, weights=v64, minlength=G)
+                s2_64 += np.bincount(sub_idx, weights=v64 * v64, minlength=G)
+                s1_32 += np.bincount(sub_idx, weights=v32, minlength=G)
+                s2_32 += np.bincount(sub_idx, weights=v32 * v32, minlength=G)
+
+                sub_ctrl = ctrl_mask[r0:r1]
+                if np.any(sub_ctrl):
+                    in_c = sub_ctrl[r_loc]
+                    if np.any(in_c):
+                        c_idx = sub_idx[in_c]
+                        c1_64 += np.bincount(c_idx, weights=v64[in_c], minlength=G)
+                        c1_32 += np.bincount(c_idx, weights=v32[in_c], minlength=G)
+        finally:
+            for arr in (indptr, indices, data):
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            del indptr, indices, data
+
+        idf = np.log1p(float(N) / (1.0 + col_nnz.astype(np.float64)))
+        denom_n = float(max(N, 1))
+        denom_ddof1 = float(max(N - 1, 1))
+        mu_g64 = s1_64 / denom_n
+        var64 = np.maximum((s2_64 - float(N) * mu_g64 * mu_g64) / denom_ddof1, 0.0)
+        std_g64 = np.where(var64 > 1e-24, np.sqrt(var64), 1.0)
+
+        mu_g32 = s1_32 / denom_n
+        var32 = np.maximum((s2_32 - float(N) * mu_g32 * mu_g32) / denom_ddof1, 0.0)
+        std_g32 = np.where(var32 > 1e-24, np.sqrt(var32), 1.0)
+
+        stats = {
+            "idf": idf,
+            "ctrl_rows": ctrl_rows,
+            "mu_ctrl64": c1_64 / float(n_ctrl),
+            "mu_ctrl32": c1_32 / float(n_ctrl),
+            "mu_g64": mu_g64,
+            "std_g64": std_g64,
+            "mu_g32": mu_g32,
+            "std_g32": std_g32,
+        }
+        self._transform_stats_cache = stats
+        return stats
 
     def make_obs_df(self) -> pd.DataFrame:
         """Construct the canonical `AnnData.obs` DataFrame shared identically across all Python adapters."""
@@ -172,37 +295,154 @@ class DatasetBundle:
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> DatasetBundle:
         root = Path(path)
-        meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
-        with (
-            np.load(root / "inputs.npz") as inp,
-            np.load(root / "labels.npz") as lab,
-            np.load(root / "gene_sets.npz") as gs,
-        ):
-            pw_shape = tuple(int(x) for x in gs["W_512_shape"])
-            pw = sp.csc_matrix(
-                (
-                    np.array(gs["W_512_data"], copy=True),
-                    np.array(gs["W_512_indices"], copy=True),
-                    np.array(gs["W_512_indptr"], copy=True),
-                ),
-                shape=pw_shape,
+        meta = dict(json.loads((root / "meta.json").read_text(encoding="utf-8")))
+        gs_path = root / "gene_sets.npz"
+        with np.load(root / "inputs.npz") as inp, np.load(root / "labels.npz") as lab:
+            if "n_obs" not in meta and "shape" in meta:
+                # Transparently support `sparse-bench` GCS bundles (`gs://zb-omics-private/sparse-bench/data/*`)
+                N, G = int(meta["shape"][0]), int(meta["shape"][1])
+                ds_raw = str(meta.get("dataset", root.parent.name))
+                tier_raw = str(meta.get("tier", root.name))
+                mod_map = {"gwps": "screen", "ts": "atlas", "atac": "atac", "spatial": "spatial"}
+                meta["n_obs"] = N
+                meta["n_vars"] = G
+                meta.setdefault("modality", mod_map.get(ds_raw, "atlas"))
+                if "name" not in meta:
+                    if tier_raw.startswith("quick"):
+                        meta["name"] = f"{ds_raw}_quick" if root.name.startswith("quick") else root.name
+                    elif tier_raw.startswith("standard") and ds_raw in ("gwps", "ts"):
+                        meta["name"] = f"{ds_raw}_1m" if root.name.startswith("standard") else root.name
+                    else:
+                        meta["name"] = root.name
+
+                roles = meta.get("roles", {})
+                lmeta = meta.get("labels", {})
+                contig_key = roles.get("contig")
+                type_key = roles.get("type")
+                pert_key = roles.get("pert")
+                dc_key = roles.get("donor_type")
+
+                sample_block = (
+                    np.array(lab["sample_block"], dtype=np.int32, copy=True)
+                    if "sample_block" in lab.files
+                    else np.array(lab[contig_key], dtype=np.int32, copy=True)
+                )
+                cluster = (
+                    np.array(lab["cluster"], dtype=np.int32, copy=True)
+                    if "cluster" in lab.files
+                    else np.array(lab[type_key], dtype=np.int32, copy=True)
+                )
+                meta["n_clusters"] = int(
+                    lmeta.get(type_key, {}).get("n_groups", int(cluster.max(initial=0)) + 1)
+                )
+
+                if "perturbation" in lab.files:
+                    perturbation = np.array(lab["perturbation"], dtype=np.int32, copy=True)
+                    has_p = bool(np.any(perturbation >= 0))
+                elif pert_key and pert_key in lab.files:
+                    perturbation = np.array(lab[pert_key], dtype=np.int32, copy=True)
+                    has_p = True
+                else:
+                    perturbation = np.full(N, -1, dtype=np.int32)
+                    has_p = False
+                meta["has_perturbations"] = has_p
+                meta["n_perturbations"] = (
+                    int(lmeta.get(pert_key, {}).get("n_groups", int(perturbation.max(initial=0)) + 1))
+                    if has_p
+                    else 0
+                )
+                ctrl_raw = lmeta.get(pert_key, {}).get("control", 0) if has_p else 0
+                meta["control_group"] = int(0 if ctrl_raw is None else ctrl_raw)
+
+                if "donor_celltype" in lab.files:
+                    donor_celltype = np.array(lab["donor_celltype"], dtype=np.int32, copy=True)
+                    has_dc = bool(np.any(donor_celltype >= 0))
+                elif dc_key and dc_key in lab.files:
+                    donor_celltype = np.array(lab[dc_key], dtype=np.int32, copy=True)
+                    has_dc = True
+                else:
+                    donor_celltype = np.full(N, -1, dtype=np.int32)
+                    has_dc = False
+                meta["has_donor_celltype"] = has_dc
+                meta["n_donor_celltypes"] = (
+                    int(lmeta.get(dc_key, {}).get("n_groups", int(donor_celltype.max(initial=0)) + 1))
+                    if has_dc
+                    else 0
+                )
+            else:
+                N, G = int(meta["n_obs"]), int(meta["n_vars"])
+                sample_block = np.array(lab["sample_block"], dtype=np.int32, copy=True)
+                cluster = np.array(lab["cluster"], dtype=np.int32, copy=True)
+                perturbation = np.array(lab["perturbation"], dtype=np.int32, copy=True)
+                donor_celltype = np.array(lab["donor_celltype"], dtype=np.int32, copy=True)
+
+            size_factors = np.array(inp["size_factors"], dtype=np.float64, copy=True)
+            hvg_indices = np.array(
+                inp["hvg_indices" if "hvg_indices" in inp.files else "hvg"], dtype=np.int64, copy=True
             )
+            marker_indices = np.array(
+                inp["marker_indices" if "marker_indices" in inp.files else "markers"], dtype=np.int64, copy=True
+            )
+            mt_indices = np.array(
+                inp["mt_indices" if "mt_indices" in inp.files else "mt_genes"], dtype=np.int64, copy=True
+            )
+            if "single_high_col" in inp.files:
+                sh_col = int(inp["single_high_col"])
+                sm_col = int(inp["single_med_col"])
+                sl_col = int(inp["single_low_col"])
+            else:
+                sg = np.asarray(inp["single_genes"], dtype=np.int64)
+                sh_col, sm_col, sl_col = int(sg[0]), int(sg[1]), int(sg[2])
+
+            det_seed = int(meta.get("seed", 2026)) + (G * 31 + (N % 997))
+            rng_det = np.random.default_rng(det_seed)
+            W_all_64 = (
+                np.array(inp["W_all_64"], dtype=np.float32, copy=True)
+                if "W_all_64" in inp.files
+                else rng_det.standard_normal((G, 64), dtype=np.float32)
+            )
+            U_all_64 = (
+                np.array(inp["U_all_64"], dtype=np.float32, copy=True)
+                if "U_all_64" in inp.files
+                else rng_det.standard_normal((N, 64), dtype=np.float32)
+            )
+
+            if gs_path.is_file():
+                with np.load(gs_path) as gs:
+                    pw_shape = tuple(int(x) for x in gs["W_512_shape"])
+                    pw = sp.csc_matrix(
+                        (
+                            np.array(gs["W_512_data"], copy=True),
+                            np.array(gs["W_512_indices"], copy=True),
+                            np.array(gs["W_512_indptr"], copy=True),
+                        ),
+                        shape=pw_shape,
+                    )
+            else:
+                g_means = (
+                    np.asarray(inp["gene_sum"], dtype=np.float64) / max(N, 1)
+                    if "gene_sum" in inp.files
+                    else np.linspace(1.0, 0.01, G, dtype=np.float64)
+                )
+                n_pw = 64 if N < 2000 else 512
+                pw = _build_pathway_matrix(g_means, G, n_sets=n_pw, seed=det_seed)
+
             return cls(
                 root=root,
                 meta=meta,
-                size_factors=np.array(inp["size_factors"], dtype=np.float64, copy=True),
-                hvg_indices=np.array(inp["hvg_indices"], dtype=np.int64, copy=True),
-                marker_indices=np.array(inp["marker_indices"], dtype=np.int64, copy=True),
-                mt_indices=np.array(inp["mt_indices"], dtype=np.int64, copy=True),
-                single_high_col=int(inp["single_high_col"]),
-                single_med_col=int(inp["single_med_col"]),
-                single_low_col=int(inp["single_low_col"]),
-                W_all_64=np.array(inp["W_all_64"], dtype=np.float32, copy=True),
-                U_all_64=np.array(inp["U_all_64"], dtype=np.float32, copy=True),
-                sample_block=np.array(lab["sample_block"], dtype=np.int32, copy=True),
-                cluster=np.array(lab["cluster"], dtype=np.int32, copy=True),
-                perturbation=np.array(lab["perturbation"], dtype=np.int32, copy=True),
-                donor_celltype=np.array(lab["donor_celltype"], dtype=np.int32, copy=True),
+                size_factors=size_factors,
+                hvg_indices=hvg_indices,
+                marker_indices=marker_indices,
+                mt_indices=mt_indices,
+                single_high_col=sh_col,
+                single_med_col=sm_col,
+                single_low_col=sl_col,
+                W_all_64=W_all_64,
+                U_all_64=U_all_64,
+                sample_block=sample_block,
+                cluster=cluster,
+                perturbation=perturbation,
+                donor_celltype=donor_celltype,
                 pathway_W=pw,
             )
 
@@ -468,6 +708,155 @@ def make_ephemeral_bundle_from_csr(csr_counts: sp.csr_matrix, out_dir: Path) -> 
     )
 
 
+def compute_condition_sort_perm(
+    bundle: DatasetBundle,
+    by: Literal["auto", "perturbation", "cluster", "sample", "donor_celltype"] = "auto",
+) -> tuple[np.ndarray, str]:
+    """Compute a deterministic stable row permutation ordering cells into contiguous condition blocks."""
+    key = by.strip().lower()
+    if key == "auto":
+        if bundle.has_perturbations:
+            key = "perturbation"
+        elif bundle.has_donor_celltype:
+            key = "donor_celltype"
+        else:
+            key = "cluster"
+
+    if key == "perturbation":
+        if not bundle.has_perturbations:
+            raise ValueError(f"Dataset '{bundle.name}' has no perturbation labels for --sort-by=perturbation")
+        primary = bundle.perturbation
+        secondary = bundle.sample_block
+    elif key == "donor_celltype":
+        if not bundle.has_donor_celltype:
+            # Fall back cleanly to (sample_block, cluster) composite order
+            primary = bundle.sample_block
+            secondary = bundle.cluster
+            key = "donor_celltype"
+        else:
+            primary = bundle.donor_celltype
+            secondary = bundle.cluster
+    elif key == "cluster":
+        primary = bundle.cluster
+        secondary = bundle.sample_block
+    elif key in ("sample", "sample_block"):
+        primary = bundle.sample_block
+        secondary = bundle.cluster
+        key = "sample"
+    else:
+        raise ValueError(f"Unknown --sort-by={by!r}; expected auto, perturbation, cluster, sample, or donor_celltype.")
+
+    row_arange = np.arange(bundle.n_obs, dtype=np.int64)
+    perm = np.lexsort((row_arange, secondary.astype(np.int64), primary.astype(np.int64))).astype(np.int64)
+    return perm, key
+
+
+def make_sorted_bundle(
+    src_dir: str | os.PathLike[str],
+    dst_dir: str | os.PathLike[str],
+    *,
+    by: Literal["auto", "perturbation", "cluster", "sample", "donor_celltype"] = "auto",
+    name: str | None = None,
+) -> DatasetBundle:
+    """Permute a prepared `DatasetBundle` (`cscm_bench` or `sparse-bench` schema) into contiguous condition order
+    using bounded-RAM memory-mapped CSR chunk gathering (`<= 256 MB` scratch even at 1M cells).
+    """
+    src_b = DatasetBundle.load(src_dir)
+    dst = Path(dst_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+
+    perm, resolved_by = compute_condition_sort_perm(src_b, by=by)
+    N, G = src_b.n_obs, src_b.n_vars
+
+    in_ip = np.load(src_b.root / "X.indptr.npy", mmap_mode="r")
+    in_idx = np.load(src_b.root / "X.indices.npy", mmap_mode="r")
+    in_dat = np.load(src_b.root / "X.data.npy", mmap_mode="r")
+    try:
+        lens = np.asarray(in_ip[perm + 1], dtype=np.int64) - np.asarray(in_ip[perm], dtype=np.int64)
+        total_nnz = int(lens.sum())
+        out_ip = np.lib.format.open_memmap(dst / "X.indptr.npy", mode="w+", dtype=np.int64, shape=(N + 1,))
+        out_ip[0] = 0
+        np.cumsum(lens, out=out_ip[1:])
+        idx_dt = np.int32 if G <= 0x7FFFFFFF else np.int64
+        out_idx = np.lib.format.open_memmap(dst / "X.indices.npy", mode="w+", dtype=idx_dt, shape=(total_nnz,))
+        out_dat = np.lib.format.open_memmap(dst / "X.data.npy", mode="w+", dtype=np.int32, shape=(total_nnz,))
+
+        step = 16_384
+        for a0 in range(0, N, step):
+            a1 = min(N, a0 + step)
+            p_rows = perm[a0:a1]
+            q0 = int(out_ip[a0])
+            q1 = int(out_ip[a1])
+            if q1 == q0:
+                continue
+            buf_idx = np.empty(q1 - q0, dtype=idx_dt)
+            buf_dat = np.empty(q1 - q0, dtype=np.int32)
+            pos = 0
+            for r in p_rows:
+                r_int = int(r)
+                s0, s1 = int(in_ip[r_int]), int(in_ip[r_int + 1])
+                cnt = s1 - s0
+                if cnt > 0:
+                    buf_idx[pos : pos + cnt] = in_idx[s0:s1]
+                    raw_s = in_dat[s0:s1]
+                    buf_dat[pos : pos + cnt] = np.rint(raw_s).astype(np.int32) if raw_s.dtype.kind == "f" else raw_s
+                    pos += cnt
+            out_idx[q0:q1] = buf_idx
+            out_dat[q0:q1] = buf_dat
+
+        out_ip.flush()
+        out_idx.flush()
+        out_dat.flush()
+        del out_ip, out_idx, out_dat
+    finally:
+        for arr in (in_ip, in_idx, in_dat):
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+        del in_ip, in_idx, in_dat
+
+    np.savez(
+        dst / "inputs.npz",
+        size_factors=src_b.size_factors[perm],
+        hvg_indices=src_b.hvg_indices,
+        marker_indices=src_b.marker_indices,
+        mt_indices=src_b.mt_indices,
+        single_high_col=np.int64(src_b.single_high_col),
+        single_med_col=np.int64(src_b.single_med_col),
+        single_low_col=np.int64(src_b.single_low_col),
+        W_all_64=src_b.W_all_64,
+        U_all_64=src_b.U_all_64[perm],
+    )
+    np.savez(
+        dst / "labels.npz",
+        sample_block=src_b.sample_block[perm],
+        cluster=src_b.cluster[perm],
+        perturbation=src_b.perturbation[perm],
+        donor_celltype=src_b.donor_celltype[perm],
+    )
+    pw = src_b.pathway_W
+    np.savez(
+        dst / "gene_sets.npz",
+        W_512_indptr=pw.indptr,
+        W_512_indices=pw.indices,
+        W_512_data=pw.data,
+        W_512_shape=np.array(pw.shape, dtype=np.int64),
+    )
+
+    new_meta = dict(src_b.meta)
+    new_meta["name"] = name or f"{src_b.name}_sorted"
+    new_meta["n_obs"] = N
+    new_meta["n_vars"] = G
+    new_meta["nnz"] = int(src_b.nnz)
+    new_meta["shuffled"] = False
+    new_meta["sorted_by"] = resolved_by
+    (dst / "meta.json").write_text(json.dumps(new_meta, indent=2) + "\n", encoding="utf-8")
+    return DatasetBundle.load(dst)
+
+
 def prepare_dataset_bundle(
     input_path: str | os.PathLike[str],
     out_dir: str | os.PathLike[str],
@@ -481,11 +870,36 @@ def prepare_dataset_bundle(
     donor_col: str | None = None,
     layer: str | None = None,
     shuffle_rows: bool = True,
+    sort_by: Literal["auto", "perturbation", "cluster", "sample", "donor_celltype"] | None = None,
     seed: int = 42,
 ) -> DatasetBundle:
-    """Convert any `.h5ad` or `.npz` count matrix into a deterministic `DatasetBundle`."""
+    """Convert any `.h5ad`, `.npz`, or existing bundle directory into a deterministic `DatasetBundle`."""
     src = Path(input_path)
+    if src.is_dir() and (src / "meta.json").is_file():
+        return make_sorted_bundle(src, out_dir, by=sort_by or "auto", name=name)
+
     ds_name = name or src.stem
+    if sort_by is not None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="cscm_prep_tmp_") as td:
+            base_b = prepare_dataset_bundle(
+                src,
+                td,
+                name=ds_name,
+                modality=modality,
+                sample_col=sample_col,
+                cluster_col=cluster_col,
+                perturbation_col=perturbation_col,
+                control_label=control_label,
+                donor_col=donor_col,
+                layer=layer,
+                shuffle_rows=False,
+                sort_by=None,
+                seed=seed,
+            )
+            return make_sorted_bundle(base_b.root, out_dir, by=sort_by, name=ds_name)
+
     if src.suffix == ".npz":
         with np.load(src) as z:
             has_csr_keys = {"data", "indices", "indptr", "shape"}.issubset(z.files)
@@ -753,6 +1167,14 @@ def draw_epoch_batches(n_obs: int, batch_size: int, seed: int) -> list[np.ndarra
     eff_b = effective_epoch_batch_size(n_obs, batch_size)
     perm = rng.permutation(n_obs).astype(np.int64)
     return [np.sort(perm[i : min(i + eff_b, n_obs)]) for i in range(0, n_obs, eff_b)]
+
+
+def draw_minibatches(n_obs: int, batch_size: int, n_batches: int, seed: int) -> list[np.ndarray]:
+    """Draw `n_batches` uniform random sorted row-index minibatches (`64 x 256` at Quick/Standard scale)."""
+    rng = np.random.default_rng(seed)
+    eff_b = effective_epoch_batch_size(n_obs, batch_size)
+    eff_nb = int(n_batches) if n_obs >= 4096 else max(4, min(int(n_batches), max(6, n_obs // max(eff_b, 1))))
+    return [np.sort(rng.choice(n_obs, size=eff_b, replace=False).astype(np.int64)) for _ in range(eff_nb)]
 
 
 def draw_perturbation_set_batches(bundle: DatasetBundle, seed: int) -> list[np.ndarray]:

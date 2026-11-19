@@ -25,6 +25,7 @@ FAMILIES: tuple[str, ...] = (
     "curation",
     "stats",
     "linalg",
+    "transforms",
     "de",
     "feature_read",
     "diagnostic",
@@ -248,6 +249,16 @@ _SPECS: tuple[OperationSpec, ...] = (
         uncapped=True,
         guardrails={"max_peak_working_mb_at_1m": 2048.0},
     ),
+    OperationSpec(
+        name="curation.sort_by_condition",
+        tier="B",
+        description=(
+            "End-to-end condition-sorting rewrite (`adata[perm].copy()` + durable on-disk write + fsync) "
+            "into contiguous perturbation / donor-celltype / cluster blocks + peak working RAM."
+        ),
+        uncapped=True,
+        guardrails={"max_peak_working_mb_at_1m": 2048.0},
+    ),
     # ------------------------------------------------------------------ stats.* (Tier B & C)
     OperationSpec(
         name="stats.subset_0p1pct_raw",
@@ -345,6 +356,77 @@ _SPECS: tuple[OperationSpec, ...] = (
         tier="C",
         description="Variable-feature left dense product N_hvg.T @ U (K=64) on normalized 2,000 HVGs.",
         guardrails={"max_ratio_to_best": 2.0},
+    ),
+    # ------------------------------------------------------------------ transforms.* (Tier B & C)
+    OperationSpec(
+        name="transforms.raw_spmm_64",
+        tier="C",
+        description=(
+            "Pure integer count right dense product X_raw @ W (K=64, CSCM_EVAL_RAW), "
+            "directly paired with linalg.spmm_right_all_64 (norm + log1p, CSCM_EVAL_LUT)."
+        ),
+    ),
+    OperationSpec(
+        name="transforms.tfidf_spmm_64",
+        tier="B",
+        description=(
+            "scATAC-seq / count TF-IDF + log1p right dense product log1p((X / row_sum) * idf_g * 1e4) @ W (K=64): "
+            "0-byte lazy COLMUL+LOG1P in CSCM/BPCells vs materialized float32 TF-IDF CSR/CSC."
+        ),
+    ),
+    OperationSpec(
+        name="transforms.tfidf_pca_50",
+        tier="B",
+        description=(
+            "50-component zero-centered PCA/LSI on TF-IDF + log1p top 2,000 variable features "
+            "(verifying principal subspace cosine >= 0.999)."
+        ),
+        guardrails={"min_subspace_cosine": 0.999},
+    ),
+    OperationSpec(
+        name="transforms.control_subtract_pert_means",
+        tier="B",
+        description=(
+            "Grouped per-perturbation mean and variance on control-subtracted (norm_log1p - mu_ntc) across all "
+            "features (0-byte lazy LowRankOffset in CSCM vs algebraic post-subtraction; screen datasets)."
+        ),
+        needs_perturbations=True,
+    ),
+    OperationSpec(
+        name="transforms.control_subtract_spmm_64",
+        tier="B",
+        description=(
+            "All-feature control-subtracted right dense product (norm_log1p - mu_ctrl) @ W (K=64): "
+            "0-byte lazy LowRankOffset in CSCM vs algebraic post-subtraction (naive subtraction densifies N x G)."
+        ),
+    ),
+    OperationSpec(
+        name="transforms.control_subtract_batch_hvg",
+        tier="B",
+        description=(
+            "Stream 64 random 256-cell minibatches of dense float32[256, 2000] control-subtracted HVG features "
+            "(norm_log1p - mu_ctrl) in warm and cold modes."
+        ),
+        supports_cold=True,
+        is_stream=True,
+    ),
+    OperationSpec(
+        name="transforms.zscore_spmm_64",
+        tier="B",
+        description=(
+            "All-feature Z-score standardized right dense product ((norm_log1p - mu_g) / std_g) @ W (K=64): "
+            "0-byte lazy c_post + LowRankOffset in CSCM vs algebraic standardization (sc.pp.scale densifies N x G)."
+        ),
+    ),
+    OperationSpec(
+        name="transforms.zscore_batch_hvg",
+        tier="B",
+        description=(
+            "Stream 64 random 256-cell minibatches of dense float32[256, 2000] Z-score standardized HVG features "
+            "((norm_log1p - mu_g) / std_g) in warm and cold modes."
+        ),
+        supports_cold=True,
+        is_stream=True,
     ),
     # ------------------------------------------------------------------ de.* (Tier B)
     OperationSpec(

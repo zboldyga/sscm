@@ -889,7 +889,7 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         }
     }
 
-    vo->V.eval_mode = cscm_classify_eval_mode(&vo->V);
+    cscm_init_view_eval(&vo->V);
     return (PyObject *)vo;
 }
 

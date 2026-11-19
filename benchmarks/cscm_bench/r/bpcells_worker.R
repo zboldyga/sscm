@@ -138,6 +138,21 @@ stage_uncompressed_source <- function(msg) {
   list(ok = TRUE)
 }
 
+merge_source_chunks <- function(msg) {
+  ch_dirs <- as.character(msg$chunk_dirs)
+  parts <- lapply(ch_dirs, open_matrix_dir)
+  merged <- do.call(cbind, parts)
+  unlink(msg$src_dir, recursive = TRUE)
+  write_matrix_dir(merged, dir = msg$src_dir, compress = FALSE, overwrite = TRUE)
+  for (d in ch_dirs) unlink(d, recursive = TRUE)
+  list(ok = TRUE)
+}
+
+tfidf_view <- function(idf_vec) {
+  inv_rs <- ifelse(st$sf > 0, 1e4 / st$sf, 1.0)
+  log1p_slow(multiply_rows(multiply_cols(st$m, inv_rs), as.numeric(idf_vec)))
+}
+
 # ---------------------------------------------------------------------------
 # Timed Operations
 # ---------------------------------------------------------------------------
@@ -211,7 +226,8 @@ op_group_reduce <- function(a) {
   T <- st$T
   lab <- as.integer(a$labels); K <- as.integer(a$n_groups)
   inc <- which(lab >= 0L & lab < K)
-  V <- sub_genes(view_of(a$mode), a$genes)
+  base_mode <- if (identical(a$mode, "center")) "norm" else a$mode
+  V <- sub_genes(view_of(base_mode), a$genes)
   if (length(inc) < n_cells()) V <- V[, inc]
   f <- droplevels(factor(lab[inc], levels = 0:(K - 1L)))
   n <- tabulate(lab[inc] + 1L, K)
@@ -219,6 +235,26 @@ op_group_reduce <- function(a) {
     pb <- pseudobulk_matrix(V, f, method = "sum", threads = T)
     res <- list(n_cells = n, sum = pb)
     path <- "native:pseudobulk_matrix(sum)"
+  } else if (identical(a$mode, "center")) {
+    mu <- as.numeric(a$mu)
+    Vc <- tryCatch(V - mu, error = function(e) NULL)
+    if (!is.null(Vc)) {
+      pb <- pseudobulk_matrix(Vc, f, method = c("mean", "variance"), threads = T)
+      mean_m <- pb$mean
+      path <- "native:pseudobulk_matrix(V - mu_ctrl, mean,variance)"
+    } else {
+      pb <- pseudobulk_matrix(V, f, method = c("mean", "variance"), threads = T)
+      mean_m <- sweep(pb$mean, 1, mu, "-")
+      path <- "algebraic:pseudobulk_matrix(mean,variance) - mu_ctrl"
+    }
+    var <- pb$variance
+    if (st$pb_n1) {
+      ng <- n[as.integer(colnames(var)) + 1L]
+      fac <- ifelse(ng > 1L, (ng - 1.0) / ng, 0.0)
+      var <- sweep(var, 2, fac, "*")
+      var[, ng <= 1L] <- 0.0
+    }
+    res <- list(n_cells = n, mean = mean_m, var = var)
   } else {
     pb <- pseudobulk_matrix(V, f, method = c("nonzeros", "mean", "variance"), threads = T)
     var <- pb$variance
@@ -234,9 +270,7 @@ op_group_reduce <- function(a) {
   list(path = path, threads = T, res = res)
 }
 
-op_matmul <- function(a) {
-  V <- sub_genes(st$nrm, a$genes)
-  W <- as.matrix(a$w)
+run_right_spmm <- function(V, W) {
   if (storage_order(st$m) == "row" && st$T > 1L) {
     Vs <- BPCells:::parallel_split(V, st$T, st$T)
     kb <- max(1L, min(ncol(W), as.integer(8e9 %/% max(1.0, 8.0 * n_cells() * st$T))))
@@ -245,9 +279,51 @@ op_matmul <- function(a) {
       c1 <- min(ncol(W), c0 + kb - 1L)
       y[, c0:c1] <- as.matrix(t(Vs) %*% W[, c0:c1, drop = FALSE])
     }
+    y
   } else {
-    y <- as.matrix(t(ps(V)) %*% W)
+    as.matrix(t(ps(V)) %*% W)
   }
+}
+
+op_matmul <- function(a) {
+  mode <- if (is.null(a$mode)) "norm" else as.character(a$mode)
+  W <- as.matrix(a$w)
+  if (identical(mode, "raw")) {
+    V <- convert_matrix_type(sub_genes(st$m, a$genes), "double")
+    y <- run_right_spmm(V, W)
+    return(list(path = "native:t(X_raw) %*% W", threads = st$T, res = list(y = y)))
+  }
+  if (identical(mode, "tfidf")) {
+    V <- sub_genes(tfidf_view(a$idf), a$genes)
+    y <- run_right_spmm(V, W)
+    return(list(path = "native:t(log1p_tfidf(X)) %*% W", threads = st$T, res = list(y = y)))
+  }
+  if (identical(mode, "center")) {
+    mu <- as.numeric(a$mu)
+    Vc <- tryCatch(sub_genes(st$nrm - mu, a$genes), error = function(e) NULL)
+    if (!is.null(Vc)) {
+      y <- run_right_spmm(Vc, W)
+      return(list(path = "native:t(N - mu_ctrl) %*% W", threads = st$T, res = list(y = y)))
+    }
+    V <- sub_genes(st$nrm, a$genes)
+    y <- sweep(run_right_spmm(V, W), 2, as.vector(crossprod(mu, W)), "-")
+    return(list(path = "algebraic:t(N) %*% W - 1(mu_ctrl %*% W)", threads = st$T, res = list(y = y)))
+  }
+  if (identical(mode, "zscore")) {
+    mu <- as.numeric(a$mu)
+    inv_std <- 1.0 / as.numeric(a$std)
+    Vz <- tryCatch(sub_genes(multiply_rows(st$nrm - mu, inv_std), a$genes), error = function(e) NULL)
+    if (!is.null(Vz)) {
+      y <- run_right_spmm(Vz, W)
+      return(list(path = "native:t((N - mu_g) / std_g) %*% W", threads = st$T, res = list(y = y)))
+    }
+    V <- sub_genes(st$nrm, a$genes)
+    W_sc <- sweep(W, 1, inv_std, "*")
+    y <- sweep(run_right_spmm(V, W_sc), 2, as.vector(crossprod(mu * inv_std, W)), "-")
+    return(list(path = "algebraic:t(N) %*% (W/std_g) - 1((mu_g/std_g) %*% W)", threads = st$T, res = list(y = y)))
+  }
+  V <- sub_genes(st$nrm, a$genes)
+  y <- run_right_spmm(V, W)
   list(path = "native:t(N) %*% W", threads = st$T, res = list(y = y))
 }
 
@@ -261,7 +337,8 @@ op_rmatmul <- function(a) {
 }
 
 op_gram <- function(a) {
-  V <- sub_genes(st$nrm, a$genes)
+  base_V <- if (identical(a$mode, "tfidf")) tfidf_view(a$idf) else st$nrm
+  V <- sub_genes(base_V, a$genes)
   g <- length(a$genes)
   if (storage_order(st$m) == "row") {
     x <- as(V, "dgCMatrix")
@@ -329,6 +406,46 @@ op_batches <- function(a) {
     threads = 1L,
     partial = partial,
     res = list(sums = sums[seq_len(done)], done = done, samp = samp_dgc)
+  )
+}
+
+op_dense_batches <- function(a) {
+  V <- sub_genes(st$nrm, a$genes)
+  mu <- as.numeric(a$mu)
+  has_std <- !is.null(a$std)
+  inv_std <- if (has_std) 1.0 / as.numeric(a$std) else NULL
+  V_lazy <- tryCatch({
+    Vt <- V - mu
+    if (has_std) multiply_rows(Vt, inv_std) else Vt
+  }, error = function(e) NULL)
+  ends <- cumsum(as.integer(a$lens))
+  starts <- ends - as.integer(a$lens) + 1L
+  nb <- length(ends)
+  sums <- numeric(nb)
+  t0 <- now(); done <- 0L; partial <- FALSE
+  samp_dense <- NULL
+  for (b in seq_len(nb)) {
+    r1 <- as.integer(a$flat_rows[starts[b]:ends[b]]) + 1L
+    if (!is.null(V_lazy)) {
+      d <- t(as.matrix(V_lazy[, r1, drop = FALSE]))
+    } else {
+      d <- sweep(t(as.matrix(V[, r1, drop = FALSE])), 2, mu, "-")
+      if (has_std) d <- sweep(d, 2, inv_std, "*")
+    }
+    sums[b] <- sum(d)
+    if (b == 1L) samp_dense <- d
+    done <- b
+    if (!is.null(a$deadline) && (now() - t0) > as.numeric(a$deadline)) {
+      partial <- TRUE
+      break
+    }
+  }
+  how <- if (has_std) "native:t(as.matrix(((N_hvg - mu)/std)[, batch]))" else "native:t(as.matrix((N_hvg - mu)[, batch]))"
+  list(
+    path = how,
+    threads = 1L,
+    partial = partial,
+    res = list(sums = sums[seq_len(done)], done = done, samp_dense = samp_dense)
   )
 }
 
@@ -432,6 +549,7 @@ OPS <- list(
   read_rows = op_read_rows,
   read_cols = op_read_cols,
   batches = op_batches,
+  dense_batches = op_dense_batches,
   shuffle_rewrite = op_shuffle_rewrite,
   concat_shards = op_concat_shards,
   group_ranks = op_group_ranks
@@ -486,6 +604,13 @@ fetch_outputs <- function(op, a, res_env) {
     }
     return(out)
   }
+  if (op == "dense_batches") {
+    out <- list(sums = wr_bin("sums", r$sums, "f64"), done = r$done)
+    if (!is.null(r$samp_dense)) {
+      out$samp_dense <- wr_bin("samp_dense", r$samp_dense, "f64")
+    }
+    return(out)
+  }
   list()
 }
 
@@ -513,6 +638,8 @@ repeat {
       list(ok = TRUE)
     } else if (identical(cmd, "stage_source")) {
       stage_uncompressed_source(msg)
+    } else if (identical(cmd, "merge_source_chunks")) {
+      merge_source_chunks(msg)
     } else if (identical(cmd, "prepare")) {
       a <- lapply(msg$args, decode_arg)
       if (!is.null(a$genes)) a$genes <- as.integer(a$genes) + 1L

@@ -406,7 +406,7 @@ CSCM_DEV double gpu_eval_entry(
         return (double)x;
     }
     if (P->eval_mode == CSCM_EVAL_LUT16) {
-        double v = (x < 32u) ? sh_lut[x] : gpu_eval_row_scalar(P, r_idx, x);
+        double v = (x < 64u) ? sh_lut[x] : gpu_eval_row_scalar(P, r_idx, x);
         if (P->c_post_st) {
             const double* cp = reinterpret_cast<const double*>(P->c_post_st);
             const double cm = has_dup ? cp[co] : cp[sid];
@@ -439,7 +439,7 @@ struct CSCMShared {
     u8     dtag[64];
     u8     active_segs[64];
     u32    n_act;
-    double lut[32];
+    double lut[64];
     u32    ovf_v[NWARPS][64]; /* 64 u32 = 2,048 bits per warp */
 };
 
@@ -493,8 +493,11 @@ CSCM_DEV void cscm_warp0_parse_cell(
     i32 row, i64 r_idx, const i32* __restrict__ seg_keep,
     const CSCMGpuPipe* __restrict__ pipe, i32* err_out, int lane
 ) {
-    if (pipe && pipe->eval_mode == CSCM_EVAL_LUT16 && lane < 32) {
+    if (pipe && pipe->eval_mode == CSCM_EVAL_LUT16) {
         sh.lut[lane] = (lane == 0) ? 0.0 : gpu_eval_row_scalar(pipe, r_idx, (u32)lane);
+#if CSCM_WARP_SIZE == 32
+        sh.lut[lane + 32] = gpu_eval_row_scalar(pipe, r_idx, (u32)(lane + 32));
+#endif
     }
 
     if (S <= 0 || S > 64 || nd < 0 || nd > S) {

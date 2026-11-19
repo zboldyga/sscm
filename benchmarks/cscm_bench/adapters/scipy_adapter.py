@@ -192,6 +192,49 @@ def normalize_sparse_bounded_pieces(mat: sp.csr_matrix | sp.csc_matrix, *, piece
     return csc_out
 
 
+def tfidf_sparse_bounded_pieces(
+    mat: sp.csr_matrix | sp.csc_matrix,
+    size_factors: np.ndarray,
+    idf_g: np.ndarray,
+    *,
+    piece: int = PIECE_NNZ,
+) -> sp.csr_matrix | sp.csc_matrix:
+    """Compute scATAC-seq `log1p((X / row_sum) * idf_g * 1e4)` (`float32`) in bounded `2^26`-nnz pieces."""
+    N, G = mat.shape
+    nnz = int(mat.nnz)
+    out_data = np.empty(nnz, dtype=np.float32)
+    totals = np.asarray(size_factors, dtype=np.float64)
+    inv_rs = np.where(totals > 0.0, 1e4 / totals, 1.0)
+    idf_arr = np.asarray(idf_g, dtype=np.float64)
+
+    if sp.isspmatrix_csr(mat):
+        for r0, r1 in _major_pieces(mat.indptr, piece):
+            p0, p1 = int(mat.indptr[r0]), int(mat.indptr[r1])
+            if p1 == p0:
+                continue
+            sub_ip = mat.indptr[r0 : r1 + 1] - p0
+            r_local = np.repeat(np.arange(r0, r1, dtype=np.int64), np.diff(sub_ip))
+            cols_p = mat.indices[p0:p1]
+            v64 = np.log1p((mat.data[p0:p1].astype(np.float64) * inv_rs[r_local]) * idf_arr[cols_p])
+            out_data[p0:p1] = v64.astype(np.float32)
+        csr_out = sp.csr_matrix((out_data, mat.indices.copy(), mat.indptr.copy()), shape=(N, G), copy=False)
+        csr_out.has_sorted_indices = True
+        return csr_out
+
+    for c0, c1 in _major_pieces(mat.indptr, piece):
+        p0, p1 = int(mat.indptr[c0]), int(mat.indptr[c1])
+        if p1 == p0:
+            continue
+        sub_ip = mat.indptr[c0 : c1 + 1] - p0
+        c_local = np.repeat(np.arange(c0, c1, dtype=np.int64), np.diff(sub_ip))
+        rows_p = mat.indices[p0:p1]
+        v64 = np.log1p((mat.data[p0:p1].astype(np.float64) * inv_rs[rows_p]) * idf_arr[c_local])
+        out_data[p0:p1] = v64.astype(np.float32)
+    csc_out = sp.csc_matrix((out_data, mat.indices.copy(), mat.indptr.copy()), shape=(N, G), copy=False)
+    csc_out.has_sorted_indices = True
+    return csc_out
+
+
 # ---------------------------------------------------------------------------
 # Shared Scanpy / AnnData Compute Mixin
 # ---------------------------------------------------------------------------
@@ -207,6 +250,9 @@ class _SciPyAnnDataBase(SystemAdapter):
         super().__init__()
         self.adata_raw: ad.AnnData | None = None
         self.adata_norm: ad.AnnData | None = None
+        self.adata_tfidf: ad.AnnData | None = None
+        self._tfidf_materialize_s: float = 0.0
+        self._tfidf_extra_bytes: int = 0
         self._backed_raw_h5: ad.AnnData | None = None
         self._backed_norm_h5: ad.AnnData | None = None
         self._zarr_raw_grp: Any = None
@@ -254,6 +300,7 @@ class _SciPyAnnDataBase(SystemAdapter):
         self._close_backed_handles()
         self.adata_raw = None
         self.adata_norm = None
+        self.adata_tfidf = None
 
     # ---- Persistence Helpers ----
 
@@ -390,11 +437,41 @@ class _SciPyAnnDataBase(SystemAdapter):
     def _uses_backed_partial(self, op_name: str) -> bool:
         if self.storage_backend not in ("h5ad", "zarr"):
             return False
-        return op_name.startswith(("batch.", "subset.", "feature_read.", "diagnostic."))
+        return op_name.startswith(("batch.", "subset.", "feature_read.", "diagnostic.")) or op_name in (
+            "transforms.control_subtract_batch_hvg",
+            "transforms.zscore_batch_hvg",
+        )
+
+    def _ensure_tfidf_adata(self, bundle: DatasetBundle) -> ad.AnnData:
+        if self.adata_tfidf is None:
+            a_raw = self._get_loaded_adata("raw")
+            tstats = bundle.transform_stats()
+            t0 = time.perf_counter()
+            tf_mat = tfidf_sparse_bounded_pieces(a_raw.X, bundle.size_factors, tstats["idf"])
+            self._tfidf_materialize_s = time.perf_counter() - t0
+            self._tfidf_extra_bytes = int(tf_mat.data.nbytes + tf_mat.indices.nbytes + tf_mat.indptr.nbytes)
+            self.adata_tfidf = ad.AnnData(X=tf_mat, obs=a_raw.obs, var=a_raw.var)
+            if self._is_large_scale:
+                self.adata_raw = None
+        return self.adata_tfidf
 
     def prepare_call(self, op_name: str, *, mode: str = "warm") -> None:
         self._cold_mode_active = mode == "cold"
         if self.store_dir is None or self.bundle is None or op_name.startswith("storage."):
+            return
+        if op_name in ("transforms.tfidf_spmm_64", "transforms.tfidf_pca_50") and not self.gather_only:
+            if self._is_large_scale:
+                self.adata_norm = None
+            self._ensure_tfidf_adata(self.bundle)
+            return
+        if self._is_large_scale:
+            self.adata_tfidf = None
+
+        if op_name == "curation.sort_by_condition":
+            if self._is_large_scale:
+                self.adata_norm = None
+            if self.adata_raw is None:
+                self.adata_raw = self._read_adata_container(self._raw_container_path(self.store_dir), self.bundle)
             return
         if op_name.startswith("curation."):
             if self._is_large_scale:
@@ -411,7 +488,14 @@ class _SciPyAnnDataBase(SystemAdapter):
             return
 
         # Full-matrix analysis op: ensure required raw/norm AnnData is in RAM (swapping at >=1M scale per N13)
-        needs_raw = op_name in ("stats.full_qc_raw", "stats.subset_0p1pct_raw", "stats.grouped_pseudobulk_sum", "gpu_loader.dense_all_4096", "gpu_train.count_vae_epoch")
+        needs_raw = op_name in (
+            "stats.full_qc_raw",
+            "stats.subset_0p1pct_raw",
+            "stats.grouped_pseudobulk_sum",
+            "transforms.raw_spmm_64",
+            "gpu_loader.dense_all_4096",
+            "gpu_train.count_vae_epoch",
+        )
         if needs_raw:
             if self._is_large_scale:
                 self.adata_norm = None
@@ -428,6 +512,7 @@ class _SciPyAnnDataBase(SystemAdapter):
         self._close_backed_handles()
         self.adata_raw = None
         self.adata_norm = None
+        self.adata_tfidf = None
         if self.storage_backend in ("h5ad", "zarr") and self.store_dir is not None:
             self._ensure_backed_handles()
         return time.perf_counter() - t0
@@ -550,7 +635,13 @@ class _SciPyAnnDataBase(SystemAdapter):
         deadline_s: float | None = None,
     ) -> AdapterCallResult:
         if self.gather_only and not (
-            op_name.startswith(("batch.", "subset.")) or op_name == "diagnostic.random_1pct_rows"
+            op_name.startswith(("batch.", "subset."))
+            or op_name
+            in (
+                "diagnostic.random_1pct_rows",
+                "transforms.control_subtract_batch_hvg",
+                "transforms.zscore_batch_hvg",
+            )
         ):
             raise UnsupportedOperationError(f"{self.name} is a row-gather baseline for batch.* and subset.* only")
 
@@ -876,6 +967,52 @@ class _SciPyAnnDataBase(SystemAdapter):
                 override_elapsed_s=el_s,
             )
 
+        if op_name == "curation.sort_by_condition":
+            perm: np.ndarray = params["rows"]
+            out_dir_sort: Path = params["out_dir"]
+            out_dir_sort.mkdir(parents=True, exist_ok=True)
+            ext = "npy" if self.storage_backend == "mem" else self.storage_backend
+            dst_sort = out_dir_sort / f"sorted.{ext}"
+
+            a_src = self._get_loaded_adata("raw")
+            t0 = time.perf_counter()
+            a_sorted = a_src[perm].copy()
+            if hasattr(a_sorted.X, "sort_indices"):
+                a_sorted.X.sort_indices()
+            self._write_adata_container(a_sorted, dst_sort)
+            el_s = time.perf_counter() - t0
+
+            nnz_sort = int(a_sorted.X.nnz)
+            del a_sorted
+
+            samp_idx = np.linspace(0, len(perm) - 1, min(16, len(perm)), dtype=np.int64)
+            if self.storage_backend == "mem":
+                m_chk = self._load_npy_sparse(dst_sort, (len(perm), bundle.n_vars))
+                samp_csr = sp.csr_matrix(m_chk[samp_idx])
+            elif self.storage_backend == "h5ad":
+                with h5py.File(dst_sort, "r") as f_chk:
+                    samp_csr = sp.csr_matrix(ad.io.sparse_dataset(f_chk["X"])[samp_idx])
+            else:
+                zg_chk = zarr.open_group(str(dst_sort), mode="r")
+                samp_csr = sp.csr_matrix(ad.io.sparse_dataset(zg_chk["X"])[samp_idx])
+
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_sort,
+                    bytes_written=path_total_bytes(dst_sort),
+                    n_rows=len(perm),
+                    n_cols=bundle.n_vars,
+                    nnz=nnz_sort,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                ),
+                impl_detail=(
+                    f"AnnData[perm].copy() (1x raw {self.sparse_fmt.upper()}; sorting norm too doubles cost) "
+                    f"+ {self.storage_backend} write + fsync"
+                ),
+                override_elapsed_s=el_s,
+            )
+
         # ---- stats.* ----
         if op_name == "stats.full_qc_raw":
             a_raw = (
@@ -1095,6 +1232,225 @@ class _SciPyAnnDataBase(SystemAdapter):
                 ),
                 impl_detail=how_pca,
             )
+
+        # ---- transforms.* ----
+        if op_name.startswith("transforms."):
+            tstats = bundle.transform_stats()
+            naive_dense_gb = float(bundle.n_obs * bundle.n_vars * 4) / 1e9
+
+            if op_name == "transforms.raw_spmm_64":
+                M_raw = self._get_loaded_adata("raw").X
+                y = np.asarray(M_raw @ bundle.W_all_64.astype(np.float64))
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail=f"AnnData_raw.X ({self.sparse_fmt.upper()} int32) @ W_64",
+                )
+
+            if op_name == "transforms.tfidf_spmm_64":
+                M_tf = self._ensure_tfidf_adata(bundle).X
+                y = np.asarray(M_tf @ bundle.W_all_64.astype(np.float64))
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail=(
+                        f"pre-materialized float32 TF-IDF {self.sparse_fmt.upper()} @ W_64 "
+                        f"(+{self._tfidf_extra_bytes / 1e6:.1f} MB, +{self._tfidf_materialize_s:.3f} s build)"
+                    ),
+                    extra_metrics={
+                        "tfidf_materialize_s": self._tfidf_materialize_s,
+                        "tfidf_extra_bytes": self._tfidf_extra_bytes,
+                    },
+                )
+
+            if op_name == "transforms.tfidf_pca_50":
+                a_tf = self._ensure_tfidf_adata(bundle)
+                dt_str = "float32" if pca_gram_dtype == "float32" else "float64"
+                np_dt = np.float32 if dt_str == "float32" else np.float64
+                M_hvg = a_tf[:, bundle.hvg_indices].X.astype(np_dt, copy=False)
+                k_pca = min(50, M_hvg.shape[0] - 1, M_hvg.shape[1] - 1)
+                use_dask = _has_pkg("dask") and M_hvg.shape[0] >= 50_000 and self.threads > 1
+                if use_dask:
+                    import dask
+                    import dask.array as da
+
+                    rb = max(1, -(-M_hvg.shape[0] // (4 * self.threads)))
+                    X_in: Any = da.from_array(sp.csr_matrix(M_hvg), chunks=(rb, M_hvg.shape[1]), asarray=False, fancy=False)
+                    a_pca = ad.AnnData(X=X_in)
+                    with dask.config.set(scheduler="threads", num_workers=self.threads):
+                        sc.pp.pca(a_pca, n_comps=k_pca, svd_solver="covariance_eigh", zero_center=True, dtype=dt_str)
+                        scores = np.asarray(
+                            a_pca.obsm["X_pca"].compute()
+                            if hasattr(a_pca.obsm["X_pca"], "compute")
+                            else a_pca.obsm["X_pca"]
+                        )
+                        pcs = np.asarray(
+                            a_pca.varm["PCs"].compute() if hasattr(a_pca.varm["PCs"], "compute") else a_pca.varm["PCs"]
+                        )
+                        var_pca = np.asarray(a_pca.uns["pca"]["variance"])
+                    how_tf_pca = f"sc.pp.pca(pre-materialized TF-IDF, dtype={dt_str}, dask {self.threads}-thread)"
+                else:
+                    a_pca = ad.AnnData(X=M_hvg)
+                    sc.pp.pca(a_pca, n_comps=k_pca, svd_solver="covariance_eigh", zero_center=True, dtype=dt_str)
+                    scores = np.asarray(a_pca.obsm["X_pca"])
+                    pcs = np.asarray(a_pca.varm["PCs"])
+                    var_pca = np.asarray(a_pca.uns["pca"]["variance"])
+                    how_tf_pca = f"sc.pp.pca(pre-materialized TF-IDF, dtype={dt_str})"
+                svals = np.sqrt(np.maximum(var_pca, 0.0) * max(M_hvg.shape[0] - 1, 1))
+                return AdapterCallResult(
+                    output=PCAOutput(
+                        scores=scores,
+                        components=pcs.T,
+                        variance=var_pca,
+                        singular_values=svals,
+                        gram_dtype_used=dt_str,
+                    ),
+                    impl_detail=how_tf_pca,
+                    extra_metrics={
+                        "tfidf_materialize_s": self._tfidf_materialize_s,
+                        "tfidf_extra_bytes": self._tfidf_extra_bytes,
+                    },
+                )
+
+            if op_name == "transforms.control_subtract_pert_means":
+                labels_g = params["labels"]
+                n_groups_g = int(params["n_groups"])
+                a_nrm = self._get_loaded_adata("norm")
+                inc = np.flatnonzero((labels_g >= 0) & (labels_g < n_groups_g))
+                M_sub = a_nrm.X[inc] if len(inc) < a_nrm.X.shape[0] else a_nrm.X
+                lab_inc = labels_g[inc]
+                n_cells = np.bincount(lab_inc, minlength=n_groups_g)[:n_groups_g].astype(np.int64)
+                G_out = M_sub.shape[1]
+                obs_tmp = pd.DataFrame(
+                    {"g": pd.Categorical(lab_inc, categories=np.arange(n_groups_g, dtype=np.int32))},
+                    index=pd.RangeIndex(len(lab_inc)).astype(str),
+                )
+                agg = sc.get.aggregate(ad.AnnData(X=M_sub, obs=obs_tmp), by="g", func=["mean", "var"], dof=0)
+                gi = agg.obs["g"].astype(int).to_numpy() if "g" in agg.obs else agg.obs_names.astype(int).to_numpy()
+                mean_full = np.zeros((n_groups_g, G_out), dtype=np.float64)
+                var_full = np.zeros((n_groups_g, G_out), dtype=np.float64)
+                v_m = agg.layers["mean"]
+                v_v = agg.layers["var"]
+                arr_m = np.nan_to_num(v_m.toarray() if sp.issparse(v_m) else np.asarray(v_m), nan=0.0)
+                arr_v = np.nan_to_num(v_v.toarray() if sp.issparse(v_v) else np.asarray(v_v), nan=0.0)
+                mean_full[gi] = arr_m - tstats["mu_ctrl32"][None, :]
+                mean_full[n_cells == 0] = 0.0
+                var_full[gi] = np.maximum(arr_v, 0.0)
+                var_full[n_cells == 0] = 0.0
+                return AdapterCallResult(
+                    output=GroupedStatsOutput(
+                        n_cells=n_cells, mode="norm_mean_var", nnz=None, mean=mean_full, var=var_full
+                    ),
+                    execution_kind="non_native",
+                    impl_detail=(
+                        f"algebraic sc.get.aggregate(mean,var) - mu_ntc "
+                        f"(naive X_norm - mu_ntc densifies {naive_dense_gb:.2f} GB)"
+                    ),
+                    extra_metrics={"naive_dense_gb": naive_dense_gb},
+                )
+
+            if op_name == "transforms.control_subtract_spmm_64":
+                M_n = self._get_loaded_adata("norm").X
+                W64 = bundle.W_all_64.astype(np.float64)
+                y = np.asarray(M_n @ W64) - (tstats["mu_ctrl32"] @ W64)[None, :]
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    execution_kind="non_native",
+                    impl_detail=(
+                        f"algebraic (X_norm @ W) - 1(mu_ctrl @ W) "
+                        f"(naive X_norm - mu_ctrl densifies {naive_dense_gb:.2f} GB)"
+                    ),
+                    extra_metrics={"naive_dense_gb": naive_dense_gb},
+                )
+
+            if op_name == "transforms.zscore_spmm_64":
+                M_n = self._get_loaded_adata("norm").X
+                W64 = bundle.W_all_64.astype(np.float64)
+                inv_std = 1.0 / tstats["std_g32"]
+                y = np.asarray(M_n @ (W64 * inv_std[:, None])) - ((tstats["mu_g32"] * inv_std) @ W64)[None, :]
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    execution_kind="non_native",
+                    impl_detail=(
+                        f"algebraic X_norm @ (W/std_g) - 1((mu_g/std_g) @ W) "
+                        f"(sc.pp.scale all features densifies {naive_dense_gb:.2f} GB)"
+                    ),
+                    extra_metrics={"sc_pp_scale_all_dense_gb": naive_dense_gb},
+                )
+
+            if op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
+                batch_rows_t: list[np.ndarray] = params["batches"]
+                hvg = bundle.hvg_indices
+                is_z = op_name == "transforms.zscore_batch_hvg"
+                mu_hvg_f32 = (tstats["mu_g32"] if is_z else tstats["mu_ctrl32"])[hvg].astype(np.float32)[None, :]
+                inv_std_f32 = (
+                    (1.0 / tstats["std_g32"][hvg]).astype(np.float32)[None, :] if is_z else None
+                )
+                cmap = build_col_map(bundle.n_vars, hvg) if self.gather_only else None
+
+                sums_t: list[float] = []
+                sample_dense: np.ndarray | None = None
+                t0 = time.perf_counter()
+                partial = False
+                for bi, br in enumerate(batch_rows_t):
+                    if self.gather_only:
+                        sub_csr = gather_csr_rows(
+                            self._get_loaded_adata("norm").X, br, cols=hvg, col_map=cmap, threads=self.threads
+                        )
+                    else:
+                        sub_csr = self._slice_partial_rows(br, mode="norm", cols=hvg)
+                    dense_b = sub_csr.toarray().astype(np.float32, copy=False)
+                    dense_b -= mu_hvg_f32
+                    if inv_std_f32 is not None:
+                        dense_b *= inv_std_f32
+                    sums_t.append(float(dense_b.sum(dtype=np.float64)))
+                    if bi == 0:
+                        sample_dense = dense_b
+                    if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                        partial = True
+                        break
+                consumer_s = time.perf_counter() - t0
+
+                prod_s_t: float | None = None
+                if not self._cold_mode_active and not partial:
+                    tp0 = time.perf_counter()
+                    for br in batch_rows_t:
+                        if self.gather_only:
+                            sc_p = gather_csr_rows(
+                                self._get_loaded_adata("norm").X, br, cols=hvg, col_map=cmap, threads=self.threads
+                            )
+                        else:
+                            sc_p = self._slice_partial_rows(br, mode="norm", cols=hvg)
+                        db_p = sc_p.toarray().astype(np.float32, copy=False)
+                        db_p -= mu_hvg_f32
+                        if inv_std_f32 is not None:
+                            db_p *= inv_std_f32
+                    prod_s_t = time.perf_counter() - tp0
+
+                scale_hvg_mb = float(bundle.n_obs * len(hvg) * 4) / (1024.0 * 1024.0)
+                how_tb = (
+                    "C11 pthread CSR gather + dense centering"
+                    if self.gather_only
+                    else (
+                        f"backed {self.storage_backend} slice + dense {'Z-score' if is_z else 'centering'}"
+                        if self.storage_backend != "mem"
+                        else f"AnnData[batch, hvg].toarray() + {'Z-score' if is_z else 'centering'}"
+                    )
+                )
+                return AdapterCallResult(
+                    output=BatchStreamOutput(
+                        batch_rows=batch_rows_t[: len(sums_t)],
+                        batch_sums=np.array(sums_t, dtype=np.float64),
+                        sample_batch_idx=0,
+                        sample_batch_csr=None,
+                        sample_batch_dense=sample_dense,
+                        completed_batches=len(sums_t),
+                        total_batches=len(batch_rows_t),
+                        partial=partial,
+                        producer_time_s=prod_s_t,
+                    ),
+                    impl_detail=how_tb,
+                    override_elapsed_s=consumer_s,
+                    extra_metrics={"sc_pp_scale_hvg_dense_mb": scale_hvg_mb} if is_z else {},
+                )
 
         # ---- de.* ----
         if op_name.startswith("de.wilcoxon_"):

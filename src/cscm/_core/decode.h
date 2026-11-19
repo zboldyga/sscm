@@ -1507,31 +1507,44 @@ static inline uint32_t cscm_ovf_lower_bound(const uint8_t *buf, const cscm_vh *H
 }
 
 /* Reconstruct `v[0..e)` from transposed planes `R[0..k-1]`, `E1`, `E2` with baseline `base_init` (`1u`).
-   Uses 16-wide SIMD transpose across AVX-512, AVX2 (`k >= 4`), and ARM64 NEON (`k >= 4`), and tight bit-scan for `k < 4`. */
+   Uses 16-wide SIMD transpose across AVX-512, AVX2 (`k >= 1`), and ARM64 NEON (`k >= 1`). */
 static inline void cscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uint64_t E2, unsigned e,
                                       uint32_t base_init, uint32_t *v) {
+    uint64_t r_or = E1 | E2;
+    for (int b = 0; b < k; b++) r_or |= R[b];
+    if (r_or == 0ULL) {
+        for (unsigned i = 0; i < e; i++) v[i] = base_init;
+        return;
+    }
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     const __m512i vinit = _mm512_set1_epi32((int)base_init);
     const __m512i inc = _mm512_set1_epi32((int)(1u << k));
     for (unsigned h = 0; h < e; h += 16u) {
         __m512i x = vinit;
-        for (int b = 0; b < k; b++) {
-            __mmask16 mb = (__mmask16)(R[b] >> h);
-            if (mb) x = _mm512_mask_add_epi32(x, mb, x, _mm512_set1_epi32((int)(1u << b)));
+        if ((r_or >> h) & 0xFFFFu) {
+            for (int b = 0; b < k; b++) {
+                __mmask16 mb = (__mmask16)(R[b] >> h);
+                if (mb) x = _mm512_mask_add_epi32(x, mb, x, _mm512_set1_epi32((int)(1u << b)));
+            }
+            if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
+            if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
         }
-        if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
-        if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
         if (e - h >= 16u) _mm512_storeu_si512((void *)(v + h), x);
         else _mm512_mask_storeu_epi32((void *)(v + h), (__mmask16)cscm_lowmask(e - h), x);
     }
 #elif defined(__AVX2__)
-    if (k >= 4 && e >= 16u) {
+    if (k >= 1 && e >= 16u) {
         const __m256i bsel0 = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
         const __m256i bsel1 = _mm256_setr_epi32(256, 512, 1024, 2048, 4096, 8192, 16384, 32768);
         const __m256i vinit = _mm256_set1_epi32((int)base_init);
         const __m256i vinc = _mm256_set1_epi32((int)(1u << k));
         unsigned h = 0u;
         for (; h + 16u <= e; h += 16u) {
+            if (!((r_or >> h) & 0xFFFFu)) {
+                _mm256_storeu_si256((__m256i *)(v + h), vinit);
+                _mm256_storeu_si256((__m256i *)(v + h + 8u), vinit);
+                continue;
+            }
             __m256i x0 = _mm256_setzero_si256();
             __m256i x1 = _mm256_setzero_si256();
             for (int b = 0; b < k; b++) {
@@ -1575,7 +1588,7 @@ static inline void cscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
     if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
     if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
 #elif CSCM_ARM64_NEON
-    if (k >= 4 && e >= 16u) {
+    if (k >= 1 && e >= 16u) {
         static const uint32_t bsel_arr[16] = {
             1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
             256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u, 32768u
@@ -1588,6 +1601,13 @@ static inline void cscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
         const uint32x4_t vinc = vdupq_n_u32(1u << k);
         unsigned h = 0u;
         for (; h + 16u <= e; h += 16u) {
+            if (!((r_or >> h) & 0xFFFFu)) {
+                vst1q_u32(v + h, vinit);
+                vst1q_u32(v + h + 4u, vinit);
+                vst1q_u32(v + h + 8u, vinit);
+                vst1q_u32(v + h + 12u, vinit);
+                continue;
+            }
             uint32x4_t x0 = vdupq_n_u32(0u), x1 = vdupq_n_u32(0u), x2 = vdupq_n_u32(0u), x3 = vdupq_n_u32(0u);
             for (int b = 0; b < k; b++) {
                 uint32_t m16 = (uint32_t)((R[b] >> h) & 0xFFFFu);
@@ -1647,57 +1667,61 @@ static inline void cscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
 #endif
 }
 
-static inline size_t cscm_values(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t *vals) {
-    cscm_vh H;
-    size_t end_pos = cscm_vhdr(buf, pos, bit_limit, m, &H);
-    if (H.all_ones) {
+static inline void cscm_values_from_vh(const uint8_t *buf, const cscm_vh *H, uint32_t m, uint32_t *vals) {
+    if (H->all_ones) {
         for (uint32_t i = 0; i < m; i++) vals[i] = 1u;
-        return end_pos;
+        return;
     }
-    const int k = H.k, np_u = H.np_u;
-    const size_t rpos = H.rpos;
+    const int k = H->k, np_u = H->np_u;
+    const size_t rpos = H->rpos;
     uint32_t rk = 0u;
     uint32_t ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
-    if (H.n_ovf && H.ovf_mode == 0u) next_ov_idx = cscm_ovf_read(buf, &H, 0u, m, &next_ov_val);
+    if (H->n_ovf && H->ovf_mode == 0u) next_ov_idx = cscm_ovf_read(buf, H, 0u, m, &next_ov_val);
 
     for (uint32_t o = 0; o < m; o += 64u) {
         unsigned e = m - o < 64u ? m - o : 64u;
         uint64_t R[CSCM_MAX_K];
         for (int b = 0; b < k; b++) R[b] = cscm_get_bits(buf, rpos + (size_t)b * (size_t)m + o, e);
-        uint64_t E1 = (np_u >= 1) ? cscm_get_bits(buf, H.q1pos + o, e) : 0ULL;
+        uint64_t E1 = (np_u >= 1) ? cscm_get_bits(buf, H->q1pos + o, e) : 0ULL;
         uint64_t E2 = 0ULL;
         if (np_u == 2 && E1) {
             unsigned n1 = (unsigned)popcount64(E1);
-            if (rk < H.q1_cnt) {
-                unsigned nr = H.q1_cnt - rk < n1 ? (unsigned)(H.q1_cnt - rk) : n1;
-                uint64_t X2 = cscm_get_bits(buf, H.q2pos + rk, nr);
+            if (rk < H->q1_cnt) {
+                unsigned nr = H->q1_cnt - rk < n1 ? (unsigned)(H->q1_cnt - rk) : n1;
+                uint64_t X2 = cscm_get_bits(buf, H->q2pos + rk, nr);
                 E2 = pdep64(X2, E1);
             }
             rk += n1;
         }
         uint32_t *v = vals + o;
         cscm_planes_to_u32(R, k, E1, E2, e, 1u, v);
-        if (H.n_ovf) {
-            if (H.ovf_mode == 1u) {
-                uint64_t M_ov = cscm_get_bits(buf, H.pbase + o, e);
-                const unsigned vw = H.val_w;
-                const uint64_t vmb1 = (uint64_t)H.vmax_base + 1ULL;
-                for (uint64_t w = M_ov; w && ov_cur < H.n_ovf; w &= w - 1ULL) {
+        if (H->n_ovf) {
+            if (H->ovf_mode == 1u) {
+                uint64_t M_ov = cscm_get_bits(buf, H->pbase + o, e);
+                const unsigned vw = H->val_w;
+                const uint64_t vmb1 = (uint64_t)H->vmax_base + 1ULL;
+                for (uint64_t w = M_ov; w && ov_cur < H->n_ovf; w &= w - 1ULL) {
                     unsigned bi = (unsigned)ctz64(w);
-                    uint64_t ex = vw ? cscm_get_bits(buf, H.ovf_vals + (size_t)ov_cur * (size_t)vw, vw) : 0ULL;
+                    uint64_t ex = vw ? cscm_get_bits(buf, H->ovf_vals + (size_t)ov_cur * (size_t)vw, vw) : 0ULL;
                     uint64_t v64 = vmb1 + ex;
                     v[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
                     ov_cur++;
                 }
             } else {
-                while (ov_cur < H.n_ovf && next_ov_idx < o + e) {
+                while (ov_cur < H->n_ovf && next_ov_idx < o + e) {
                     if (next_ov_idx >= o) vals[next_ov_idx] = next_ov_val;
                     ov_cur++;
-                    next_ov_idx = (ov_cur < H.n_ovf) ? cscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val) : ~0u;
+                    next_ov_idx = (ov_cur < H->n_ovf) ? cscm_ovf_read(buf, H, ov_cur, m, &next_ov_val) : ~0u;
                 }
             }
         }
     }
+}
+
+static inline size_t cscm_values(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t *vals) {
+    cscm_vh H;
+    size_t end_pos = cscm_vhdr(buf, pos, bit_limit, m, &H);
+    cscm_values_from_vh(buf, &H, m, vals);
     return end_pos;
 }
 

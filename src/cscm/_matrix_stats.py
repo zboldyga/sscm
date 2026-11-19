@@ -10,7 +10,42 @@ import numpy as np
 from . import _memory
 from ._lib import M
 from ._threads import get_num_threads
-from ._transforms import LowRankOffset, TransformPipeline
+from ._transforms import CompositeOffset, GroupOffset, LowRankOffset, OffsetTerm, TransformPipeline
+
+
+def _offset_group_sums(off: OffsetTerm, c_arr: np.ndarray, K: int, C: int) -> np.ndarray:
+    """Compute exact `sum_{i: c_arr[i] == g} O[i, :]` (`float64[K, C]`) without `N x C` allocation."""
+    valid = (c_arr >= 0) & (c_arr < K)
+    if K == 0 or C == 0 or not np.any(valid):
+        return np.zeros((K, C), dtype=np.float64)
+    cv = c_arr[valid]
+    if isinstance(off, LowRankOffset):
+        if off.rank == 0:
+            return np.zeros((K, C), dtype=np.float64)
+        u_grp = np.empty((K, off.rank), dtype=np.float64)
+        uv = off.u[valid]
+        for r_col in range(off.rank):
+            u_grp[:, r_col] = np.bincount(cv, weights=uv[:, r_col], minlength=K)[:K]
+        return u_grp @ off.v.T
+    if isinstance(off, GroupOffset):
+        B = off.n_groups
+        if B == 0:
+            return np.zeros((K, C), dtype=np.float64)
+        bv = off.group_id[valid]
+        ok_b = bv >= 0
+        if not np.any(ok_b):
+            return np.zeros((K, C), dtype=np.float64)
+        cv_ok = cv[ok_b]
+        bv_ok = bv[ok_b]
+        w_ok = np.ones(len(cv_ok), dtype=np.float64) if off.row_scale is None else off.row_scale[valid][ok_b]
+        flat_kb = cv_ok.astype(np.int64) * B + bv_ok.astype(np.int64)
+        w_kb = np.bincount(flat_kb, weights=w_ok, minlength=K * B)[: K * B].reshape(K, B)
+        return w_kb @ off.table
+    assert isinstance(off, CompositeOffset)
+    out = np.zeros((K, C), dtype=np.float64)
+    for term in off.terms:
+        out += _offset_group_sums(term, c_arr, K, C)
+    return out
 
 
 class CSCMStatsMixin:
@@ -748,26 +783,60 @@ class CSCMStatsMixin:
             clip_per_group = bool(clip_per_group)
 
         if self.has_offset:
-            for r0, r1 in self.chunk_ranges(axis=0):
-                sub_codes = c_arr[r0:r1]
-                valid = (sub_codes >= 0) & (sub_codes < K)
-                if not np.any(valid):
-                    continue
-                blk = self[r0:r1].toarray().astype(np.float64, copy=False)
-                for g in range(K):
-                    gm = sub_codes == g
-                    if not np.any(gm):
+            off_cur = self._pipe.offset if self._multi is None else None
+            c_const = (
+                off_cur.is_constant_across_rows()
+                if (off_cur is not None and hasattr(off_cur, "is_constant_across_rows"))
+                else None
+            )
+            if off_cur is not None and clip_arr is None and not want_nnz and (c_const is not None or not want_sumsq):
+                p_z = TransformPipeline(
+                    self._pipe.ops, self._pipe.r_post, self._pipe.c_post, None, np.dtype("float64")
+                )
+                cv = p_z.build_core_view(
+                    self._store.core, R, C, self._row_idx, self._col_idx, force_f64=True
+                )
+                need_z_sum = want_sum or want_sumsq
+                z_sum = np.zeros((K, C), dtype=np.float64) if need_z_sum else None
+                z_sumsq = np.zeros((K, C), dtype=np.float64) if want_sumsq else None
+                M.group_reduce(cv, c_arr, K, None, False, False, get_num_threads(), None, z_sum, z_sumsq)
+                if c_const is not None:
+                    valid = (c_arr >= 0) & (c_arr < K)
+                    n_g = (
+                        np.bincount(c_arr[valid], minlength=K)[:K].astype(np.float64)[:, None]
+                        if np.any(valid)
+                        else np.zeros((K, 1), dtype=np.float64)
+                    )
+                    c_row = np.asarray(c_const, dtype=np.float64)[None, :]
+                    if out_sum is not None and z_sum is not None:
+                        out_sum[:] = z_sum + n_g * c_row
+                    if out_sumsq is not None and z_sum is not None and z_sumsq is not None:
+                        out_sumsq[:] = np.maximum(
+                            z_sumsq + 2.0 * c_row * z_sum + n_g * (c_row * c_row), 0.0
+                        )
+                elif out_sum is not None and z_sum is not None:
+                    out_sum[:] = z_sum + _offset_group_sums(off_cur, c_arr, K, C)
+            else:
+                for r0, r1 in self.chunk_ranges(axis=0):
+                    sub_codes = c_arr[r0:r1]
+                    valid = (sub_codes >= 0) & (sub_codes < K)
+                    if not np.any(valid):
                         continue
-                    sub_b = blk[gm]
-                    if clip_arr is not None:
-                        hi = clip_arr[g] if clip_per_group else clip_arr
-                        sub_b = np.minimum(sub_b, hi)
-                    if out_nnz is not None:
-                        out_nnz[g] += np.count_nonzero(sub_b, axis=0)
-                    if out_sum is not None:
-                        out_sum[g] += sub_b.sum(axis=0)
-                    if out_sumsq is not None:
-                        out_sumsq[g] += (sub_b * sub_b).sum(axis=0)
+                    blk = self[r0:r1].toarray().astype(np.float64, copy=False)
+                    for g in range(K):
+                        gm = sub_codes == g
+                        if not np.any(gm):
+                            continue
+                        sub_b = blk[gm]
+                        if clip_arr is not None:
+                            hi = clip_arr[g] if clip_per_group else clip_arr
+                            sub_b = np.minimum(sub_b, hi)
+                        if out_nnz is not None:
+                            out_nnz[g] += np.count_nonzero(sub_b, axis=0)
+                        if out_sum is not None:
+                            out_sum[g] += sub_b.sum(axis=0)
+                        if out_sumsq is not None:
+                            out_sumsq[g] += (sub_b * sub_b).sum(axis=0)
         else:
             nt = get_num_threads()
             for sub, out_r in self._iter_partitions():

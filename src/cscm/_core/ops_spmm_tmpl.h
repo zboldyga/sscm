@@ -16,6 +16,13 @@
 #endif
 #endif
 
+CSCM_INLINE CSCM_SCALAR CSCM_SFX(cscm_spmm_lut_row)(cscm_row_lut *L, const cscm_view *V, uint32_t x) {
+    if (sizeof(CSCM_SCALAR) == sizeof(float) && !L->has_c) {
+        return (CSCM_SCALAR)cscm_lut_eval_row_f32(L, V, x);
+    }
+    return (CSCM_SCALAR)cscm_lut_eval_row(L, V, x);
+}
+
 static inline void CSCM_SFX(cscm_matmul_fast_tile)(
     const cscm_matmul_ctx *ctx, const cscm_store *St, const cscm_view *V,
     cscm_rec *Rs, const uint8_t *const *bufs, cscm_row_lut *luts, const double *w1_d,
@@ -113,7 +120,7 @@ static inline void CSCM_SFX(cscm_matmul_fast_tile)(
                         if (!seg_all && V->col_of_stored[sid] < 0) continue;
                         CSCM_SCALAR wv = (V->eval_mode == CSCM_EVAL_RAW)
                                              ? (CSCM_SCALAR)vv[u]
-                                             : (CSCM_SCALAR)cscm_lut_eval_row(&luts[bi], V, vv[u]);
+                                             : CSCM_SFX(cscm_spmm_lut_row)(&luts[bi], V, vv[u]);
                         const CSCM_SCALAR *CSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
                         CSCM_VEC_LOOP
                         for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
@@ -176,7 +183,7 @@ static inline void CSCM_SFX(cscm_matmul_sparse_fast_row)(
                     uint32_t sid = glo + id[u];
                     CSCM_SCALAR wv = (V->eval_mode == CSCM_EVAL_RAW)
                                          ? (CSCM_SCALAR)vv[u]
-                                         : (CSCM_SCALAR)cscm_lut_eval_row(lut, V, vv[u]);
+                                         : CSCM_SFX(cscm_spmm_lut_row)(lut, V, vv[u]);
                     for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += wv * sv[p];
                 }
             }
@@ -253,7 +260,7 @@ static inline void CSCM_SFX(cscm_rmatmul_fast_row)(
                     if (!seg_all && V->col_of_stored[sid] < 0) continue;
                     CSCM_SCALAR wv = (V->eval_mode == CSCM_EVAL_RAW)
                                          ? (CSCM_SCALAR)vv[u]
-                                         : (CSCM_SCALAR)cscm_lut_eval_row(lut, V, vv[u]);
+                                         : CSCM_SFX(cscm_spmm_lut_row)(lut, V, vv[u]);
                     CSCM_SCALAR *CSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
                     CSCM_VEC_LOOP
                     for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
@@ -363,7 +370,7 @@ static inline void CSCM_SFX(cscm_rmm_seg_run)(
                         if (!seg_all && V->col_of_stored[glo + idu] < 0) continue;
                         CSCM_SCALAR wv = (V->eval_mode == CSCM_EVAL_RAW)
                                              ? (CSCM_SCALAR)vv[u]
-                                             : (CSCM_SCALAR)cscm_lut_eval_row(&lut, V, vv[u]);
+                                             : CSCM_SFX(cscm_spmm_lut_row)(&lut, V, vv[u]);
                         CSCM_SCALAR *CSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
                         CSCM_VEC_LOOP
                         for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
@@ -452,7 +459,7 @@ static inline void CSCM_SFX(cscm_rmm_seg_run)(
                         if (co < 0) continue;
                         CSCM_SCALAR wv = (V->eval_mode == CSCM_EVAL_RAW)
                                              ? (CSCM_SCALAR)vv[u]
-                                             : (CSCM_SCALAR)cscm_lut_eval_row(&lut, V, vv[u]);
+                                             : CSCM_SFX(cscm_spmm_lut_row)(&lut, V, vv[u]);
                         if (V->c_post) wv *= (CSCM_SCALAR)V->c_post_st[sid];
                         CSCM_SCALAR *CSCM_RESTRICT dst = (CSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
                         CSCM_VEC_LOOP

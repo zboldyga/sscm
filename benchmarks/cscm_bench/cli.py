@@ -12,7 +12,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from .adapters import probe_all_systems
-from .data import DatasetBundle, make_mini_bundle, prepare_dataset_bundle
+from .data import DatasetBundle, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle
 from .entropy import compute_entropy_floor, measure_archival_containers
 from .registry import filter_operations
 from .report import compile_summary
@@ -52,16 +52,29 @@ def _cmd_list_systems(args: argparse.Namespace) -> int:
 
 def _cmd_prepare_data(args: argparse.Namespace) -> int:
     if args.make_mini:
-        b = make_mini_bundle(
-            args.out,
-            modality=args.modality,
-            n_obs=args.n_obs,
-            n_vars=args.n_vars,
-            seed=args.seed,
-        )
+        if args.sort_by:
+            import tempfile
+
+            with tempfile.TemporaryDirectory(prefix="cscm_mini_tmp_") as td:
+                base_b = make_mini_bundle(
+                    td,
+                    modality=args.modality,
+                    n_obs=args.n_obs,
+                    n_vars=args.n_vars,
+                    seed=args.seed,
+                )
+                b = make_sorted_bundle(base_b.root, args.out, by=args.sort_by, name=args.name)
+        else:
+            b = make_mini_bundle(
+                args.out,
+                modality=args.modality,
+                n_obs=args.n_obs,
+                n_vars=args.n_vars,
+                seed=args.seed,
+            )
     else:
         if not args.input:
-            raise SystemExit("prepare-data requires --input <.h5ad|.npz> or --make-mini.")
+            raise SystemExit("prepare-data requires --input <.h5ad|.npz|bundle_dir> or --make-mini.")
         b = prepare_dataset_bundle(
             args.input,
             args.out,
@@ -73,7 +86,8 @@ def _cmd_prepare_data(args: argparse.Namespace) -> int:
             control_label=args.control_label,
             donor_col=args.donor_col,
             layer=args.layer,
-            shuffle_rows=not args.keep_order,
+            shuffle_rows=not args.keep_order and not args.sort_by,
+            sort_by=args.sort_by,
             seed=args.seed,
         )
     ef = b.meta.get("entropy_floor", {})
@@ -178,6 +192,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         include_gpu=not args.no_gpu,
         strict_systems=args.strict_systems,
         include_archival_sizes=args.archival_sizes,
+        cleanup_stores=args.cleanup_stores,
         work_dir=Path(args.work_dir) if args.work_dir else None,
         output_json=Path(args.out),
         resume=args.resume,
@@ -238,6 +253,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pd.add_argument("--donor-col", default=None, help="obs column for donor ID (combined with --cluster-col for pseudobulk).")
     p_pd.add_argument("--layer", default=None, help="Optional AnnData.layers key holding raw integer counts.")
     p_pd.add_argument("--keep-order", action="store_true", help="Keep input row order instead of applying deterministic shuffle.")
+    p_pd.add_argument(
+        "--sort-by",
+        default=None,
+        choices=["auto", "perturbation", "cluster", "sample", "donor_celltype"],
+        help="Sort cells into contiguous condition blocks by the chosen label.",
+    )
     p_pd.add_argument("--make-mini", action="store_true", help="Generate a synthetic deterministic mini-bundle for testing/CI.")
     p_pd.add_argument("--n-obs", type=int, default=240, help="Number of rows when --make-mini is set.")
     p_pd.add_argument("--n-vars", type=int, default=120, help="Number of features when --make-mini is set.")
@@ -279,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-gpu", action="store_true", help="Skip GPU operations even if CUDA is present.")
     p_run.add_argument("--strict-systems", action="store_true", help="Fail if any requested system (e.g. BPCells) is unavailable.")
     p_run.add_argument("--archival-sizes", action="store_true", help="Also measure gzip-4, lzf, and zstd archival container sizes.")
+    p_run.add_argument("--cleanup-stores", action="store_true", help="Delete per-system scratch stores immediately after each system finishes.")
     p_run.add_argument("--work-dir", default=None, help="Optional persistent scratch directory for on-disk stores.")
     p_run.add_argument("--out", required=True, help="Output JSON results path.")
     p_run.add_argument("--resume", action="store_true", help="Resume from <out>.checkpoint.jsonl if interrupted.")

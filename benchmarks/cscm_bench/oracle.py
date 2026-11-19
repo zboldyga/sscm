@@ -170,7 +170,10 @@ class ReferenceOracle:
         self._csr_raw: sp.csr_matrix | None = None
         self._csr_norm64: sp.csr_matrix | None = None
         self._csr_norm32: sp.csr_matrix | None = None
+        self._csr_tfidf64: sp.csr_matrix | None = None
+        self._csr_tfidf32: sp.csr_matrix | None = None
         self._pca_cache: dict[bool, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._tfidf_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._check_cols: np.ndarray | None = None
 
     @property
@@ -215,6 +218,36 @@ class ReferenceOracle:
 
     def norm_csr(self, holds_norm32: bool) -> sp.csr_matrix:
         return self.csr_norm32 if holds_norm32 else self.csr_norm64
+
+    def tfidf_csr(self, holds_norm32: bool) -> sp.csr_matrix:
+        if self._csr_tfidf64 is None or self._csr_tfidf32 is None:
+            raw = self.csr_raw
+            N, G = raw.shape
+            totals = np.asarray(self.bundle.size_factors, dtype=np.float64)
+            inv_rs = np.where(totals > 0.0, 1e4 / totals, 1.0)
+            idf = self.bundle.transform_stats()["idf"]
+            row_ids = np.repeat(np.arange(N, dtype=np.int64), np.diff(raw.indptr)) if raw.nnz > 0 else np.zeros(0, np.int64)
+            d64 = (
+                np.log1p((raw.data.astype(np.float64) * inv_rs[row_ids]) * idf[raw.indices])
+                if raw.nnz > 0
+                else np.zeros(0, dtype=np.float64)
+            )
+            self._csr_tfidf64 = sp.csr_matrix((d64, raw.indices.copy(), raw.indptr.copy()), shape=(N, G))
+            self._csr_tfidf32 = sp.csr_matrix((d64.astype(np.float32), raw.indices.copy(), raw.indptr.copy()), shape=(N, G))
+        assert self._csr_tfidf64 is not None and self._csr_tfidf32 is not None
+        return self._csr_tfidf32 if holds_norm32 else self._csr_tfidf64
+
+    def _tfidf_pca_ref(self, holds_norm32: bool, n_comps: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if holds_norm32 not in self._tfidf_pca_cache:
+            M = self.tfidf_csr(holds_norm32)[:, self.bundle.hvg_indices].toarray().astype(np.float64)
+            M -= M.mean(axis=0, keepdims=True)
+            u, s, vt = scipy.linalg.svd(M, full_matrices=False)
+            self._tfidf_pca_cache[holds_norm32] = (u, s, vt)
+        u, s, vt = self._tfidf_pca_cache[holds_norm32]
+        k = min(n_comps, len(s))
+        N = self.bundle.n_obs
+        var = (s[:k] ** 2) / max(N - 1, 1)
+        return u[:, :k] * s[:k], s[:k], vt[:k], var
 
     @property
     def check_cols(self) -> np.ndarray:
@@ -379,21 +412,21 @@ class ReferenceOracle:
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "subset mismatch")
 
         # ---- curation.* ----
-        if op_name == "curation.shuffle_subset_80pct":
+        if op_name in ("curation.shuffle_subset_80pct", "curation.sort_by_condition"):
             assert isinstance(output, CurationOutput)
             rows_w3: np.ndarray = params["rows"]
-            exp_nnz = int(self.csr_raw[rows_w3].nnz)
+            exp_nnz = b.nnz if op_name == "curation.sort_by_condition" else b.count_rows_nnz(rows_w3)
             if output.n_rows != len(rows_w3) or output.n_cols != b.n_vars or output.nnz != exp_nnz:
                 return VerificationResult(
                     verified=False,
-                    message=f"W3 shape/nnz mismatch: got ({output.n_rows}, {output.n_cols}, nnz={output.nnz}) vs ({len(rows_w3)}, {b.n_vars}, nnz={exp_nnz})",
+                    message=f"{op_name} shape/nnz mismatch: got ({output.n_rows}, {output.n_cols}, nnz={output.nnz}) vs ({len(rows_w3)}, {b.n_vars}, nnz={exp_nnz})",
                 )
             ma, mr = 0.0, 0.0
             if output.verify_sample_csr is not None and output.verify_sample_rows is not None:
                 orig_rows = rows_w3[output.verify_sample_rows]
                 ma, mr = _err_pair(output.verify_sample_csr.toarray(), self.csr_raw[orig_rows].toarray())
                 if ma != 0.0:
-                    return VerificationResult(verified=False, max_abs_err=ma, max_rel_err=mr, message="W3 row content mismatch")
+                    return VerificationResult(verified=False, max_abs_err=ma, max_rel_err=mr, message=f"{op_name} row content mismatch")
             return VerificationResult(verified=output.out_path.exists() and output.bytes_written > 0, max_abs_err=ma, max_rel_err=mr)
 
         if op_name == "curation.concat_8_shards_union":
@@ -589,6 +622,133 @@ class ReferenceOracle:
                 metrics={"subspace_min_cosine": cos_min, "checked_subspace_dim": float(k_sub)},
                 message="ok" if ok else f"PCA mismatch: cos_min={cos_min:.6f}, rel_err={mr:.6e}",
             )
+
+        # ---- transforms.* ----
+        if op_name.startswith("transforms."):
+            tstats = b.transform_stats()
+            mu_ctrl = tstats["mu_ctrl32"] if holds_norm32 else tstats["mu_ctrl64"]
+            mu_g = tstats["mu_g32"] if holds_norm32 else tstats["mu_g64"]
+            std_g = tstats["std_g32"] if holds_norm32 else tstats["std_g64"]
+
+            if op_name == "transforms.raw_spmm_64":
+                assert isinstance(output, SpMMOutput)
+                W = b.W_all_64.astype(np.float64)
+                take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
+                ref_y = np.asarray(self.csr_raw[take_r].astype(np.float64) @ W)
+                ma, mr = _err_pair(output.result[take_r], ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(output.result[take_r], ref_y, rtol=2e-4, atol=1e-3)
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "raw_spmm_64 mismatch")
+
+            if op_name == "transforms.tfidf_spmm_64":
+                assert isinstance(output, SpMMOutput)
+                W = b.W_all_64.astype(np.float64)
+                take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
+                tf_m = self.tfidf_csr(holds_norm32)
+                ref_y = np.asarray(tf_m[take_r].astype(np.float64) @ W)
+                ma, mr = _err_pair(output.result[take_r], ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(output.result[take_r], ref_y, rtol=3e-4, atol=5e-4)
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "tfidf_spmm_64 mismatch")
+
+            if op_name == "transforms.tfidf_pca_50":
+                assert isinstance(output, PCAOutput)
+                k = output.components.shape[0]
+                _, ref_s, ref_vt, ref_var = self._tfidf_pca_ref(holds_norm32, k)
+                nondeg = int(np.sum(ref_s > 1e-2 * max(float(ref_s[0]), 1e-12)))
+                k_sub = max(1, min(k, nondeg))
+                while k_sub > 1 and k_sub < len(ref_s):
+                    gap = abs(float(ref_s[k_sub - 1]) - float(ref_s[k_sub])) / max(float(ref_s[k_sub - 1]), 1e-12)
+                    if gap >= 0.02:
+                        break
+                    k_sub -= 1
+                cos_min = _subspace_min_cosine(output.components[:k_sub], ref_vt[:k_sub])
+                ma, mr = _err_pair(output.singular_values[:k], ref_s[:k], denom_floor=1e-4)
+                _, mr_var = _err_pair(output.variance[:k], ref_var[:k], denom_floor=1e-4)
+                tol_rel = 5e-3 if output.gram_dtype_used == "float32" else 5e-4
+                ok = cos_min >= 0.999 and (mr <= tol_rel or ma <= 1e-3)
+                return VerificationResult(
+                    verified=ok,
+                    max_abs_err=ma,
+                    max_rel_err=max(mr, mr_var),
+                    metrics={"subspace_min_cosine": cos_min, "checked_subspace_dim": float(k_sub)},
+                    message="ok" if ok else f"TF-IDF PCA mismatch: cos_min={cos_min:.6f}, rel_err={mr:.6e}",
+                )
+
+            if op_name == "transforms.control_subtract_pert_means":
+                assert isinstance(output, GroupedStatsOutput)
+                assert output.mean is not None and output.var is not None
+                labels_p: np.ndarray = params["labels"]
+                n_groups_p = int(params["n_groups"])
+                valid = (labels_p >= 0) & (labels_p < n_groups_p)
+                ref_nc = np.bincount(labels_p[valid], minlength=n_groups_p)[:n_groups_p].astype(np.int64)
+                if not np.array_equal(np.asarray(output.n_cells, dtype=np.int64), ref_nc):
+                    return VerificationResult(verified=False, message="control_subtract_pert_means n_cells mismatch")
+                cc = self.check_cols
+                sub_nrm = self.norm_csr(holds_norm32)[:, cc]
+                mu_cc = mu_ctrl[cc]
+                step_g = max(1, n_groups_p // 40)
+                errs = []
+                for g in range(0, n_groups_p, step_g):
+                    ng = int(ref_nc[g])
+                    if ng == 0:
+                        continue
+                    sg = sub_nrm[labels_p == g]
+                    s1 = np.asarray(sg.sum(axis=0), dtype=np.float64).reshape(-1)
+                    s2 = np.asarray(sg.astype(np.float64).power(2).sum(axis=0), dtype=np.float64).reshape(-1)
+                    rm_raw = s1 / ng
+                    rm = rm_raw - mu_cc
+                    rv = np.maximum(s2 / ng - rm_raw * rm_raw, 0.0)
+                    errs.append(_err_pair(output.mean[g, cc], rm))
+                    errs.append(_err_pair(output.var[g, cc], rv))
+                ma, mr = _combine_errs(errs)
+                ok = mr <= 2e-4 or ma <= 1e-4
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "control_subtract_pert_means mismatch")
+
+            if op_name in ("transforms.control_subtract_spmm_64", "transforms.zscore_spmm_64"):
+                assert isinstance(output, SpMMOutput)
+                W = b.W_all_64.astype(np.float64)
+                take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
+                nrm_sub = self.norm_csr(holds_norm32)[take_r].astype(np.float64)
+                if op_name == "transforms.control_subtract_spmm_64":
+                    ref_y = np.asarray(nrm_sub @ W) - (mu_ctrl @ W)[None, :]
+                else:
+                    inv_std = 1.0 / std_g
+                    ref_y = np.asarray(nrm_sub @ (W * inv_std[:, None])) - ((mu_g * inv_std) @ W)[None, :]
+                ma, mr = _err_pair(output.result[take_r], ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(output.result[take_r], ref_y, rtol=3e-4, atol=1e-3)
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
+
+            if op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
+                assert isinstance(output, BatchStreamOutput)
+                n_done = len(output.batch_sums)
+                if n_done == 0:
+                    return VerificationResult(verified=False, message="0 batches completed")
+                hvg = b.hvg_indices
+                is_z = op_name == "transforms.zscore_batch_hvg"
+                mu_h = (mu_g if is_z else mu_ctrl)[hvg][None, :]
+                inv_std_h = (1.0 / std_g[hvg])[None, :] if is_z else None
+                nrm_h = self.norm_csr(holds_norm32)[:, hvg]
+
+                def _ref_batch_dense(rows_b: np.ndarray) -> np.ndarray:
+                    d = nrm_h[rows_b].toarray().astype(np.float64) - mu_h
+                    if inv_std_h is not None:
+                        d *= inv_std_h
+                    return d
+
+                step = max(1, n_done // 16)
+                chk_idx = list(range(0, n_done, step))
+                ref_sums = np.array([float(_ref_batch_dense(output.batch_rows[i]).sum()) for i in chk_idx], dtype=np.float64)
+                errs = [_err_pair(output.batch_sums[chk_idx], ref_sums, denom_floor=1e-2)]
+                if output.sample_batch_dense is not None and 0 <= output.sample_batch_idx < len(output.batch_rows):
+                    errs.append(
+                        _err_pair(
+                            output.sample_batch_dense,
+                            _ref_batch_dense(output.batch_rows[output.sample_batch_idx]),
+                            denom_floor=1e-3,
+                        )
+                    )
+                ma, mr = _combine_errs(errs)
+                ok = mr <= 5e-4 or ma <= 1e-4
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
         # ---- de.* ----
         if op_name.startswith("de.wilcoxon_"):

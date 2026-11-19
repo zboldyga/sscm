@@ -33,8 +33,10 @@ from .adapters.base import (
 )
 from .data import (
     DatasetBundle,
+    compute_condition_sort_perm,
     draw_cluster_rows,
     draw_epoch_batches,
+    draw_minibatches,
     draw_perturbation_rows,
     draw_perturbation_set_batches,
     draw_random_rows,
@@ -79,6 +81,7 @@ class BenchmarkConfig:
     include_gpu: bool = True
     strict_systems: bool = False
     include_archival_sizes: bool = False
+    cleanup_stores: bool = False
     work_dir: Path | None = None
     output_json: Path | None = None
     resume: bool = False
@@ -134,6 +137,16 @@ def _build_op_params(
     elif op_name == "curation.shuffle_subset_80pct":
         params["rows"] = draw_w3_shuffle_rows(N, rep_seed)
         params["out_dir"] = work_dir / "w3_out"
+    elif op_name == "curation.sort_by_condition":
+        perm, sort_key = compute_condition_sort_perm(bundle, by="auto")
+        params["rows"] = perm
+        params["sort_by"] = sort_key
+        params["out_dir"] = work_dir / "sort_out"
+    elif op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
+        params["batches"] = draw_minibatches(N, 256, 64, rep_seed)
+    elif op_name == "transforms.control_subtract_pert_means":
+        params["labels"] = bundle.perturbation
+        params["n_groups"] = bundle.n_perturbations
     elif op_name == "curation.concat_8_shards_union":
         cache_key = adapter.name
         if cache_key not in w4_cache:
@@ -854,6 +867,9 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             )
                 finally:
                     adapter.close()
+                    clean_gc(full=True)
+                    if config.cleanup_stores and sys_store_dir.exists():
+                        shutil.rmtree(sys_store_dir, ignore_errors=True)
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -912,6 +928,7 @@ def _enrich_cross_and_within_ratios(records: list[dict[str, Any]]) -> None:
         ("linalg.spmm_left_subset_0p1pct", "linalg.spmm_left_all_64", "subset_vs_full_time_ratio"),
         ("linalg.spmm_left_subset_cluster", "linalg.spmm_left_all_64", "subset_vs_full_time_ratio"),
         ("linalg.spmm_right_all_64", "linalg.spmm_left_all_64", "right_over_left_symmetry_ratio"),
+        ("linalg.spmm_right_all_64", "transforms.raw_spmm_64", "norm_over_raw_spmm_ratio"),
     )
     for r in records:
         if r["mode"] != "warm" or r.get("median_s") is None:

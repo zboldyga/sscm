@@ -47,6 +47,38 @@ static inline uint8_t cscm_classify_eval_mode(const cscm_view *V) {
     return CSCM_EVAL_LUT16;
 }
 
+static inline void cscm_init_view_eval(cscm_view *V) {
+    V->eval_mode = cscm_classify_eval_mode(V);
+    V->is_scale_log1p = 0u;
+    V->scale_s1_mode = 0u;
+    V->scale_s2_mode = 0u;
+    V->log_base_mode = 0u;
+    if (V->eval_mode == CSCM_EVAL_LUT16 && V->nops >= 1 && V->nops <= 3 &&
+        V->op_codes[V->nops - 1] == CSCM_OP_LOG1P) {
+        int ok = 1;
+        uint8_t m0 = 0u, m1 = 0u;
+        if (V->nops >= 2) {
+            int32_t c0 = V->op_codes[0];
+            if (c0 == CSCM_OP_ROWMUL && V->op_vecs && V->op_vecs[0]) m0 = 1u;
+            else if (c0 == CSCM_OP_MUL) m0 = 2u;
+            else ok = 0;
+        }
+        if (V->nops == 3 && ok) {
+            int32_t c1 = V->op_codes[1];
+            if (c1 == CSCM_OP_ROWMUL && V->op_vecs && V->op_vecs[1]) m1 = 1u;
+            else if (c1 == CSCM_OP_MUL) m1 = 2u;
+            else ok = 0;
+        }
+        if (ok) {
+            double la = V->op_args ? V->op_args[V->nops - 1] : 0.0;
+            V->is_scale_log1p = 1u;
+            V->scale_s1_mode = m0;
+            V->scale_s2_mode = m1;
+            V->log_base_mode = (la == 2.0) ? 1u : ((la == 10.0) ? 2u : 0u);
+        }
+    }
+}
+
 /* Evaluate `phi_core(x; ro, co, sid)` WITHOUT `r_post` / `c_post` / final `vt` cast. */
 CSCM_INLINE double cscm_eval_core_only(const cscm_view *V, int64_t ro, int32_t co, int32_t sid, uint32_t x) {
     double v = (double)x;
@@ -125,24 +157,91 @@ CSCM_INLINE double cscm_finish_vt(const cscm_view *V, double v) {
     return (v == 0.0) ? 0.0 : v; /* canonicalize -0.0 -> +0.0 */
 }
 
-/* Lazy per-row 64-entry LUT for `CSCM_EVAL_LUT16` (evaluates `r_post[ro] * phi_core(x; ro)` for `1 <= x < 64`
-   on demand; when `c_post == NULL`, `vt` rounding is baked directly into the LUT!). */
+/* Per-row 64-entry low LUT (`x < 64`) + 64-slot modulo-64 (`x & 63`) direct-mapped high tag cache (`x >= 64`)
+   for `CSCM_EVAL_LUT16`:
+   - `cscm_lut_init` clears the high tag cache in O(1) by incrementing `L->gen++` (zero `memset` except on 32-bit
+     wraparound every 4.29B rows) and eagerly precomputes `L->w1` / `L->w1_f32` (`x == 1`).
+   - Canonical `[ROWMUL|MUL] -> LOG1P` pipelines bypass the opcode switch loop with 0-ULP IEEE-754 parity.
+   - `lut_f32` / `hi_val_f32` cache `(float)` outputs when `!L->has_c` to avoid repeated `cvtsd2ss` conversions. */
 typedef struct {
     double lut[64];
+    float lut_f32[64];
+    uint64_t hi_tag[64];
+    double hi_val[64];
+    float hi_val_f32[64];
     uint64_t valid_mask;
     int64_t ro;
     double r_mul;
+    double row_scale;
+    double scale2;
+    double log_mul;
+    double w1;
+    float w1_f32;
+    uint32_t gen;
     uint8_t has_r;
     uint8_t has_c;
+    uint8_t is_scale_log1p;
+    uint8_t has_s2;
+    uint8_t has_post_r2;
 } cscm_row_lut;
 
+CSCM_INLINE double cscm_lut_compute_miss(const cscm_row_lut *L, const cscm_view *V, uint32_t x) {
+    double v;
+    if (L->is_scale_log1p) {
+        double scaled = (double)x * L->row_scale;
+        if (L->has_s2) scaled *= L->scale2;
+        v = log1p(scaled) * L->log_mul;
+        if (L->has_post_r2) v *= L->r_mul;
+    } else {
+        v = cscm_eval_core_only(V, L->ro, 0, 0, x);
+        if (L->has_r) v *= L->r_mul;
+    }
+    if (!L->has_c) v = cscm_finish_vt(V, v);
+    return v;
+}
+
 CSCM_INLINE void cscm_lut_init(cscm_row_lut *L, const cscm_view *V, int64_t ro) {
-    L->lut[0] = 0.0;
-    L->valid_mask = 1ULL; /* slot 0 is valid */
+    uint32_t next_gen = L->gen + 1u;
+    if (next_gen == 0u) {
+        memset(L->hi_tag, 0, sizeof(L->hi_tag));
+        next_gen = 1u;
+    }
+    L->gen = next_gen;
     L->ro = ro;
     L->has_r = (V->r_post != NULL);
     L->r_mul = V->r_post ? V->r_post[ro] : 1.0;
     L->has_c = (V->c_post != NULL);
+    L->is_scale_log1p = V->is_scale_log1p;
+    if (V->is_scale_log1p) {
+        L->row_scale = (V->scale_s1_mode == 1u)
+                           ? V->op_vecs[0][ro]
+                           : ((V->scale_s1_mode == 2u) ? V->op_args[0] : 1.0);
+        L->has_s2 = (V->scale_s2_mode != 0u);
+        L->scale2 = L->has_s2
+                        ? ((V->scale_s2_mode == 1u) ? V->op_vecs[1][ro] : V->op_args[1])
+                        : 1.0;
+        if (V->log_base_mode == 0u) {
+            L->log_mul = L->has_r ? L->r_mul : 1.0;
+            L->has_post_r2 = 0u;
+        } else {
+            L->log_mul = (V->log_base_mode == 1u) ? CSCM_INV_LN2 : CSCM_INV_LN10;
+            L->has_post_r2 = L->has_r;
+        }
+    } else {
+        L->row_scale = 1.0;
+        L->scale2 = 1.0;
+        L->log_mul = 1.0;
+        L->has_s2 = 0u;
+        L->has_post_r2 = 0u;
+    }
+    L->lut[0] = 0.0;
+    L->lut_f32[0] = 0.0f;
+    double w1 = cscm_lut_compute_miss(L, V, 1u);
+    L->w1 = w1;
+    L->w1_f32 = (float)w1;
+    L->lut[1] = w1;
+    L->lut_f32[1] = L->w1_f32;
+    L->valid_mask = 3ULL; /* slots 0 and 1 are valid */
 }
 
 /* Evaluate `r_post[ro] * phi_core(x; ro)` (without `c_post`; with `vt` cast iff `c_post == NULL`). */
@@ -150,17 +249,43 @@ CSCM_INLINE double cscm_lut_eval_row(cscm_row_lut *L, const cscm_view *V, uint32
     if (x < 64u) {
         uint64_t bit = 1ULL << x;
         if (L->valid_mask & bit) return L->lut[x];
-        double v = cscm_eval_core_only(V, L->ro, 0, 0, x);
-        if (L->has_r) v *= L->r_mul;
-        if (!L->has_c) v = cscm_finish_vt(V, v);
+        double v = cscm_lut_compute_miss(L, V, x);
         L->lut[x] = v;
+        L->lut_f32[x] = (float)v;
         L->valid_mask |= bit;
         return v;
     }
-    double v = cscm_eval_core_only(V, L->ro, 0, 0, x);
-    if (L->has_r) v *= L->r_mul;
-    if (!L->has_c) v = cscm_finish_vt(V, v);
+    unsigned slot = x & 63u;
+    uint64_t tag = ((uint64_t)L->gen << 32) | (uint64_t)x;
+    if (L->hi_tag[slot] == tag) return L->hi_val[slot];
+    double v = cscm_lut_compute_miss(L, V, x);
+    L->hi_tag[slot] = tag;
+    L->hi_val[slot] = v;
+    L->hi_val_f32[slot] = (float)v;
     return v;
+}
+
+/* Float32 counterpart when `!L->has_c` (0-ULP identical to `(float)cscm_lut_eval_row(L, V, x)`). */
+CSCM_INLINE float cscm_lut_eval_row_f32(cscm_row_lut *L, const cscm_view *V, uint32_t x) {
+    if (x < 64u) {
+        uint64_t bit = 1ULL << x;
+        if (L->valid_mask & bit) return L->lut_f32[x];
+        double v = cscm_lut_compute_miss(L, V, x);
+        float vf = (float)v;
+        L->lut[x] = v;
+        L->lut_f32[x] = vf;
+        L->valid_mask |= bit;
+        return vf;
+    }
+    unsigned slot = x & 63u;
+    uint64_t tag = ((uint64_t)L->gen << 32) | (uint64_t)x;
+    if (L->hi_tag[slot] == tag) return L->hi_val_f32[slot];
+    double v = cscm_lut_compute_miss(L, V, x);
+    float vf = (float)v;
+    L->hi_tag[slot] = tag;
+    L->hi_val[slot] = v;
+    L->hi_val_f32[slot] = vf;
+    return vf;
 }
 
 /* Evaluate full Layer-1 + post-axis value `r_post[ro] * phi_core(x; ro, co) * c_post[co]` with `vt` rounding. */
@@ -168,7 +293,7 @@ CSCM_INLINE double cscm_eval_entry(const cscm_view *V, cscm_row_lut *L, int64_t 
                                    uint32_t x) {
     if (V->eval_mode == CSCM_EVAL_RAW) return (double)x;
     if (V->eval_mode == CSCM_EVAL_LUT16) {
-        double v = cscm_lut_eval_row(L, V, x);
+        double v = (x == 1u) ? L->w1 : cscm_lut_eval_row(L, V, x);
         if (L->has_c) {
             double cm = V->has_dup_cols ? V->c_post[co] : V->c_post_st[sid];
             v = cscm_finish_vt(V, v * cm);
@@ -179,6 +304,15 @@ CSCM_INLINE double cscm_eval_entry(const cscm_view *V, cscm_row_lut *L, int64_t 
     if (V->r_post) v *= V->r_post[ro];
     if (V->c_post) v *= (V->has_dup_cols ? V->c_post[co] : V->c_post_st[sid]);
     return cscm_finish_vt(V, v);
+}
+
+CSCM_INLINE float cscm_eval_entry_f32(const cscm_view *V, cscm_row_lut *L, int64_t ro, int32_t co, int32_t sid,
+                                      uint32_t x) {
+    if (V->eval_mode == CSCM_EVAL_RAW) return (float)x;
+    if (V->eval_mode == CSCM_EVAL_LUT16 && !L->has_c) {
+        return (x == 1u) ? L->w1_f32 : cscm_lut_eval_row_f32(L, V, x);
+    }
+    return (float)cscm_eval_entry(V, L, ro, co, sid, x);
 }
 
 /* O(n) single-pass counting-bucket splitter grouping `row_idx[0..n)` by `pipe_of_row[row_idx[i]]` in `[0, n_pipes)`.

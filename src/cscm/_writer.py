@@ -17,9 +17,12 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import threading
 import uuid
+import weakref
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
@@ -666,49 +669,53 @@ def slice_store_rows(
     return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
 
 
-def compact_store_subset(
-    store: Store,
-    row_idx: np.ndarray | Sequence[int] | None = None,
-    col_idx: np.ndarray | Sequence[int] | None = None,
-    *,
-    RG: int | None = None,
-    band: int | None = None,
-    dense_p: float = 0.28,
-    validate: bool = False,
-) -> Store:
-    """Compact a `(row_idx, col_idx)` view into a fresh self-owned `Store` without CSR materialization."""
-    N, OldG = store.n_rows, store.n_cols
-    rg = store.RG if RG is None else max(1, int(RG))
-    bd = store.band if band is None else max(1, int(band))
+_COMPACT_CACHE_LOCK = threading.Lock()
+_LAST_COMPACT_CACHE: (
+    tuple[
+        weakref.ReferenceType[Store],
+        np.ndarray | None,
+        np.ndarray | None,
+        int,
+        int,
+        float,
+        bool,
+        weakref.ReferenceType[Store],
+    ]
+    | None
+) = None
 
-    cidx: np.ndarray | None = None
-    if col_idx is not None:
-        cidx = np.ascontiguousarray(col_idx, dtype=np.int64)
-        if cidx.ndim != 1:
-            raise ValueError(f"col_idx must be 1D, got shape {cidx.shape}")
-        if len(cidx) > 0 and (int(cidx.min()) < 0 or int(cidx.max()) >= OldG):
-            raise IndexError(f"col_idx out of bounds for {OldG} columns")
-        if len(cidx) == OldG and np.array_equal(cidx, np.arange(OldG, dtype=np.int64)):
-            cidx = None
+
+def _clear_compact_cache(_ref: Any = None) -> None:
+    global _LAST_COMPACT_CACHE
+    with _COMPACT_CACHE_LOCK:
+        _LAST_COMPACT_CACHE = None
+
+
+def _compact_store_subset_uncached(
+    store: Store,
+    ridx: np.ndarray | None,
+    cidx: np.ndarray | None,
+    *,
+    rg: int,
+    bd: int,
+    dense_p: float,
+    validate: bool,
+) -> Store:
+    N, OldG = store.n_rows, store.n_cols
 
     if cidx is None:
-        if row_idx is None:
+        if ridx is None:
             if not store.has_row_order:
                 return store
             return slice_store_rows(store, np.arange(N, dtype=np.int64), validate=validate)
-        return slice_store_rows(store, row_idx, validate=validate)
+        return slice_store_rows(store, ridx, validate=validate)
 
-    if row_idx is None:
+    if ridx is None:
         M_out = N
         sor = store.stored_of_row
         st_rows = np.ascontiguousarray(sor, dtype=np.int64) if sor is not None else None
     else:
-        ridx = np.ascontiguousarray(row_idx, dtype=np.int64)
-        if ridx.ndim != 1:
-            raise ValueError(f"row_idx must be 1D, got shape {ridx.shape}")
         M_out = int(len(ridx))
-        if M_out > 0 and (int(ridx.min()) < 0 or int(ridx.max()) >= N):
-            raise IndexError(f"row_idx out of bounds for {N} rows")
         sor = store.stored_of_row
         st_rows = np.ascontiguousarray(sor[ridx] if sor is not None else ridx, dtype=np.int64)
 
@@ -829,6 +836,90 @@ def compact_store_subset(
         None,
     )
     return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
+
+
+def compact_store_subset(
+    store: Store,
+    row_idx: np.ndarray | Sequence[int] | None = None,
+    col_idx: np.ndarray | Sequence[int] | None = None,
+    *,
+    RG: int | None = None,
+    band: int | None = None,
+    dense_p: float = 0.28,
+    validate: bool = False,
+) -> Store:
+    """Compact a `(row_idx, col_idx)` view into a fresh self-owned `Store` without CSR materialization.
+
+    Memoizes the single most recent `(weakref(store), row_idx, col_idx, rg, bd, dense_p)` compaction
+    (verified with exact `np.array_equal`, never just a hash) so `adata[rows, cols].copy()` across an
+    `AnnData` whose `X` and `layers[...]` share `store` compacts once (`1x` RAM and `1x` `.h5ad`/`.zarr` disk).
+    """
+    global _LAST_COMPACT_CACHE
+    N, OldG = store.n_rows, store.n_cols
+    rg = store.RG if RG is None else max(1, int(RG))
+    bd = store.band if band is None else max(1, int(band))
+    dp = float(dense_p)
+
+    ridx: np.ndarray | None = None
+    if row_idx is not None:
+        ridx = np.ascontiguousarray(row_idx, dtype=np.int64)
+        if ridx.ndim != 1:
+            raise ValueError(f"row_idx must be 1D, got shape {ridx.shape}")
+        if len(ridx) > 0 and (int(ridx.min()) < 0 or int(ridx.max()) >= N):
+            raise IndexError(f"row_idx out of bounds for {N} rows")
+        if len(ridx) == N and not store.has_row_order and np.array_equal(ridx, np.arange(N, dtype=np.int64)):
+            ridx = None
+
+    cidx: np.ndarray | None = None
+    if col_idx is not None:
+        cidx = np.ascontiguousarray(col_idx, dtype=np.int64)
+        if cidx.ndim != 1:
+            raise ValueError(f"col_idx must be 1D, got shape {cidx.shape}")
+        if len(cidx) > 0 and (int(cidx.min()) < 0 or int(cidx.max()) >= OldG):
+            raise IndexError(f"col_idx out of bounds for {OldG} columns")
+        if len(cidx) == OldG and np.array_equal(cidx, np.arange(OldG, dtype=np.int64)):
+            cidx = None
+
+    if ridx is None and cidx is None and not store.has_row_order:
+        return store
+
+    with _COMPACT_CACHE_LOCK:
+        entry = _LAST_COMPACT_CACHE
+    if entry is not None:
+        src_ref, c_ridx, c_cidx, c_rg, c_bd, c_dp, c_val, out_ref = entry
+        if src_ref() is store and c_rg == rg and c_bd == bd and c_dp == dp:
+            out_st = out_ref()
+            if out_st is not None:
+                r_eq = (ridx is None and c_ridx is None) or (
+                    ridx is not None and c_ridx is not None and np.array_equal(ridx, c_ridx)
+                )
+                if r_eq:
+                    c_eq = (cidx is None and c_cidx is None) or (
+                        cidx is not None and c_cidx is not None and np.array_equal(cidx, c_cidx)
+                    )
+                    if c_eq:
+                        if validate and not c_val:
+                            out_st.core.validate_records(get_num_threads())
+                        return out_st
+
+    new_st = _compact_store_subset_uncached(
+        store, ridx, cidx, rg=rg, bd=bd, dense_p=dp, validate=validate
+    )
+    if new_st is not store:
+        r_copy = None if ridx is None else ridx.copy()
+        c_copy = None if cidx is None else cidx.copy()
+        if r_copy is not None:
+            r_copy.setflags(write=False)
+        if c_copy is not None:
+            c_copy.setflags(write=False)
+        try:
+            s_ref = weakref.ref(store, _clear_compact_cache)
+            o_ref = weakref.ref(new_st, _clear_compact_cache)
+            with _COMPACT_CACHE_LOCK:
+                _LAST_COMPACT_CACHE = (s_ref, r_copy, c_copy, rg, bd, dp, bool(validate), o_ref)
+        except TypeError:
+            pass
+    return new_st
 
 
 def _layouts_compatible_for_raw_concat(a: Store, b: Store) -> bool:

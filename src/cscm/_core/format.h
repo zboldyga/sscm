@@ -132,6 +132,10 @@ typedef struct {
     uint8_t has_dup_cols;         /* 1 iff >= 1 stored column maps to >= 2 output columns */
     uint8_t eval_mode;            /* CSCM_EVAL_RAW, CSCM_EVAL_LUT16, or CSCM_EVAL_INLINE */
     uint8_t vt;                   /* CSCM_VT_* logical dtype rounding semantics */
+    uint8_t is_scale_log1p;       /* 1 iff eval_mode == LUT16 and phi_core is [ROWMUL|MUL]{0..2} -> LOG1P */
+    uint8_t scale_s1_mode;        /* 0 = 1.0, 1 = op_vecs[0][ro], 2 = op_args[0] */
+    uint8_t scale_s2_mode;        /* 0 = none, 1 = op_vecs[1][ro], 2 = op_args[1] */
+    uint8_t log_base_mode;        /* 0 = natural ln, 1 = base 2, 2 = base 10 */
 
     int32_t nops;
     const int32_t *op_codes;      /* [nops] CSCM_OP_* */

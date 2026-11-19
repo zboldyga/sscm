@@ -436,6 +436,34 @@ class _CSCMContainerBase(SystemAdapter):
                 override_elapsed_s=el_s,
             )
 
+        if op_name == "curation.sort_by_condition":
+            perm: np.ndarray = params["rows"]
+            out_dir_sort: Path = params["out_dir"]
+            out_dir_sort.mkdir(parents=True, exist_ok=True)
+            dst_sort = out_dir_sort / f"sorted.{self.container_ext}"
+
+            a_in = self._ensure_adata()
+            t0 = time.perf_counter()
+            a_sorted = a_in[perm].copy()
+            self._write_adata(a_sorted, dst_sort)
+            el_s = time.perf_counter() - t0
+
+            samp_idx = np.linspace(0, len(perm) - 1, min(16, len(perm)), dtype=np.int64)
+            samp_csr = cscm.read_rows(dst_sort, samp_idx, elem_path="layers/counts").tocsr()
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_sort,
+                    bytes_written=path_total_bytes(dst_sort),
+                    n_rows=len(perm),
+                    n_cols=bundle.n_vars,
+                    nnz=bundle.nnz,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                ),
+                impl_detail=f"AnnData[perm].copy() (1x shared Store memoized) + write_{self.container_ext} + fsync",
+                override_elapsed_s=el_s,
+            )
+
         # ---- stats.* ----
         if op_name == "stats.full_qc_raw":
             if self._cold_mode_active and self.container_path is not None:
@@ -603,6 +631,155 @@ class _CSCMContainerBase(SystemAdapter):
                 ),
                 impl_detail=f"cscm.pca(covariance_eigh, gram_dtype={eff_dt})",
             )
+
+        # ---- transforms.* ----
+        if op_name.startswith("transforms."):
+            tstats = bundle.transform_stats()
+
+            if op_name == "transforms.raw_spmm_64":
+                a = self._ensure_adata()
+                y = np.asarray(a.layers["counts"].astype(np.float32) @ bundle.W_all_64)
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail="AnnData.layers['counts'].astype(float32) @ W_64 (CSCM_EVAL_RAW)",
+                )
+
+            if op_name in ("transforms.tfidf_spmm_64", "transforms.tfidf_pca_50"):
+                a = self._ensure_adata()
+                inv_rs = np.where(bundle.size_factors > 0.0, 1e4 / bundle.size_factors, 1.0)[:, None]
+                idf_row = tstats["idf"][None, :]
+                x_tfidf = np.log1p((a.layers["counts"].astype(np.float64) * inv_rs) * idf_row).astype(np.float32)
+                if op_name == "transforms.tfidf_spmm_64":
+                    y = np.asarray(x_tfidf @ bundle.W_all_64)
+                    return AdapterCallResult(
+                        output=SpMMOutput(result=y, orientation="right"),
+                        impl_detail="log1p((counts / row_sum) * idf * 1e4) @ W_64 (0-byte lazy CSCM_EVAL_INLINE)",
+                        extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                    )
+                x_hvg = x_tfidf[:, bundle.hvg_indices]
+                k_pca = min(50, x_hvg.shape[0] - 1, x_hvg.shape[1] - 1)
+                gram_dt = pca_gram_dtype if pca_gram_dtype in ("float32", "float64", "auto") else "float64"
+                res_pca = cscm.pca(
+                    x_hvg,
+                    n_components=k_pca,
+                    zero_center=True,
+                    svd_solver="covariance_eigh",
+                    gram_dtype=gram_dt,  # type: ignore[arg-type]
+                    dtype=np.float64 if gram_dt == "float64" else np.float32,
+                )
+                eff_dt = ("float32" if x_hvg.dtype == np.float32 else "float64") if gram_dt == "auto" else gram_dt
+                return AdapterCallResult(
+                    output=PCAOutput(
+                        scores=np.asarray(res_pca.X_pca),
+                        components=np.asarray(res_pca.components),
+                        variance=np.asarray(res_pca.variance),
+                        singular_values=np.asarray(res_pca.singular_values),
+                        gram_dtype_used=eff_dt,
+                    ),
+                    impl_detail=f"cscm.pca(lazy TF-IDF, covariance_eigh, gram_dtype={eff_dt})",
+                    extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                )
+
+            if op_name == "transforms.control_subtract_pert_means":
+                a = self._ensure_adata()
+                labels_g = params["labels"]
+                n_groups_g = int(params["n_groups"])
+                x_centered = a.X - tstats["mu_ctrl64"][None, :]
+                mean_g, var_g, n_cells = x_centered.group_mean_var(labels_g, n_groups_g, correction=0)
+                mean_g = np.nan_to_num(mean_g, nan=0.0)
+                var_g = np.maximum(np.nan_to_num(var_g, nan=0.0), 0.0)
+                return AdapterCallResult(
+                    output=GroupedStatsOutput(
+                        n_cells=n_cells, mode="norm_mean_var", nnz=None, mean=mean_g, var=var_g
+                    ),
+                    impl_detail="(AnnData.X - mu_ntc).group_mean_var (0-byte lazy LowRankOffset, 1 C11 pass)",
+                    extra_metrics={"transform_extra_bytes": 0},
+                )
+
+            if op_name == "transforms.control_subtract_spmm_64":
+                a = self._ensure_adata()
+                x_centered = (a.X - tstats["mu_ctrl64"][None, :]).astype(np.float32)
+                y = np.asarray(x_centered @ bundle.W_all_64)
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail="(AnnData.X - mu_ctrl) @ W_64 (0-byte lazy LowRankOffset)",
+                    extra_metrics={"transform_extra_bytes": 0},
+                )
+
+            if op_name == "transforms.zscore_spmm_64":
+                a = self._ensure_adata()
+                x_z = ((a.X - tstats["mu_g64"][None, :]) / tstats["std_g64"][None, :]).astype(np.float32)
+                y = np.asarray(x_z @ bundle.W_all_64)
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail="((AnnData.X - mu_g) / std_g) @ W_64 (0-byte lazy c_post + LowRankOffset)",
+                    extra_metrics={"transform_extra_bytes": 0},
+                )
+
+            if op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
+                batch_rows_t: list[np.ndarray] = params["batches"]
+                hvg = bundle.hvg_indices
+                is_z = op_name == "transforms.zscore_batch_hvg"
+                mu_hvg = (tstats["mu_g64"] if is_z else tstats["mu_ctrl64"])[hvg][None, :]
+                std_hvg = tstats["std_g64"][hvg][None, :] if is_z else None
+
+                x_warm: cscm.CSCMMatrix | None = None
+                if not self._cold_mode_active:
+                    a = self._ensure_adata()
+                    base_hvg = a[:, hvg].X - mu_hvg
+                    if std_hvg is not None:
+                        base_hvg = base_hvg / std_hvg
+                    x_warm = base_hvg.astype(np.float32)
+
+                sums_t: list[float] = []
+                sample_dense: np.ndarray | None = None
+                t0 = time.perf_counter()
+                partial = False
+                for bi, br in enumerate(batch_rows_t):
+                    if self._cold_mode_active:
+                        assert self.container_path is not None
+                        sub_x = cscm.read_rows(self.container_path, br, elem_path="X")[:, hvg] - mu_hvg
+                        if std_hvg is not None:
+                            sub_x = sub_x / std_hvg
+                        dense_b = sub_x.astype(np.float32).toarray()
+                    else:
+                        assert x_warm is not None
+                        dense_b = x_warm[br].toarray()
+                    sums_t.append(float(dense_b.sum(dtype=np.float64)))
+                    if bi == 0:
+                        sample_dense = dense_b
+                    if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                        partial = True
+                        break
+                consumer_s = time.perf_counter() - t0
+
+                prod_s_t: float | None = None
+                if not self._cold_mode_active and not partial and x_warm is not None:
+                    tp0 = time.perf_counter()
+                    for br in batch_rows_t:
+                        _ = x_warm[br].toarray()
+                    prod_s_t = time.perf_counter() - tp0
+
+                return AdapterCallResult(
+                    output=BatchStreamOutput(
+                        batch_rows=batch_rows_t[: len(sums_t)],
+                        batch_sums=np.array(sums_t, dtype=np.float64),
+                        sample_batch_idx=0,
+                        sample_batch_csr=None,
+                        sample_batch_dense=sample_dense,
+                        completed_batches=len(sums_t),
+                        total_batches=len(batch_rows_t),
+                        partial=partial,
+                        producer_time_s=prod_s_t,
+                    ),
+                    impl_detail=(
+                        f"cscm.read_rows({self.container_ext}) + lazy offset .toarray()"
+                        if self._cold_mode_active
+                        else "lazy 0-byte offset AnnData[:, hvg][batch].toarray() (fused C11 shifted decode)"
+                    ),
+                    override_elapsed_s=consumer_s,
+                    extra_metrics={"transform_extra_bytes": 0},
+                )
 
         # ---- de.* ----
         if op_name.startswith("de.wilcoxon_"):

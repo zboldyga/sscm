@@ -154,8 +154,8 @@ def compile_summary(
         tier_sections = [
             ("A", False, "### 2.2 Tier A — Decisive CPU/Disk Operations (`batch.*`, `subset.*`, `storage.*`)"),
             ("A", True, "### 2.3 Tier A — GPU Batch Loading & PyTorch Training (`gpu_loader.*`, `gpu_train.*`)"),
-            ("B", False, "### 2.4 Tier B — Tie-Breakers (`curation.*`, `stats.*`, `linalg.*`, `de.*`)"),
-            ("C", False, "### 2.5 Tier C — Guardrails (`storage.materialize_normalized`, `stats.*`, `feature_read.*`)"),
+            ("B", False, "### 2.4 Tier B — Tie-Breakers (`curation.*`, `stats.*`, `linalg.*`, `transforms.*`, `de.*`)"),
+            ("C", False, "### 2.5 Tier C — Guardrails (`storage.materialize_normalized`, `transforms.raw_spmm_64`, `stats.*`, `feature_read.*`)"),
             ("diagnostic", False, "### 2.6 Diagnostic Operations (`diagnostic.*`, Shown & Never Ranked)"),
         ]
 
@@ -226,6 +226,16 @@ def compile_summary(
                         diag_parts.append(f"amp={m['read_amplification']:.2f}x")
                     if "norm_policy" in m:
                         diag_parts.append(str(m["norm_policy"]))
+                    if "norm_over_raw_spmm_ratio" in m:
+                        diag_parts.append(f"norm/raw={m['norm_over_raw_spmm_ratio']:.2f}x")
+                    if "tfidf_materialize_s" in m and m["tfidf_materialize_s"] > 0:
+                        diag_parts.append(
+                            f"tfidf_build={_fmt_s(m['tfidf_materialize_s'])} (+{m.get('tfidf_extra_bytes', 0) / 1e6:.0f} MB)"
+                        )
+                    if "naive_dense_gb" in m:
+                        diag_parts.append(f"naive_dense={m['naive_dense_gb']:.1f} GB")
+                    if "sc_pp_scale_hvg_dense_mb" in m:
+                        diag_parts.append(f"scale_hvg={m['sc_pp_scale_hvg_dense_mb']:.0f} MB")
                     if r.get("guardrail_detail"):
                         diag_parts.append(r["guardrail_detail"])
 

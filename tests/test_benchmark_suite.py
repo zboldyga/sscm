@@ -20,14 +20,14 @@ if str(_BENCH_DIR) not in sys.path:
 from cscm_bench.adapters import ALL_SYSTEM_NAMES, BPCellsAdapter, probe_all_systems, resolve_systems  # noqa: E402
 from cscm_bench.cli import main as bench_cli_main  # noqa: E402
 from cscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather  # noqa: E402
-from cscm_bench.data import DatasetBundle, make_mini_bundle, prepare_dataset_bundle  # noqa: E402
+from cscm_bench.data import DatasetBundle, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle  # noqa: E402
 from cscm_bench.entropy import compute_entropy_floor, measure_archival_containers  # noqa: E402
 from cscm_bench.measure import PeakRSSMonitor  # noqa: E402
 from cscm_bench.registry import FAMILIES, OPERATIONS, filter_operations  # noqa: E402
 from cscm_bench.report import compile_summary  # noqa: E402
 from cscm_bench.runner import BenchmarkConfig, run_benchmark  # noqa: E402
 
-EXPECTED_52_OPERATIONS = {
+EXPECTED_61_OPERATIONS = {
     # storage
     "storage.ingest_chunks",
     "storage.footprint_and_open",
@@ -59,6 +59,7 @@ EXPECTED_52_OPERATIONS = {
     # curation
     "curation.shuffle_subset_80pct",
     "curation.concat_8_shards_union",
+    "curation.sort_by_condition",
     # stats
     "stats.subset_0p1pct_raw",
     "stats.subset_0p1pct_norm",
@@ -77,6 +78,15 @@ EXPECTED_52_OPERATIONS = {
     "linalg.pca_hvg_50",
     "linalg.pathway_scores_512",
     "linalg.spmm_left_hvg_64",
+    # transforms
+    "transforms.raw_spmm_64",
+    "transforms.tfidf_spmm_64",
+    "transforms.tfidf_pca_50",
+    "transforms.control_subtract_pert_means",
+    "transforms.control_subtract_spmm_64",
+    "transforms.control_subtract_batch_hvg",
+    "transforms.zscore_spmm_64",
+    "transforms.zscore_batch_hvg",
     # de
     "de.wilcoxon_cluster_vs_rest",
     "de.wilcoxon_pert_vs_control",
@@ -94,7 +104,7 @@ EXPECTED_52_OPERATIONS = {
 
 
 def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.CaptureFixture[str]) -> None:
-    assert set(OPERATIONS.keys()) == EXPECTED_52_OPERATIONS
+    assert set(OPERATIONS.keys()) == EXPECTED_61_OPERATIONS
     for name, spec in OPERATIONS.items():
         assert "." in name
         assert spec.family in FAMILIES
@@ -273,25 +283,27 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     bad = [r for r in recs if r["status"] in ("verify_failed", "error", "oom")]
     assert bad == [], f"Unexpected benchmark failures: {bad[:3]}"
 
-    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 43 CPU ops with `verified == True`!
+    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 52 CPU ops with `verified == True`!
     full_systems = [s for s in python_systems if s != "csr-gather"]
     for sys_name in full_systems:
         ok_sys = [r for r in recs if r["system"] == sys_name and r["status"] == "ok"]
-        assert len(ok_sys) == 43, f"Expected 43 ok CPU ops for {sys_name}, got {len(ok_sys)}"
+        assert len(ok_sys) == 52, f"Expected 52 ok CPU ops for {sys_name}, got {len(ok_sys)}"
         assert all(r["verified"] is True for r in ok_sys), f"Unverified op in {sys_name}"
 
-    # `csr-gather` must pass storage(3) + batch(3) + subset(9) + diagnostic.random_1pct_rows(1) = 16 ops, rest `unsupported`
+    # `csr-gather` must pass storage(3) + batch(3) + subset(9) + transforms.*_batch_hvg(2) + diagnostic.random_1pct_rows(1) = 18 ops, rest `unsupported`
     gather_ok = [r for r in recs if r["system"] == "csr-gather" and r["status"] == "ok"]
-    assert len(gather_ok) == 16
+    assert len(gather_ok) == 18
     assert all(r["verified"] is True for r in gather_ok)
 
-    # Check derived ratios (`ratio_to_csr_mem`, `subset_vs_full_time_ratio`, `right_over_left_symmetry_ratio`, PCA `subspace_min_cosine`)
+    # Check derived ratios (`ratio_to_csr_mem`, `subset_vs_full_time_ratio`, `right_over_left_symmetry_ratio`, `norm_over_raw_spmm_ratio`, PCA `subspace_min_cosine`)
     by_key = {(r["system"], r["operation"]): r for r in recs if r["mode"] == "warm"}
     for sys_name in ("cscm-h5ad", "cscm-zarr", "csr-h5ad", "csc-h5ad"):
         assert by_key[(sys_name, "batch.epoch_hvg_256")]["ratio_to_csr_mem"] > 0.0
         assert by_key[(sys_name, "stats.subset_0p1pct_norm")]["metrics"]["subset_vs_full_time_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["right_over_left_symmetry_ratio"] > 0.0
+        assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["norm_over_raw_spmm_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.pca_hvg_50")]["metrics"]["subspace_min_cosine"] >= 0.999
+        assert by_key[(sys_name, "transforms.tfidf_pca_50")]["metrics"]["subspace_min_cosine"] >= 0.999
 
     # Also test matched `float32` PCA gram_dtype on `cscm-h5ad` and `csr-mem`
     f32_json = tmp_path / "pca_f32.json"
@@ -468,3 +480,100 @@ for line in sys.stdin:
         assert vr.verified is True
     finally:
         adp.close()
+
+
+def test_condition_sorted_bundle_and_sparsebench_schema_compat(tmp_path: Path) -> None:
+    """Verify `make_sorted_bundle` / `prepare-data --sort-by` and `sparse-bench` GCS schema compatibility."""
+    shuf_dir = tmp_path / "shuf_screen"
+    b_shuf = make_mini_bundle(shuf_dir, modality="screen", n_obs=180, n_vars=80, seed=77)
+    shuf_runs = 1 + int(np.count_nonzero(np.diff(b_shuf.perturbation)))
+    n_present = len(np.unique(b_shuf.perturbation))
+    assert shuf_runs > n_present  # shuffled has scattered perturbation labels
+
+    sort_dir = tmp_path / "sorted_screen"
+    assert (
+        bench_cli_main(
+            [
+                "prepare-data",
+                "--input",
+                str(shuf_dir),
+                "--out",
+                str(sort_dir),
+                "--sort-by",
+                "perturbation",
+                "--name",
+                "mini_sorted",
+            ]
+        )
+        == 0
+    )
+    b_sort = DatasetBundle.load(sort_dir)
+    assert b_sort.name == "mini_sorted"
+    assert b_sort.meta["sorted_by"] == "perturbation"
+    assert b_sort.meta["shuffled"] is False
+    sort_runs = 1 + int(np.count_nonzero(np.diff(b_sort.perturbation)))
+    assert sort_runs == n_present  # contiguous blocks per perturbation!
+    assert b_sort.nnz == b_shuf.nnz
+
+    # Run condition-coupled ops on `b_sort` across `cscm-h5ad` and `csr-mem` with oracle verification
+    res_s = run_benchmark(
+        BenchmarkConfig(
+            dataset_paths=[sort_dir],
+            systems=["csr-mem", "cscm-h5ad"],
+            ops="subset.perturbation_raw,subset.perturbation_norm_hvg,stats.grouped_all_perturbations,de.wilcoxon_pert_vs_control",
+            warm_warmup=0,
+            warm_reps=1,
+            verify=True,
+            output_json=tmp_path / "sorted_run.json",
+        )
+    )
+    assert all(r["status"] == "ok" and r["verified"] is True for r in res_s["records"])
+
+    # Also synthesize a `sparse-bench` GCS-schema bundle (`shape`, `roles`, `labels`, `float32` `X.data.npy`, no `gene_sets.npz`)
+    sb_dir = tmp_path / "gwps" / "quick-shuffled-1"
+    sb_dir.mkdir(parents=True)
+    csr = b_shuf.load_csr()
+    np.save(sb_dir / "X.indptr.npy", csr.indptr.astype(np.int64))
+    np.save(sb_dir / "X.indices.npy", csr.indices.astype(np.int32))
+    np.save(sb_dir / "X.data.npy", csr.data.astype(np.float32))  # float32 integer counts!
+    np.savez(
+        sb_dir / "inputs.npz",
+        size_factors=b_shuf.size_factors,
+        hvg=b_shuf.hvg_indices,
+        markers=b_shuf.marker_indices,
+        mt_genes=b_shuf.mt_indices,
+        single_genes=np.array([b_shuf.single_high_col, b_shuf.single_med_col, b_shuf.single_low_col], dtype=np.int64),
+        gene_nnz=np.asarray(csr.getnnz(axis=0), dtype=np.int64),
+        gene_sum=np.asarray(csr.sum(axis=0)).ravel().astype(np.float64),
+    )
+    np.savez(
+        sb_dir / "labels.npz",
+        gem_group=b_shuf.sample_block,
+        leiden=b_shuf.cluster,
+        gene_id=b_shuf.perturbation,
+    )
+    sb_meta = {
+        "dataset": "gwps",
+        "tier": "quick",
+        "shape": [b_shuf.n_obs, b_shuf.n_vars],
+        "nnz": b_shuf.nnz,
+        "roles": {"contig": "gem_group", "type": "leiden", "pert": "gene_id", "donor_type": None},
+        "labels": {
+            "gem_group": {"n_groups": int(b_shuf.sample_block.max() + 1)},
+            "leiden": {"n_groups": b_shuf.n_clusters},
+            "gene_id": {"n_groups": b_shuf.n_perturbations, "control": b_shuf.control_group},
+        },
+        "entropy_bits": {"positions": 1000.0, "values": 500.0, "total": 1500.0},
+    }
+    (sb_dir / "meta.json").write_text(json.dumps(sb_meta), encoding="utf-8")
+
+    b_sb = DatasetBundle.load(sb_dir)
+    assert b_sb.name == "gwps_quick"
+    assert b_sb.modality == "screen"
+    assert b_sb.has_perturbations is True
+    assert b_sb.has_donor_celltype is False
+    assert b_sb.load_csr().data.dtype.kind == "i"
+    assert next(b_sb.iter_csr_chunks()).data.dtype.kind == "i"
+    b_sb_sorted = make_sorted_bundle(sb_dir, tmp_path / "gwps_quick_sorted", by="auto", name="gwps_quick_sorted")
+    assert b_sb_sorted.meta["sorted_by"] == "perturbation"
+    assert b_sb_sorted.load_csr().data.dtype == np.int32

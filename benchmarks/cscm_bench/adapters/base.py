@@ -56,6 +56,7 @@ class BatchStreamOutput:
     total_batches: int
     partial: bool = False
     producer_time_s: float | None = None
+    sample_batch_dense: np.ndarray | None = None
 
 
 @dataclass

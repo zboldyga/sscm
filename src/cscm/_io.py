@@ -54,6 +54,7 @@ _ZARR_CHUNK_BYTES = 32 << 20  # 32 MiB unfiltered byte chunks
 _H5_WRITE_SEEN: weakref.WeakKeyDictionary[Store, dict[int, tuple[str, str]]] = weakref.WeakKeyDictionary()
 _H5_READ_CACHE: dict[tuple[int, int], weakref.ReferenceType[Store]] = {}
 _ZARR_WRITE_UID: weakref.WeakKeyDictionary[Store, str] = weakref.WeakKeyDictionary()
+_ZARR_WRITE_SEEN: weakref.WeakKeyDictionary[Store, dict[str, str]] = weakref.WeakKeyDictionary()
 _ZARR_READ_CACHE: dict[tuple[int, str], weakref.ReferenceType[Store]] = {}
 
 
@@ -353,7 +354,7 @@ def _write_single_pipeline(grp: Any, pipe: TransformPipeline) -> None:
         _write_offset(off_grp, pipe.offset)
 
 
-def _read_single_pipeline(grp: Any, *, row_sel: np.ndarray | None = None) -> TransformPipeline:
+def _read_single_pipeline(grp: Any, *, row_sel: np.ndarray | slice | None = None) -> TransformPipeline:
     dt = np.dtype(str(grp.attrs["dtype"]))
     n_ops = int(grp.attrs.get("n_ops", 0))
     ops: list[NonzeroOp] = []
@@ -430,8 +431,54 @@ def write_elem(
     if is_zarr:
         uid = _get_store_uid(st)
         grp.attrs["cscm_store_uid"] = uid
-        _zarr_create_u8_1d(grp, "data", st.framed_data_view(), chunk_len=_ZARR_CHUNK_BYTES)
-        _zarr_create_u8_1d(grp, "aux", st.framed_aux_view(), chunk_len=_ZARR_CHUNK_BYTES)
+        linked_z = False
+        if dedup_stores:
+            try:
+                import zarr
+
+                zstore_obj = getattr(grp, "store", grp)
+                zstore_key = (
+                    f"mem:{id(zstore_obj)}"
+                    if "MemoryStore" in type(zstore_obj).__name__
+                    else f"{type(zstore_obj).__qualname__}:{zstore_obj!r}"
+                )
+                grp_path = str(getattr(grp, "path", getattr(grp, "name", ""))).lstrip("/")
+                per_zstore = _ZARR_WRITE_SEEN.get(st)
+                if per_zstore is None:
+                    per_zstore = {}
+                    _ZARR_WRITE_SEEN[st] = per_zstore
+                prev_path = per_zstore.get(zstore_key)
+                if prev_path is not None and prev_path != "" and prev_path != grp_path:
+                    root = zarr.open_group(store=zstore_obj, mode="r")
+                    if prev_path in root:
+                        pgrp = root[prev_path]
+                        if (
+                            "data" in pgrp
+                            and "aux" in pgrp
+                            and pgrp.attrs.get("cscm_store_uid") == uid
+                            and int(pgrp["data"].shape[0]) == st.data_bytes
+                            and int(pgrp["aux"].shape[0]) == st.aux_bytes
+                        ):
+                            if "data" in grp:
+                                del grp["data"]
+                            if "aux" in grp:
+                                del grp["aux"]
+                            grp.attrs["cscm_store_ref"] = prev_path
+                            linked_z = True
+                if not linked_z:
+                    if "cscm_store_ref" in grp.attrs:
+                        del grp.attrs["cscm_store_ref"]
+                    _zarr_create_u8_1d(grp, "data", st.framed_data_view(), chunk_len=_ZARR_CHUNK_BYTES)
+                    _zarr_create_u8_1d(grp, "aux", st.framed_aux_view(), chunk_len=_ZARR_CHUNK_BYTES)
+                    if grp_path:
+                        per_zstore[zstore_key] = grp_path
+                    linked_z = True
+            except Exception:
+                linked_z = False
+
+        if not linked_z:
+            _zarr_create_u8_1d(grp, "data", st.framed_data_view(), chunk_len=_ZARR_CHUNK_BYTES)
+            _zarr_create_u8_1d(grp, "aux", st.framed_aux_view(), chunk_len=_ZARR_CHUNK_BYTES)
     else:
         # HDF5: hard-link `data` and `aux` if this exact `Store` was already written to the same open `h5py.File`!
         linked = False
@@ -682,109 +729,216 @@ def read_rows(
 
     N = meta["N"]
     G = meta["G"]
-    r_norm = _normalize_1d_indexer(rows, N)
-    if r_norm is None:
-        return read_elem(grp)
-
-    M_out = len(r_norm)
     sor = meta["stored_of_row"]
-    st_idx = sor[r_norm] if sor is not None else r_norm
     rbo = meta["rbo"]
-    starts = rbo[st_idx]
-    ends = rbo[st_idx + 1]
-    row_len = (ends - starts).astype(np.uint32)
-    out_payload_bytes = int(row_len.sum(dtype=np.uint64))
 
-    _memory.check(
-        out_payload_bytes + M_out * 24 + G * 16,
-        lambda: f"Selective read_rows ({M_out:,} of {N:,} rows)",
-        _memory.READ_ADVICE,
-    )
+    # Contiguous step-1 `slice(a, b)` fast path when `stored_of_row is None`:
+    # reads `ds_data[HEADER_BYTES + rbo[a] : HEADER_BYTES + rbo[b]]` straight into `payload`
+    # with zero `np.arange`, zero `np.unique`, and zero per-row Python scatter loops!
+    if isinstance(rows, slice) and (rows.step is None or int(rows.step) == 1) and sor is None:
+        s_start, s_stop, _ = rows.indices(N)
+        a = int(s_start)
+        b = int(max(s_start, s_stop))
+        if a == 0 and b == N:
+            return read_elem(grp)
 
-    dst_cnnz = np.ascontiguousarray(meta["cnnz"][st_idx], dtype=np.uint32)
-    dst_ctot = np.ascontiguousarray(meta["ctot"][st_idx], dtype=np.uint64)
-    total_nnz = int(dst_cnnz.sum(dtype=np.uint64))
+        M_out = b - a
+        b_lo = int(rbo[a])
+        b_hi = int(rbo[b])
+        out_payload_bytes = b_hi - b_lo
 
-    # Assemble payload bytes for `st_idx` by coalescing sorted unique non-empty row spans!
-    payload = np.empty(out_payload_bytes, dtype=np.uint8)
-    if out_payload_bytes > 0 and total_nnz > 0:
-        dst_off = np.empty(M_out + 1, dtype=np.uint64)
-        dst_off[0] = 0
-        np.cumsum(row_len, dtype=np.uint64, out=dst_off[1:])
+        _memory.check(
+            out_payload_bytes + M_out * 24 + G * 16,
+            lambda: f"Selective read_rows ({M_out:,} of {N:,} rows)",
+            _memory.READ_ADVICE,
+        )
 
-        nonempty = np.flatnonzero(row_len > 0)
-        ne_st = st_idx[nonempty]
-        u_st, inv = np.unique(ne_st, return_inverse=True)
-        u_s = rbo[u_st]
-        u_e = rbo[u_st + 1]
+        row_len = np.ascontiguousarray((rbo[a + 1 : b + 1] - rbo[a:b]).astype(np.uint32))
+        dst_cnnz = np.ascontiguousarray(meta["cnnz"][a:b], dtype=np.uint32)
+        dst_ctot = np.ascontiguousarray(meta["ctot"][a:b], dtype=np.uint64)
+        total_nnz = int(dst_cnnz.sum(dtype=np.uint64))
 
-        # Merge adjacent/nearby disk spans (`gap <= max_gap_bytes`) up to 16 MiB per coalesced read
-        spans: list[tuple[int, int, int, int]] = []  # (byte_lo, byte_hi, u_idx_lo, u_idx_hi)
-        cur_lo = int(u_s[0])
-        cur_hi = int(u_e[0])
-        u_lo = 0
-        for ui in range(1, len(u_st)):
-            s_i = int(u_s[ui])
-            e_i = int(u_e[ui])
-            if s_i - cur_hi <= max_gap_bytes and (e_i - cur_lo) <= _PREAD_PIECE_BYTES:
-                cur_hi = e_i
-            else:
-                spans.append((cur_lo, cur_hi, u_lo, ui))
-                cur_lo, cur_hi, u_lo = s_i, e_i, ui
-        spans.append((cur_lo, cur_hi, u_lo, len(u_st)))
+        payload = np.empty(out_payload_bytes, dtype=np.uint8)
+        if out_payload_bytes > 0 and total_nnz > 0:
+            start_off = HEADER_BYTES + b_lo
+            end_off = HEADER_BYTES + b_hi
+            pread_info = None if is_zarr else _h5_can_pread(ds_data)
+            if pread_info is not None:
+                fn, base_off = pread_info
+                file_off = base_off + start_off
+                pmv = memoryview(payload)
+                nt = min(
+                    16,
+                    get_num_threads(),
+                    max(1, (out_payload_bytes + _PREAD_PIECE_BYTES - 1) // _PREAD_PIECE_BYTES),
+                )
+                fd = os.open(fn, os.O_RDONLY)
+                try:
+                    if nt <= 1 or out_payload_bytes < _PREAD_MIN_BYTES:
+                        pos = 0
+                        while pos < out_payload_bytes:
+                            chunk = os.pread(fd, min(out_payload_bytes - pos, 64 << 20), file_off + pos)
+                            if not chunk:
+                                raise OSError(f"Unexpected EOF in os.pread at offset {file_off + pos}")
+                            pmv[pos : pos + len(chunk)] = chunk
+                            pos += len(chunk)
+                    else:
+                        pieces = [
+                            (off, min(_PREAD_PIECE_BYTES, out_payload_bytes - off))
+                            for off in range(0, out_payload_bytes, _PREAD_PIECE_BYTES)
+                        ]
 
-        # Read coalesced spans (using os.pread if local unfiltered HDF5!)
-        pread_info = None if is_zarr else _h5_can_pread(ds_data)
-        span_buffers: list[bytes | np.ndarray] = [b""] * len(spans)
+                        def _read_contig_piece(sp_piece: tuple[int, int]) -> None:
+                            rel_off, sz = sp_piece
+                            got = 0
+                            while got < sz:
+                                buf_b = os.pread(fd, sz - got, file_off + rel_off + got)
+                                if not buf_b:
+                                    raise OSError(f"Unexpected EOF in parallel os.pread at {file_off + rel_off + got}")
+                                pmv[rel_off + got : rel_off + got + len(buf_b)] = buf_b
+                                got += len(buf_b)
 
-        if pread_info is not None:
-            fn, base_off = pread_info
-            fd = os.open(fn, os.O_RDONLY)
-            try:
-                nt = min(16, get_num_threads(), len(spans))
+                        with ThreadPoolExecutor(max_workers=nt) as ex:
+                            list(ex.map(_read_contig_piece, pieces))
+                finally:
+                    os.close(fd)
+            elif is_zarr and out_payload_bytes >= _PREAD_MIN_BYTES:
+                chunk_len = int(ds_data.chunks[0]) if getattr(ds_data, "chunks", None) else _ZARR_CHUNK_BYTES
+                chunk_len = max(chunk_len, 1)
+                c0 = start_off // chunk_len
+                c1 = (end_off - 1) // chunk_len
+                nt = min(16, get_num_threads(), c1 - c0 + 1)
                 if nt <= 1:
-                    for si, (blo, bhi, _, _) in enumerate(spans):
-                        span_buffers[si] = os.pread(fd, bhi - blo, base_off + HEADER_BYTES + blo)
+                    payload[:] = ds_data[start_off:end_off]
                 else:
-                    def _pread_span(idx_sp: tuple[int, tuple[int, int, int, int]]) -> None:
-                        si, (blo, bhi, _, _) = idx_sp
-                        span_buffers[si] = os.pread(fd, bhi - blo, base_off + HEADER_BYTES + blo)
+                    z_spans = [
+                        (max(start_off, ci * chunk_len), min(end_off, (ci + 1) * chunk_len))
+                        for ci in range(c0, c1 + 1)
+                    ]
+
+                    def _load_zspan(zp: tuple[int, int]) -> None:
+                        zlo, zhi = zp
+                        payload[zlo - start_off : zhi - start_off] = ds_data[zlo:zhi]
 
                     with ThreadPoolExecutor(max_workers=nt) as ex:
-                        list(ex.map(_pread_span, enumerate(spans)))
-            finally:
-                os.close(fd)
+                        list(ex.map(_load_zspan, z_spans))
+            else:
+                payload[:] = ds_data[start_off:end_off]
+
+        if G == 0:
+            dst_gnnz_st = np.zeros(0, dtype=np.uint64)
+            exact = True
+        elif M_out == 0 or total_nnz == 0:
+            dst_gnnz_st = np.zeros(G, dtype=np.uint64)
+            exact = True
         else:
-            for si, (blo, bhi, _, _) in enumerate(spans):
-                span_buffers[si] = np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
-
-        # Map each unique stored row `ui` to `(span_idx, offset_in_span, length)` and scatter into `payload`
-        u_buf_slice: list[memoryview] = [memoryview(b"")] * len(u_st)
-        for si, (blo, _, ulo, uhi) in enumerate(spans):
-            bmv = memoryview(span_buffers[si])
-            for ui in range(ulo, uhi):
-                rel_s = int(u_s[ui]) - blo
-                rel_e = int(u_e[ui]) - blo
-                u_buf_slice[ui] = bmv[rel_s:rel_e]
-
-        pmv = memoryview(payload)
-        for k_pos, out_i in enumerate(nonempty):
-            ui = int(inv[k_pos])
-            d0 = int(dst_off[out_i])
-            d1 = int(dst_off[out_i + 1])
-            pmv[d0:d1] = u_buf_slice[ui]
-
-    # Build Layout & framed Store for the selected `M_out` rows
-    if G == 0:
-        dst_gnnz_st = np.zeros(0, dtype=np.uint64)
-        exact = True
-    elif M_out == 0 or total_nnz == 0:
-        dst_gnnz_st = np.zeros(G, dtype=np.uint64)
-        exact = True
+            dst_gnnz_st = np.minimum(meta["gnnz_st"], np.uint64(M_out))
+            exact = False
+        row_sel_obj: slice | np.ndarray = slice(a, b)
+        r_norm: np.ndarray | None = None
     else:
-        max_mult = int(np.bincount(st_idx).max()) if len(np.unique(st_idx)) != M_out else 1
-        dst_gnnz_st = np.minimum(meta["gnnz_st"] * np.uint64(max_mult), np.uint64(M_out))
-        exact = False
+        r_norm = _normalize_1d_indexer(rows, N)
+        if r_norm is None:
+            return read_elem(grp)
+
+        M_out = len(r_norm)
+        st_idx = sor[r_norm] if sor is not None else r_norm
+        starts = rbo[st_idx]
+        ends = rbo[st_idx + 1]
+        row_len = (ends - starts).astype(np.uint32)
+        out_payload_bytes = int(row_len.sum(dtype=np.uint64))
+
+        _memory.check(
+            out_payload_bytes + M_out * 24 + G * 16,
+            lambda: f"Selective read_rows ({M_out:,} of {N:,} rows)",
+            _memory.READ_ADVICE,
+        )
+
+        dst_cnnz = np.ascontiguousarray(meta["cnnz"][st_idx], dtype=np.uint32)
+        dst_ctot = np.ascontiguousarray(meta["ctot"][st_idx], dtype=np.uint64)
+        total_nnz = int(dst_cnnz.sum(dtype=np.uint64))
+
+        # Assemble payload bytes for `st_idx` by coalescing sorted unique non-empty row spans!
+        payload = np.empty(out_payload_bytes, dtype=np.uint8)
+        if out_payload_bytes > 0 and total_nnz > 0:
+            dst_off = np.empty(M_out + 1, dtype=np.uint64)
+            dst_off[0] = 0
+            np.cumsum(row_len, dtype=np.uint64, out=dst_off[1:])
+
+            nonempty = np.flatnonzero(row_len > 0)
+            ne_st = st_idx[nonempty]
+            u_st, inv = np.unique(ne_st, return_inverse=True)
+            u_s = rbo[u_st]
+            u_e = rbo[u_st + 1]
+
+            # Merge adjacent/nearby disk spans (`gap <= max_gap_bytes`) up to 16 MiB per coalesced read
+            spans: list[tuple[int, int, int, int]] = []  # (byte_lo, byte_hi, u_idx_lo, u_idx_hi)
+            cur_lo = int(u_s[0])
+            cur_hi = int(u_e[0])
+            u_lo = 0
+            for ui in range(1, len(u_st)):
+                s_i = int(u_s[ui])
+                e_i = int(u_e[ui])
+                if s_i - cur_hi <= max_gap_bytes and (e_i - cur_lo) <= _PREAD_PIECE_BYTES:
+                    cur_hi = e_i
+                else:
+                    spans.append((cur_lo, cur_hi, u_lo, ui))
+                    cur_lo, cur_hi, u_lo = s_i, e_i, ui
+            spans.append((cur_lo, cur_hi, u_lo, len(u_st)))
+
+            # Read coalesced spans (using os.pread if local unfiltered HDF5!)
+            pread_info = None if is_zarr else _h5_can_pread(ds_data)
+            span_buffers: list[bytes | np.ndarray] = [b""] * len(spans)
+
+            if pread_info is not None:
+                fn, base_off = pread_info
+                fd = os.open(fn, os.O_RDONLY)
+                try:
+                    nt = min(16, get_num_threads(), len(spans))
+                    if nt <= 1:
+                        for si, (blo, bhi, _, _) in enumerate(spans):
+                            span_buffers[si] = os.pread(fd, bhi - blo, base_off + HEADER_BYTES + blo)
+                    else:
+                        def _pread_span(idx_sp: tuple[int, tuple[int, int, int, int]]) -> None:
+                            si, (blo, bhi, _, _) = idx_sp
+                            span_buffers[si] = os.pread(fd, bhi - blo, base_off + HEADER_BYTES + blo)
+
+                        with ThreadPoolExecutor(max_workers=nt) as ex:
+                            list(ex.map(_pread_span, enumerate(spans)))
+                finally:
+                    os.close(fd)
+            else:
+                for si, (blo, bhi, _, _) in enumerate(spans):
+                    span_buffers[si] = np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
+
+            # Map each unique stored row `ui` to `(span_idx, offset_in_span, length)` and scatter into `payload`
+            u_buf_slice: list[memoryview] = [memoryview(b"")] * len(u_st)
+            for si, (blo, _, ulo, uhi) in enumerate(spans):
+                bmv = memoryview(span_buffers[si])
+                for ui in range(ulo, uhi):
+                    rel_s = int(u_s[ui]) - blo
+                    rel_e = int(u_e[ui]) - blo
+                    u_buf_slice[ui] = bmv[rel_s:rel_e]
+
+            pmv = memoryview(payload)
+            for k_pos, out_i in enumerate(nonempty):
+                ui = int(inv[k_pos])
+                d0 = int(dst_off[out_i])
+                d1 = int(dst_off[out_i + 1])
+                pmv[d0:d1] = u_buf_slice[ui]
+
+        # Build Layout & framed Store for the selected `M_out` rows
+        if G == 0:
+            dst_gnnz_st = np.zeros(0, dtype=np.uint64)
+            exact = True
+        elif M_out == 0 or total_nnz == 0:
+            dst_gnnz_st = np.zeros(G, dtype=np.uint64)
+            exact = True
+        else:
+            max_mult = int(np.bincount(st_idx).max()) if len(np.unique(st_idx)) != M_out else 1
+            dst_gnnz_st = np.minimum(meta["gnnz_st"] * np.uint64(max_mult), np.uint64(M_out))
+            exact = False
+        row_sel_obj = r_norm
 
     if total_nnz == 0:
         lay = Layout(
@@ -836,7 +990,7 @@ def read_rows(
     p_grp = grp["pipeline"]
     n_pipes = int(p_grp.attrs.get("n_pipes", 1))
     if n_pipes == 1:
-        pipe = _read_single_pipeline(p_grp, row_sel=r_norm)
+        pipe = _read_single_pipeline(p_grp, row_sel=row_sel_obj)
         return CSCMMatrix._from_parts(sub_store, pipe)
 
     # Multi-pipeline selective row slicing
@@ -858,6 +1012,9 @@ def read_rows(
     if M_out == 0:
         return CSCMMatrix._from_parts(sub_store, full_pipes[0].slice_pipeline(np.zeros(0, dtype=np.int64), None))
 
+    if r_norm is None:
+        assert isinstance(row_sel_obj, slice)
+        r_norm = np.arange(row_sel_obj.start, row_sel_obj.stop, dtype=np.int64)
     M.bucket_rows_by_pipe(por_full, r_norm, n_pipes, offsets, grouped_rows, orig_pos)
     active = [p for p in range(n_pipes) if offsets[p + 1] > offsets[p]]
     if len(active) == 1:

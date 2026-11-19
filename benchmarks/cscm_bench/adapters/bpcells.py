@@ -286,23 +286,46 @@ class BPCellsAdapter(SystemAdapter):
         self.bundle = bundle
         br = self._ensure_bridge(bundle)
 
-        # Stage uncompressed source matrix outside the write timer (matching sparsebench protocol)
-        csr = bundle.load_csr(mmap=False)
-        src_unpacked = store_dir / "_unpacked_src"
-        ip_s = br.write_bin("src_ip", csr.indptr.astype(np.int32))
-        idx_s = br.write_bin("src_idx", csr.indices.astype(np.int32))
-        dat_s = br.write_bin("src_dat", csr.data.astype(np.float64))
-        br.request(
-            {
-                "cmd": "stage_source",
-                "src_dir": str(src_unpacked),
-                "indptr": ip_s,
-                "indices": idx_s,
-                "data": dat_s,
-                "n_obs": bundle.n_obs,
-                "n_vars": bundle.n_vars,
-            }
-        )
+        # Stage uncompressed source matrix outside the write timer (matching sparsebench protocol).
+        # Reuse pre-built `src_bp` when present, or stream 200k-row chunks when nnz >= 1.5B so R 32-bit dgCMatrix@p never overflows.
+        prebuilt_bp = bundle.root / "src_bp"
+        if prebuilt_bp.is_dir():
+            src_unpacked = prebuilt_bp
+        elif bundle.nnz >= 1_500_000_000:
+            src_unpacked = store_dir / "_unpacked_src"
+            chunk_dirs: list[str] = []
+            for ci, ch in enumerate(bundle.iter_csr_chunks(200_000)):
+                ch_dir = store_dir / f"_src_ch_{ci}"
+                br.request(
+                    {
+                        "cmd": "stage_source",
+                        "src_dir": str(ch_dir),
+                        "indptr": br.write_bin(f"cip_{ci}", ch.indptr.astype(np.int32)),
+                        "indices": br.write_bin(f"cidx_{ci}", ch.indices.astype(np.int32)),
+                        "data": br.write_bin(f"cdat_{ci}", ch.data.astype(np.float64)),
+                        "n_obs": ch.shape[0],
+                        "n_vars": ch.shape[1],
+                    }
+                )
+                chunk_dirs.append(str(ch_dir))
+            br.request({"cmd": "merge_source_chunks", "chunk_dirs": chunk_dirs, "src_dir": str(src_unpacked)})
+        else:
+            csr = bundle.load_csr(mmap=False)
+            src_unpacked = store_dir / "_unpacked_src"
+            ip_s = br.write_bin("src_ip", csr.indptr.astype(np.int32))
+            idx_s = br.write_bin("src_idx", csr.indices.astype(np.int32))
+            dat_s = br.write_bin("src_dat", csr.data.astype(np.float64))
+            br.request(
+                {
+                    "cmd": "stage_source",
+                    "src_dir": str(src_unpacked),
+                    "indptr": ip_s,
+                    "indices": idx_s,
+                    "data": dat_s,
+                    "n_obs": bundle.n_obs,
+                    "n_vars": bundle.n_vars,
+                }
+            )
 
         dst = self._store_target(store_dir)
         self._target_path = dst
@@ -525,11 +548,12 @@ class BPCellsAdapter(SystemAdapter):
                 override_cpu_s=cu,
             )
 
-        if op_name == "curation.shuffle_subset_80pct":
+        if op_name in ("curation.shuffle_subset_80pct", "curation.sort_by_condition"):
             rows_w3: np.ndarray = params["rows"]
             out_dir: Path = params["out_dir"]
             out_dir.mkdir(parents=True, exist_ok=True)
-            dst_w3 = out_dir / ("w3.h5" if self.backend_kind == "h5" else "w3_dir")
+            tag = "sorted" if op_name == "curation.sort_by_condition" else "w3"
+            dst_w3 = out_dir / (f"{tag}.h5" if self.backend_kind == "h5" else f"{tag}_dir")
             _, el, cu, how, _ = br.run_timed(
                 "shuffle_rewrite",
                 {
@@ -537,10 +561,10 @@ class BPCellsAdapter(SystemAdapter):
                     "dst": str(dst_w3),
                     "orient": self.orient,
                     "backend": self.backend_kind,
-                    "tmp_dir": str(out_dir / "_tmp_w3"),
+                    "tmp_dir": str(out_dir / f"_tmp_{tag}"),
                 },
             )
-            exp_nnz = int(bundle.load_csr(mmap=True)[rows_w3].nnz)
+            exp_nnz = bundle.nnz if op_name == "curation.sort_by_condition" else bundle.count_rows_nnz(rows_w3)
             return AdapterCallResult(
                 output=CurationOutput(
                     out_path=dst_w3,
@@ -779,6 +803,183 @@ class BPCellsAdapter(SystemAdapter):
                 override_elapsed_s=el1 + eig_s + el2,
                 override_cpu_s=cu1 + cu2,
             )
+
+        if op_name.startswith("transforms."):
+            import scipy.linalg as _spla
+            import time as _time
+
+            tstats = bundle.transform_stats()
+            if op_name == "transforms.raw_spmm_64":
+                out_d, el, cu, how, _ = br.run_timed(
+                    "matmul", {"w": bundle.W_all_64.astype(np.float64), "genes": None, "mode": "raw"}
+                )
+                return AdapterCallResult(
+                    output=SpMMOutput(result=out_d["y"], orientation="right"),
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                )
+
+            if op_name == "transforms.tfidf_spmm_64":
+                out_d, el, cu, how, _ = br.run_timed(
+                    "matmul",
+                    {
+                        "w": bundle.W_all_64.astype(np.float64),
+                        "genes": None,
+                        "mode": "tfidf",
+                        "idf": tstats["idf"],
+                    },
+                )
+                return AdapterCallResult(
+                    output=SpMMOutput(result=out_d["y"], orientation="right"),
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                    extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                )
+
+            if op_name == "transforms.tfidf_pca_50":
+                hvg32 = bundle.hvg_indices.astype(np.int32)
+                out_g, el1, cu1, how1, _ = br.run_timed(
+                    "gram", {"genes": hvg32, "mode": "tfidf", "idf": tstats["idf"]}
+                )
+                t_eig = _time.perf_counter()
+                gram = np.asarray(out_g["g"], dtype=np.float64)
+                cs = np.asarray(out_g["col_sum"], dtype=np.float64)
+                N = bundle.n_obs
+                mean = cs / max(N, 1)
+                cov = (gram - N * np.outer(mean, mean)) / max(N - 1, 1)
+                cov = 0.5 * (cov + cov.T)
+                k_pca = min(50, N - 1, len(mean) - 1)
+                eigvals, eigvecs = _spla.eigh(cov, subset_by_index=(len(mean) - k_pca, len(mean) - 1))
+                eigvals = np.maximum(eigvals[::-1], 0.0)
+                comps = eigvecs[:, ::-1].T
+                eig_s = _time.perf_counter() - t_eig
+                out_sc, el2, cu2, _, _ = br.run_timed(
+                    "matmul", {"w": comps.T, "genes": hvg32, "mode": "tfidf", "idf": tstats["idf"]}
+                )
+                scores = out_sc["y"] - (mean @ comps.T)[None, :]
+                svals = np.sqrt(eigvals * max(N - 1, 1))
+                return AdapterCallResult(
+                    output=PCAOutput(
+                        scores=scores,
+                        components=comps,
+                        variance=eigvals,
+                        singular_values=svals,
+                        gram_dtype_used="float64",
+                    ),
+                    execution_kind="non_native",
+                    impl_detail=f"{how1} + scipy.linalg.eigh + t(TFIDF) %*% V",
+                    override_elapsed_s=el1 + eig_s + el2,
+                    override_cpu_s=cu1 + cu2,
+                    extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                )
+
+            if op_name == "transforms.control_subtract_pert_means":
+                labels_g = params["labels"]
+                n_groups_g = int(params["n_groups"])
+                out_d, el, cu, how, _ = br.run_timed(
+                    "group_reduce",
+                    {
+                        "labels": labels_g.astype(np.int32),
+                        "n_groups": n_groups_g,
+                        "mode": "center",
+                        "mu": tstats["mu_ctrl64"],
+                        "genes": None,
+                    },
+                )
+                nc = np.rint(out_d["n_cells"]).astype(np.int64)
+                return AdapterCallResult(
+                    output=GroupedStatsOutput(
+                        n_cells=nc,
+                        mode="norm_mean_var",
+                        nnz=None,
+                        mean=out_d["mean"],
+                        var=np.maximum(out_d["var"], 0.0),
+                    ),
+                    execution_kind="non_native" if how.startswith("algebraic:") else "native",
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                )
+
+            if op_name == "transforms.control_subtract_spmm_64":
+                out_d, el, cu, how, _ = br.run_timed(
+                    "matmul",
+                    {
+                        "w": bundle.W_all_64.astype(np.float64),
+                        "genes": None,
+                        "mode": "center",
+                        "mu": tstats["mu_ctrl64"],
+                    },
+                )
+                return AdapterCallResult(
+                    output=SpMMOutput(result=out_d["y"], orientation="right"),
+                    execution_kind="non_native" if how.startswith("algebraic:") else "native",
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                )
+
+            if op_name == "transforms.zscore_spmm_64":
+                out_d, el, cu, how, _ = br.run_timed(
+                    "matmul",
+                    {
+                        "w": bundle.W_all_64.astype(np.float64),
+                        "genes": None,
+                        "mode": "zscore",
+                        "mu": tstats["mu_g64"],
+                        "std": tstats["std_g64"],
+                    },
+                )
+                return AdapterCallResult(
+                    output=SpMMOutput(result=out_d["y"], orientation="right"),
+                    execution_kind="non_native" if how.startswith("algebraic:") else "native",
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                )
+
+            if op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
+                batches_t: list[np.ndarray] = params["batches"]
+                hvg = bundle.hvg_indices
+                is_z = op_name == "transforms.zscore_batch_hvg"
+                lens = np.array([len(b) for b in batches_t], dtype=np.int32)
+                flat_rows = np.concatenate(batches_t).astype(np.int32)
+                mu_hvg = (tstats["mu_g64"] if is_z else tstats["mu_ctrl64"])[hvg]
+                std_hvg = tstats["std_g64"][hvg] if is_z else None
+                out_d, el, cu, how, partial = br.run_timed(
+                    "dense_batches",
+                    {
+                        "genes": hvg.astype(np.int32),
+                        "lens": lens,
+                        "flat_rows": flat_rows,
+                        "mu": mu_hvg,
+                        "std": std_hvg,
+                        "deadline": deadline_s,
+                    },
+                )
+                sums = np.asarray(out_d["sums"], dtype=np.float64).reshape(-1)
+                done = int(out_d.get("done", len(sums)))
+                samp_dense = (
+                    np.asarray(out_d["samp_dense"], dtype=np.float32) if "samp_dense" in out_d else None
+                )
+                return AdapterCallResult(
+                    output=BatchStreamOutput(
+                        batch_rows=batches_t[:done],
+                        batch_sums=sums,
+                        sample_batch_idx=0,
+                        sample_batch_csr=None,
+                        sample_batch_dense=samp_dense,
+                        completed_batches=done,
+                        total_batches=len(batches_t),
+                        partial=partial,
+                        producer_time_s=None,
+                    ),
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                )
 
         if op_name.startswith("feature_read."):
             cols_f: np.ndarray = params["cols"]

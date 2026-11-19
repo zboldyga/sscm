@@ -10,9 +10,9 @@ typedef struct {
     double val_d;
 } cscm_csr_ent;
 
-static void cscm_csr_radix_sort(cscm_csr_ent *a, cscm_csr_ent *tmp, size_t n) {
+static void cscm_csr_radix_sort(cscm_csr_ent *a, cscm_csr_ent *tmp, size_t n, int n_passes) {
     cscm_csr_ent *src = a, *dst = tmp;
-    for (int p = 0; p < 4; p++) {
+    for (int p = 0; p < n_passes; p++) {
         unsigned sh = 8u * (unsigned)p;
         size_t cnt[256] = {0};
         for (size_t i = 0u; i < n; i++) cnt[((uint32_t)src[i].co >> sh) & 0xFFu]++;
@@ -31,6 +31,48 @@ static void cscm_csr_radix_sort(cscm_csr_ent *a, cscm_csr_ent *tmp, size_t n) {
         cscm_csr_ent *sw = src; src = dst; dst = sw;
     }
     if (src != a) memcpy(a, src, sizeof(cscm_csr_ent) * n);
+}
+
+static void cscm_csr_radix_sort_u64(uint64_t *a, uint64_t *tmp, size_t n, int n_passes) {
+    uint64_t *src = a, *dst = tmp;
+    for (int p = 0; p < n_passes; p++) {
+        unsigned sh = 32u + 8u * (unsigned)p;
+        size_t cnt[256] = {0};
+        for (size_t i = 0u; i < n; i++) cnt[(src[i] >> sh) & 0xFFu]++;
+        int trivial = 0;
+        for (int b = 0; b < 256; b++) {
+            if (cnt[b] == n) { trivial = 1; break; }
+        }
+        if (trivial) continue;
+        size_t off = 0u;
+        for (int b = 0; b < 256; b++) {
+            size_t c = cnt[b];
+            cnt[b] = off;
+            off += c;
+        }
+        for (size_t i = 0u; i < n; i++) dst[cnt[(src[i] >> sh) & 0xFFu]++] = src[i];
+        uint64_t *sw = src; src = dst; dst = sw;
+    }
+    if (src != a) memcpy(a, src, sizeof(uint64_t) * n);
+}
+
+CSCM_INLINE uint32_t cscm_pack_f32_bits(float vf) {
+    uint32_t b;
+    memcpy(&b, &vf, sizeof(uint32_t));
+    return b;
+}
+
+CSCM_INLINE uint32_t cscm_pack_u32_bits(uint32_t u, int out_kind) {
+    if (out_kind == CSCM_OK_F32) return cscm_pack_f32_bits((float)u);
+    if (out_kind == CSCM_OK_BOOL) return (uint32_t)(u != 0u);
+    return u;
+}
+
+CSCM_INLINE uint32_t cscm_pack_val32_bits(double vd, int out_kind) {
+    if (out_kind == CSCM_OK_F32) return cscm_pack_f32_bits((float)vd);
+    if (out_kind == CSCM_OK_I32) return (uint32_t)(int32_t)vd;
+    if (out_kind == CSCM_OK_U32) return (uint32_t)(vd >= 0.0 ? vd : 0.0);
+    return (uint32_t)(vd != 0.0);
 }
 
 typedef struct {
@@ -123,9 +165,19 @@ static void cscm_csr_fill_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     const cscm_store *St = ctx->St;
     const cscm_view *V = ctx->V;
     const int is_raw = (V->eval_mode == CSCM_EVAL_RAW);
+    const int out_kind = ctx->out_kind;
+    const int use_pack64 = (out_kind == CSCM_OK_F32 || out_kind == CSCM_OK_I32 ||
+                            out_kind == CSCM_OK_U32 || out_kind == CSCM_OK_BOOL);
+    const int row_uniform_one = (V->eval_mode != CSCM_EVAL_INLINE && !V->c_post);
+    const int fast_f32_lut = (row_uniform_one && !is_raw && out_kind == CSCM_OK_F32 &&
+                              (!ctx->nz_only || V->vt == CSCM_VT_F32));
+    const int64_t G_out = V->n_out_cols;
+    const int n_passes = (G_out <= 256) ? 1 : ((G_out <= 65536) ? 2 : ((G_out <= 16777216) ? 3 : 4));
     const int64_t r0 = blk * ctx->block_rows;
     const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
 
+    uint64_t *pbuf = NULL;
+    uint64_t *ptmp = NULL;
     cscm_csr_ent *ebuf = NULL;
     cscm_csr_ent *etmp = NULL;
     size_t ecap = 0u;
@@ -139,14 +191,29 @@ static void cscm_csr_fill_item(void *vctx, int64_t blk, cscm_scratch *sc) {
         if (need == 0u) continue;
         if (need > ecap) {
             size_t nc = need + (need >> 1) + 64u;
-            cscm_csr_ent *nb = (cscm_csr_ent *)realloc(ebuf, sizeof(cscm_csr_ent) * nc);
-            if (!nb) { atomic_claim32(&ctx->err, CSCM_ENOMEM); break; }
-            ebuf = nb;
+            if (use_pack64) {
+                uint64_t *nb = (uint64_t *)realloc(pbuf, sizeof(uint64_t) * nc);
+                if (!nb) { atomic_claim32(&ctx->err, CSCM_ENOMEM); break; }
+                pbuf = nb;
+            } else {
+                cscm_csr_ent *nb = (cscm_csr_ent *)realloc(ebuf, sizeof(cscm_csr_ent) * nc);
+                if (!nb) { atomic_claim32(&ctx->err, CSCM_ENOMEM); break; }
+                ebuf = nb;
+            }
             ecap = nc;
         }
 
         int64_t sr = cscm_view_stored_row(St, V, ro);
         if (V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
+        double w1_d = is_raw ? 1.0 : lut.w1;
+        int w1_nz = (!ctx->nz_only || is_raw || w1_d != 0.0);
+        uint32_t w1_b32 = 0u;
+        if (use_pack64 && row_uniform_one) {
+            w1_b32 = is_raw ? cscm_pack_u32_bits(1u, out_kind)
+                            : (fast_f32_lut ? cscm_pack_f32_bits(lut.w1_f32)
+                                            : cscm_pack_val32_bits(w1_d, out_kind));
+        }
+
         cscm_rec R;
         const uint8_t *buf = cscm_rec_open_mask(St, sr, V->want_mask, &R);
         uint64_t mk = R.seg_mask & V->want_mask;
@@ -159,103 +226,281 @@ static void cscm_csr_fill_item(void *vctx, int64_t blk, cscm_scratch *sc) {
             int s = ctz64(mk);
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
             uint32_t U = cscm_seg_u(St, s);
+
+            if (row_uniform_one) {
+                size_t vpos = 0u;
+                uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                if (!m) continue;
+                cscm_vh H;
+                size_t vend = cscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                if (vend != R.seg_end[s]) R.corrupt = 1;
+
+                if (H.all_ones) {
+                    if (!w1_nz) continue;
+                    if (use_pack64 && !V->col_of_stored && cnt + (size_t)m <= need) {
+                        const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t co = sos[glo + sc->ids[j]];
+                            if (co <= prev_co) sorted = 0;
+                            prev_co = co;
+                            pbuf[cnt++] = ((uint64_t)(uint32_t)co << 32) | (uint64_t)w1_b32;
+                        }
+                        raw_emitted += m;
+                    } else if (use_pack64 && !V->has_dup_cols && cnt + (size_t)m <= need) {
+                        const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t co = cos[glo + sc->ids[j]];
+                            if (co < 0) continue;
+                            if (co <= prev_co) sorted = 0;
+                            prev_co = co;
+                            pbuf[cnt++] = ((uint64_t)(uint32_t)co << 32) | (uint64_t)w1_b32;
+                            raw_emitted++;
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t sid = (int32_t)(glo + sc->ids[j]);
+                            int64_t d_cnt = 1;
+                            const int32_t *dup_co = NULL;
+                            int32_t single_co = 0;
+                            if (!V->col_of_stored) single_co = St->L.src_of_stored[sid];
+                            else if (!V->has_dup_cols) { single_co = V->col_of_stored[sid]; if (single_co < 0) continue; }
+                            else {
+                                int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                                d_cnt = d1 - d0;
+                                if (d_cnt <= 0) continue;
+                                dup_co = V->col_dup_out + d0;
+                            }
+                            for (int64_t d = 0; d < d_cnt; d++) {
+                                int32_t co = dup_co ? dup_co[d] : single_co;
+                                if (co <= prev_co) sorted = 0;
+                                prev_co = co;
+                                raw_emitted++;
+                                if (cnt < need) {
+                                    if (use_pack64) {
+                                        pbuf[cnt++] = ((uint64_t)(uint32_t)co << 32) | (uint64_t)w1_b32;
+                                    } else {
+                                        ebuf[cnt].co = co;
+                                        if (is_raw) ebuf[cnt].raw_u = 1u;
+                                        else ebuf[cnt].val_d = w1_d;
+                                        cnt++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                cscm_values_from_vh(buf, &H, m, sc->vals);
+                if (use_pack64 && !V->col_of_stored && cnt + (size_t)m <= need) {
+                    const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                    for (uint32_t j = 0; j < m; j++) {
+                        int32_t co = sos[glo + sc->ids[j]];
+                        uint32_t rx = sc->vals[j];
+                        uint32_t b32;
+                        if (rx == 1u) {
+                            if (!w1_nz) continue;
+                            b32 = w1_b32;
+                        } else if (is_raw) {
+                            b32 = cscm_pack_u32_bits(rx, out_kind);
+                        } else if (fast_f32_lut) {
+                            float vf = cscm_lut_eval_row_f32(&lut, V, rx);
+                            if (ctx->nz_only && vf == 0.0f) continue;
+                            b32 = cscm_pack_f32_bits(vf);
+                        } else {
+                            double vd = cscm_lut_eval_row(&lut, V, rx);
+                            if (ctx->nz_only && vd == 0.0) continue;
+                            b32 = cscm_pack_val32_bits(vd, out_kind);
+                        }
+                        if (co <= prev_co) sorted = 0;
+                        prev_co = co;
+                        pbuf[cnt++] = ((uint64_t)(uint32_t)co << 32) | (uint64_t)b32;
+                        raw_emitted++;
+                    }
+                    continue;
+                }
+
+                for (uint32_t j = 0; j < m; j++) {
+                    int32_t sid = (int32_t)(glo + sc->ids[j]);
+                    uint32_t rx = sc->vals[j];
+                    int64_t d_cnt = 1;
+                    const int32_t *dup_co = NULL;
+                    int32_t single_co = 0;
+                    if (!V->col_of_stored) single_co = St->L.src_of_stored[sid];
+                    else if (!V->has_dup_cols) { single_co = V->col_of_stored[sid]; if (single_co < 0) continue; }
+                    else {
+                        int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                        d_cnt = d1 - d0;
+                        if (d_cnt <= 0) continue;
+                        dup_co = V->col_dup_out + d0;
+                    }
+                    if (use_pack64) {
+                        uint32_t b32;
+                        if (rx == 1u) {
+                            if (!w1_nz) continue;
+                            b32 = w1_b32;
+                        } else if (is_raw) {
+                            b32 = cscm_pack_u32_bits(rx, out_kind);
+                        } else if (fast_f32_lut) {
+                            float vf = cscm_lut_eval_row_f32(&lut, V, rx);
+                            if (ctx->nz_only && vf == 0.0f) continue;
+                            b32 = cscm_pack_f32_bits(vf);
+                        } else {
+                            double vd = cscm_lut_eval_row(&lut, V, rx);
+                            if (ctx->nz_only && vd == 0.0) continue;
+                            b32 = cscm_pack_val32_bits(vd, out_kind);
+                        }
+                        for (int64_t d = 0; d < d_cnt; d++) {
+                            int32_t co = dup_co ? dup_co[d] : single_co;
+                            if (co <= prev_co) sorted = 0;
+                            prev_co = co;
+                            raw_emitted++;
+                            if (cnt < need) pbuf[cnt++] = ((uint64_t)(uint32_t)co << 32) | (uint64_t)b32;
+                        }
+                    } else {
+                        double vd = 0.0;
+                        if (!is_raw) {
+                            vd = (rx == 1u) ? w1_d : cscm_lut_eval_row(&lut, V, rx);
+                            if (ctx->nz_only && vd == 0.0) continue;
+                        }
+                        for (int64_t d = 0; d < d_cnt; d++) {
+                            int32_t co = dup_co ? dup_co[d] : single_co;
+                            if (co <= prev_co) sorted = 0;
+                            prev_co = co;
+                            raw_emitted++;
+                            if (cnt < need) {
+                                ebuf[cnt].co = co;
+                                if (is_raw) ebuf[cnt].raw_u = rx;
+                                else ebuf[cnt].val_d = vd;
+                                cnt++;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t rx = sc->vals[j];
-                if (!V->col_of_stored) {
-                    int32_t co = St->L.src_of_stored[sid];
-                    if (is_raw) {
-                        if (co <= prev_co) sorted = 0;
-                        prev_co = co;
-                        raw_emitted++;
-                        if (cnt < need) { ebuf[cnt].co = co; ebuf[cnt].raw_u = rx; cnt++; }
-                    } else {
-                        double vd = cscm_eval_entry(V, &lut, ro, co, sid, rx);
-                        if (ctx->nz_only && vd == 0.0) continue;
-                        if (co <= prev_co) sorted = 0;
-                        prev_co = co;
-                        raw_emitted++;
-                        if (cnt < need) { ebuf[cnt].co = co; ebuf[cnt].val_d = vd; cnt++; }
-                    }
-                } else if (!V->has_dup_cols) {
-                    int32_t co = V->col_of_stored[sid];
-                    if (co < 0) continue;
-                    if (is_raw) {
-                        if (co <= prev_co) sorted = 0;
-                        prev_co = co;
-                        raw_emitted++;
-                        if (cnt < need) { ebuf[cnt].co = co; ebuf[cnt].raw_u = rx; cnt++; }
-                    } else {
-                        double vd = cscm_eval_entry(V, &lut, ro, co, sid, rx);
-                        if (ctx->nz_only && vd == 0.0) continue;
-                        if (co <= prev_co) sorted = 0;
-                        prev_co = co;
-                        raw_emitted++;
-                        if (cnt < need) { ebuf[cnt].co = co; ebuf[cnt].val_d = vd; cnt++; }
-                    }
-                } else {
+                int64_t d_cnt = 1;
+                const int32_t *dup_co = NULL;
+                int32_t single_co = 0;
+                if (!V->col_of_stored) single_co = St->L.src_of_stored[sid];
+                else if (!V->has_dup_cols) { single_co = V->col_of_stored[sid]; if (single_co < 0) continue; }
+                else {
                     int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
-                    for (int64_t d = d0; d < d1; d++) {
-                        int32_t co = V->col_dup_out[d];
-                        if (is_raw) {
-                            if (co <= prev_co) sorted = 0;
-                            prev_co = co;
-                            raw_emitted++;
-                            if (cnt < need) { ebuf[cnt].co = co; ebuf[cnt].raw_u = rx; cnt++; }
+                    d_cnt = d1 - d0;
+                    if (d_cnt <= 0) continue;
+                    dup_co = V->col_dup_out + d0;
+                }
+                for (int64_t d = 0; d < d_cnt; d++) {
+                    int32_t co = dup_co ? dup_co[d] : single_co;
+                    double vd = cscm_eval_entry(V, &lut, ro, co, sid, rx);
+                    if (ctx->nz_only && vd == 0.0) continue;
+                    if (co <= prev_co) sorted = 0;
+                    prev_co = co;
+                    raw_emitted++;
+                    if (cnt < need) {
+                        if (use_pack64) {
+                            uint32_t b32 = cscm_pack_val32_bits(vd, out_kind);
+                            pbuf[cnt++] = ((uint64_t)(uint32_t)co << 32) | (uint64_t)b32;
                         } else {
-                            double vd = cscm_eval_entry(V, &lut, ro, co, sid, rx);
-                            if (ctx->nz_only && vd == 0.0) continue;
-                            if (co <= prev_co) sorted = 0;
-                            prev_co = co;
-                            raw_emitted++;
-                            if (cnt < need) { ebuf[cnt].co = co; ebuf[cnt].val_d = vd; cnt++; }
+                            ebuf[cnt].co = co;
+                            ebuf[cnt].val_d = vd;
+                            cnt++;
                         }
                     }
                 }
             }
         }
         if (R.corrupt || raw_emitted != need) {
-            for (size_t z = cnt; z < need; z++) { ebuf[z].co = 0; ebuf[z].raw_u = 0u; ebuf[z].val_d = 0.0; }
+            if (use_pack64) {
+                for (size_t z = cnt; z < need; z++) pbuf[z] = 0ULL;
+            } else {
+                for (size_t z = cnt; z < need; z++) { ebuf[z].co = 0; ebuf[z].raw_u = 0u; ebuf[z].val_d = 0.0; }
+            }
             cnt = need;
             atomic_claim32(&ctx->err, CSCM_ECORRUPT);
         }
 
-        if (!sorted && cnt > 1u) {
-            if (cnt <= 32u) {
-                for (size_t i = 1u; i < cnt; i++) {
-                    cscm_csr_ent x = ebuf[i];
-                    size_t j = i;
-                    while (j > 0u && ebuf[j - 1u].co > x.co) { ebuf[j] = ebuf[j - 1u]; j--; }
-                    ebuf[j] = x;
+        if (use_pack64) {
+            if (!sorted && cnt > 1u) {
+                if (cnt <= 32u) {
+                    for (size_t i = 1u; i < cnt; i++) {
+                        uint64_t x = pbuf[i];
+                        uint32_t xco = (uint32_t)(x >> 32);
+                        size_t j = i;
+                        while (j > 0u && (uint32_t)(pbuf[j - 1u] >> 32) > xco) {
+                            pbuf[j] = pbuf[j - 1u];
+                            j--;
+                        }
+                        pbuf[j] = x;
+                    }
+                } else {
+                    if (cnt > tcap) {
+                        size_t nc = cnt + (cnt >> 1) + 64u;
+                        uint64_t *nt = (uint64_t *)realloc(ptmp, sizeof(uint64_t) * nc);
+                        if (!nt) { atomic_claim32(&ctx->err, CSCM_ENOMEM); break; }
+                        ptmp = nt;
+                        tcap = nc;
+                    }
+                    cscm_csr_radix_sort_u64(pbuf, ptmp, cnt, n_passes);
                 }
-            } else {
-                if (cnt > tcap) {
-                    size_t nc = cnt + (cnt >> 1) + 64u;
-                    cscm_csr_ent *nt = (cscm_csr_ent *)realloc(etmp, sizeof(cscm_csr_ent) * nc);
-                    if (!nt) { atomic_claim32(&ctx->err, CSCM_ENOMEM); break; }
-                    etmp = nt;
-                    tcap = nc;
-                }
-                cscm_csr_radix_sort(ebuf, etmp, cnt);
             }
-        }
-
-        if (ctx->idx_i64) {
-            int64_t *oi = (int64_t *)ctx->out_indices + p0;
-            for (size_t i = 0u; i < cnt; i++) oi[i] = (int64_t)ebuf[i].co;
+            if (ctx->idx_i64) {
+                int64_t *CSCM_RESTRICT oi = (int64_t *)ctx->out_indices + p0;
+                for (size_t i = 0u; i < cnt; i++) oi[i] = (int64_t)(int32_t)(pbuf[i] >> 32);
+            } else {
+                int32_t *CSCM_RESTRICT oi = (int32_t *)ctx->out_indices + p0;
+                for (size_t i = 0u; i < cnt; i++) oi[i] = (int32_t)(pbuf[i] >> 32);
+            }
+            if (out_kind == CSCM_OK_BOOL) {
+                uint8_t *CSCM_RESTRICT od = (uint8_t *)ctx->out_data + p0;
+                for (size_t i = 0u; i < cnt; i++) od[i] = (uint8_t)pbuf[i];
+            } else {
+                uint32_t *CSCM_RESTRICT od = (uint32_t *)ctx->out_data + p0;
+                for (size_t i = 0u; i < cnt; i++) od[i] = (uint32_t)pbuf[i];
+            }
         } else {
-            int32_t *oi = (int32_t *)ctx->out_indices + p0;
-            for (size_t i = 0u; i < cnt; i++) oi[i] = ebuf[i].co;
-        }
-        if (is_raw) {
-            for (size_t i = 0u; i < cnt; i++) cscm_write_u32(ctx->out_data, ctx->out_kind, p0 + (int64_t)i, ebuf[i].raw_u);
-        } else {
-            for (size_t i = 0u; i < cnt; i++) cscm_write_val(ctx->out_data, ctx->out_kind, p0 + (int64_t)i, ebuf[i].val_d);
+            if (!sorted && cnt > 1u) {
+                if (cnt <= 32u) {
+                    for (size_t i = 1u; i < cnt; i++) {
+                        cscm_csr_ent x = ebuf[i];
+                        size_t j = i;
+                        while (j > 0u && ebuf[j - 1u].co > x.co) { ebuf[j] = ebuf[j - 1u]; j--; }
+                        ebuf[j] = x;
+                    }
+                } else {
+                    if (cnt > tcap) {
+                        size_t nc = cnt + (cnt >> 1) + 64u;
+                        cscm_csr_ent *nt = (cscm_csr_ent *)realloc(etmp, sizeof(cscm_csr_ent) * nc);
+                        if (!nt) { atomic_claim32(&ctx->err, CSCM_ENOMEM); break; }
+                        etmp = nt;
+                        tcap = nc;
+                    }
+                    cscm_csr_radix_sort(ebuf, etmp, cnt, n_passes);
+                }
+            }
+            if (ctx->idx_i64) {
+                int64_t *CSCM_RESTRICT oi = (int64_t *)ctx->out_indices + p0;
+                for (size_t i = 0u; i < cnt; i++) oi[i] = (int64_t)ebuf[i].co;
+            } else {
+                int32_t *CSCM_RESTRICT oi = (int32_t *)ctx->out_indices + p0;
+                for (size_t i = 0u; i < cnt; i++) oi[i] = ebuf[i].co;
+            }
+            if (is_raw) {
+                for (size_t i = 0u; i < cnt; i++) cscm_write_u32(ctx->out_data, out_kind, p0 + (int64_t)i, ebuf[i].raw_u);
+            } else {
+                for (size_t i = 0u; i < cnt; i++) cscm_write_val(ctx->out_data, out_kind, p0 + (int64_t)i, ebuf[i].val_d);
+            }
         }
         if (cscm_job_stop_often(sc)) break;
     }
 
+    free(ptmp);
+    free(pbuf);
     free(etmp);
     free(ebuf);
 }
@@ -679,9 +924,11 @@ static void cscm_dense_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     const int64_t N_out = V->n_out_rows;
     const int64_t G_out = V->n_out_cols;
     const int is_raw = (V->eval_mode == CSCM_EVAL_RAW);
+    const int out_kind = ctx->out_kind;
+    const int row_uniform_one = (V->eval_mode != CSCM_EVAL_INLINE && !V->c_post);
     const int64_t r0 = blk * ctx->block_rows;
     const int64_t r1 = (r0 + ctx->block_rows < N_out) ? (r0 + ctx->block_rows) : N_out;
-    size_t esz = cscm_kind_elem_size(ctx->out_kind);
+    size_t esz = cscm_kind_elem_size(out_kind);
 
     if (!ctx->col_major) {
         memset((char *)ctx->out + (size_t)(r0 * G_out) * esz, 0, (size_t)((r1 - r0) * G_out) * esz);
@@ -694,6 +941,8 @@ static void cscm_dense_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     for (int64_t ro = r0; ro < r1; ro++) {
         int64_t sr = cscm_view_stored_row(St, V, ro);
         if (V->eval_mode == CSCM_EVAL_LUT16) cscm_lut_init(&lut, V, ro);
+        double w1_d = is_raw ? 1.0 : lut.w1;
+        float w1_f32 = is_raw ? 1.0f : lut.w1_f32;
         cscm_rec R;
         const uint8_t *buf = cscm_rec_open_mask(St, sr, V->want_mask, &R);
         uint64_t mk = R.seg_mask & V->want_mask;
@@ -708,8 +957,130 @@ static void cscm_dense_item(void *vctx, int64_t blk, cscm_scratch *sc) {
                     int32_t co = seek_co[t];
                     int32_t sid = seek_sid[t];
                     int64_t dst = ctx->col_major ? ((int64_t)co * N_out + ro) : (ro * G_out + (int64_t)co);
-                    if (is_raw) cscm_write_u32(ctx->out, ctx->out_kind, dst, seek_v[t]);
-                    else cscm_write_val(ctx->out, ctx->out_kind, dst, cscm_eval_entry(V, &lut, ro, co, sid, seek_v[t]));
+                    if (is_raw) cscm_write_u32(ctx->out, out_kind, dst, seek_v[t]);
+                    else cscm_write_val(ctx->out, out_kind, dst, cscm_eval_entry(V, &lut, ro, co, sid, seek_v[t]));
+                }
+                continue;
+            }
+            if (row_uniform_one) {
+                size_t vpos = 0u;
+                uint32_t m = cscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                if (!m) continue;
+                cscm_vh H;
+                cscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                if (H.all_ones) {
+                    if (!ctx->col_major && out_kind == CSCM_OK_F32 && !V->has_dup_cols) {
+                        float *CSCM_RESTRICT rptr = (float *)ctx->out + ro * G_out;
+                        if (!V->col_of_stored) {
+                            const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                            for (uint32_t j = 0; j < m; j++) rptr[sos[glo + sc->ids[j]]] = w1_f32;
+                        } else {
+                            const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                            for (uint32_t j = 0; j < m; j++) {
+                                int32_t co = cos[glo + sc->ids[j]];
+                                if (co >= 0) rptr[co] = w1_f32;
+                            }
+                        }
+                    } else if (!ctx->col_major && out_kind == CSCM_OK_F64 && !V->has_dup_cols) {
+                        double *CSCM_RESTRICT rptr = (double *)ctx->out + ro * G_out;
+                        if (!V->col_of_stored) {
+                            const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                            for (uint32_t j = 0; j < m; j++) rptr[sos[glo + sc->ids[j]]] = w1_d;
+                        } else {
+                            const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                            for (uint32_t j = 0; j < m; j++) {
+                                int32_t co = cos[glo + sc->ids[j]];
+                                if (co >= 0) rptr[co] = w1_d;
+                            }
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t sid = (int32_t)(glo + sc->ids[j]);
+                            int64_t d_cnt = 1;
+                            const int32_t *dup_co = NULL;
+                            int32_t single_co = 0;
+                            if (!V->col_of_stored) single_co = St->L.src_of_stored[sid];
+                            else if (!V->has_dup_cols) { single_co = V->col_of_stored[sid]; if (single_co < 0) continue; }
+                            else {
+                                int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                                d_cnt = d1 - d0;
+                                if (d_cnt <= 0) continue;
+                                dup_co = V->col_dup_out + d0;
+                            }
+                            for (int64_t d = 0; d < d_cnt; d++) {
+                                int32_t co = dup_co ? dup_co[d] : single_co;
+                                int64_t dst = ctx->col_major ? ((int64_t)co * N_out + ro) : (ro * G_out + (int64_t)co);
+                                if (is_raw) cscm_write_u32(ctx->out, out_kind, dst, 1u);
+                                else cscm_write_val(ctx->out, out_kind, dst, w1_d);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                cscm_values_from_vh(buf, &H, m, sc->vals);
+                if (!ctx->col_major && out_kind == CSCM_OK_F32 && !V->has_dup_cols) {
+                    float *CSCM_RESTRICT rptr = (float *)ctx->out + ro * G_out;
+                    if (!V->col_of_stored) {
+                        const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            uint32_t rx = sc->vals[j];
+                            float vf = (rx == 1u) ? w1_f32 : (is_raw ? (float)rx : cscm_lut_eval_row_f32(&lut, V, rx));
+                            rptr[sos[glo + sc->ids[j]]] = vf;
+                        }
+                    } else {
+                        const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t co = cos[glo + sc->ids[j]];
+                            if (co < 0) continue;
+                            uint32_t rx = sc->vals[j];
+                            float vf = (rx == 1u) ? w1_f32 : (is_raw ? (float)rx : cscm_lut_eval_row_f32(&lut, V, rx));
+                            rptr[co] = vf;
+                        }
+                    }
+                    continue;
+                }
+                if (!ctx->col_major && out_kind == CSCM_OK_F64 && !V->has_dup_cols) {
+                    double *CSCM_RESTRICT rptr = (double *)ctx->out + ro * G_out;
+                    if (!V->col_of_stored) {
+                        const int32_t *CSCM_RESTRICT sos = St->L.src_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            uint32_t rx = sc->vals[j];
+                            double vd = (rx == 1u) ? w1_d : (is_raw ? (double)rx : cscm_lut_eval_row(&lut, V, rx));
+                            rptr[sos[glo + sc->ids[j]]] = vd;
+                        }
+                    } else {
+                        const int32_t *CSCM_RESTRICT cos = V->col_of_stored;
+                        for (uint32_t j = 0; j < m; j++) {
+                            int32_t co = cos[glo + sc->ids[j]];
+                            if (co < 0) continue;
+                            uint32_t rx = sc->vals[j];
+                            double vd = (rx == 1u) ? w1_d : (is_raw ? (double)rx : cscm_lut_eval_row(&lut, V, rx));
+                            rptr[co] = vd;
+                        }
+                    }
+                    continue;
+                }
+                for (uint32_t j = 0; j < m; j++) {
+                    int32_t sid = (int32_t)(glo + sc->ids[j]);
+                    uint32_t rx = sc->vals[j];
+                    int64_t d_cnt = 1;
+                    const int32_t *dup_co = NULL;
+                    int32_t single_co = 0;
+                    if (!V->col_of_stored) single_co = St->L.src_of_stored[sid];
+                    else if (!V->has_dup_cols) { single_co = V->col_of_stored[sid]; if (single_co < 0) continue; }
+                    else {
+                        int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                        d_cnt = d1 - d0;
+                        if (d_cnt <= 0) continue;
+                        dup_co = V->col_dup_out + d0;
+                    }
+                    double vd = (!is_raw) ? ((rx == 1u) ? w1_d : cscm_lut_eval_row(&lut, V, rx)) : 0.0;
+                    for (int64_t d = 0; d < d_cnt; d++) {
+                        int32_t co = dup_co ? dup_co[d] : single_co;
+                        int64_t dst = ctx->col_major ? ((int64_t)co * N_out + ro) : (ro * G_out + (int64_t)co);
+                        if (is_raw) cscm_write_u32(ctx->out, out_kind, dst, rx);
+                        else cscm_write_val(ctx->out, out_kind, dst, vd);
+                    }
                 }
                 continue;
             }
@@ -734,8 +1105,8 @@ static void cscm_dense_item(void *vctx, int64_t blk, cscm_scratch *sc) {
                 for (int64_t d = 0; d < d_cnt; d++) {
                     int32_t co = dup_co ? dup_co[d] : single_co;
                     int64_t dst = ctx->col_major ? ((int64_t)co * N_out + ro) : (ro * G_out + (int64_t)co);
-                    if (is_raw) cscm_write_u32(ctx->out, ctx->out_kind, dst, rx);
-                    else cscm_write_val(ctx->out, ctx->out_kind, dst, cscm_eval_entry(V, &lut, ro, co, sid, rx));
+                    if (is_raw) cscm_write_u32(ctx->out, out_kind, dst, rx);
+                    else cscm_write_val(ctx->out, out_kind, dst, cscm_eval_entry(V, &lut, ro, co, sid, rx));
                 }
             }
         }
