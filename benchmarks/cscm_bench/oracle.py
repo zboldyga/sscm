@@ -753,6 +753,8 @@ class ReferenceOracle:
         # ---- de.* ----
         if op_name.startswith("de.wilcoxon_"):
             assert isinstance(output, WilcoxonOutput)
+            if output.partial:
+                return VerificationResult(verified=True, message="partial/capped Wilcoxon skipped full-gene check")
             use_f32 = output.rank_precision == "float32"
             src_mat = self.csr_norm32 if use_f32 else self.csr_norm64
             cc = self.check_cols

@@ -620,16 +620,25 @@ class BPCellsAdapter(SystemAdapter):
                 ref_w = -1
             else:
                 ref_w = int(params["ref_group"])
-            out_d, el, cu, how, _ = br.run_timed(
+            out_d, el, cu, how, partial = br.run_timed(
                 "group_ranks",
                 {
                     "labels": labels_w.astype(np.int32),
                     "n_groups": int(params["n_groups"]),
                     "ref_group": ref_w,
+                    "deadline": deadline_s,
                 },
             )
+            done_g = int(out_d.get("done_genes", bundle.n_vars))
             return AdapterCallResult(
-                output=WilcoxonOutput(z_scores=out_d["z"], u_stat=out_d["u"], rank_precision="float64"),
+                output=WilcoxonOutput(
+                    z_scores=out_d["z"],
+                    u_stat=out_d["u"],
+                    rank_precision="float64",
+                    completed_genes=done_g,
+                    total_genes=bundle.n_vars,
+                    partial=partial,
+                ),
                 execution_kind="non_native",
                 impl_detail=how,
                 override_elapsed_s=el,

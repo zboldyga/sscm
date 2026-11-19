@@ -668,7 +668,11 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
                                 clean_gc(full=bundle.n_obs >= 5000)
                                 use_watchdog = not spec.uncapped and not spec.is_stream and not spec.gpu_only
-                                stream_deadline = config.call_timeout_s if (spec.is_stream and config.call_timeout_s > 0) else None
+                                stream_deadline = (
+                                    config.call_timeout_s
+                                    if ((spec.is_stream or spec.name.startswith("de.wilcoxon_")) and config.call_timeout_s > 0)
+                                    else None
+                                )
 
                                 try:
                                     with (
@@ -722,6 +726,9 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 elif isinstance(out_obj, FeatureBlocksOutput) and out_obj.partial:
                                     capped = True
                                     eff_s = eff_s * (out_obj.total_blocks / max(out_obj.completed_blocks, 1))
+                                elif getattr(out_obj, "partial", False) and getattr(out_obj, "total_genes", 0) > 0:
+                                    capped = True
+                                    eff_s = eff_s * (out_obj.total_genes / max(out_obj.completed_genes, 1))
 
                                 out_bytes = estimate_output_bytes(out_obj)
                                 pw_call = rss_mon.peak_working_mb(out_bytes)

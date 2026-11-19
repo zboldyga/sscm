@@ -141,6 +141,9 @@ class WilcoxonOutput:
     z_scores: np.ndarray  # float64[K, G]
     u_stat: np.ndarray | None  # float64[K, G] when computed directly, else None
     rank_precision: Literal["float64", "float32"] = "float64"
+    completed_genes: int = 0
+    total_genes: int = 0
+    partial: bool = False
 
 
 @dataclass

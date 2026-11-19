@@ -496,6 +496,7 @@ op_group_ranks <- function(a) {
   G <- n_genes()
   U <- matrix(0.0, K, G); Z <- matrix(0.0, K, G)
   step <- max(1L, min(G, 256L))
+  t0 <- now(); partial <- FALSE; done_genes <- 0L
   for (g0 in seq(1L, G, by = step)) {
     g1 <- min(G, g0 + step - 1L)
     blk <- t(as.matrix(V[g0:g1, , drop = FALSE]))
@@ -531,9 +532,15 @@ op_group_ranks <- function(a) {
           }
         }
       }
+      done_genes <- j
+      if (!is.null(a$deadline) && (jj %% 8L == 0L) && (now() - t0) > as.numeric(a$deadline)) {
+        partial <- TRUE
+        break
+      }
     }
+    if (partial) break
   }
-  list(path = "generic-R:ranks(gene_blocks)", threads = 1L, res = list(u = U, z = Z))
+  list(path = "generic-R:ranks(gene_blocks)", threads = 1L, partial = partial, res = list(u = U, z = Z, done_genes = done_genes))
 }
 
 OPS <- list(
@@ -558,7 +565,7 @@ OPS <- list(
 fetch_outputs <- function(op, a, res_env) {
   r <- res_env$res
   if (op %in% c("write", "open", "shuffle_rewrite", "concat_shards")) return(list())
-  if (op == "group_ranks") return(list(u = wr_bin("u", r$u), z = wr_bin("z", r$z)))
+  if (op == "group_ranks") return(list(u = wr_bin("u", r$u), z = wr_bin("z", r$z), done_genes = r$done_genes))
   if (op %in% c("scan_raw", "scan_norm", "subset_reduce")) {
     return(lapply(setNames(names(r), names(r)), function(k) wr_bin(k, r[[k]])))
   }
