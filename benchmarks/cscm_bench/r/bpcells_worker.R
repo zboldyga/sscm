@@ -165,7 +165,8 @@ op_write <- function(a) {
 
 op_open <- function(a) {
   st$m <- open_any(a$path, a$backend)
-  st$nrm <- log1p_slow(multiply_cols(st$m, 1e4 / st$sf))
+  inv_sf <- ifelse(st$sf > 0, 1.0 / (st$sf / 1e4), 1.0)
+  st$nrm <- log1p_slow(multiply_cols(st$m, inv_sf))
   list(path = sprintf("open_matrix_%s(order=%s)", a$backend, storage_order(st$m)), threads = 1L, res = list())
 }
 
@@ -211,16 +212,16 @@ op_scan_norm <- function(a) {
 }
 
 op_subset_reduce <- function(a) {
-  T <- st$T
-  rows1 <- as.integer(a$rows) + 1L
+  rows1 <- sort(as.integer(a$rows) + 1L)
   V <- view_of(a$mode)[, rows1, drop = FALSE]
-  r <- matrix_stats(V, row_stats = "variance", threads = T)$row_stats
+  T_use <- if (storage_order(st$m) == "col") 1L else st$T
+  r <- matrix_stats(V, row_stats = "variance", threads = T_use)$row_stats
   nc <- length(rows1)
   v <- if (nc <= 1L) numeric(nrow(V)) else if (st$ms_n1) r["variance", ] * ((nc - 1.0) / nc) else r["variance", ]
   v[is.na(v)] <- 0.0
   list(
     path = "native:matrix_stats(m[, rows], threads)",
-    threads = T,
+    threads = T_use,
     res = list(nnz = r["nonzero", ], mean = r["mean", ], var = pmax(v, 0))
   )
 }
@@ -231,18 +232,20 @@ op_group_reduce <- function(a) {
   inc <- which(lab >= 0L & lab < K)
   base_mode <- if (identical(a$mode, "center")) "norm" else a$mode
   V <- sub_genes(view_of(base_mode), a$genes)
-  if (length(inc) < n_cells()) V <- V[, inc, drop = FALSE]
+  is_col_sub <- length(inc) < n_cells()
+  if (is_col_sub) V <- V[, inc, drop = FALSE]
+  T_pb <- if (is_col_sub && storage_order(st$m) == "col") 1L else T
   f <- droplevels(factor(lab[inc], levels = 0:(K - 1L)))
   n <- tabulate(lab[inc] + 1L, K)
   if (identical(a$mode, "raw")) {
-    pb <- pseudobulk_matrix(V, f, method = "sum", threads = T)
+    pb <- pseudobulk_matrix(V, f, method = "sum", threads = T_pb)
     res <- list(n_cells = n, sum = pb)
     path <- "native:pseudobulk_matrix(sum)"
   } else if (identical(a$mode, "center")) {
     mu <- as.numeric(a$mu)
     native_res <- tryCatch({
       Vc <- BPCells::add_rows(V, -mu)
-      pb_c <- pseudobulk_matrix(Vc, f, method = c("mean", "variance"), threads = T)
+      pb_c <- pseudobulk_matrix(Vc, f, method = c("mean", "variance"), threads = T_pb)
       list(pb = pb_c, mean_m = pb_c$mean, path = "native:pseudobulk_matrix(add_rows(V, -mu_ctrl), mean,variance)")
     }, error = function(e) NULL)
     if (!is.null(native_res)) {
@@ -250,7 +253,7 @@ op_group_reduce <- function(a) {
       mean_m <- native_res$mean_m
       path <- native_res$path
     } else {
-      pb <- pseudobulk_matrix(V, f, method = c("mean", "variance"), threads = T)
+      pb <- pseudobulk_matrix(V, f, method = c("mean", "variance"), threads = T_pb)
       mean_m <- sweep(pb$mean, 1, mu, "-")
       path <- "algebraic:pseudobulk_matrix(mean,variance) - mu_ctrl"
     }
@@ -265,7 +268,7 @@ op_group_reduce <- function(a) {
     var[is.na(var)] <- 0.0
     res <- list(n_cells = n, mean = mean_m, var = var)
   } else {
-    pb <- pseudobulk_matrix(V, f, method = c("nonzeros", "mean", "variance"), threads = T)
+    pb <- pseudobulk_matrix(V, f, method = c("nonzeros", "mean", "variance"), threads = T_pb)
     var <- pb$variance
     if (st$pb_n1) {
       ng <- n[as.integer(colnames(var)) + 1L]
@@ -279,7 +282,7 @@ op_group_reduce <- function(a) {
     res <- list(n_cells = n, nnz = pb$nonzeros, mean = mean_m, var = var)
     path <- "native:pseudobulk_matrix(nonzeros,mean,variance)"
   }
-  list(path = path, threads = T, res = res)
+  list(path = path, threads = T_pb, res = res)
 }
 
 run_right_spmm <- function(V, W) {
@@ -345,11 +348,13 @@ op_matmul <- function(a) {
 
 op_rmatmul <- function(a) {
   V <- sub_genes(st$nrm, a$genes)
-  if (!is.null(a$rows)) {
+  has_row_sub <- !is.null(a$rows)
+  if (has_row_sub) {
     V <- V[, as.integer(a$rows) + 1L, drop = FALSE]
   }
-  z <- as.matrix(ps(V) %*% as.matrix(a$u))
-  list(path = "native:N %*% U", threads = st$T, res = list(z = z))
+  V_use <- if (has_row_sub && storage_order(st$m) == "col") V else ps(V)
+  z <- as.matrix(V_use %*% as.matrix(a$u))
+  list(path = "native:N %*% U", threads = if (has_row_sub && storage_order(st$m) == "col") 1L else st$T, res = list(z = z))
 }
 
 op_gram <- function(a) {
@@ -483,18 +488,42 @@ op_concat_shards <- function(a) {
   G_u <- as.integer(a$n_cols)
   sh_paths <- as.character(a$shard_paths)
   col_maps <- a$shard_cols
+  lazy_how <- tryCatch({
+    parts <- vector("list", length(sh_paths))
+    for (i in seq_along(sh_paths)) {
+      m_i <- open_any(sh_paths[[i]], a$backend)
+      u_cols <- as.integer(decode_arg(col_maps[[i]])) + 1L
+      nc_i <- ncol(m_i)
+      missing_cols <- setdiff(seq_len(G_u), u_cols)
+      if (length(missing_cols) == 0L) {
+        parts[[i]] <- m_i[order(u_cols), ]
+      } else {
+        z_dgc <- Matrix::sparseMatrix(i = integer(0), j = integer(0), x = numeric(0), dims = c(length(missing_cols), nc_i), repr = "C")
+        z_it <- convert_matrix_type(as(z_dgc, "IterableMatrix"), "uint32_t")
+        parts[[i]] <- rbind(m_i, z_it)[order(c(u_cols, missing_cols)), ]
+      }
+    }
+    merged <- do.call(cbind, parts)
+    w_how <- write_any(merged, a$dst, a$orient, a$backend, a$tmp_dir)
+    paste0("native:lazy_rbind_remap + cbind_shards + ", w_how)
+  }, error = function(e) NULL)
+  if (!is.null(lazy_how)) {
+    return(list(path = lazy_how, threads = 1L, res = list()))
+  }
   parts <- vector("list", length(sh_paths))
   for (i in seq_along(sh_paths)) {
     m_i <- open_any(sh_paths[[i]], a$backend)
     u_cols <- as.integer(decode_arg(col_maps[[i]])) + 1L
     nc_i <- ncol(m_i)
-    # Map shard's `len(u_cols)` features into union `G_u` features via sparse indicator `P` (`G_u x len(u_cols)`)
-    P <- Matrix::sparseMatrix(i = u_cols, j = seq_along(u_cols), x = 1.0, dims = c(G_u, length(u_cols)))
-    # Convert via dgCMatrix row remap to keep exact uint32 integer counts
-    dgc_i <- as(m_i, "dgCMatrix")
-    remapped <- new("dgCMatrix", i = as.integer(u_cols[dgc_i@i + 1L] - 1L), p = dgc_i@p, x = dgc_i@x, Dim = c(G_u, nc_i))
-    # Sort row indices inside each cell column if `u_cols` was permuted
-    remapped <- as(as(remapped, "TsparseMatrix"), "CsparseMatrix")
+    dgT <- as(as(m_i, "dgCMatrix"), "TsparseMatrix")
+    remapped <- Matrix::sparseMatrix(
+      i = u_cols[dgT@i + 1L],
+      j = dgT@j + 1L,
+      x = dgT@x,
+      dims = c(G_u, nc_i),
+      index1 = TRUE,
+      repr = "C"
+    )
     parts[[i]] <- convert_matrix_type(as(remapped, "IterableMatrix"), "uint32_t")
   }
   merged <- do.call(cbind, parts)
