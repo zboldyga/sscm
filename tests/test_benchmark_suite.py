@@ -569,6 +569,13 @@ def test_condition_sorted_bundle_and_sparsebench_schema_compat(tmp_path: Path) -
         leiden=b_shuf.cluster,
         gene_id=b_shuf.perturbation,
     )
+    np.savez(
+        sb_dir / "gene_sets.npz",
+        sets_ptr=np.array([0, 3, 6], dtype=np.int32),
+        sets_idx=np.array([0, 1, 2, 3, 4, 5], dtype=np.int32),
+        ctrl_ptr=np.array([0, 4, 8], dtype=np.int32),
+        ctrl_idx=np.array([6, 7, 8, 9, 10, 11, 12, 13], dtype=np.int32),
+    )
     sb_meta = {
         "dataset": "gwps",
         "tier": "quick",

@@ -258,25 +258,25 @@ class DatasetBundle:
 
     def make_obs_df(self) -> pd.DataFrame:
         """Construct the canonical `AnnData.obs` DataFrame shared identically across all Python adapters."""
+        cl_codes = np.where((self.cluster >= 0) & (self.cluster < self.n_clusters), self.cluster, -1)
         cols: dict[str, Any] = {
             "sample_block": pd.Categorical(self.sample_block),
-            "cluster": pd.Categorical(self.cluster, categories=np.arange(self.n_clusters, dtype=np.int32)),
+            "cluster": pd.Categorical.from_codes(cl_codes, categories=np.arange(self.n_clusters, dtype=np.int32)),
         }
         if self.has_perturbations:
-            cols["perturbation"] = pd.Categorical(
-                np.where(self.perturbation >= 0, self.perturbation, -1),
-                categories=np.arange(self.n_perturbations, dtype=np.int32),
-            )
-            # Replace -1 entries with NaN in Categorical via from_codes
+            p_codes = np.where((self.perturbation >= 0) & (self.perturbation < self.n_perturbations), self.perturbation, -1)
             cols["perturbation"] = pd.Categorical.from_codes(
-                self.perturbation, categories=[str(i) for i in range(self.n_perturbations)]
+                p_codes, categories=[str(i) for i in range(self.n_perturbations)]
             )
         if self.has_donor_celltype:
+            dc_codes = np.where(
+                (self.donor_celltype >= 0) & (self.donor_celltype < self.n_donor_celltypes), self.donor_celltype, -1
+            )
             cols["donor_celltype"] = pd.Categorical.from_codes(
-                self.donor_celltype, categories=[str(i) for i in range(self.n_donor_celltypes)]
+                dc_codes, categories=[str(i) for i in range(self.n_donor_celltypes)]
             )
         cols["cluster_str"] = pd.Categorical.from_codes(
-            self.cluster, categories=[str(i) for i in range(self.n_clusters)]
+            cl_codes, categories=[str(i) for i in range(self.n_clusters)]
         )
         return pd.DataFrame(cols, index=[f"obs_{i}" for i in range(self.n_obs)])
 
@@ -306,6 +306,10 @@ class DatasetBundle:
                 mod_map = {"gwps": "screen", "ts": "atlas", "atac": "atac", "spatial": "spatial"}
                 meta["n_obs"] = N
                 meta["n_vars"] = G
+                if "nnz" not in meta:
+                    ip_mm = np.load(root / "X.indptr.npy", mmap_mode="r")
+                    meta["nnz"] = int(ip_mm[-1])
+                    del ip_mm
                 meta.setdefault("modality", mod_map.get(ds_raw, "atlas"))
                 if "name" not in meta:
                     if tier_raw.startswith("quick"):
@@ -332,8 +336,9 @@ class DatasetBundle:
                     if "cluster" in lab.files
                     else np.array(lab[type_key], dtype=np.int32, copy=True)
                 )
-                meta["n_clusters"] = int(
-                    lmeta.get(type_key, {}).get("n_groups", int(cluster.max(initial=0)) + 1)
+                meta["n_clusters"] = max(
+                    int(lmeta.get(type_key, {}).get("n_groups", 0)),
+                    int(cluster.max(initial=0)) + 1,
                 )
 
                 if "perturbation" in lab.files:
@@ -341,13 +346,16 @@ class DatasetBundle:
                     has_p = bool(np.any(perturbation >= 0))
                 elif pert_key and pert_key in lab.files:
                     perturbation = np.array(lab[pert_key], dtype=np.int32, copy=True)
-                    has_p = True
+                    has_p = bool(np.any(perturbation >= 0))
                 else:
                     perturbation = np.full(N, -1, dtype=np.int32)
                     has_p = False
                 meta["has_perturbations"] = has_p
                 meta["n_perturbations"] = (
-                    int(lmeta.get(pert_key, {}).get("n_groups", int(perturbation.max(initial=0)) + 1))
+                    max(
+                        int(lmeta.get(pert_key, {}).get("n_groups", 0)),
+                        int(perturbation.max(initial=0)) + 1,
+                    )
                     if has_p
                     else 0
                 )
@@ -359,13 +367,16 @@ class DatasetBundle:
                     has_dc = bool(np.any(donor_celltype >= 0))
                 elif dc_key and dc_key in lab.files:
                     donor_celltype = np.array(lab[dc_key], dtype=np.int32, copy=True)
-                    has_dc = True
+                    has_dc = bool(np.any(donor_celltype >= 0))
                 else:
                     donor_celltype = np.full(N, -1, dtype=np.int32)
                     has_dc = False
                 meta["has_donor_celltype"] = has_dc
                 meta["n_donor_celltypes"] = (
-                    int(lmeta.get(dc_key, {}).get("n_groups", int(donor_celltype.max(initial=0)) + 1))
+                    max(
+                        int(lmeta.get(dc_key, {}).get("n_groups", 0)),
+                        int(donor_celltype.max(initial=0)) + 1,
+                    )
                     if has_dc
                     else 0
                 )
@@ -407,18 +418,48 @@ class DatasetBundle:
                 else rng_det.standard_normal((N, 64), dtype=np.float32)
             )
 
+            pw: sp.csc_matrix | None = None
             if gs_path.is_file():
                 with np.load(gs_path) as gs:
-                    pw_shape = tuple(int(x) for x in gs["W_512_shape"])
-                    pw = sp.csc_matrix(
-                        (
-                            np.array(gs["W_512_data"], copy=True),
-                            np.array(gs["W_512_indices"], copy=True),
-                            np.array(gs["W_512_indptr"], copy=True),
-                        ),
-                        shape=pw_shape,
-                    )
-            else:
+                    if "W_512_shape" in gs.files:
+                        pw_shape = tuple(int(x) for x in gs["W_512_shape"])
+                        pw = sp.csc_matrix(
+                            (
+                                np.array(gs["W_512_data"], copy=True),
+                                np.array(gs["W_512_indices"], copy=True),
+                                np.array(gs["W_512_indptr"], copy=True),
+                            ),
+                            shape=pw_shape,
+                        )
+                    elif {"sets_ptr", "sets_idx", "ctrl_ptr", "ctrl_idx"}.issubset(gs.files):
+                        s_ptr = np.asarray(gs["sets_ptr"], dtype=np.int64)
+                        s_idx = np.asarray(gs["sets_idx"], dtype=np.int64)
+                        c_ptr = np.asarray(gs["ctrl_ptr"], dtype=np.int64)
+                        c_idx = np.asarray(gs["ctrl_idx"], dtype=np.int64)
+                        n_sets = max(0, len(s_ptr) - 1)
+                        r_l, c_l, v_l = [], [], []
+                        for k in range(n_sets):
+                            si = s_idx[s_ptr[k] : s_ptr[k + 1]]
+                            ci = c_idx[c_ptr[k] : c_ptr[k + 1]]
+                            if len(si) > 0:
+                                r_l.append(si)
+                                c_l.append(np.full(len(si), k, dtype=np.int32))
+                                v_l.append(np.full(len(si), 1.0 / len(si), dtype=np.float64))
+                            if len(ci) > 0:
+                                r_l.append(ci)
+                                c_l.append(np.full(len(ci), k, dtype=np.int32))
+                                v_l.append(np.full(len(ci), -1.0 / len(ci), dtype=np.float64))
+                        if r_l:
+                            pw = sp.coo_matrix(
+                                (np.concatenate(v_l), (np.concatenate(r_l), np.concatenate(c_l))),
+                                shape=(G, n_sets),
+                                dtype=np.float64,
+                            ).tocsc()
+                            pw.sum_duplicates()
+                            pw.eliminate_zeros()
+                        else:
+                            pw = sp.csc_matrix((G, n_sets), dtype=np.float64)
+            if pw is None:
                 g_means = (
                     np.asarray(inp["gene_sum"], dtype=np.float64) / max(N, 1)
                     if "gene_sum" in inp.files
