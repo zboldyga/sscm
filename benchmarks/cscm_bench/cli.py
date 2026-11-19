@@ -207,6 +207,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     n_fail = sum(1 for r in recs if r["status"] in ("verify_failed", "error", "oom"))
     n_skip = sum(1 for r in recs if r["status"] in ("skipped", "unsupported"))
     print(f"Benchmark finished -> {args.out} (ok={n_ok}, skipped/unsupported={n_skip}, failed={n_fail})")
+    if n_fail > 0 and args.allow_baseline_failures:
+        hard_fail = [
+            r
+            for r in recs
+            if r["status"] == "verify_failed"
+            or (str(r.get("system", "")).startswith("cscm-") and r["status"] in ("verify_failed", "error", "oom"))
+        ]
+        if not hard_fail:
+            print(f"Note: {n_fail} non-CSCM baseline error/OOM record(s) recorded cleanly (--allow-baseline-failures).")
+            return 0
     return 1 if n_fail > 0 else 0
 
 
@@ -307,6 +317,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--work-dir", default=None, help="Optional persistent scratch directory for on-disk stores.")
     p_run.add_argument("--out", required=True, help="Output JSON results path.")
     p_run.add_argument("--resume", action="store_true", help="Resume from <out>.checkpoint.jsonl if interrupted.")
+    p_run.add_argument(
+        "--allow-baseline-failures",
+        action="store_true",
+        help="Return exit code 0 when non-CSCM baselines hit OOM/error, while still failing on verify_failed or any CSCM error.",
+    )
     p_run.add_argument("--seed", type=int, default=2026)
     p_run.set_defaults(func=_cmd_run)
 
