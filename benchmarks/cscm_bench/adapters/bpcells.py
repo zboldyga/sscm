@@ -177,15 +177,16 @@ class BPCellsWorkerBridge:
             fetch_ans = self.request({"cmd": "fetch", "token": tok})
             outputs_raw = fetch_ans.get("outputs", {})
             decoded: dict[str, Any] = {}
-            for k, v in outputs_raw.items():
-                if isinstance(v, dict) and "file" in v:
-                    decoded[k] = self.read_bin(v)
-                    try:
-                        Path(v["file"]).unlink()
-                    except OSError:
-                        pass
-                else:
-                    decoded[k] = v
+            if isinstance(outputs_raw, dict):
+                for k, v in outputs_raw.items():
+                    if isinstance(v, dict) and "file" in v:
+                        decoded[k] = self.read_bin(v)
+                        try:
+                            Path(v["file"]).unlink()
+                        except OSError:
+                            pass
+                    else:
+                        decoded[k] = v
             return (
                 decoded,
                 float(run_ans["elapsed"]),
@@ -287,45 +288,60 @@ class BPCellsAdapter(SystemAdapter):
         br = self._ensure_bridge(bundle)
 
         # Stage uncompressed source matrix outside the write timer (matching sparsebench protocol).
-        # Reuse pre-built `src_bp` when present, or stream 200k-row chunks when nnz >= 1.5B so R 32-bit dgCMatrix@p never overflows.
+        # Reuse pre-built `src_bp` or shared per-dataset `_bpcells_unpacked_src` across the 4 BPCells variants,
+        # and stream 200k-row chunks when nnz >= 1.5B so R 32-bit dgCMatrix@p never overflows.
         prebuilt_bp = bundle.root / "src_bp"
+        shared_unpacked = store_dir.parent / "_bpcells_unpacked_src"
         if prebuilt_bp.is_dir():
             src_unpacked = prebuilt_bp
+        elif shared_unpacked.is_dir() and any(shared_unpacked.iterdir()):
+            src_unpacked = shared_unpacked
         elif bundle.nnz >= 1_500_000_000:
-            src_unpacked = store_dir / "_unpacked_src"
+            src_unpacked = shared_unpacked
             chunk_dirs: list[str] = []
             for ci, ch in enumerate(bundle.iter_csr_chunks(200_000)):
                 ch_dir = store_dir / f"_src_ch_{ci}"
-                br.request(
-                    {
-                        "cmd": "stage_source",
-                        "src_dir": str(ch_dir),
-                        "indptr": br.write_bin(f"cip_{ci}", ch.indptr.astype(np.int32)),
-                        "indices": br.write_bin(f"cidx_{ci}", ch.indices.astype(np.int32)),
-                        "data": br.write_bin(f"cdat_{ci}", ch.data.astype(np.float64)),
-                        "n_obs": ch.shape[0],
-                        "n_vars": ch.shape[1],
-                    }
-                )
+                cip_s = br.write_bin(f"cip_{ci}", ch.indptr.astype(np.int32))
+                cidx_s = br.write_bin(f"cidx_{ci}", ch.indices.astype(np.int32))
+                cdat_s = br.write_bin(f"cdat_{ci}", ch.data.astype(np.float64))
+                try:
+                    br.request(
+                        {
+                            "cmd": "stage_source",
+                            "src_dir": str(ch_dir),
+                            "indptr": cip_s,
+                            "indices": cidx_s,
+                            "data": cdat_s,
+                            "n_obs": ch.shape[0],
+                            "n_vars": ch.shape[1],
+                        }
+                    )
+                finally:
+                    for s_tmp in (cip_s, cidx_s, cdat_s):
+                        Path(s_tmp["file"]).unlink(missing_ok=True)
                 chunk_dirs.append(str(ch_dir))
             br.request({"cmd": "merge_source_chunks", "chunk_dirs": chunk_dirs, "src_dir": str(src_unpacked)})
         else:
             csr = bundle.load_csr(mmap=False)
-            src_unpacked = store_dir / "_unpacked_src"
+            src_unpacked = shared_unpacked
             ip_s = br.write_bin("src_ip", csr.indptr.astype(np.int32))
             idx_s = br.write_bin("src_idx", csr.indices.astype(np.int32))
             dat_s = br.write_bin("src_dat", csr.data.astype(np.float64))
-            br.request(
-                {
-                    "cmd": "stage_source",
-                    "src_dir": str(src_unpacked),
-                    "indptr": ip_s,
-                    "indices": idx_s,
-                    "data": dat_s,
-                    "n_obs": bundle.n_obs,
-                    "n_vars": bundle.n_vars,
-                }
-            )
+            try:
+                br.request(
+                    {
+                        "cmd": "stage_source",
+                        "src_dir": str(src_unpacked),
+                        "indptr": ip_s,
+                        "indices": idx_s,
+                        "data": dat_s,
+                        "n_obs": bundle.n_obs,
+                        "n_vars": bundle.n_vars,
+                    }
+                )
+            finally:
+                for s_tmp in (ip_s, idx_s, dat_s):
+                    Path(s_tmp["file"]).unlink(missing_ok=True)
 
         dst = self._store_target(store_dir)
         self._target_path = dst
@@ -585,18 +601,22 @@ class BPCellsAdapter(SystemAdapter):
             out_dir_w4.mkdir(parents=True, exist_ok=True)
             dst_w4 = out_dir_w4 / ("w4.h5" if self.backend_kind == "h5" else "w4_dir")
             col_specs = [br.write_bin(f"scol_{i}", sp_s.union_cols.astype(np.int32)) for i, sp_s in enumerate(shard_specs)]
-            _, el, cu, how, _ = br.run_timed(
-                "concat_shards",
-                {
-                    "shard_paths": [str(p) for p in shard_paths],
-                    "shard_cols": col_specs,
-                    "n_cols": bundle.n_vars,
-                    "dst": str(dst_w4),
-                    "orient": self.orient,
-                    "backend": self.backend_kind,
-                    "tmp_dir": str(out_dir_w4 / "_tmp_w4"),
-                },
-            )
+            try:
+                _, el, cu, how, _ = br.run_timed(
+                    "concat_shards",
+                    {
+                        "shard_paths": [str(p) for p in shard_paths],
+                        "shard_cols": col_specs,
+                        "n_cols": bundle.n_vars,
+                        "dst": str(dst_w4),
+                        "orient": self.orient,
+                        "backend": self.backend_kind,
+                        "tmp_dir": str(out_dir_w4 / "_tmp_w4"),
+                    },
+                )
+            finally:
+                for cs_tmp in col_specs:
+                    Path(cs_tmp["file"]).unlink(missing_ok=True)
             csr_full = bundle.load_csr(mmap=True)
             exp_nnz = sum(int(csr_full[s.row_start : s.row_stop][:, s.union_cols].nnz) for s in shard_specs)
             return AdapterCallResult(

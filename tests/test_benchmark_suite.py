@@ -467,7 +467,7 @@ for line in sys.stdin:
     elif cmd == "fetch":
         op, a, res = tokens[msg["token"]]
         outs = {k: wr(k, v) for k, v in res.items()}
-        ans = {"ok": True, "outputs": outs}
+        ans = {"ok": True, "outputs": outs if outs else []}
     elif cmd == "release":
         tokens.pop(msg["token"], None)
         ans = {"ok": True}

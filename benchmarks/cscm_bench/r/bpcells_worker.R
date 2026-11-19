@@ -237,11 +237,11 @@ op_group_reduce <- function(a) {
     path <- "native:pseudobulk_matrix(sum)"
   } else if (identical(a$mode, "center")) {
     mu <- as.numeric(a$mu)
-    Vc <- tryCatch(V - mu, error = function(e) NULL)
+    Vc <- tryCatch(BPCells::add_rows(V, -mu), error = function(e) NULL)
     if (!is.null(Vc)) {
       pb <- pseudobulk_matrix(Vc, f, method = c("mean", "variance"), threads = T)
       mean_m <- pb$mean
-      path <- "native:pseudobulk_matrix(V - mu_ctrl, mean,variance)"
+      path <- "native:pseudobulk_matrix(add_rows(V, -mu_ctrl), mean,variance)"
     } else {
       pb <- pseudobulk_matrix(V, f, method = c("mean", "variance"), threads = T)
       mean_m <- sweep(pb$mean, 1, mu, "-")
@@ -300,10 +300,10 @@ op_matmul <- function(a) {
   }
   if (identical(mode, "center")) {
     mu <- as.numeric(a$mu)
-    Vc <- tryCatch(sub_genes(st$nrm - mu, a$genes), error = function(e) NULL)
+    Vc <- tryCatch(sub_genes(BPCells::add_rows(st$nrm, -mu), a$genes), error = function(e) NULL)
     if (!is.null(Vc)) {
       y <- run_right_spmm(Vc, W)
-      return(list(path = "native:t(N - mu_ctrl) %*% W", threads = st$T, res = list(y = y)))
+      return(list(path = "native:t(add_rows(N, -mu_ctrl)) %*% W", threads = st$T, res = list(y = y)))
     }
     V <- sub_genes(st$nrm, a$genes)
     y <- sweep(run_right_spmm(V, W), 2, as.vector(crossprod(mu, W)), "-")
@@ -312,10 +312,10 @@ op_matmul <- function(a) {
   if (identical(mode, "zscore")) {
     mu <- as.numeric(a$mu)
     inv_std <- 1.0 / as.numeric(a$std)
-    Vz <- tryCatch(sub_genes(multiply_rows(st$nrm - mu, inv_std), a$genes), error = function(e) NULL)
+    Vz <- tryCatch(sub_genes(multiply_rows(BPCells::add_rows(st$nrm, -mu), inv_std), a$genes), error = function(e) NULL)
     if (!is.null(Vz)) {
       y <- run_right_spmm(Vz, W)
-      return(list(path = "native:t((N - mu_g) / std_g) %*% W", threads = st$T, res = list(y = y)))
+      return(list(path = "native:t(multiply_rows(add_rows(N, -mu_g), 1/std_g)) %*% W", threads = st$T, res = list(y = y)))
     }
     V <- sub_genes(st$nrm, a$genes)
     W_sc <- sweep(W, 1, inv_std, "*")
@@ -370,9 +370,9 @@ op_read_rows <- function(a) {
 }
 
 op_read_cols <- function(a) {
-  V <- view_of(a$mode)[a$genes, ]
+  V <- view_of(a$mode)[a$genes, , drop = FALSE]
   if (isTRUE(a$dense)) {
-    x <- t(as.matrix(V))
+    x <- matrix(t(as.matrix(V)), nrow = n_cells(), ncol = length(a$genes))
     list(path = "native:t(as.matrix(V[genes, ]))" , threads = 1L, res = list(dense = x))
   } else {
     tx <- t(as(V, "dgCMatrix"))
@@ -415,7 +415,7 @@ op_dense_batches <- function(a) {
   has_std <- !is.null(a$std)
   inv_std <- if (has_std) 1.0 / as.numeric(a$std) else NULL
   V_lazy <- tryCatch({
-    Vt <- V - mu
+    Vt <- BPCells::add_rows(V, -mu)
     if (has_std) multiply_rows(Vt, inv_std) else Vt
   }, error = function(e) NULL)
   ends <- cumsum(as.integer(a$lens))
@@ -563,8 +563,9 @@ OPS <- list(
 )
 
 fetch_outputs <- function(op, a, res_env) {
+  empty_named <- setNames(list(), character(0))
   r <- res_env$res
-  if (op %in% c("write", "open", "shuffle_rewrite", "concat_shards")) return(list())
+  if (op %in% c("write", "open", "shuffle_rewrite", "concat_shards")) return(empty_named)
   if (op == "group_ranks") return(list(u = wr_bin("u", r$u), z = wr_bin("z", r$z), done_genes = r$done_genes))
   if (op %in% c("scan_raw", "scan_norm", "subset_reduce")) {
     return(lapply(setNames(names(r), names(r)), function(k) wr_bin(k, r[[k]])))
@@ -618,13 +619,13 @@ fetch_outputs <- function(op, a, res_env) {
     }
     return(out)
   }
-  list()
+  empty_named
 }
 
 repeat {
   line <- readLines(con_in, n = 1L)
   if (!length(line)) break
-  msg <- fromJSON(line, simplifyVector = TRUE)
+  msg <- fromJSON(line, simplifyVector = TRUE, simplifyDataFrame = FALSE)
   cmd <- msg$cmd
   if (identical(cmd, "quit")) break
   ans <- tryCatch({
