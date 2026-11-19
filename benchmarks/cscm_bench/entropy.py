@@ -265,12 +265,15 @@ def _sort_rows_by_state_and_depth(c: Counts, *, k_clusters: int = 32) -> tuple[n
         lab = np.empty(N, dtype=np.int64)
         shift_z = (mu_col @ Vt_nc.T).astype(np.float32)
         c_norm2 = (C_mat ** 2).sum(axis=1)[None, :]
-        step = 32_768
+        # Scale and log1p X_top once in-place (<= nnz elements) then project in 262,144-row CSR blocks
+        X_top_c = X_top.tocsr(copy=True)
+        r_top = np.repeat(np.arange(N, dtype=np.int64), np.diff(X_top_c.indptr)) if X_top_c.nnz > 0 else np.zeros(0, np.int64)
+        if X_top_c.nnz > 0:
+            X_top_c.data = np.log1p(X_top_c.data * inv_sf[r_top])
+        step = 262_144
         for r0 in range(0, N, step):
             r1 = min(N, r0 + step)
-            Xc = X_top[r0:r1].multiply(inv_sf[r0:r1, None]).tocsr()
-            Xc.data = np.log1p(Xc.data)
-            Zc = np.asarray(Xc @ Vt_nc.T, dtype=np.float32) - shift_z
+            Zc = np.asarray(X_top_c[r0:r1] @ Vt_nc.T, dtype=np.float32) - shift_z
             lab[r0:r1] = (((Zc ** 2).sum(axis=1)[:, None] - 2.0 * (Zc @ C_mat.T) + c_norm2)).argmin(axis=1)
 
     cl_ord = np.argsort(C_mat[:, 0], kind="stable")
@@ -321,21 +324,55 @@ def compute_stratified_enumerative_bounds(c: Counts, emp: dict[str, float]) -> d
             raw_pts.update(int(x) for x in extra_cuts if 0 <= int(x) <= N)
         pts = np.array(sorted(raw_pts), dtype=np.int64)
         Q = len(pts) - 1
-        seg_id = np.searchsorted(pts[1:], sorted_rows_of_nz, side="right")
-        seg_cnt = np.bincount(seg_id * Ga + ca, minlength=Q * Ga).reshape(Q, Ga)
-        P = np.zeros((Q + 1, Ga), dtype=np.int32)
-        np.cumsum(seg_cnt, axis=0, out=P[1:])
+        seg_id = np.searchsorted(pts[1:], sorted_rows_of_nz, side="right").astype(np.int64)
+
+        # Strip-mine across `Ga` in 65,536-column blocks so peak scratch stays < 90 MB even when Ga > 1.5M
+        edge_pos = np.zeros((Q + 1, Q + 1), dtype=np.float64)
+        g_blk = 65_536
+        if Ga <= g_blk:
+            seg_cnt = np.bincount(seg_id * Ga + ca, minlength=Q * Ga).reshape(Q, Ga)
+            P = np.zeros((Q + 1, Ga), dtype=np.int32)
+            np.cumsum(seg_cnt, axis=0, out=P[1:])
+            for p in range(Q):
+                widths = (pts[p + 1 :] - pts[p])[:, None]
+                ks = P[p + 1 :] - P[p]
+                nz_m = ks > 0
+                if np.any(nz_m):
+                    w_broad = np.broadcast_to(widths, ks.shape)
+                    c_mat = np.zeros(ks.shape, dtype=np.float64)
+                    c_mat[nz_m] = log2_binom(w_broad[nz_m], ks[nz_m])
+                    edge_pos[p, p + 1 :] = c_mat.sum(axis=1)
+        else:
+            uk_sg, cnt_sg = np.unique(seg_id * np.int64(Ga) + ca, return_counts=True)
+            u_seg = uk_sg // np.int64(Ga)
+            u_col = uk_sg % np.int64(Ga)
+            col_order = np.argsort(u_col, kind="stable")
+            u_col_s = u_col[col_order]
+            u_seg_s = u_seg[col_order]
+            cnt_s = cnt_sg[col_order].astype(np.int32)
+            for g0 in range(0, Ga, g_blk):
+                g1 = min(Ga, g0 + g_blk)
+                bw = g1 - g0
+                lo_i = int(np.searchsorted(u_col_s, g0, side="left"))
+                hi_i = int(np.searchsorted(u_col_s, g1, side="left"))
+                P_b = np.zeros((Q + 1, bw), dtype=np.int32)
+                if hi_i > lo_i:
+                    P_b[u_seg_s[lo_i:hi_i] + 1, u_col_s[lo_i:hi_i] - g0] = cnt_s[lo_i:hi_i]
+                np.cumsum(P_b[1:], axis=0, out=P_b[1:])
+                for p in range(Q):
+                    widths = (pts[p + 1 :] - pts[p])[:, None]
+                    ks = P_b[p + 1 :] - P_b[p]
+                    nz_m = ks > 0
+                    if np.any(nz_m):
+                        w_broad = np.broadcast_to(widths, ks.shape)
+                        c_mat = np.zeros(ks.shape, dtype=np.float64)
+                        c_mat[nz_m] = log2_binom(w_broad[nz_m], ks[nz_m])
+                        edge_pos[p, p + 1 :] += c_mat.sum(axis=1)
 
         Edge = np.full((Q + 1, Q + 1), np.inf, dtype=np.float64)
         for p in range(Q):
-            widths = (pts[p + 1 :] - pts[p])[:, None]
-            ks = P[p + 1 :] - P[p]
-            nz_m = ks > 0
-            w_broad = np.broadcast_to(widths, ks.shape)
-            c_mat = np.zeros(ks.shape, dtype=np.float64)
-            c_mat[nz_m] = log2_binom(w_broad[nz_m], ks[nz_m])
-            row_fact = gammaln(widths[:, 0] + 1.0) / LN2
-            Edge[p, p + 1 :] = c_mat.sum(axis=1) - row_fact
+            row_fact = gammaln((pts[p + 1 :] - pts[p]) + 1.0) / LN2
+            Edge[p, p + 1 :] = edge_pos[p, p + 1 :] - row_fact
 
         dp_prev = Edge[0].copy()
         best_bits = (dp_prev[Q] + logN_fact + base_const + 4.0) / nnz
@@ -364,11 +401,17 @@ def compute_stratified_enumerative_bounds(c: Counts, emp: dict[str, float]) -> d
     for br in cands_u:
         u_pts = np.r_[np.arange(0, N, br, dtype=np.int64), N]
         nb = len(u_pts) - 1
-        b_id = s_rows_sp // br
-        k_bg = np.bincount(b_id * Ga + ca, minlength=nb * Ga).reshape(nb, Ga)
+        b_id = (s_rows_sp // br).astype(np.int64)
         n_b = np.diff(u_pts)
-        nz_m = k_bg > 0
-        pos_data = float(np.sum(log2_binom(np.broadcast_to(n_b[:, None], k_bg.shape)[nz_m], k_bg[nz_m])))
+        # Sparse nonzero `(b, g)` counting: O(nnz) memory even when nb * Ga > 10^10 (e.g. N=42M Stereo-seq)
+        if nb * Ga <= 8_000_000:
+            k_bg = np.bincount(b_id * Ga + ca, minlength=nb * Ga).reshape(nb, Ga)
+            nz_m = k_bg > 0
+            pos_data = float(np.sum(log2_binom(np.broadcast_to(n_b[:, None], k_bg.shape)[nz_m], k_bg[nz_m])))
+        else:
+            uk, k_nz = np.unique(b_id * np.int64(Ga) + ca, return_counts=True)
+            b_nz = uk // np.int64(Ga)
+            pos_data = float(np.sum(log2_binom(n_b[b_nz], k_nz)))
         split_hdr = 0.0 if nb == 1 else float(np.sum(log2_binom(kg_act + nb - 1, nb - 1)))
         row_restore = 0.0 if nb == 1 else float((gammaln(N + 1.0) - gammaln(n_b + 1.0).sum()) / LN2)
         tot_u = (pos_data + base_const + 4.0 + split_hdr + row_restore) / nnz
@@ -563,7 +606,7 @@ def nb_eval(c: Counts, p: NBParams, lab: np.ndarray, *, threads: int = 4) -> tup
     th = p.theta
     pos_cell = np.empty(c.N, dtype=np.float64)
     val_cell = np.empty(c.N, dtype=np.float64)
-    step = max(1, int(4_000_000 // max(len(p.genes), 1)))
+    step = max(256, int(16_000_000 // max(len(p.genes), 1)))
     nt = max(1, int(threads))
 
     def block(c0: int) -> None:
@@ -899,7 +942,9 @@ def measure_archival_containers(
 ) -> dict[str, dict[str, Any]]:
     """Build and measure on-disk container sizes (`bytes`, `bits/nnz`, `ratio_to_level2`, `write_s`)."""
     import anndata as ad
+    import h5py
     import pandas as pd
+    import zarr
 
     import cscm
 
@@ -908,8 +953,9 @@ def measure_archival_containers(
     csr_i32.sort_indices()
     n_obs, n_vars = csr_i32.shape
     nnz = max(int(csr_i32.nnz), 1)
-    obs_df = obs.copy() if obs is not None else pd.DataFrame(index=[f"c{i}" for i in range(n_obs)])
-    var_df = var.copy() if var is not None else pd.DataFrame(index=[f"g{j}" for j in range(n_vars)])
+    has_meta = obs is not None or var is not None
+    obs_df = (obs.copy() if obs is not None else pd.DataFrame(index=[f"c{i}" for i in range(n_obs)])) if has_meta else None
+    var_df = (var.copy() if var is not None else pd.DataFrame(index=[f"g{j}" for j in range(n_vars)])) if has_meta else None
 
     out: dict[str, dict[str, Any]] = {}
 
@@ -925,57 +971,110 @@ def measure_archival_containers(
             entry["ratio_to_level2_floor"] = bpn / level2_bits_per_nnz
         out[name] = entry
 
+    z_major = int(str(getattr(zarr, "__version__", "2")).split(".")[0])
+
+    def _write_csr_zarr_elem(path: Path, compression: str) -> None:
+        zg = zarr.open_group(str(path), mode="w")
+        if z_major >= 3:
+            if compression == "none":
+                comp_kw: dict[str, Any] = {"compressors": ()}
+            else:
+                from zarr.codecs import BloscCodec
+
+                comp_kw = {"compressors": (BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle"),)}
+        else:
+            if compression == "none":
+                comp_kw = {"compressor": None}
+            else:
+                import numcodecs
+
+                comp_kw = {"compressor": numcodecs.Blosc(cname="zstd", clevel=3, shuffle=numcodecs.Blosc.BITSHUFFLE)}
+
+        def _cb(write_func, store, elem_name, elem, dataset_kwargs, iospec):
+            del iospec
+            if elem_name in ("/X", "X") or str(elem_name).startswith(("/X/", "X/")):
+                dataset_kwargs = {**dataset_kwargs, **comp_kw}
+            return write_func(store, elem_name, elem, dataset_kwargs=dataset_kwargs)
+
+        ad.experimental.write_dispatched(zg, "X", csr_i32, callback=_cb)
+
     with tempfile.TemporaryDirectory(prefix="cscm_bench_containers_") as td:
         root = Path(td)
         if include_cscm:
             t0 = time.perf_counter()
             raw_m = cscm.CSCMMatrix(csr_i32, dtype=np.int32)
-            ac = ad.AnnData(X=raw_m, obs=obs_df, var=var_df)
             p_ch5 = root / "cscm.h5ad"
-            ac.write_h5ad(p_ch5)
+            if has_meta:
+                ac = ad.AnnData(X=raw_m, obs=obs_df, var=var_df)
+                ac.write_h5ad(p_ch5)
+            else:
+                with h5py.File(p_ch5, "w") as hf:
+                    ad.io.write_elem(hf, "X", raw_m)
             fsync_tree(p_ch5)
             _rec("cscm-h5ad", p_ch5, time.perf_counter() - t0)
 
             t0 = time.perf_counter()
             p_czr = root / "cscm.zarr"
-            ac.write_zarr(p_czr)
+            if has_meta:
+                ac.write_zarr(p_czr)
+            else:
+                zg_c = zarr.open_group(str(p_czr), mode="w")
+                ad.io.write_elem(zg_c, "X", raw_m)
             fsync_tree(p_czr)
             _rec("cscm-zarr", p_czr, time.perf_counter() - t0)
 
-        a_csr = ad.AnnData(X=csr_i32, obs=obs_df, var=var_df)
+        a_csr = ad.AnnData(X=csr_i32, obs=obs_df, var=var_df) if has_meta else None
 
         # Uncompressed h5ad
         t0 = time.perf_counter()
         p_h5 = root / "csr.h5ad"
-        a_csr.write_h5ad(p_h5)
+        if a_csr is not None:
+            a_csr.write_h5ad(p_h5)
+        else:
+            with h5py.File(p_h5, "w") as hf:
+                ad.io.write_elem(hf, "X", csr_i32)
         fsync_tree(p_h5)
         _rec("csr-h5ad", p_h5, time.perf_counter() - t0)
 
         # Archival h5ad gzip-4
         t0 = time.perf_counter()
         p_gz = root / "csr_gzip4.h5ad"
-        a_csr.write_h5ad(p_gz, compression="gzip", compression_opts=4)
+        if a_csr is not None:
+            a_csr.write_h5ad(p_gz, compression="gzip", compression_opts=4)
+        else:
+            with h5py.File(p_gz, "w") as hf:
+                ad.io.write_elem(hf, "X", csr_i32, dataset_kwargs={"compression": "gzip", "compression_opts": 4})
         fsync_tree(p_gz)
         _rec("csr-h5ad-gzip4", p_gz, time.perf_counter() - t0)
 
         # Archival h5ad lzf
         t0 = time.perf_counter()
         p_lzf = root / "csr_lzf.h5ad"
-        a_csr.write_h5ad(p_lzf, compression="lzf")
+        if a_csr is not None:
+            a_csr.write_h5ad(p_lzf, compression="lzf")
+        else:
+            with h5py.File(p_lzf, "w") as hf:
+                ad.io.write_elem(hf, "X", csr_i32, dataset_kwargs={"compression": "lzf"})
         fsync_tree(p_lzf)
         _rec("csr-h5ad-lzf", p_lzf, time.perf_counter() - t0)
 
         # Uncompressed zarr
         t0 = time.perf_counter()
         p_zr = root / "csr.zarr"
-        write_anndata_zarr_controlled(a_csr, p_zr, compression="none")
+        if a_csr is not None:
+            write_anndata_zarr_controlled(a_csr, p_zr, compression="none")
+        else:
+            _write_csr_zarr_elem(p_zr, compression="none")
         fsync_tree(p_zr)
         _rec("csr-zarr", p_zr, time.perf_counter() - t0)
 
         # Archival zarr blosc-zstd
         t0 = time.perf_counter()
         p_zstd = root / "csr_zstd.zarr"
-        write_anndata_zarr_controlled(a_csr, p_zstd, compression="zstd")
+        if a_csr is not None:
+            write_anndata_zarr_controlled(a_csr, p_zstd, compression="zstd")
+        else:
+            _write_csr_zarr_elem(p_zstd, compression="zstd")
         fsync_tree(p_zstd)
         _rec("csr-zarr-zstd", p_zstd, time.perf_counter() - t0)
 
@@ -989,22 +1088,81 @@ def measure_archival_containers(
             )
 
         if include_bpcells:
-            from .adapters.bpcells import BPCellsAdapter, probe_bpcells_runtime
+            from .adapters.bpcells import BPCellsWorkerBridge, probe_bpcells_runtime
 
             ok, _ = probe_bpcells_runtime()
             if ok:
-                from .data import make_ephemeral_bundle_from_csr
+                br = BPCellsWorkerBridge(threads=max(1, int(threads or 4)))
+                try:
+                    bp_src = root / "_bp_unpacked_src"
+                    if csr_i32.nnz >= 1_500_000_000 or n_obs >= 5_000_000:
+                        ch_step = 2_000_000 if n_obs >= 5_000_000 else 200_000
+                        ch_dirs: list[str] = []
+                        for ci, r0 in enumerate(range(0, n_obs, ch_step)):
+                            r1 = min(n_obs, r0 + ch_step)
+                            sub_c = csr_i32[r0:r1]
+                            ch_d = root / f"_bp_ch_{ci}"
+                            cip_s = br.write_bin(f"cip_{ci}", sub_c.indptr.astype(np.int32))
+                            cidx_s = br.write_bin(f"cidx_{ci}", sub_c.indices.astype(np.int32))
+                            cdat_s = br.write_bin(f"cdat_{ci}", sub_c.data.astype(np.float64))
+                            try:
+                                br.request(
+                                    {
+                                        "cmd": "stage_source",
+                                        "src_dir": str(ch_d),
+                                        "indptr": cip_s,
+                                        "indices": cidx_s,
+                                        "data": cdat_s,
+                                        "n_obs": r1 - r0,
+                                        "n_vars": n_vars,
+                                    }
+                                )
+                            finally:
+                                for ts in (cip_s, cidx_s, cdat_s):
+                                    Path(ts["file"]).unlink(missing_ok=True)
+                            ch_dirs.append(str(ch_d))
+                        br.request({"cmd": "merge_source_chunks", "chunk_dirs": ch_dirs, "src_dir": str(bp_src)})
+                    else:
+                        ip_s = br.write_bin("src_ip", csr_i32.indptr.astype(np.int32))
+                        idx_s = br.write_bin("src_idx", csr_i32.indices.astype(np.int32))
+                        dat_s = br.write_bin("src_dat", csr_i32.data.astype(np.float64))
+                        try:
+                            br.request(
+                                {
+                                    "cmd": "stage_source",
+                                    "src_dir": str(bp_src),
+                                    "indptr": ip_s,
+                                    "indices": idx_s,
+                                    "data": dat_s,
+                                    "n_obs": n_obs,
+                                    "n_vars": n_vars,
+                                }
+                            )
+                        finally:
+                            for ts in (ip_s, idx_s, dat_s):
+                                Path(ts["file"]).unlink(missing_ok=True)
 
-                eb = make_ephemeral_bundle_from_csr(csr_i32, root / "ephem_bundle")
-                for sys_name in ("bpcells-cell", "bpcells-feature", "bpcells-cell-h5", "bpcells-feature-h5"):
-                    adp = BPCellsAdapter(sys_name)
-                    try:
+                    for sys_name, orient, backend in (
+                        ("bpcells-cell", "cell", "dir"),
+                        ("bpcells-feature", "feature", "dir"),
+                        ("bpcells-cell-h5", "cell", "h5"),
+                        ("bpcells-feature-h5", "feature", "h5"),
+                    ):
                         st_dir = root / sys_name
-                        t0 = time.perf_counter()
-                        adp.ingest_chunks(eb, st_dir)
-                        el = time.perf_counter() - t0
-                        _rec(sys_name, st_dir, el)
-                    finally:
-                        adp.close()
+                        st_dir.mkdir(parents=True, exist_ok=True)
+                        dst_p = st_dir / ("bpcells.h5" if backend == "h5" else "bpcells_dir")
+                        _, el, _, _, _ = br.run_timed(
+                            "write",
+                            {
+                                "src_dir": str(bp_src),
+                                "dst": str(dst_p),
+                                "orient": orient,
+                                "backend": backend,
+                                "tmp_dir": str(st_dir / "_tmp_w"),
+                            },
+                        )
+                        _rec(sys_name, dst_p, el)
+                finally:
+                    br.close()
 
     return out

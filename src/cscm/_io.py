@@ -48,7 +48,7 @@ ENCODING_VERSION = "1.0.0"
 
 _PREAD_PIECE_BYTES = 16 << 20  # 16 MiB per pread task
 _PREAD_MIN_BYTES = 4 << 20  # >= 4 MiB triggers parallel pread
-_ZARR_CHUNK_BYTES = 32 << 20  # 32 MiB unfiltered byte chunks
+_ZARR_CHUNK_BYTES = 4 << 20  # 4 MiB unfiltered byte chunks for large stores
 
 # Session-scoped weak caches for HDF5 / Zarr shared-`Store` deduplication across X & layers
 _H5_WRITE_SEEN: weakref.WeakKeyDictionary[Store, dict[int, tuple[str, str]]] = weakref.WeakKeyDictionary()
@@ -79,7 +79,14 @@ def _is_zarr_group(obj: Any) -> bool:
 def _zarr_create_u8_1d(grp: Any, name: str, data_mv: memoryview | np.ndarray, *, chunk_len: int) -> None:
     arr = np.frombuffer(data_mv, dtype=np.uint8)
     n = len(arr)
-    chunks = (max(1, min(n, chunk_len)),)
+    if n <= 0:
+        eff_chunk = 1
+    elif chunk_len >= _ZARR_CHUNK_BYTES and n <= (64 << 20):
+        # Partition stores <= 64 MiB into <= 16 even chunks (>= 64 KiB) to eliminate Zarr tail-chunk zero padding
+        eff_chunk = min(n, max(64 << 10, (n + 15) // 16))
+    else:
+        eff_chunk = min(n, chunk_len)
+    chunks = (max(1, eff_chunk),)
     if name in grp:
         del grp[name]
     import zarr
@@ -238,7 +245,7 @@ def _read_zarr_store(grp: Any, *, verify_checksum: bool = True) -> Store:
     data_arr[d_size:] = 0
     if d_size > 0:
         chunk_len = int(ds_data.chunks[0]) if getattr(ds_data, "chunks", None) else _ZARR_CHUNK_BYTES
-        chunk_len = max(chunk_len, 1 << 20)
+        chunk_len = max(chunk_len, 64 << 10)
         spans = [(lo, min(lo + chunk_len, d_size)) for lo in range(0, d_size, chunk_len)]
         nt = min(16, get_num_threads(), len(spans))
         if nt <= 1:
