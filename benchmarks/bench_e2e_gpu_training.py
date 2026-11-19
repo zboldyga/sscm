@@ -261,36 +261,60 @@ class SciPyCSRDenseDataset(Dataset):
 
 
 class H5ADCSRDenseDataset(Dataset):
-    """On-disk `.h5ad` CSR Dataset (`h5py` per-worker lazy file handle, sorted-chunk row reads)."""
+    """On-disk `.h5ad` CSR Dataset (`h5py` per-thread lazy file handle, read-only without SWMR conflict)."""
 
     def __init__(self, h5_path: str, n_rows: int, n_cols: int, hvg_cols: np.ndarray) -> None:
         self.h5_path = h5_path
         self.n_rows = n_rows
         self.n_cols = n_cols
         self.hvg_cols = np.ascontiguousarray(hvg_cols)
-        self._f: h5py.File | None = None
-        self._indptr: np.ndarray | None = None
+        self._col_map = np.full(self.n_cols, -1, dtype=np.int32)
+        self._col_map[self.hvg_cols] = np.arange(len(self.hvg_cols), dtype=np.int32)
+        with h5py.File(self.h5_path, "r") as f0:
+            self._indptr = np.asarray(f0["X/indptr"][:])
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._open_files: list[h5py.File] = []
 
     def __len__(self) -> int:
         return self.n_rows
 
-    def _ensure_open(self) -> None:
-        if self._f is None:
-            self._f = h5py.File(self.h5_path, "r", swmr=True)
-            self._indptr = self._f["X/indptr"][:]
+    def _get_file(self) -> h5py.File:
+        fh = getattr(self._tls, "fh", None)
+        if fh is None or not bool(fh.id):
+            fh = h5py.File(self.h5_path, "r")
+            self._tls.fh = fh
+            with self._lock:
+                self._open_files.append(fh)
+        return fh
+
+    def close(self) -> None:
+        with self._lock:
+            files = list(self._open_files)
+            self._open_files.clear()
+        for fh in files:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __getitems__(self, indices: list[int]) -> torch.Tensor:
-        self._ensure_open()
-        assert self._f is not None and self._indptr is not None
-        ds_idx = self._f["X/indices"]
-        ds_dat = self._f["X/data"]
+        fh = self._get_file()
+        ds_idx = fh["X/indices"]
+        ds_dat = fh["X/data"]
         B = len(indices)
         out = np.zeros((B, len(self.hvg_cols)), dtype=np.float32)
-        col_map = np.full(self.n_cols, -1, dtype=np.int32)
-        col_map[self.hvg_cols] = np.arange(len(self.hvg_cols), dtype=np.int32)
+        col_map = self._col_map
+        indptr = self._indptr
         for bi, r in enumerate(indices):
-            p0 = int(self._indptr[r])
-            p1 = int(self._indptr[r + 1])
+            p0 = int(indptr[r])
+            p1 = int(indptr[r + 1])
             if p1 > p0:
                 cols = ds_idx[p0:p1]
                 mapped = col_map[cols]
@@ -336,19 +360,77 @@ class SciPyCSRTokenDataset(Dataset):
         return torch.from_numpy(gids), torch.from_numpy(vals), torch.from_numpy(lens)
 
 
-def make_torch_batch_loader(dataset: Dataset, batch_size: int, num_workers: int, seed: int = 0) -> DataLoader:
-    gen = torch.Generator()
-    gen.manual_seed(seed)
-    sampler = BatchSampler(RandomSampler(dataset, generator=gen), batch_size=batch_size, drop_last=True)
-    return DataLoader(
-        dataset,
-        batch_sampler=sampler,
-        collate_fn=lambda x: x,  # `__getitems__` already returns a collated batch!
-        num_workers=num_workers,
-        pin_memory=True,
-        persistent_workers=(num_workers > 0),
-        prefetch_factor=(2 if num_workers > 0 else None),
-    )
+def _pin_batch(batch: Any) -> Any:
+    if not torch.cuda.is_available():
+        return batch
+    if isinstance(batch, torch.Tensor):
+        return batch.pin_memory()
+    if isinstance(batch, tuple):
+        return tuple(x.pin_memory() if isinstance(x, torch.Tensor) else x for x in batch)
+    return batch
+
+
+class _ThreadedPrefetchBatchLoader:
+    """Fork-free multi-threaded batch prefetcher with pinned host memory.
+
+    Avoids `os.fork()` inside processes where CUDA, OpenMP, HDF5, and Rust `rayon`
+    thread pools are active while overlapping GIL-releasing SciPy/NumPy/HDF5 batch
+    construction and `cudaHostAlloc` pinning with GPU training steps.
+    """
+
+    def __init__(self, dataset: Any, batch_size: int, num_workers: int, seed: int = 0) -> None:
+        self.dataset = dataset
+        self.batch_size = int(batch_size)
+        self.num_workers = max(0, int(num_workers))
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def __len__(self) -> int:
+        return len(self.dataset) // self.batch_size
+
+    def __iter__(self):
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        gen = torch.Generator()
+        gen.manual_seed(self.seed + self._epoch)
+        self._epoch += 1
+        sampler = BatchSampler(RandomSampler(self.dataset, generator=gen), batch_size=self.batch_size, drop_last=True)
+        batch_lists = list(sampler)
+        if not batch_lists:
+            return
+
+        if self.num_workers <= 0:
+            for idxs in batch_lists:
+                yield _pin_batch(self.dataset.__getitems__(idxs))
+            return
+
+        def _fetch(idxs: list[int]) -> Any:
+            return _pin_batch(self.dataset.__getitems__(idxs))
+
+        max_inflight = max(2, self.num_workers * 2)
+        ex = ThreadPoolExecutor(max_workers=self.num_workers)
+        q: deque[Any] = deque()
+        nxt = 0
+        try:
+            while nxt < len(batch_lists) and len(q) < max_inflight:
+                q.append(ex.submit(_fetch, batch_lists[nxt]))
+                nxt += 1
+            while q:
+                fut = q.popleft()
+                item = fut.result()
+                if nxt < len(batch_lists):
+                    q.append(ex.submit(_fetch, batch_lists[nxt]))
+                    nxt += 1
+                yield item
+        finally:
+            for fut in q:
+                fut.cancel()
+            ex.shutdown(wait=True, cancel_futures=True)
+
+
+def make_torch_batch_loader(dataset: Dataset, batch_size: int, num_workers: int, seed: int = 0) -> Any:
+    return _ThreadedPrefetchBatchLoader(dataset, batch_size=batch_size, num_workers=num_workers, seed=seed)
 
 
 # ------------------------------------------------------------------ Training Loop Harness
@@ -463,6 +545,9 @@ def run_vae_benchmark(
     print(f"  [VAE | {label:22s}] {cells_per_s:9,.0f} cells/s | {sec_per_epoch:6.2f} s/ep | "
           f"step={mean_step_ms:6.2f}ms (wait {100*out['data_wait_frac']:4.1f}%) | "
           f"SM={gpu_sm_pct:4.1f}% | VRAM={peak_vram:6.0f}MB | H2D={h2d_mb_per_batch:5.2f}MB/b", flush=True)
+    close_it = getattr(it, "close", None)
+    if callable(close_it):
+        close_it()
     del model, opt, it
     return out
 
@@ -583,6 +668,9 @@ def run_transformer_benchmark(
     print(f"  [TF  | {label:22s}] {cells_per_s:9,.0f} cells/s ({tokens_per_s / 1e6:5.2f}M tok/s) | "
           f"{sec_per_epoch:6.2f} s/ep | step={mean_step_ms:6.2f}ms (wait {100*out['data_wait_frac']:4.1f}%) | "
           f"SM={gpu_sm_pct:4.1f}% | VRAM={peak_vram:6.0f}MB | H2D={h2d_mb_per_batch:5.2f}MB/b", flush=True)
+    close_it = getattr(it, "close", None)
+    if callable(close_it):
+        close_it()
     del model, opt, it
     return out
 

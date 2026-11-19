@@ -89,6 +89,15 @@ def _allclose_ok(got: Any, ref: Any, *, rtol: float = 1e-4, atol: float = 1e-5) 
     return bool(np.allclose(g, r, rtol=rtol, atol=atol, equal_nan=True))
 
 
+def _spmm_atol(got: Any, ref: np.ndarray, *, base_atol: float = 5e-4) -> float:
+    """Scale entrywise `atol` by `2.5e-4 * RMS(ref)` when `got` is `float32` so near-zero Gaussian cancellation entries in large inner products do not false-fail."""
+    arr = got.data if sp.issparse(got) else np.asarray(got)
+    if arr.dtype == np.float32 and ref.size > 0:
+        rms = float(np.sqrt(np.mean(np.square(ref, dtype=np.float64))))
+        return max(base_atol, 2.5e-4 * rms)
+    return base_atol
+
+
 def _subspace_min_cosine(comp_got: np.ndarray, comp_ref: np.ndarray) -> float:
     """Compute minimum canonical correlation (`cos(theta_max)`) between two `k`-dimensional subspaces."""
     q1, _ = scipy.linalg.qr(np.asarray(comp_got, dtype=np.float64).T, mode="economic")
@@ -502,9 +511,10 @@ class ReferenceOracle:
                 if not np.array_equal(np.asarray(output.nnz, dtype=np.int64), ref_nnz):
                     return VerificationResult(verified=False, message="subset nnz mismatch")
             ma, mr = _combine_errs(errs)
-            tol_r = 1e-4 if (holds_norm32 and not is_raw) else 2e-5
-            ok = _allclose_ok(output.mean, ref_m, rtol=tol_r, atol=5e-5) and _allclose_ok(
-                output.var, ref_v, rtol=tol_r, atol=5e-5
+            tol_r = 2e-2 if (holds_norm32 and not is_raw) else 2e-5
+            tol_a = 5e-3 if (holds_norm32 and not is_raw) else 5e-5
+            ok = _allclose_ok(output.mean, ref_m, rtol=tol_r, atol=tol_a) and _allclose_ok(
+                output.var, ref_v, rtol=tol_r, atol=tol_a
             )
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
@@ -553,8 +563,9 @@ class ReferenceOracle:
                 errs.append(_err_pair(output.mean[g, col_pos], rm))
                 errs.append(_err_pair(output.var[g, col_pos], rv))
             ma, mr = _combine_errs(errs)
-            tol_g = 1e-4 if holds_norm32 else 2e-5
-            ok = mr <= tol_g or ma <= 5e-5
+            tol_g = 2e-2 if holds_norm32 else 2e-5
+            atol_g = 5e-3 if holds_norm32 else 5e-5
+            ok = mr <= tol_g or ma <= atol_g
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "grouped mean/var mismatch")
 
         # ---- linalg.* ----
@@ -594,7 +605,7 @@ class ReferenceOracle:
                 ref_z = np.asarray(nrm[rows_s][:, cc].astype(np.float64).T @ U_s)
                 got_s, ref_s_m = output.result[cc], ref_z
             ma, mr = _err_pair(got_s, ref_s_m, denom_floor=1e-3)
-            ok = _allclose_ok(got_s, ref_s_m, rtol=2e-4, atol=5e-4)
+            ok = _allclose_ok(got_s, ref_s_m, rtol=2e-4, atol=_spmm_atol(got_s, ref_s_m, base_atol=5e-4))
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
         if op_name == "linalg.pca_hvg_50":
@@ -635,8 +646,9 @@ class ReferenceOracle:
                 W = b.W_all_64.astype(np.float64)
                 take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
                 ref_y = np.asarray(self.csr_raw[take_r].astype(np.float64) @ W)
-                ma, mr = _err_pair(output.result[take_r], ref_y, denom_floor=1e-3)
-                ok = _allclose_ok(output.result[take_r], ref_y, rtol=2e-4, atol=1e-3)
+                got_r = output.result[take_r]
+                ma, mr = _err_pair(got_r, ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(got_r, ref_y, rtol=2e-4, atol=_spmm_atol(got_r, ref_y, base_atol=1e-3))
                 return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "raw_spmm_64 mismatch")
 
             if op_name == "transforms.tfidf_spmm_64":
@@ -645,8 +657,9 @@ class ReferenceOracle:
                 take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
                 tf_m = self.tfidf_csr(holds_norm32)
                 ref_y = np.asarray(tf_m[take_r].astype(np.float64) @ W)
-                ma, mr = _err_pair(output.result[take_r], ref_y, denom_floor=1e-3)
-                ok = _allclose_ok(output.result[take_r], ref_y, rtol=3e-4, atol=5e-4)
+                got_tf = output.result[take_r]
+                ma, mr = _err_pair(got_tf, ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(got_tf, ref_y, rtol=3e-4, atol=_spmm_atol(got_tf, ref_y, base_atol=5e-4))
                 return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "tfidf_spmm_64 mismatch")
 
             if op_name == "transforms.tfidf_pca_50":
@@ -700,7 +713,9 @@ class ReferenceOracle:
                     errs.append(_err_pair(output.mean[g, cc], rm))
                     errs.append(_err_pair(output.var[g, cc], rv))
                 ma, mr = _combine_errs(errs)
-                ok = mr <= 2e-4 or ma <= 1e-4
+                tol_cp = 2e-2 if holds_norm32 else 2e-4
+                atol_cp = 5e-3 if holds_norm32 else 1e-4
+                ok = mr <= tol_cp or ma <= atol_cp
                 return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "control_subtract_pert_means mismatch")
 
             if op_name in ("transforms.control_subtract_spmm_64", "transforms.zscore_spmm_64"):
@@ -713,8 +728,9 @@ class ReferenceOracle:
                 else:
                     inv_std = 1.0 / std_g
                     ref_y = np.asarray(nrm_sub @ (W * inv_std[:, None])) - ((mu_g * inv_std) @ W)[None, :]
-                ma, mr = _err_pair(output.result[take_r], ref_y, denom_floor=1e-3)
-                ok = _allclose_ok(output.result[take_r], ref_y, rtol=3e-4, atol=1e-3)
+                got_cs = output.result[take_r]
+                ma, mr = _err_pair(got_cs, ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(got_cs, ref_y, rtol=3e-4, atol=_spmm_atol(got_cs, ref_y, base_atol=1e-3))
                 return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
             if op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):

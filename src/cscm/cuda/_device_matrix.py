@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import ctypes
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -440,6 +441,7 @@ class DeviceCSCMMatrix:
         )
         self.backend = self._dev_store.backend
         self._col_map_cache: _ColMapping | None = None
+        self._cached_col_pipes: dict[tuple[bytes | None, bool], tuple[_ColMapping, Any, list[Any], bool]] = {}
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -543,6 +545,7 @@ class DeviceCSCMMatrix:
                     target._cpu = res
                     target._dev_store = dev_res._dev_store
                     target._col_map_cache = None
+                    target._cached_col_pipes.clear()
                     return target
             return dev_res
         return res
@@ -604,6 +607,52 @@ class DeviceCSCMMatrix:
             eff_cols = base._col_idx[extra_cols]
         return self._dev_store.col_mapping(eff_cols)
 
+    def _get_or_build_col_pipe(
+        self,
+        base: CSCMMatrix,
+        col_sel: np.ndarray | None,
+        pipe_row_sel: np.ndarray | None,
+        *,
+        force_f64_vt: bool,
+    ) -> tuple[_ColMapping, Any, list[Any], bool]:
+        ds = self._dev_store
+        if pipe_row_sel is None and base is self._cpu and not self._cpu._T:
+            col_key = None if col_sel is None else hashlib.blake2b(col_sel.tobytes(), digest_size=16).digest()
+            cache_key = (col_key, bool(force_f64_vt))
+            hit = self._cached_col_pipes.get(cache_key)
+            if hit is not None:
+                return hit
+            # Upload on default stream and synchronize once so cached device pointers are visible to all CUDA streams
+            with self.backend.stream_context(None):
+                cmap = self._base_col_map(base, col_sel)
+                pipe_for_cols = base._pipe if col_sel is None else base._pipe.slice_pipeline(None, col_sel)
+                pipe_d, keepalive, nz_only = _prepare_pipe_struct(
+                    self.backend,
+                    pipe_for_cols,
+                    ds.src_of_stored_h,
+                    cmap,
+                    None,
+                    force_f64_vt=force_f64_vt,
+                )
+                self.backend.sync()
+            entry = (cmap, pipe_d, keepalive, nz_only)
+            if len(self._cached_col_pipes) >= 4:
+                self._cached_col_pipes.pop(next(iter(self._cached_col_pipes)))
+            self._cached_col_pipes[cache_key] = entry
+            return entry
+
+        cmap = self._base_col_map(base, col_sel)
+        pipe_for_cols = base._pipe if col_sel is None else base._pipe.slice_pipeline(None, col_sel)
+        pipe_d, keepalive, nz_only = _prepare_pipe_struct(
+            self.backend,
+            pipe_for_cols,
+            ds.src_of_stored_h,
+            cmap,
+            pipe_row_sel,
+            force_f64_vt=force_f64_vt,
+        )
+        return cmap, pipe_d, keepalive, nz_only
+
     # ------------------------------------------------------------------
     # Minibatch & Full Decoders (`T1`/`T2` Dense, `T4_csr` Sparse, `T4_tok` Tokens)
     # ------------------------------------------------------------------
@@ -635,97 +684,93 @@ class DeviceCSCMMatrix:
         use_f64 = tgt_dt == np.dtype("float64")
         kern_dt = np.float64 if use_f64 else np.float32
 
-        out = self.backend.zeros((nslot, ncol), dtype=kern_dt)
-        if nslot == 0 or ncol == 0:
-            return out.astype(tgt_dt, copy=False)
+        with self.backend.stream_context(stream):
+            out = self.backend.zeros((nslot, ncol), dtype=kern_dt)
+            if nslot == 0 or ncol == 0:
+                return out.astype(tgt_dt, copy=False)
 
-        ds = self._dev_store
-        err_d = self.backend.zeros(1, dtype=np.int32) if check_errors else None
+            ds = self._dev_store
+            err_d = self.backend.zeros(1, dtype=np.int32) if check_errors else None
 
-        # Multi-formula `vstack` matrix: bucket `row_sel` by formula in O(B) via C `bucket_rows_by_pipe`!
-        if self._cpu._multi is not None:
-            sub_mat = self._cpu if row_sel is None else self._cpu[row_sel]
-            for part, out_pos in sub_mat._iter_partitions():
-                part_dev = DeviceCSCMMatrix(part, _dev_store=ds)
-                part_dense = part_dev.read_dense(
-                    rows=None, cols=col_sel, dtype=kern_dt, stream=stream, check_errors=check_errors
-                )
-                pos_d = self.backend.asarray(out_pos, dtype=np.int64)
-                out[pos_d] = part_dense
+            # Multi-formula `vstack` matrix: bucket `row_sel` by formula in O(B) via C `bucket_rows_by_pipe`!
+            if self._cpu._multi is not None:
+                sub_mat = self._cpu if row_sel is None else self._cpu[row_sel]
+                for part, out_pos in sub_mat._iter_partitions():
+                    part_dev = DeviceCSCMMatrix(part, _dev_store=ds)
+                    part_dense = part_dev.read_dense(
+                        rows=None, cols=col_sel, dtype=kern_dt, stream=stream, check_errors=check_errors
+                    )
+                    pos_d = self.backend.asarray(out_pos, dtype=np.int64)
+                    out[pos_d] = part_dense
+                return out if tgt_dt == kern_dt else out.astype(tgt_dt)
+
+            # Single-pipeline fast path
+            base = self._cpu
+            if base._row_idx is None and row_sel is None:
+                rows_d = None
+                pipe_row_sel = None
+            elif base._row_idx is None:
+                assert row_sel is not None
+                rows_d = self.backend.asarray(row_sel, dtype=np.int32)
+                # Keep full-matrix row vectors on GPU without per-batch gather (`per_slot_row = False`)!
+                pipe_row_sel = None
+            else:
+                eff_store_rows = base._row_idx if row_sel is None else base._row_idx[row_sel]
+                rows_d = self.backend.asarray(eff_store_rows, dtype=np.int32)
+                pipe_row_sel = np.arange(nslot, dtype=np.int64) if row_sel is None else row_sel
+
+            cmap, pipe_d, keepalive, _ = self._get_or_build_col_pipe(
+                base,
+                col_sel,
+                pipe_row_sel,
+                force_f64_vt=use_f64 and base.dtype == np.dtype("float64"),
+            )
+            est_nnz = ds.mean_nnz * (ncol / max(ds.n_cols, 1))
+            nw, split = _choose_warps_and_split(nslot, est_nnz)
+            sfx = "f64" if use_f64 else "f32"
+            kname = f"cscm_dense_{nw}w_{sfx}"
+
+            self.backend.launch(
+                kname,
+                (nslot, split),
+                nw * self.backend.warp_size,
+                (
+                    ds.W,
+                    ds.nwords,
+                    ds.rg_base,
+                    ds.rec_off,
+                    ds.stored_of_row,
+                    ds.wm_arr,
+                    ds.wl_arr,
+                    ds.seg_lo,
+                    ds.n_rows,
+                    ds.S,
+                    ds.ndense,
+                    ds.RG,
+                    rows_d,
+                    nslot,
+                    cmap.colmap,
+                    cmap.seg_keep,
+                    cmap.dup_ptr,
+                    cmap.dup_cols,
+                    pipe_d,
+                    out,
+                    ncol,
+                    err_d,
+                ),
+                stream=stream,
+            )
+            _ = keepalive
+
+            # Layer-2 structured offset epilogue (`LowRankOffset` / `GroupOffset`)
+            if base._pipe.offset is not None:
+                _apply_offset_to_dense(self.backend, out, base._pipe.offset, row_sel, col_sel, stream=stream)
+
+            if err_d is not None:
+                err_val = int(self.backend.to_numpy(err_d)[0])
+                raise_if_kernel_error(err_val)
+
             return out if tgt_dt == kern_dt else out.astype(tgt_dt)
-
-        # Single-pipeline fast path
-        base = self._cpu
-        cmap = self._base_col_map(base, col_sel)
-        pipe_for_cols = base._pipe if col_sel is None else base._pipe.slice_pipeline(None, col_sel)
-
-        if base._row_idx is None and row_sel is None:
-            rows_d = None
-            pipe_row_sel = None
-        elif base._row_idx is None:
-            assert row_sel is not None
-            rows_d = self.backend.asarray(row_sel, dtype=np.int32)
-            # Keep full-matrix row vectors on GPU without per-batch gather (`per_slot_row = False`)!
-            pipe_row_sel = None
-        else:
-            eff_store_rows = base._row_idx if row_sel is None else base._row_idx[row_sel]
-            rows_d = self.backend.asarray(eff_store_rows, dtype=np.int32)
-            pipe_row_sel = np.arange(nslot, dtype=np.int64) if row_sel is None else row_sel
-
-        pipe_d, keepalive, _ = _prepare_pipe_struct(
-            self.backend,
-            pipe_for_cols,
-            ds.src_of_stored_h,
-            cmap,
-            pipe_row_sel,
-            force_f64_vt=use_f64 and base.dtype == np.dtype("float64"),
-        )
-        est_nnz = ds.mean_nnz * (ncol / max(ds.n_cols, 1))
-        nw, split = _choose_warps_and_split(nslot, est_nnz)
-        sfx = "f64" if use_f64 else "f32"
-        kname = f"cscm_dense_{nw}w_{sfx}"
-
-        self.backend.launch(
-            kname,
-            (nslot, split),
-            nw * self.backend.warp_size,
-            (
-                ds.W,
-                ds.nwords,
-                ds.rg_base,
-                ds.rec_off,
-                ds.stored_of_row,
-                ds.wm_arr,
-                ds.wl_arr,
-                ds.seg_lo,
-                ds.n_rows,
-                ds.S,
-                ds.ndense,
-                ds.RG,
-                rows_d,
-                nslot,
-                cmap.colmap,
-                cmap.seg_keep,
-                cmap.dup_ptr,
-                cmap.dup_cols,
-                pipe_d,
-                out,
-                ncol,
-                err_d,
-            ),
-            stream=stream,
-        )
-        _ = keepalive
-
-        # Layer-2 structured offset epilogue (`LowRankOffset` / `GroupOffset`)
-        if base._pipe.offset is not None:
-            _apply_offset_to_dense(self.backend, out, base._pipe.offset, row_sel, col_sel, stream=stream)
-
-        if err_d is not None:
-            err_val = int(self.backend.to_numpy(err_d)[0])
-            raise_if_kernel_error(err_val)
-
-        return out if tgt_dt == kern_dt else out.astype(tgt_dt)
 
     def read_csr(
         self,
@@ -756,140 +801,97 @@ class DeviceCSCMMatrix:
         kern_dt = np.float64 if use_f64 else np.float32
         xp = self.backend.xp
 
-        if nslot == 0 or ncol == 0:
-            ip = self.backend.zeros(nslot + 1, dtype=np.int64)
-            ix = self.backend.empty(0, dtype=np.int32)
-            iv = self.backend.empty(0, dtype=tgt_dt)
-            return ip, ix, iv
+        with self.backend.stream_context(stream):
+            if nslot == 0 or ncol == 0:
+                ip = self.backend.zeros(nslot + 1, dtype=np.int64)
+                ix = self.backend.empty(0, dtype=np.int32)
+                iv = self.backend.empty(0, dtype=tgt_dt)
+                return ip, ix, iv
 
-        if self._cpu._multi is not None:
-            # Multi-formula CSR: materialize via CPU bounded CSR view & upload cleanly
-            sub_cpu = self._cpu if row_sel is None else self._cpu[row_sel]
-            if col_sel is not None:
-                sub_cpu = sub_cpu[:, col_sel]
-            csr_h = sub_cpu.tocsr()
-            if not sort_indices:
-                pass
-            return (
-                self.backend.asarray(csr_h.indptr, dtype=np.int64),
-                self.backend.asarray(csr_h.indices, dtype=np.int32),
-                self.backend.asarray(csr_h.data, dtype=tgt_dt),
-            )
-
-        ds = self._dev_store
-        base = self._cpu
-        err_d = self.backend.zeros(1, dtype=np.int32) if check_errors else None
-
-        if base._row_idx is None and row_sel is None:
-            eff_store_rows = None
-            rows_d = None
-            pipe_row_sel = None
-        elif base._row_idx is None:
-            assert row_sel is not None
-            eff_store_rows = row_sel
-            rows_d = self.backend.asarray(row_sel, dtype=np.int32)
-            pipe_row_sel = None
-        else:
-            eff_store_rows = base._row_idx if row_sel is None else base._row_idx[row_sel]
-            rows_d = self.backend.asarray(eff_store_rows, dtype=np.int32)
-            pipe_row_sel = np.arange(nslot, dtype=np.int64) if row_sel is None else row_sel
-
-        cmap = self._base_col_map(base, col_sel)
-        pipe_for_cols = base._pipe if col_sel is None else base._pipe.slice_pipeline(None, col_sel)
-        pipe_d, keepalive, nz_only = _prepare_pipe_struct(
-            self.backend,
-            pipe_for_cols,
-            ds.src_of_stored_h,
-            cmap,
-            pipe_row_sel,
-            force_f64_vt=use_f64 and base.dtype == np.dtype("float64"),
-        )
-
-        full_unfiltered = base._col_idx is None and col_sel is None and not any(op.code == OP_GT for op in pipe_for_cols.ops)
-
-        if full_unfiltered:
-            # Exact O(1) per-cell nnz via multi-CTA GPU prefix sum (`xp.cumsum` — zero `grid=(1,)` bottleneck!)
-            out_indptr = self.backend.zeros(nslot + 1, dtype=np.int64)
-            cnnz_sub = ds.cell_nnz if rows_d is None else ds.cell_nnz[rows_d]
-            xp.cumsum(cnnz_sub.astype(np.int64), out=out_indptr[1:])
-            tot_nnz = int(self.backend.to_numpy(out_indptr[-1]))
-            out_idx = self.backend.empty(max(tot_nnz, 1), dtype=np.int32)
-            out_val = self.backend.empty(max(tot_nnz, 1), dtype=kern_dt)
-            if tot_nnz > 0:
-                nw, split = _choose_warps_and_split(nslot, ds.mean_nnz)
-                sfx = "f64" if use_f64 else "f32"
-                self.backend.launch(
-                    f"cscm_csr_{nw}w_{sfx}",
-                    (nslot, split),
-                    nw * self.backend.warp_size,
-                    (
-                        ds.W,
-                        ds.nwords,
-                        ds.rg_base,
-                        ds.rec_off,
-                        ds.stored_of_row,
-                        ds.wm_arr,
-                        ds.wl_arr,
-                        ds.seg_lo,
-                        ds.n_rows,
-                        ds.S,
-                        ds.ndense,
-                        ds.RG,
-                        rows_d,
-                        nslot,
-                        ds.src_of_stored,
-                        pipe_d,
-                        out_indptr,
-                        out_idx,
-                        out_val,
-                        err_d,
-                    ),
-                    stream=stream,
+            if self._cpu._multi is not None:
+                # Multi-formula CSR: materialize via CPU bounded CSR view & upload cleanly
+                sub_cpu = self._cpu if row_sel is None else self._cpu[row_sel]
+                if col_sel is not None:
+                    sub_cpu = sub_cpu[:, col_sel]
+                csr_h = sub_cpu.tocsr()
+                return (
+                    self.backend.asarray(csr_h.indptr, dtype=np.int64),
+                    self.backend.asarray(csr_h.indices, dtype=np.int32),
+                    self.backend.asarray(csr_h.data, dtype=tgt_dt),
                 )
-            out_idx = out_idx[:tot_nnz]
-            out_val = out_val[:tot_nnz]
-        else:
-            # Column-subsetted or `OP_GT`-filtered CSR: 2-pass count + prefix sum + fill
-            row_counts = self.backend.zeros(nslot, dtype=np.int64)
-            self.backend.launch(
-                "cscm_csr_sub_count_4w",
-                (nslot,),
-                4 * self.backend.warp_size,
-                (
-                    ds.W,
-                    ds.nwords,
-                    ds.rg_base,
-                    ds.rec_off,
-                    ds.stored_of_row,
-                    ds.wm_arr,
-                    ds.wl_arr,
-                    ds.seg_lo,
-                    ds.n_rows,
-                    ds.S,
-                    ds.ndense,
-                    ds.RG,
-                    rows_d,
-                    nslot,
-                    cmap.colmap,
-                    cmap.seg_keep,
-                    cmap.dup_ptr,
-                    cmap.dup_cols,
-                    pipe_d,
-                    int(nz_only),
-                    row_counts,
-                    err_d,
-                ),
-                stream=stream,
+
+            ds = self._dev_store
+            base = self._cpu
+            err_d = self.backend.zeros(1, dtype=np.int32) if check_errors else None
+
+            if base._row_idx is None and row_sel is None:
+                rows_d = None
+                pipe_row_sel = None
+            elif base._row_idx is None:
+                assert row_sel is not None
+                rows_d = self.backend.asarray(row_sel, dtype=np.int32)
+                pipe_row_sel = None
+            else:
+                eff_store_rows = base._row_idx if row_sel is None else base._row_idx[row_sel]
+                rows_d = self.backend.asarray(eff_store_rows, dtype=np.int32)
+                pipe_row_sel = np.arange(nslot, dtype=np.int64) if row_sel is None else row_sel
+
+            pipe_for_cols = base._pipe if col_sel is None else base._pipe.slice_pipeline(None, col_sel)
+            cmap, pipe_d, keepalive, nz_only = self._get_or_build_col_pipe(
+                base,
+                col_sel,
+                pipe_row_sel,
+                force_f64_vt=use_f64 and base.dtype == np.dtype("float64"),
             )
-            out_indptr = self.backend.zeros(nslot + 1, dtype=np.int64)
-            xp.cumsum(row_counts, out=out_indptr[1:])
-            tot_nnz = int(self.backend.to_numpy(out_indptr[-1]))
-            out_idx = self.backend.empty(max(tot_nnz, 1), dtype=np.int32)
-            out_val = self.backend.empty(max(tot_nnz, 1), dtype=kern_dt)
-            if tot_nnz > 0:
-                sfx = "f64" if use_f64 else "f32"
+
+            full_unfiltered = base._col_idx is None and col_sel is None and not any(op.code == OP_GT for op in pipe_for_cols.ops)
+
+            if full_unfiltered:
+                # Exact O(1) per-cell nnz via multi-CTA GPU prefix sum (`xp.cumsum` — zero `grid=(1,)` bottleneck!)
+                out_indptr = self.backend.zeros(nslot + 1, dtype=np.int64)
+                cnnz_sub = ds.cell_nnz if rows_d is None else ds.cell_nnz[rows_d]
+                xp.cumsum(cnnz_sub.astype(np.int64), out=out_indptr[1:])
+                tot_nnz = int(self.backend.to_numpy(out_indptr[-1]))
+                out_idx = self.backend.empty(max(tot_nnz, 1), dtype=np.int32)
+                out_val = self.backend.empty(max(tot_nnz, 1), dtype=kern_dt)
+                if tot_nnz > 0:
+                    nw, split = _choose_warps_and_split(nslot, ds.mean_nnz)
+                    sfx = "f64" if use_f64 else "f32"
+                    self.backend.launch(
+                        f"cscm_csr_{nw}w_{sfx}",
+                        (nslot, split),
+                        nw * self.backend.warp_size,
+                        (
+                            ds.W,
+                            ds.nwords,
+                            ds.rg_base,
+                            ds.rec_off,
+                            ds.stored_of_row,
+                            ds.wm_arr,
+                            ds.wl_arr,
+                            ds.seg_lo,
+                            ds.n_rows,
+                            ds.S,
+                            ds.ndense,
+                            ds.RG,
+                            rows_d,
+                            nslot,
+                            ds.src_of_stored,
+                            pipe_d,
+                            out_indptr,
+                            out_idx,
+                            out_val,
+                            err_d,
+                        ),
+                        stream=stream,
+                    )
+                out_idx = out_idx[:tot_nnz]
+                out_val = out_val[:tot_nnz]
+            else:
+                # Column-subsetted or `OP_GT`-filtered CSR: 2-pass count + prefix sum + fill
+                row_counts = self.backend.zeros(nslot, dtype=np.int64)
                 self.backend.launch(
-                    f"cscm_csr_sub_fill_4w_{sfx}",
+                    "cscm_csr_sub_count_4w",
                     (nslot,),
                     4 * self.backend.warp_size,
                     (
@@ -913,36 +915,73 @@ class DeviceCSCMMatrix:
                         cmap.dup_cols,
                         pipe_d,
                         int(nz_only),
-                        out_indptr,
-                        out_idx,
-                        out_val,
+                        row_counts,
                         err_d,
                     ),
                     stream=stream,
                 )
-            out_idx = out_idx[:tot_nnz]
-            out_val = out_val[:tot_nnz]
+                out_indptr = self.backend.zeros(nslot + 1, dtype=np.int64)
+                xp.cumsum(row_counts, out=out_indptr[1:])
+                tot_nnz = int(self.backend.to_numpy(out_indptr[-1]))
+                out_idx = self.backend.empty(max(tot_nnz, 1), dtype=np.int32)
+                out_val = self.backend.empty(max(tot_nnz, 1), dtype=kern_dt)
+                if tot_nnz > 0:
+                    sfx = "f64" if use_f64 else "f32"
+                    self.backend.launch(
+                        f"cscm_csr_sub_fill_4w_{sfx}",
+                        (nslot,),
+                        4 * self.backend.warp_size,
+                        (
+                            ds.W,
+                            ds.nwords,
+                            ds.rg_base,
+                            ds.rec_off,
+                            ds.stored_of_row,
+                            ds.wm_arr,
+                            ds.wl_arr,
+                            ds.seg_lo,
+                            ds.n_rows,
+                            ds.S,
+                            ds.ndense,
+                            ds.RG,
+                            rows_d,
+                            nslot,
+                            cmap.colmap,
+                            cmap.seg_keep,
+                            cmap.dup_ptr,
+                            cmap.dup_cols,
+                            pipe_d,
+                            int(nz_only),
+                            out_indptr,
+                            out_idx,
+                            out_val,
+                            err_d,
+                        ),
+                        stream=stream,
+                    )
+                out_idx = out_idx[:tot_nnz]
+                out_val = out_val[:tot_nnz]
 
-        _ = keepalive
-        if err_d is not None:
-            raise_if_kernel_error(int(self.backend.to_numpy(err_d)[0]))
+            _ = keepalive
+            if err_d is not None:
+                raise_if_kernel_error(int(self.backend.to_numpy(err_d)[0]))
 
-        val_cast = out_val if tgt_dt == kern_dt else out_val.astype(tgt_dt)
-        if sort_indices and tot_nnz > 0:
-            if self.backend.is_gpu:
-                import cupyx.scipy.sparse as cpx_sp
+            val_cast = out_val if tgt_dt == kern_dt else out_val.astype(tgt_dt)
+            if sort_indices and tot_nnz > 0:
+                if self.backend.is_gpu:
+                    import cupyx.scipy.sparse as cpx_sp
 
-                mat_sp = cpx_sp.csr_matrix((val_cast, out_idx, out_indptr), shape=(nslot, ncol))
+                    mat_sp = cpx_sp.csr_matrix((val_cast, out_idx, out_indptr), shape=(nslot, ncol))
+                    mat_sp.sort_indices()
+                    return mat_sp.indptr.astype(np.int64, copy=False), mat_sp.indices, mat_sp.data
+                mat_sp = sp.csr_matrix((val_cast, out_idx, out_indptr), shape=(nslot, ncol))
                 mat_sp.sort_indices()
-                return mat_sp.indptr.astype(np.int64, copy=False), mat_sp.indices, mat_sp.data
-            mat_sp = sp.csr_matrix((val_cast, out_idx, out_indptr), shape=(nslot, ncol))
-            mat_sp.sort_indices()
-            return (
-                np.ascontiguousarray(mat_sp.indptr, dtype=np.int64),
-                np.ascontiguousarray(mat_sp.indices, dtype=np.int32),
-                np.ascontiguousarray(mat_sp.data, dtype=tgt_dt),
-            )
-        return out_indptr, out_idx, val_cast
+                return (
+                    np.ascontiguousarray(mat_sp.indptr, dtype=np.int64),
+                    np.ascontiguousarray(mat_sp.indices, dtype=np.int32),
+                    np.ascontiguousarray(mat_sp.data, dtype=tgt_dt),
+                )
+            return out_indptr, out_idx, val_cast
 
     def read_tokens(
         self,
@@ -973,86 +1012,92 @@ class DeviceCSCMMatrix:
         cap = int(ds.max_cell_nnz if max_tokens is None else max(1, int(max_tokens)))
         cap = max(cap, 1)
 
-        if nslot == 0:
-            return (
-                self.backend.empty((0, 0), dtype=np.int32),
-                self.backend.empty((0, 0), dtype=np.float32),
-                self.backend.empty(0, dtype=np.int32),
+        with self.backend.stream_context(stream):
+            if nslot == 0:
+                return (
+                    self.backend.empty((0, 0), dtype=np.int32),
+                    self.backend.empty((0, 0), dtype=np.float32),
+                    self.backend.empty(0, dtype=np.int32),
+                )
+
+            base = self._cpu
+            if base._row_idx is None and row_sel is None:
+                rows_d = None
+                pipe_row_sel = None
+            elif base._row_idx is None:
+                assert row_sel is not None
+                rows_d = self.backend.asarray(row_sel, dtype=np.int32)
+                pipe_row_sel = None
+            else:
+                eff_store_rows = base._row_idx if row_sel is None else base._row_idx[row_sel]
+                rows_d = self.backend.asarray(eff_store_rows, dtype=np.int32)
+                pipe_row_sel = np.arange(nslot, dtype=np.int64) if row_sel is None else row_sel
+
+            err_d = self.backend.zeros(1, dtype=np.int32) if check_errors else None
+            if max_tokens is not None:
+                width = int(max_tokens)
+            else:
+                d_max_tok = self.backend.zeros(1, dtype=np.int32)
+                grid_mt = min(1024, max(1, (nslot + 255) // 256))
+                self.backend.launch(
+                    "cscm_max_tok",
+                    (grid_mt,),
+                    256,
+                    (ds.cell_nnz, ds.n_rows, rows_d, nslot, cap, d_max_tok, err_d),
+                    stream=stream,
+                )
+                width = max(1, int(self.backend.to_numpy(d_max_tok)[0]))
+            if width <= 0:
+                return (
+                    self.backend.empty((nslot, 0), dtype=np.int32),
+                    self.backend.empty((nslot, 0), dtype=np.float32),
+                    self.backend.zeros(nslot, dtype=np.int32),
+                )
+            d_width = self.backend.asarray(np.array([width], dtype=np.int32))
+            tok_ids = self.backend.empty((nslot, width), dtype=np.int32)
+            tok_vals = self.backend.empty((nslot, width), dtype=np.float32)
+            lengths = self.backend.empty(nslot, dtype=np.int32)
+
+            _, pipe_d, keepalive, _ = self._get_or_build_col_pipe(
+                base,
+                None,
+                pipe_row_sel,
+                force_f64_vt=False,
             )
-
-        base = self._cpu
-        if base._row_idx is None and row_sel is None:
-            rows_d = None
-            pipe_row_sel = None
-        elif base._row_idx is None:
-            assert row_sel is not None
-            rows_d = self.backend.asarray(row_sel, dtype=np.int32)
-            pipe_row_sel = None
-        else:
-            eff_store_rows = base._row_idx if row_sel is None else base._row_idx[row_sel]
-            rows_d = self.backend.asarray(eff_store_rows, dtype=np.int32)
-            pipe_row_sel = np.arange(nslot, dtype=np.int64) if row_sel is None else row_sel
-
-        err_d = self.backend.zeros(1, dtype=np.int32) if check_errors else None
-        d_max_tok = self.backend.zeros(1, dtype=np.int32)
-        grid_mt = min(1024, max(1, (nslot + 255) // 256))
-        self.backend.launch(
-            "cscm_max_tok",
-            (grid_mt,),
-            256,
-            (ds.cell_nnz, ds.n_rows, rows_d, nslot, cap, d_max_tok, err_d),
-            stream=stream,
-        )
-        width = max(1, int(self.backend.to_numpy(d_max_tok)[0])) if max_tokens is None else int(max_tokens)
-        if width <= 0:
-            return (
-                self.backend.empty((nslot, 0), dtype=np.int32),
-                self.backend.empty((nslot, 0), dtype=np.float32),
-                self.backend.zeros(nslot, dtype=np.int32),
+            nw, split = _choose_warps_and_split(nslot, ds.mean_nnz)
+            self.backend.launch(
+                f"cscm_tok_{nw}w_f32",
+                (nslot, split),
+                nw * self.backend.warp_size,
+                (
+                    ds.W,
+                    ds.nwords,
+                    ds.rg_base,
+                    ds.rec_off,
+                    ds.stored_of_row,
+                    ds.wm_arr,
+                    ds.wl_arr,
+                    ds.seg_lo,
+                    ds.n_rows,
+                    ds.S,
+                    ds.ndense,
+                    ds.RG,
+                    rows_d,
+                    nslot,
+                    ds.src_of_stored,
+                    pipe_d,
+                    d_width,
+                    tok_ids,
+                    tok_vals,
+                    lengths,
+                    err_d,
+                ),
+                stream=stream,
             )
-        d_width = self.backend.asarray(np.array([width], dtype=np.int32))
-        tok_ids = self.backend.empty((nslot, width), dtype=np.int32)
-        tok_vals = self.backend.empty((nslot, width), dtype=np.float32)
-        lengths = self.backend.empty(nslot, dtype=np.int32)
-
-        cmap = ds.col_mapping(None)
-        pipe_d, keepalive, _ = _prepare_pipe_struct(
-            self.backend, base._pipe, ds.src_of_stored_h, cmap, pipe_row_sel, force_f64_vt=False
-        )
-        nw, split = _choose_warps_and_split(nslot, ds.mean_nnz)
-        self.backend.launch(
-            f"cscm_tok_{nw}w_f32",
-            (nslot, split),
-            nw * self.backend.warp_size,
-            (
-                ds.W,
-                ds.nwords,
-                ds.rg_base,
-                ds.rec_off,
-                ds.stored_of_row,
-                ds.wm_arr,
-                ds.wl_arr,
-                ds.seg_lo,
-                ds.n_rows,
-                ds.S,
-                ds.ndense,
-                ds.RG,
-                rows_d,
-                nslot,
-                ds.src_of_stored,
-                pipe_d,
-                d_width,
-                tok_ids,
-                tok_vals,
-                lengths,
-                err_d,
-            ),
-            stream=stream,
-        )
-        _ = keepalive
-        if err_d is not None:
-            raise_if_kernel_error(int(self.backend.to_numpy(err_d)[0]))
-        return tok_ids, tok_vals, lengths
+            _ = keepalive
+            if err_d is not None:
+                raise_if_kernel_error(int(self.backend.to_numpy(err_d)[0]))
+            return tok_ids, tok_vals, lengths
 
     def toarray(self) -> Any:
         return self.read_dense()
@@ -1488,77 +1533,28 @@ def decode_packed_batch(
 
     Used by `cscm.torch.CSCMDataLoader(residence='stream')` for zero-host-decode pinned-memory H2D streaming!
     """
-    cmap = _build_col_mapping(backend, src_of_stored_h, seg_lo_h, G, S, cols_h)
-    pipe_cols = pipe if cols_h is None else pipe.slice_pipeline(None, cols_h)
-    tgt_dt = np.dtype(pipe_cols.dtype if dtype is None else dtype)
-    use_f64 = tgt_dt == np.dtype("float64")
-    kern_dt = np.float64 if use_f64 else np.float32
-    err_d = backend.zeros(1, dtype=np.int32) if check_errors else None
+    with backend.stream_context(stream):
+        cmap = _build_col_mapping(backend, src_of_stored_h, seg_lo_h, G, S, cols_h)
+        pipe_cols = pipe if cols_h is None else pipe.slice_pipeline(None, cols_h)
+        tgt_dt = np.dtype(pipe_cols.dtype if dtype is None else dtype)
+        use_f64 = tgt_dt == np.dtype("float64")
+        kern_dt = np.float64 if use_f64 else np.float32
+        err_d = backend.zeros(1, dtype=np.int32) if check_errors else None
 
-    pipe_d, keepalive, nz_only = _prepare_pipe_struct(
-        backend, pipe_cols, src_of_stored_h, cmap, batch_rows_h, force_f64_vt=use_f64 and pipe.dtype == np.dtype("float64")
-    )
+        pipe_d, keepalive, nz_only = _prepare_pipe_struct(
+            backend, pipe_cols, src_of_stored_h, cmap, batch_rows_h, force_f64_vt=use_f64 and pipe.dtype == np.dtype("float64")
+        )
 
-    if mode == "dense":
-        ncol = cmap.ncol
-        out = backend.zeros((nslot, ncol), dtype=kern_dt)
-        if nslot > 0 and ncol > 0:
-            nw = 4
-            sfx = "f64" if use_f64 else "f32"
-            backend.launch(
-                f"cscm_dense_{nw}w_{sfx}",
-                (nslot, 1),
-                nw * backend.warp_size,
-                (
-                    W_batch,
-                    nwords,
-                    None,
-                    rbo_batch,
-                    None,
-                    wm_arr,
-                    wl_arr,
-                    seg_lo,
-                    nslot,
-                    S,
-                    ndense,
-                    max(nslot, 1),
-                    None,
-                    nslot,
-                    cmap.colmap,
-                    cmap.seg_keep,
-                    cmap.dup_ptr,
-                    cmap.dup_cols,
-                    pipe_d,
-                    out,
-                    ncol,
-                    err_d,
-                ),
-                stream=stream,
-            )
-            if pipe.offset is not None:
-                _apply_offset_to_dense(backend, out, pipe.offset, batch_rows_h, cols_h, stream=stream)
-        _ = keepalive
-        if err_d is not None:
-            raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
-        return out if tgt_dt == kern_dt else out.astype(tgt_dt)
-
-    if mode == "csr":
-        if pipe.offset is not None:
-            raise ValueError("CSR mode does not support dense additive Offsets")
-        xp = backend.xp
-        if cols_h is None and not any(op.code == OP_GT for op in pipe_cols.ops):
-            assert cell_nnz_batch is not None
-            out_ip = backend.zeros(nslot + 1, dtype=np.int64)
-            xp.cumsum(cell_nnz_batch.astype(np.int64), out=out_ip[1:])
-            tot_nnz = int(backend.to_numpy(out_ip[-1]))
-            out_ix = backend.empty(max(tot_nnz, 1), dtype=np.int32)
-            out_iv = backend.empty(max(tot_nnz, 1), dtype=kern_dt)
-            if tot_nnz > 0:
+        if mode == "dense":
+            ncol = cmap.ncol
+            out = backend.zeros((nslot, ncol), dtype=kern_dt)
+            if nslot > 0 and ncol > 0:
+                nw = 4
                 sfx = "f64" if use_f64 else "f32"
                 backend.launch(
-                    f"cscm_csr_4w_{sfx}",
+                    f"cscm_dense_{nw}w_{sfx}",
                     (nslot, 1),
-                    4 * backend.warp_size,
+                    nw * backend.warp_size,
                     (
                         W_batch,
                         nwords,
@@ -1574,60 +1570,73 @@ def decode_packed_batch(
                         max(nslot, 1),
                         None,
                         nslot,
-                        src_of_stored,
+                        cmap.colmap,
+                        cmap.seg_keep,
+                        cmap.dup_ptr,
+                        cmap.dup_cols,
                         pipe_d,
-                        out_ip,
-                        out_ix,
-                        out_iv,
+                        out,
+                        ncol,
                         err_d,
                     ),
                     stream=stream,
                 )
+                if pipe.offset is not None:
+                    _apply_offset_to_dense(backend, out, pipe.offset, batch_rows_h, cols_h, stream=stream)
             _ = keepalive
             if err_d is not None:
                 raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
-            return out_ip, out_ix[:tot_nnz], (out_iv[:tot_nnz] if tgt_dt == kern_dt else out_iv[:tot_nnz].astype(tgt_dt))
+            return out if tgt_dt == kern_dt else out.astype(tgt_dt)
 
-        row_counts = backend.zeros(nslot, dtype=np.int64)
-        backend.launch(
-            "cscm_csr_sub_count_4w",
-            (nslot,),
-            4 * backend.warp_size,
-            (
-                W_batch,
-                nwords,
-                None,
-                rbo_batch,
-                None,
-                wm_arr,
-                wl_arr,
-                seg_lo,
-                nslot,
-                S,
-                ndense,
-                max(nslot, 1),
-                None,
-                nslot,
-                cmap.colmap,
-                cmap.seg_keep,
-                cmap.dup_ptr,
-                cmap.dup_cols,
-                pipe_d,
-                int(nz_only),
-                row_counts,
-                err_d,
-            ),
-            stream=stream,
-        )
-        out_ip = backend.zeros(nslot + 1, dtype=np.int64)
-        xp.cumsum(row_counts, out=out_ip[1:])
-        tot_nnz = int(backend.to_numpy(out_ip[-1]))
-        out_ix = backend.empty(max(tot_nnz, 1), dtype=np.int32)
-        out_iv = backend.empty(max(tot_nnz, 1), dtype=kern_dt)
-        if tot_nnz > 0:
-            sfx = "f64" if use_f64 else "f32"
+        if mode == "csr":
+            if pipe.offset is not None:
+                raise ValueError("CSR mode does not support dense additive Offsets")
+            xp = backend.xp
+            if cols_h is None and not any(op.code == OP_GT for op in pipe_cols.ops):
+                assert cell_nnz_batch is not None
+                out_ip = backend.zeros(nslot + 1, dtype=np.int64)
+                xp.cumsum(cell_nnz_batch.astype(np.int64), out=out_ip[1:])
+                tot_nnz = int(backend.to_numpy(out_ip[-1]))
+                out_ix = backend.empty(max(tot_nnz, 1), dtype=np.int32)
+                out_iv = backend.empty(max(tot_nnz, 1), dtype=kern_dt)
+                if tot_nnz > 0:
+                    sfx = "f64" if use_f64 else "f32"
+                    backend.launch(
+                        f"cscm_csr_4w_{sfx}",
+                        (nslot, 1),
+                        4 * backend.warp_size,
+                        (
+                            W_batch,
+                            nwords,
+                            None,
+                            rbo_batch,
+                            None,
+                            wm_arr,
+                            wl_arr,
+                            seg_lo,
+                            nslot,
+                            S,
+                            ndense,
+                            max(nslot, 1),
+                            None,
+                            nslot,
+                            src_of_stored,
+                            pipe_d,
+                            out_ip,
+                            out_ix,
+                            out_iv,
+                            err_d,
+                        ),
+                        stream=stream,
+                    )
+                _ = keepalive
+                if err_d is not None:
+                    raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
+                return out_ip, out_ix[:tot_nnz], (out_iv[:tot_nnz] if tgt_dt == kern_dt else out_iv[:tot_nnz].astype(tgt_dt))
+
+            row_counts = backend.zeros(nslot, dtype=np.int64)
             backend.launch(
-                f"cscm_csr_sub_fill_4w_{sfx}",
+                "cscm_csr_sub_count_4w",
                 (nslot,),
                 4 * backend.warp_size,
                 (
@@ -1651,75 +1660,112 @@ def decode_packed_batch(
                     cmap.dup_cols,
                     pipe_d,
                     int(nz_only),
-                    out_ip,
-                    out_ix,
-                    out_iv,
+                    row_counts,
                     err_d,
                 ),
                 stream=stream,
             )
-        _ = keepalive
-        if err_d is not None:
-            raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
-        return out_ip, out_ix[:tot_nnz], (out_iv[:tot_nnz] if tgt_dt == kern_dt else out_iv[:tot_nnz].astype(tgt_dt))
+            out_ip = backend.zeros(nslot + 1, dtype=np.int64)
+            xp.cumsum(row_counts, out=out_ip[1:])
+            tot_nnz = int(backend.to_numpy(out_ip[-1]))
+            out_ix = backend.empty(max(tot_nnz, 1), dtype=np.int32)
+            out_iv = backend.empty(max(tot_nnz, 1), dtype=kern_dt)
+            if tot_nnz > 0:
+                sfx = "f64" if use_f64 else "f32"
+                backend.launch(
+                    f"cscm_csr_sub_fill_4w_{sfx}",
+                    (nslot,),
+                    4 * backend.warp_size,
+                    (
+                        W_batch,
+                        nwords,
+                        None,
+                        rbo_batch,
+                        None,
+                        wm_arr,
+                        wl_arr,
+                        seg_lo,
+                        nslot,
+                        S,
+                        ndense,
+                        max(nslot, 1),
+                        None,
+                        nslot,
+                        cmap.colmap,
+                        cmap.seg_keep,
+                        cmap.dup_ptr,
+                        cmap.dup_cols,
+                        pipe_d,
+                        int(nz_only),
+                        out_ip,
+                        out_ix,
+                        out_iv,
+                        err_d,
+                    ),
+                    stream=stream,
+                )
+            _ = keepalive
+            if err_d is not None:
+                raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
+            return out_ip, out_ix[:tot_nnz], (out_iv[:tot_nnz] if tgt_dt == kern_dt else out_iv[:tot_nnz].astype(tgt_dt))
 
-    if mode == "tokens":
-        if pipe.offset is not None or cols_h is not None:
-            raise ValueError("tokens mode requires full feature space without dense Offset")
-        assert cell_nnz_batch is not None
-        if max_tokens is not None:
-            width = int(max_tokens)
-        else:
-            d_mt = backend.zeros(1, dtype=np.int32)
-            grid_mt = min(1024, max(1, (nslot + 255) // 256))
-            backend.launch(
-                "cscm_max_tok",
-                (grid_mt,),
-                256,
-                (cell_nnz_batch, nslot, None, nslot, max(G, 1), d_mt, err_d),
-                stream=stream,
-            )
-            width = max(1, int(backend.to_numpy(d_mt)[0]))
-        d_width = backend.asarray(np.array([width], dtype=np.int32))
-        tok_ids = backend.empty((nslot, width), dtype=np.int32)
-        tok_vals = backend.empty((nslot, width), dtype=np.float32)
-        lengths = backend.empty(nslot, dtype=np.int32)
-        if nslot > 0 and width > 0:
-            backend.launch(
-                "cscm_tok_4w_f32",
-                (nslot, 1),
-                4 * backend.warp_size,
-                (
-                    W_batch,
-                    nwords,
-                    None,
-                    rbo_batch,
-                    None,
-                    wm_arr,
-                    wl_arr,
-                    seg_lo,
-                    nslot,
-                    S,
-                    ndense,
-                    max(nslot, 1),
-                    None,
-                    nslot,
-                    src_of_stored,
-                    pipe_d,
-                    d_width,
-                    tok_ids,
-                    tok_vals,
-                    lengths,
-                    err_d,
-                ),
-                stream=stream,
-            )
-        _ = keepalive
-        if err_d is not None:
-            raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
-        return tok_ids, tok_vals, lengths
+        if mode == "tokens":
+            if pipe.offset is not None or cols_h is not None:
+                raise ValueError("tokens mode requires full feature space without dense Offset")
+            assert cell_nnz_batch is not None
+            if max_tokens is not None:
+                width = int(max_tokens)
+            else:
+                d_mt = backend.zeros(1, dtype=np.int32)
+                grid_mt = min(1024, max(1, (nslot + 255) // 256))
+                backend.launch(
+                    "cscm_max_tok",
+                    (grid_mt,),
+                    256,
+                    (cell_nnz_batch, nslot, None, nslot, max(G, 1), d_mt, err_d),
+                    stream=stream,
+                )
+                width = max(1, int(backend.to_numpy(d_mt)[0]))
+            d_width = backend.asarray(np.array([width], dtype=np.int32))
+            tok_ids = backend.empty((nslot, width), dtype=np.int32)
+            tok_vals = backend.empty((nslot, width), dtype=np.float32)
+            lengths = backend.empty(nslot, dtype=np.int32)
+            if nslot > 0 and width > 0:
+                backend.launch(
+                    "cscm_tok_4w_f32",
+                    (nslot, 1),
+                    4 * backend.warp_size,
+                    (
+                        W_batch,
+                        nwords,
+                        None,
+                        rbo_batch,
+                        None,
+                        wm_arr,
+                        wl_arr,
+                        seg_lo,
+                        nslot,
+                        S,
+                        ndense,
+                        max(nslot, 1),
+                        None,
+                        nslot,
+                        src_of_stored,
+                        pipe_d,
+                        d_width,
+                        tok_ids,
+                        tok_vals,
+                        lengths,
+                        err_d,
+                    ),
+                    stream=stream,
+                )
+            _ = keepalive
+            if err_d is not None:
+                raise_if_kernel_error(int(backend.to_numpy(err_d)[0]))
+            return tok_ids, tok_vals, lengths
 
-    raise ValueError(f"Unknown decode mode {mode!r}")
+        raise ValueError(f"Unknown decode mode {mode!r}")
 
 
 _ = ctypes

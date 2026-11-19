@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -275,6 +276,16 @@ class CupyBackend:
             else:
                 fn((gx, gy), (int(block_x),), tuple(conv))
 
+    @contextlib.contextmanager
+    def stream_context(self, stream: Any = None):
+        with self.cp.cuda.Device(self.device_id):
+            if stream is not None:
+                ext = wrap_cuda_stream(self.cp, stream, self.device_id)
+                with ext:
+                    yield
+            else:
+                yield
+
     def zeros(self, shape: int | tuple[int, ...], dtype: Any) -> Any:
         with self.cp.cuda.Device(self.device_id):
             return self.cp.zeros(shape, dtype=dtype)
@@ -471,6 +482,11 @@ class EmuBackend:
                 conv.append(int(np.uint64(a)))
         self._fns[name](gx, gy, int(block_x), *conv)
         _ = keep_alive
+
+    @contextlib.contextmanager
+    def stream_context(self, stream: Any = None):
+        del stream
+        yield
 
     def zeros(self, shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
         return np.zeros(shape, dtype=dtype)

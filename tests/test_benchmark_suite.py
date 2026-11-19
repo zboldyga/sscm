@@ -601,3 +601,69 @@ def test_condition_sorted_bundle_and_sparsebench_schema_compat(tmp_path: Path) -
     b_sb_sorted = make_sorted_bundle(sb_dir, tmp_path / "gwps_quick_sorted", by="auto", name="gwps_quick_sorted")
     assert b_sb_sorted.meta["sorted_by"] == "perturbation"
     assert b_sb_sorted.load_csr().data.dtype == np.int32
+
+
+def test_gpu_emu_pipe_cache_token_truncation_and_h5ad_concurrent_read(tmp_path: Path) -> None:
+    """Verify DeviceCSCMMatrix col/pipe cache, token truncation (`max_tokens < row_nnz`), early iterator exit, and concurrent H5AD read."""
+    import h5py
+
+    import cscm
+    from cscm.cuda import DeviceCSCMMatrix
+    from cscm.torch import CSCMDataLoader
+
+    rng = np.random.default_rng(20261119)
+    X_csr = sp.random(128, 160, density=0.45, format="csr", random_state=rng, data_rvs=lambda n: rng.integers(1, 20, size=n, dtype=np.int32))
+    X_csr.sort_indices()
+    rs = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
+    inv_sf = np.where(rs > 0, 1e4 / rs, 1.0)[:, None]
+    X_cscm = np.log1p(cscm.CSCMMatrix(X_csr, dtype=np.int32).astype(np.float64) * inv_sf).astype(np.float32)
+
+    dev_m = DeviceCSCMMatrix(X_cscm, backend="emu")
+    hvg = np.arange(0, 120, 2, dtype=np.int64)
+    rows_a = np.arange(0, 32, dtype=np.int64)
+    rows_b = np.arange(32, 64, dtype=np.int64)
+    d_a = dev_m.read_dense(rows_a, cols=hvg)
+    d_b = dev_m.read_dense(rows_b, cols=hvg)
+    assert len(dev_m._cached_col_pipes) == 1
+    np.testing.assert_allclose(d_a, X_cscm[rows_a][:, hvg].toarray(), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(d_b, X_cscm[rows_b][:, hvg].toarray(), rtol=1e-6, atol=1e-6)
+
+    # Verify token truncation when `max_tokens < row_nnz` (`0.45 * 160 ~ 72 > 24`)
+    ids, vals, lens = dev_m.read_tokens(rows_a, max_tokens=24)
+    assert ids.shape == (32, 24) and vals.shape == (32, 24)
+    assert int(lens.max()) == 24
+    ldr = CSCMDataLoader(dev_m, batch_size=16, mode="tokens", max_tokens=24, backend="emu", as_torch=False)
+    for bi, _ in enumerate(ldr):
+        if bi >= 1:
+            break
+
+    # Verify `H5ADCSRDenseDataset` + `_ThreadedPrefetchBatchLoader` while `h5py.File(..., "r")` is already open (`swmr=False`)
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        return
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from bench_e2e_gpu_training import H5ADCSRDenseDataset, make_torch_batch_loader
+
+    h5p = tmp_path / "open_norm.h5ad"
+    with h5py.File(h5p, "w") as wf:
+        g = wf.create_group("X")
+        g.create_dataset("indptr", data=X_csr.indptr)
+        g.create_dataset("indices", data=X_csr.indices)
+        g.create_dataset("data", data=X_csr.data.astype(np.float32))
+
+    with h5py.File(h5p, "r") as already_open_f:
+        _ = already_open_f["X/indptr"].shape
+        ds_h5 = H5ADCSRDenseDataset(str(h5p), 128, 160, hvg)
+        try:
+            pf_loader = make_torch_batch_loader(ds_h5, batch_size=32, num_workers=2, seed=7)
+            got_batches = []
+            for bi, b_t in enumerate(pf_loader):
+                got_batches.append(b_t)
+                if bi >= 1:
+                    break
+            assert len(got_batches) == 2
+            assert got_batches[0].shape == (32, len(hvg))
+        finally:
+            ds_h5.close()

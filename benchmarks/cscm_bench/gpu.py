@@ -259,7 +259,7 @@ def run_cscm_gpu_operation(
             residence="auto",
             as_torch=True,
         )
-        steps = max(3, min(15, max(1, N // bsz)))
+        steps = max(3, min(8, max(1, N // bsz)))
         metrics = run_transformer_benchmark("cscm", loader, N, G, warmup_steps=2, timed_steps=steps, is_cscm=True)
         dev_bytes = 0 if loader.residence == "stream" else int(mat_norm.store.nbytes)
         out = GPUOutput(
@@ -393,36 +393,41 @@ def run_scipy_gpu_operation(
             )
             return AdapterCallResult(output=out, impl_detail=f"{system_name} perturbation sets + H2D", override_elapsed_s=wall_s)
 
-        loader = make_torch_batch_loader(ds, batch_size=bsz, num_workers=nw, seed=seed)
-        times_ms = []
-        cells_done = 0
-        h2d_bytes = 0
-        t_wall0 = time.perf_counter()
-        for batch in loader:
-            t0 = time.perf_counter()
-            if isinstance(batch, tuple):
-                g_b = batch[0].to(device, non_blocking=True)
-                v_b = batch[1].to(device, non_blocking=True)
-                l_b = batch[2].to(device, non_blocking=True)
-                h2d_bytes += g_b.numel() * 4 + v_b.numel() * 4 + l_b.numel() * 4
-                cells_done += int(l_b.shape[0])
-            else:
-                x_b = batch.to(device, non_blocking=True)
-                h2d_bytes += x_b.numel() * x_b.element_size()
-                cells_done += int(x_b.shape[0])
-            torch.cuda.synchronize()
-            times_ms.append((time.perf_counter() - t0) * 1e3)
-        wall_s = time.perf_counter() - t_wall0
-        del loader
+        try:
+            loader = make_torch_batch_loader(ds, batch_size=bsz, num_workers=nw, seed=seed)
+            times_ms = []
+            cells_done = 0
+            h2d_bytes = 0
+            t_wall0 = time.perf_counter()
+            for batch in loader:
+                t0 = time.perf_counter()
+                if isinstance(batch, tuple):
+                    g_b = batch[0].to(device, non_blocking=True)
+                    v_b = batch[1].to(device, non_blocking=True)
+                    l_b = batch[2].to(device, non_blocking=True)
+                    h2d_bytes += g_b.numel() * 4 + v_b.numel() * 4 + l_b.numel() * 4
+                    cells_done += int(l_b.shape[0])
+                else:
+                    x_b = batch.to(device, non_blocking=True)
+                    h2d_bytes += x_b.numel() * x_b.element_size()
+                    cells_done += int(x_b.shape[0])
+                torch.cuda.synchronize()
+                times_ms.append((time.perf_counter() - t0) * 1e3)
+            wall_s = time.perf_counter() - t_wall0
+            del loader
 
-        s_rows = draw_random_rows(N, min(bsz, 64), seed + 77)
-        s_dense = None
-        s_tok = None
-        if op_name == "gpu_loader.tokens_4096":
-            tb = ds.__getitems__(s_rows.tolist())
-            s_tok = (tb[0].numpy(), tb[1].numpy(), tb[2].numpy())
-        else:
-            s_dense = ds.__getitems__(s_rows.tolist()).numpy()
+            s_rows = draw_random_rows(N, min(bsz, 64), seed + 77)
+            s_dense = None
+            s_tok = None
+            if op_name == "gpu_loader.tokens_4096":
+                tb = ds.__getitems__(s_rows.tolist())
+                s_tok = (tb[0].numpy(), tb[1].numpy(), tb[2].numpy())
+            else:
+                s_dense = ds.__getitems__(s_rows.tolist()).numpy()
+        finally:
+            close_ds = getattr(ds, "close", None)
+            if callable(close_ds):
+                close_ds()
 
         out = GPUOutput(
             kind="loader",
@@ -450,10 +455,15 @@ def run_scipy_gpu_operation(
         else:
             assert csr_raw is not None
             ds_v = SciPyCSRDenseDataset(csr_raw.astype(np.float32), bundle.hvg_indices)
-        loader = make_torch_batch_loader(ds_v, batch_size=bsz, num_workers=nw, seed=seed)
-        steps = max(4, min(40, max(1, N // bsz)))
-        metrics = run_vae_benchmark(system_name, loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps)
-        del loader
+        try:
+            loader = make_torch_batch_loader(ds_v, batch_size=bsz, num_workers=nw, seed=seed)
+            steps = max(4, min(40, max(1, N // bsz)))
+            metrics = run_vae_benchmark(system_name, loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps)
+            del loader
+        finally:
+            close_v = getattr(ds_v, "close", None)
+            if callable(close_v):
+                close_v()
         out = GPUOutput(
             kind="train",
             throughput_cells_per_s=float(metrics["cells_per_sec"]),
@@ -477,7 +487,7 @@ def run_scipy_gpu_operation(
         bsz = effective_epoch_batch_size(N, 128)
         ds_t = SciPyCSRTokenDataset(csr_norm.astype(np.float32), max_tokens=min(1024, G))
         loader = make_torch_batch_loader(ds_t, batch_size=bsz, num_workers=nw, seed=seed)
-        steps = max(3, min(15, max(1, N // bsz)))
+        steps = max(3, min(8, max(1, N // bsz)))
         metrics = run_transformer_benchmark(system_name, loader, N, G, warmup_steps=2, timed_steps=steps)
         del loader
         out = GPUOutput(

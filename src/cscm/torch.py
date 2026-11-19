@@ -495,24 +495,38 @@ class CSCMDataLoader:
         torch = _import_torch()
         tdev = torch.device(self.device_str)
         prefetch_stream = torch.cuda.Stream(device=tdev)
+        slot_main_ev = [torch.cuda.Event(), torch.cuda.Event()]
+        slot_hold: list[Any] = [None, None]
 
-        # Kick off batch 0 on `prefetch_stream`
-        with torch.cuda.stream(prefetch_stream):
-            next_pair = self._decode_vram_one(batches[0], stream=prefetch_stream)
+        try:
+            # Kick off batch 0 on `prefetch_stream`
+            with torch.cuda.stream(prefetch_stream), self._backend.stream_context(prefetch_stream):
+                next_pair = self._decode_vram_one(batches[0], stream=prefetch_stream)
 
-        for idx in range(len(batches)):
-            torch.cuda.current_stream(tdev).wait_stream(prefetch_stream)
-            cur_x, cur_obs = next_pair
-            rows_cur = batches[idx]
-            stats.batches += 1
-            stats.cells += len(rows_cur)
+            for idx in range(len(batches)):
+                main_stream = torch.cuda.current_stream(tdev)
+                main_stream.wait_stream(prefetch_stream)
+                cur_x, cur_obs = next_pair
+                cur_slot = idx % 2
+                rows_cur = batches[idx]
+                stats.batches += 1
+                stats.cells += len(rows_cur)
 
-            if idx + 1 < len(batches):
-                # Ensure `prefetch_stream` waits if default stream touches previous buffers, then prefetch `idx + 1`
-                with torch.cuda.stream(prefetch_stream):
-                    next_pair = self._decode_vram_one(batches[idx + 1], stream=prefetch_stream)
+                if idx + 1 < len(batches):
+                    nxt_slot = (idx + 1) % 2
+                    if idx + 1 >= 2:
+                        prefetch_stream.wait_event(slot_main_ev[nxt_slot])
+                        slot_hold[nxt_slot] = None
+                    with torch.cuda.stream(prefetch_stream), self._backend.stream_context(prefetch_stream):
+                        next_pair = self._decode_vram_one(batches[idx + 1], stream=prefetch_stream)
 
-            yield self._finalize_item(cur_x, cur_obs)
+                slot_hold[cur_slot] = (cur_x, cur_obs)
+                yield self._finalize_item(cur_x, cur_obs)
+                slot_main_ev[cur_slot].record(torch.cuda.current_stream(tdev))
+        finally:
+            prefetch_stream.synchronize()
+            slot_hold[0] = None
+            slot_hold[1] = None
 
     def _iter_stream(self, batches: list[np.ndarray], stats: EpochLoaderStats) -> Iterator[Any]:
         """Double-buffered pinned-host compressed record gather -> async H2D -> on-GPU warp decode!"""
@@ -605,15 +619,13 @@ class CSCMDataLoader:
             stm = prefetch_stream if async_mode else None
 
             if async_mode:
-                with torch.cuda.stream(prefetch_stream):
+                with torch.cuda.stream(prefetch_stream), self._backend.stream_context(prefetch_stream):
                     g_slice = gpu_pay[slot][:nbytes]
                     g_slice.copy_(p_buf[:nbytes], non_blocking=True)
                     slot_events[slot].record(prefetch_stream)
-                    ext = wrap_cuda_stream(cp, prefetch_stream, self.device_id)
-                    with cp.cuda.Device(self.device_id), ext:
-                        W_d = cp.from_dlpack(g_slice).view(cp.uint64)
-                        rbo_d = cp.asarray(rbo_h)
-                        cnnz_d = cp.asarray(cnnz_h)
+                    W_d = cp.from_dlpack(g_slice).view(cp.uint64)
+                    rbo_d = cp.asarray(rbo_h)
+                    cnnz_d = cp.asarray(cnnz_h)
                     raw = decode_packed_batch(
                         self._backend,
                         W_batch=W_d,
@@ -686,15 +698,30 @@ class CSCMDataLoader:
                 yield self._finalize_item(x_out, obs_out)
             return
 
-        next_pair = _stage_and_decode(0, batches[0], async_mode=True)
-        for idx in range(len(batches)):
-            torch.cuda.current_stream(tdev).wait_stream(prefetch_stream)
-            cur_x, cur_obs = next_pair
-            stats.batches += 1
-            stats.cells += len(batches[idx])
-            if idx + 1 < len(batches):
-                next_pair = _stage_and_decode((idx + 1) % 2, batches[idx + 1], async_mode=True)
-            yield self._finalize_item(cur_x, cur_obs)
+        slot_main_ev = [torch.cuda.Event(), torch.cuda.Event()]
+        slot_hold: list[Any] = [None, None]
+        try:
+            next_pair = _stage_and_decode(0, batches[0], async_mode=True)
+            for idx in range(len(batches)):
+                main_stream = torch.cuda.current_stream(tdev)
+                main_stream.wait_stream(prefetch_stream)
+                cur_x, cur_obs = next_pair
+                cur_slot = idx % 2
+                stats.batches += 1
+                stats.cells += len(batches[idx])
+                if idx + 1 < len(batches):
+                    nxt_slot = (idx + 1) % 2
+                    if idx + 1 >= 2:
+                        prefetch_stream.wait_event(slot_main_ev[nxt_slot])
+                        slot_hold[nxt_slot] = None
+                    next_pair = _stage_and_decode(nxt_slot, batches[idx + 1], async_mode=True)
+                slot_hold[cur_slot] = (cur_x, cur_obs)
+                yield self._finalize_item(cur_x, cur_obs)
+                slot_main_ev[cur_slot].record(torch.cuda.current_stream(tdev))
+        finally:
+            prefetch_stream.synchronize()
+            slot_hold[0] = None
+            slot_hold[1] = None
 
     def _iter_cpu(self, batches: list[np.ndarray], stats: EpochLoaderStats) -> Iterator[Any]:
         mat = self.cpu_matrix if self._cols_h is None else self.cpu_matrix[:, self._cols_h]
