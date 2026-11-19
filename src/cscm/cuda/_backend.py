@@ -16,6 +16,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -143,7 +144,7 @@ def wrap_cuda_stream(cp: Any, stream: Any, device_id: int) -> Any:
 
 
 class CupyBackend:
-    """Hardware CUDA backend via CuPy NVRTC with persistent CUBIN caching and explicit stream/device guards."""
+    """Hardware CUDA / ROCm HIP backend via CuPy with NVRTC CUBIN caching on NVIDIA and HIPRTC on AMD Instinct."""
 
     name = "cupy"
     is_gpu = True
@@ -154,40 +155,60 @@ class CupyBackend:
             from cupy.cuda import compiler as cp_compiler
         except ImportError as exc:
             raise ImportError(
-                "CUDA support requires CuPy (`pip install cscm[cuda12]` or `pip install cscm[cuda13]`)."
+                "GPU support requires CuPy (`pip install cscm[cuda12]`, `cscm[cuda13]`, or ROCm CuPy)."
             ) from exc
 
         self.cp = cp
         self.xp = cp
         self.device_id = int(device_id)
+        self.is_hip = bool(getattr(cp.cuda.runtime, "is_hip", False))
 
         with cp.cuda.Device(self.device_id) as dev:
-            cc = str(dev.compute_capability)
-            rt_ver = int(cp.cuda.runtime.runtimeGetVersion())
+            props = cp.cuda.runtime.getDeviceProperties(self.device_id)
+            self.warp_size = int(props.get("warpSize", 64 if self.is_hip else 32))
             src = kernel_source()
             extra_opts = tuple(os.environ.get("CSCM_NVRTC_OPTS", "").split())
-            opts = ("-std=c++17", *extra_opts)
-            key_src = f"v1|{cc}|{rt_ver}|{' '.join(opts)}|{src}".encode("utf-8")
-            digest = hashlib.sha256(key_src).hexdigest()[:24]
 
-            cache_dir = _resolve_cache_dir("cubin")
-            cubin_path = cache_dir / f"cscm_sm{cc}_{digest}.cubin"
-            self.cached_hit = cubin_path.exists()
-            if not self.cached_hit:
-                res = cp_compiler.compile_using_nvrtc(
-                    src, options=opts, arch=cc, filename="cscm_kernels.cu", log_stream=None
+            if self.is_hip:
+                raw_arch = props.get("gcnArchName", b"")
+                gcn_arch = (
+                    raw_arch.decode("utf-8", errors="ignore").strip("\x00").strip()
+                    if isinstance(raw_arch, bytes)
+                    else str(raw_arch).strip()
                 )
-                cubin_bytes = res[0] if isinstance(res, tuple) else res
-                tmp_path = cache_dir / f".tmp_{uuid.uuid4().hex}.cubin"
-                try:
-                    tmp_path.write_bytes(cubin_bytes)
-                    os.replace(tmp_path, cubin_path)
-                finally:
-                    tmp_path.unlink(missing_ok=True)
+                hip_extra = tuple(os.environ.get("CSCM_HIPRTC_OPTS", "").split())
+                arch_opt = (f"--gpu-architecture={gcn_arch}",) if gcn_arch else ()
+                hip_opts = ("-std=c++17", *arch_opt, *extra_opts, *hip_extra)
+                self.gcn_arch = gcn_arch
+                self.cubin_path = None
+                self.cached_hit = False
+                self.mod = cp.RawModule(code=src, options=hip_opts)
+                self._fns = {k: self.mod.get_function(k) for k in SIG}
+            else:
+                cc = str(dev.compute_capability)
+                rt_ver = int(cp.cuda.runtime.runtimeGetVersion())
+                opts = ("-std=c++17", *extra_opts)
+                key_src = f"v1|{cc}|{rt_ver}|{' '.join(opts)}|{src}".encode("utf-8")
+                digest = hashlib.sha256(key_src).hexdigest()[:24]
 
-            self.cubin_path = cubin_path
-            self.mod = cp.RawModule(path=str(cubin_path))
-            self._fns = {k: self.mod.get_function(k) for k in SIG}
+                cache_dir = _resolve_cache_dir("cubin")
+                cubin_path = cache_dir / f"cscm_sm{cc}_{digest}.cubin"
+                self.cached_hit = cubin_path.exists()
+                if not self.cached_hit:
+                    res = cp_compiler.compile_using_nvrtc(
+                        src, options=opts, arch=cc, filename="cscm_kernels.cu", log_stream=None
+                    )
+                    cubin_bytes = res[0] if isinstance(res, tuple) else res
+                    tmp_path = cache_dir / f".tmp_{uuid.uuid4().hex}.cubin"
+                    try:
+                        tmp_path.write_bytes(cubin_bytes)
+                        os.replace(tmp_path, cubin_path)
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+
+                self.cubin_path = cubin_path
+                self.mod = cp.RawModule(path=str(cubin_path))
+                self._fns = {k: self.mod.get_function(k) for k in SIG}
 
     def ptr(self, arr: Any) -> int:
         if arr is None:
@@ -275,13 +296,17 @@ class CupyBackend:
 
 
 class EmuBackend:
-    """CPU C++20 warp-synchronous emulator backend (`emu.h` + `kernels.cu`)."""
+    """CPU C++20 warp/wavefront-synchronous emulator backend (`emu.h` + `kernels.cu`, 32- or 64-lane)."""
 
     name = "emu"
     is_gpu = False
     device_id = -1
 
-    def __init__(self, cache_dir: str | os.PathLike[str] | None = None) -> None:
+    def __init__(self, cache_dir: str | os.PathLike[str] | None = None, *, warp_size: int = 32) -> None:
+        if warp_size not in (32, 64):
+            raise ValueError(f"EmuBackend warp_size must be 32 or 64, got {warp_size}")
+        self.warp_size = int(warp_size)
+        self.is_hip = self.warp_size == 64
         self.xp = np
         src = kernel_source()
         emu_src = (HERE / "emu.h").read_text(encoding="utf-8")
@@ -292,50 +317,99 @@ class EmuBackend:
             "q": "long long",
             "Q": "unsigned long long",
         }
-        wrappers: list[str] = []
+        wrappers: list[str] = [
+            "#ifdef _WIN32",
+            '#define CSCM_EMU_EXPORT extern "C" __declspec(dllexport) void',
+            "#else",
+            '#define CSCM_EMU_EXPORT extern "C" void',
+            "#endif",
+        ]
         for k, sig in SIG.items():
             params = ", ".join(f"{ctype_map[t]} a{i}" for i, t in enumerate(sig))
             call_args = ", ".join(f"a{i}" for i in range(len(sig)))
             wrappers.append(
-                f'extern "C" void emu_{k}(unsigned gx, unsigned gy, unsigned bx, {params}) '
+                f"CSCM_EMU_EXPORT emu_{k}(unsigned gx, unsigned gy, unsigned bx, {params}) "
                 f"{{ cscm_emu::launch(gx, gy, bx, [=] {{ cscm_emu::invoke({k}, {call_args}); }}); }}"
             )
 
-        wrapper_src = '#include "emu.h"\n#include "kernels.cu"\n\n' + "\n".join(wrappers) + "\n"
+        wave_def = "#define CSCM_EMU_WAVE64 1\n" if self.warp_size == 64 else ""
+        wrapper_src = wave_def + '#include "emu.h"\n#include "kernels.cu"\n\n' + "\n".join(wrappers) + "\n"
         digest = hashlib.sha256((wrapper_src + src + emu_src).encode("utf-8")).hexdigest()[:20]
 
         cdir = Path(cache_dir) if cache_dir is not None else _resolve_cache_dir("emu")
         cdir.mkdir(parents=True, exist_ok=True)
-        ext = ".dylib" if os.uname().sysname == "Darwin" else ".so"
-        lib_path = cdir / f"cscm_emu_{digest}{ext}"
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            ext = ".dylib"
+        elif sys_name == "Windows":
+            ext = ".dll"
+        else:
+            ext = ".so"
+        lib_path = cdir / f"cscm_emu_w{self.warp_size}_{digest}{ext}"
 
         if not lib_path.exists():
-            cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
+            if sys_name == "Windows":
+                cxx = (
+                    os.environ.get("CXX")
+                    or shutil.which("clang-cl")
+                    or shutil.which("cl")
+                    or shutil.which("clang++")
+                    or shutil.which("g++")
+                )
+            else:
+                cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
             if not cxx:
-                raise RuntimeError("C++20 compiler (clang++ or g++) not found for EmuBackend")
-            tmp_cpp = cdir / f".tmp_{uuid.uuid4().hex}.cpp"
-            tmp_lib = cdir / f".tmp_{uuid.uuid4().hex}{ext}"
-            try:
+                raise RuntimeError("C++20 compiler not found for EmuBackend")
+
+            with tempfile.TemporaryDirectory(dir=cdir) as build_dir:
+                bdir = Path(build_dir)
+                tmp_cpp = bdir / "cscm_emu_wrap.cpp"
+                tmp_lib = bdir / f"cscm_emu_out{ext}"
                 tmp_cpp.write_text(wrapper_src, encoding="utf-8")
-                cmd = [
-                    cxx,
-                    "-std=c++20",
-                    "-O2",
-                    "-pthread",
-                    "-shared",
-                    "-fPIC",
-                    f"-I{HERE}",
-                    "-o",
-                    str(tmp_lib),
-                    str(tmp_cpp),
-                ]
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-                os.replace(tmp_lib, lib_path)
-            except subprocess.CalledProcessError as exc:
-                raise RuntimeError(f"Failed to compile EmuBackend:\n{exc.stderr}") from exc
-            finally:
-                tmp_cpp.unlink(missing_ok=True)
-                tmp_lib.unlink(missing_ok=True)
+                cxx_name = Path(cxx).stem.lower()
+                if sys_name == "Windows" and cxx_name in ("cl", "clang-cl"):
+                    cmd = [
+                        cxx,
+                        "/nologo",
+                        "/std:c++20",
+                        "/O2",
+                        "/EHsc",
+                        "/LD",
+                        f"/I{HERE}",
+                        str(tmp_cpp),
+                        f"/Fo:{bdir / 'cscm_emu_wrap.obj'}",
+                        f"/Fe:{tmp_lib}",
+                    ]
+                elif sys_name == "Windows":
+                    cmd = [
+                        cxx,
+                        "-std=c++20",
+                        "-O2",
+                        "-shared",
+                        f"-I{HERE}",
+                        "-o",
+                        str(tmp_lib),
+                        str(tmp_cpp),
+                    ]
+                else:
+                    cmd = [
+                        cxx,
+                        "-std=c++20",
+                        "-O2",
+                        "-pthread",
+                        "-shared",
+                        "-fPIC",
+                        f"-I{HERE}",
+                        "-o",
+                        str(tmp_lib),
+                        str(tmp_cpp),
+                    ]
+                try:
+                    subprocess.run(cmd, cwd=bdir, check=True, capture_output=True, text=True)
+                    os.replace(tmp_lib, lib_path)
+                except subprocess.CalledProcessError as exc:
+                    msg = (exc.stderr or "") + ("\n" + exc.stdout if exc.stdout else "")
+                    raise RuntimeError(f"Failed to compile EmuBackend:\n{msg}") from exc
 
         self.lib_path = lib_path
         self.lib = ctypes.CDLL(str(lib_path))
@@ -415,24 +489,29 @@ class EmuBackend:
 
 
 _CUPY_CACHE: dict[int, CupyBackend] = {}
-_EMU_SINGLETON: EmuBackend | None = None
+_EMU_CACHE: dict[int, EmuBackend] = {}
 
 
 def get_backend(backend: str | CupyBackend | EmuBackend = "cupy", *, device_id: int = 0) -> CupyBackend | EmuBackend:
-    """Return cached `CupyBackend(device_id)` or `EmuBackend()`."""
-    global _EMU_SINGLETON
+    """Return cached `CupyBackend(device_id)` or `EmuBackend(warp_size=32|64)`."""
     if isinstance(backend, CupyBackend | EmuBackend):
         return backend
     b_str = str(backend).strip().lower()
-    if b_str == "emu":
-        if _EMU_SINGLETON is None:
-            _EMU_SINGLETON = EmuBackend()
-        return _EMU_SINGLETON
-    if b_str in ("cupy", "cuda", "gpu") or b_str.startswith("cuda:"):
-        if b_str.startswith("cuda:"):
+    if b_str in ("emu", "emu32", "emu:32"):
+        if 32 not in _EMU_CACHE:
+            _EMU_CACHE[32] = EmuBackend(warp_size=32)
+        return _EMU_CACHE[32]
+    if b_str in ("emu64", "emu:64", "emu-hip", "emu_wave64"):
+        if 64 not in _EMU_CACHE:
+            _EMU_CACHE[64] = EmuBackend(warp_size=64)
+        return _EMU_CACHE[64]
+    if b_str in ("cupy", "cuda", "gpu", "hip", "rocm") or b_str.startswith(("cuda:", "hip:")):
+        if ":" in b_str:
             device_id = int(b_str.split(":", 1)[1])
         dev = int(device_id)
         if dev not in _CUPY_CACHE:
             _CUPY_CACHE[dev] = CupyBackend(dev)
         return _CUPY_CACHE[dev]
-    raise ValueError(f"Unknown CSCM CUDA backend {backend!r}; expected 'cupy', 'cuda:<id>', or 'emu'")
+    raise ValueError(
+        f"Unknown CSCM GPU backend {backend!r}; expected 'cupy', 'cuda:<id>', 'hip:<id>', 'emu', or 'emu64'"
+    )

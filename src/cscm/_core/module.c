@@ -1270,6 +1270,8 @@ static PyObject *py_cpu_features(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(
         "v4";
 #elif defined(__AVX2__)
         "v3";
+#elif defined(__ARM_FEATURE_SVE) || defined(CSCM_BUILD_SVE)
+        "sve";
 #elif CSCM_ARM64_NEON
         "neon";
 #else
@@ -1279,22 +1281,24 @@ static PyObject *py_cpu_features(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(
     PyObject *o_arch = PyUnicode_FromString(arch);
     PyObject *o_isa = PyUnicode_FromString(compiled_isa);
     PyObject *o_neon = PyBool_FromLong(cpu_has_neon());
+    PyObject *o_sve = PyBool_FromLong(cpu_runs_sve());
     PyObject *o_v3 = PyBool_FromLong(cpu_runs_v3());
     PyObject *o_v4 = PyBool_FromLong(cpu_runs_v4());
     PyObject *o_abi = PyLong_FromLong(CSCM_ABI_VERSION);
-    if (!o_arch || !o_isa || !o_neon || !o_v3 || !o_v4 || !o_abi ||
+    if (!o_arch || !o_isa || !o_neon || !o_sve || !o_v3 || !o_v4 || !o_abi ||
         PyDict_SetItemString(d, "arch", o_arch) < 0 ||
         PyDict_SetItemString(d, "compiled_isa", o_isa) < 0 ||
         PyDict_SetItemString(d, "neon", o_neon) < 0 ||
+        PyDict_SetItemString(d, "sve", o_sve) < 0 ||
         PyDict_SetItemString(d, "v3", o_v3) < 0 ||
         PyDict_SetItemString(d, "v4", o_v4) < 0 ||
         PyDict_SetItemString(d, "abi_version", o_abi) < 0) {
-        Py_XDECREF(o_arch); Py_XDECREF(o_isa); Py_XDECREF(o_neon);
+        Py_XDECREF(o_arch); Py_XDECREF(o_isa); Py_XDECREF(o_neon); Py_XDECREF(o_sve);
         Py_XDECREF(o_v3); Py_XDECREF(o_v4); Py_XDECREF(o_abi);
         Py_DECREF(d);
         return NULL;
     }
-    Py_DECREF(o_arch); Py_DECREF(o_isa); Py_DECREF(o_neon);
+    Py_DECREF(o_arch); Py_DECREF(o_isa); Py_DECREF(o_neon); Py_DECREF(o_sve);
     Py_DECREF(o_v3); Py_DECREF(o_v4); Py_DECREF(o_abi);
     return d;
 }

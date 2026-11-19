@@ -29,35 +29,64 @@ def _compile_or_load_lib() -> ctypes.CDLL | None:
     if not c_src.is_file():
         return None
 
-    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        cc = (
+            os.environ.get("CC")
+            or shutil.which("clang-cl")
+            or shutil.which("cl")
+            or shutil.which("clang")
+            or shutil.which("gcc")
+        )
+        ext = ".dll"
+    elif sys_name == "Darwin":
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        ext = ".dylib"
+    else:
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        ext = ".so"
     if not cc:
         return None
 
     src_hash = hashlib.sha256(c_src.read_bytes()).hexdigest()[:12]
-    plat = f"{platform.system().lower()}_{platform.machine().lower()}"
-    cache_dir = Path(tempfile.gettempdir()) / f"cscm_bench_c_ext_{os.getuid()}"
+    plat = f"{sys_name.lower()}_{platform.machine().lower()}"
+    uid = getattr(os, "getuid", lambda: 0)()
+    cache_dir = Path(tempfile.gettempdir()) / f"cscm_bench_c_ext_{uid}"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    so_path = cache_dir / f"_csr_gather_{plat}_{src_hash}.so"
+    so_path = cache_dir / f"_csr_gather_{plat}_{src_hash}{ext}"
 
     if not so_path.is_file():
-        tmp_so = cache_dir / f".tmp_{os.getpid()}_{so_path.name}"
-        flags = ["-O3", "-shared", "-fPIC", "-pthread"]
-        if platform.system() == "Darwin":
-            flags = ["-O3", "-dynamiclib", "-fPIC", "-pthread"]
         try:
-            subprocess.run(
-                [cc, *flags, str(c_src), "-o", str(tmp_so)],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            os.replace(tmp_so, so_path)
+            with tempfile.TemporaryDirectory(dir=cache_dir) as build_dir:
+                bdir = Path(build_dir)
+                tmp_so = bdir / f"out{ext}"
+                cc_stem = Path(cc).stem.lower()
+                if sys_name == "Windows" and cc_stem in ("cl", "clang-cl"):
+                    cmd = [
+                        cc,
+                        "/nologo",
+                        "/O2",
+                        "/std:c17",
+                        "/LD",
+                        str(c_src),
+                        f"/Fo:{bdir / '_csr_gather.obj'}",
+                        f"/Fe:{tmp_so}",
+                    ]
+                elif sys_name == "Windows":
+                    cmd = [cc, "-O3", "-std=c11", "-shared", str(c_src), "-o", str(tmp_so)]
+                elif sys_name == "Darwin":
+                    cmd = [cc, "-O3", "-dynamiclib", "-fPIC", "-pthread", str(c_src), "-o", str(tmp_so)]
+                else:
+                    cmd = [cc, "-O3", "-shared", "-fPIC", "-pthread", str(c_src), "-o", str(tmp_so)]
+                subprocess.run(
+                    cmd,
+                    cwd=bdir,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                os.replace(tmp_so, so_path)
         except Exception:
-            if tmp_so.exists():
-                try:
-                    tmp_so.unlink()
-                except OSError:
-                    pass
             return None
 
     try:

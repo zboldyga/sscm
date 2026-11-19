@@ -89,14 +89,18 @@ class DatasetBundle:
         return float(ef.get("level_2_feature_plus_depth", 0.0))
 
     def load_csr(self, *, mmap: bool = False) -> sp.csr_matrix:
-        mode = "r" if mmap else None
+        # On Windows, holding open `np.memmap` views prevents temporary directory cleanup; load cleanly unless huge.
+        use_mmap = mmap and (os.name != "nt" or self.nnz >= 50_000_000)
+        mode = "r" if use_mmap else None
         indptr = np.load(self.root / "X.indptr.npy", mmap_mode=mode)
         indices = np.load(self.root / "X.indices.npy", mmap_mode=mode)
         data = np.load(self.root / "X.data.npy", mmap_mode=mode)
-        if mmap:
+        if use_mmap:
             indptr = np.asarray(indptr, dtype=np.int64)
             indices = np.asarray(indices)
             data = np.asarray(data)
+        else:
+            indptr = np.asarray(indptr, dtype=np.int64)
         return sp.csr_matrix((data, indices, indptr), shape=(self.n_obs, self.n_vars))
 
     def iter_csr_chunks(self, chunk_rows: int = 10_000) -> Iterator[sp.csr_matrix]:
@@ -104,20 +108,30 @@ class DatasetBundle:
         indptr = np.load(self.root / "X.indptr.npy", mmap_mode="r")
         indices = np.load(self.root / "X.indices.npy", mmap_mode="r")
         data = np.load(self.root / "X.data.npy", mmap_mode="r")
-        N, G = self.n_obs, self.n_vars
-        if N == 0:
-            yield sp.csr_matrix((0, G), dtype=np.int32)
-            return
-        for r0 in range(0, N, chunk_rows):
-            r1 = min(r0 + chunk_rows, N)
-            p0, p1 = int(indptr[r0]), int(indptr[r1])
-            sub_ip = np.asarray(indptr[r0 : r1 + 1], dtype=np.int64) - p0
-            sub_idx = np.array(indices[p0:p1], copy=True)
-            sub_dat = np.array(data[p0:p1], copy=True)
-            if p1 - p0 < 0x7FFFFFFF and sub_idx.dtype != np.int32:
-                sub_idx = sub_idx.astype(np.int32)
-                sub_ip = sub_ip.astype(np.int32)
-            yield sp.csr_matrix((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, G))
+        try:
+            N, G = self.n_obs, self.n_vars
+            if N == 0:
+                yield sp.csr_matrix((0, G), dtype=np.int32)
+                return
+            for r0 in range(0, N, chunk_rows):
+                r1 = min(r0 + chunk_rows, N)
+                p0, p1 = int(indptr[r0]), int(indptr[r1])
+                sub_ip = np.asarray(indptr[r0 : r1 + 1], dtype=np.int64) - p0
+                sub_idx = np.array(indices[p0:p1], copy=True)
+                sub_dat = np.array(data[p0:p1], copy=True)
+                if p1 - p0 < 0x7FFFFFFF and sub_idx.dtype != np.int32:
+                    sub_idx = sub_idx.astype(np.int32)
+                    sub_ip = sub_ip.astype(np.int32)
+                yield sp.csr_matrix((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, G))
+        finally:
+            for arr in (indptr, indices, data):
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            del indptr, indices, data
 
     def make_obs_df(self) -> pd.DataFrame:
         """Construct the canonical `AnnData.obs` DataFrame shared identically across all Python adapters."""
@@ -159,29 +173,38 @@ class DatasetBundle:
     def load(cls, path: str | os.PathLike[str]) -> DatasetBundle:
         root = Path(path)
         meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
-        inp = np.load(root / "inputs.npz")
-        lab = np.load(root / "labels.npz")
-        gs = np.load(root / "gene_sets.npz")
-        pw_shape = tuple(int(x) for x in gs["W_512_shape"])
-        pw = sp.csc_matrix((gs["W_512_data"], gs["W_512_indices"], gs["W_512_indptr"]), shape=pw_shape)
-        return cls(
-            root=root,
-            meta=meta,
-            size_factors=np.asarray(inp["size_factors"], dtype=np.float64),
-            hvg_indices=np.asarray(inp["hvg_indices"], dtype=np.int64),
-            marker_indices=np.asarray(inp["marker_indices"], dtype=np.int64),
-            mt_indices=np.asarray(inp["mt_indices"], dtype=np.int64),
-            single_high_col=int(inp["single_high_col"]),
-            single_med_col=int(inp["single_med_col"]),
-            single_low_col=int(inp["single_low_col"]),
-            W_all_64=np.asarray(inp["W_all_64"], dtype=np.float32),
-            U_all_64=np.asarray(inp["U_all_64"], dtype=np.float32),
-            sample_block=np.asarray(lab["sample_block"], dtype=np.int32),
-            cluster=np.asarray(lab["cluster"], dtype=np.int32),
-            perturbation=np.asarray(lab["perturbation"], dtype=np.int32),
-            donor_celltype=np.asarray(lab["donor_celltype"], dtype=np.int32),
-            pathway_W=pw,
-        )
+        with (
+            np.load(root / "inputs.npz") as inp,
+            np.load(root / "labels.npz") as lab,
+            np.load(root / "gene_sets.npz") as gs,
+        ):
+            pw_shape = tuple(int(x) for x in gs["W_512_shape"])
+            pw = sp.csc_matrix(
+                (
+                    np.array(gs["W_512_data"], copy=True),
+                    np.array(gs["W_512_indices"], copy=True),
+                    np.array(gs["W_512_indptr"], copy=True),
+                ),
+                shape=pw_shape,
+            )
+            return cls(
+                root=root,
+                meta=meta,
+                size_factors=np.array(inp["size_factors"], dtype=np.float64, copy=True),
+                hvg_indices=np.array(inp["hvg_indices"], dtype=np.int64, copy=True),
+                marker_indices=np.array(inp["marker_indices"], dtype=np.int64, copy=True),
+                mt_indices=np.array(inp["mt_indices"], dtype=np.int64, copy=True),
+                single_high_col=int(inp["single_high_col"]),
+                single_med_col=int(inp["single_med_col"]),
+                single_low_col=int(inp["single_low_col"]),
+                W_all_64=np.array(inp["W_all_64"], dtype=np.float32, copy=True),
+                U_all_64=np.array(inp["U_all_64"], dtype=np.float32, copy=True),
+                sample_block=np.array(lab["sample_block"], dtype=np.int32, copy=True),
+                cluster=np.array(lab["cluster"], dtype=np.int32, copy=True),
+                perturbation=np.array(lab["perturbation"], dtype=np.int32, copy=True),
+                donor_celltype=np.array(lab["donor_celltype"], dtype=np.int32, copy=True),
+                pathway_W=pw,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -464,10 +487,14 @@ def prepare_dataset_bundle(
     src = Path(input_path)
     ds_name = name or src.stem
     if src.suffix == ".npz":
-        z = np.load(src)
-        if {"data", "indices", "indptr", "shape"}.issubset(z.files):
-            csr = sp.csr_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(int(x) for x in z["shape"]))
-        else:
+        with np.load(src) as z:
+            has_csr_keys = {"data", "indices", "indptr", "shape"}.issubset(z.files)
+            if has_csr_keys:
+                csr = sp.csr_matrix(
+                    (z["data"], z["indices"], z["indptr"]),
+                    shape=tuple(int(x) for x in z["shape"]),
+                )
+        if not has_csr_keys:
             csr = sp.load_npz(src).tocsr()
         return write_bundle_from_parts(out_dir, csr, name=ds_name, modality=modality, shuffle_rows=shuffle_rows, seed=seed)
 

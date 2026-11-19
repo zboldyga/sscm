@@ -6,7 +6,6 @@ import gc
 import importlib.metadata as md
 import os
 import platform
-import resource
 import shlex
 import signal
 import subprocess
@@ -16,6 +15,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 import scipy.sparse as sp
@@ -40,8 +44,35 @@ def _single_pid_rss_bytes(pid: int) -> int:
         except Exception:
             pass
     if pid == os.getpid():
-        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        return int(ru) if platform.system() == "Darwin" else int(ru) * 1024
+        if resource is not None:
+            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return int(ru) if platform.system() == "Darwin" else int(ru) * 1024
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                pmc = _PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+                hproc = ctypes.windll.kernel32.GetCurrentProcess()
+                if ctypes.windll.kernel32.K32GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                    return int(pmc.WorkingSetSize)
+            except Exception:
+                pass
     return 0
 
 

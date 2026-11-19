@@ -1,7 +1,7 @@
 /* decode.h: Memory-safe 2codec-lean cell-record & segment decoders ({0: Bitmap-64, 1: Present SEF-64,
    2: Absent SEF-64}, k <= 22 transposed planes + dual-mode sparse/checkpointed-mask overflow value blocks,
-   O(log) sub-chunk seeks, and count=1 chunk factoring) across Portable C11, ARM64 NEON, x86-64-v3 (AVX2+BMI2),
-   and x86-64-v4 (AVX-512). */
+   O(log) sub-chunk seeks, and count=1 chunk factoring) across Portable C11, ARM64 NEON, ARM64 SVE/SVE2,
+   x86-64-v3 (AVX2+BMI2), and x86-64-v4 (AVX-512 / AVX10.1-512). */
 #ifndef CSCM_DECODE_H
 #define CSCM_DECODE_H
 
@@ -12,9 +12,123 @@
 #if defined(__AVX2__) || (defined(__AVX512F__) && defined(__AVX512BW__))
 #include <immintrin.h>
 #endif
+#if defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
+#endif
 #if CSCM_ARM64_NEON
+#if CSCM_MSVC && defined(_M_ARM64)
+#include <arm64_neon.h>
+#else
 #include <arm_neon.h>
 #endif
+#endif
+
+#if (defined(__AVX2__) && !(defined(__AVX512F__) && defined(__AVX512BW__))) || \
+    (CSCM_ARM64_NEON && !defined(__ARM_FEATURE_SVE))
+/* Shared L1-hot 2 KiB lookup table mapping a byte `b in 0..255` to its ascending set-bit positions `0..7`. */
+static const uint8_t cscm_byte_bit_lut[256][8] = {
+    {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}, {1,0,0,0,0,0,0,0}, {0,1,0,0,0,0,0,0}, {2,0,0,0,0,0,0,0}, {0,2,0,0,0,0,0,0}, {1,2,0,0,0,0,0,0}, {0,1,2,0,0,0,0,0},
+    {3,0,0,0,0,0,0,0}, {0,3,0,0,0,0,0,0}, {1,3,0,0,0,0,0,0}, {0,1,3,0,0,0,0,0}, {2,3,0,0,0,0,0,0}, {0,2,3,0,0,0,0,0}, {1,2,3,0,0,0,0,0}, {0,1,2,3,0,0,0,0},
+    {4,0,0,0,0,0,0,0}, {0,4,0,0,0,0,0,0}, {1,4,0,0,0,0,0,0}, {0,1,4,0,0,0,0,0}, {2,4,0,0,0,0,0,0}, {0,2,4,0,0,0,0,0}, {1,2,4,0,0,0,0,0}, {0,1,2,4,0,0,0,0},
+    {3,4,0,0,0,0,0,0}, {0,3,4,0,0,0,0,0}, {1,3,4,0,0,0,0,0}, {0,1,3,4,0,0,0,0}, {2,3,4,0,0,0,0,0}, {0,2,3,4,0,0,0,0}, {1,2,3,4,0,0,0,0}, {0,1,2,3,4,0,0,0},
+    {5,0,0,0,0,0,0,0}, {0,5,0,0,0,0,0,0}, {1,5,0,0,0,0,0,0}, {0,1,5,0,0,0,0,0}, {2,5,0,0,0,0,0,0}, {0,2,5,0,0,0,0,0}, {1,2,5,0,0,0,0,0}, {0,1,2,5,0,0,0,0},
+    {3,5,0,0,0,0,0,0}, {0,3,5,0,0,0,0,0}, {1,3,5,0,0,0,0,0}, {0,1,3,5,0,0,0,0}, {2,3,5,0,0,0,0,0}, {0,2,3,5,0,0,0,0}, {1,2,3,5,0,0,0,0}, {0,1,2,3,5,0,0,0},
+    {4,5,0,0,0,0,0,0}, {0,4,5,0,0,0,0,0}, {1,4,5,0,0,0,0,0}, {0,1,4,5,0,0,0,0}, {2,4,5,0,0,0,0,0}, {0,2,4,5,0,0,0,0}, {1,2,4,5,0,0,0,0}, {0,1,2,4,5,0,0,0},
+    {3,4,5,0,0,0,0,0}, {0,3,4,5,0,0,0,0}, {1,3,4,5,0,0,0,0}, {0,1,3,4,5,0,0,0}, {2,3,4,5,0,0,0,0}, {0,2,3,4,5,0,0,0}, {1,2,3,4,5,0,0,0}, {0,1,2,3,4,5,0,0},
+    {6,0,0,0,0,0,0,0}, {0,6,0,0,0,0,0,0}, {1,6,0,0,0,0,0,0}, {0,1,6,0,0,0,0,0}, {2,6,0,0,0,0,0,0}, {0,2,6,0,0,0,0,0}, {1,2,6,0,0,0,0,0}, {0,1,2,6,0,0,0,0},
+    {3,6,0,0,0,0,0,0}, {0,3,6,0,0,0,0,0}, {1,3,6,0,0,0,0,0}, {0,1,3,6,0,0,0,0}, {2,3,6,0,0,0,0,0}, {0,2,3,6,0,0,0,0}, {1,2,3,6,0,0,0,0}, {0,1,2,3,6,0,0,0},
+    {4,6,0,0,0,0,0,0}, {0,4,6,0,0,0,0,0}, {1,4,6,0,0,0,0,0}, {0,1,4,6,0,0,0,0}, {2,4,6,0,0,0,0,0}, {0,2,4,6,0,0,0,0}, {1,2,4,6,0,0,0,0}, {0,1,2,4,6,0,0,0},
+    {3,4,6,0,0,0,0,0}, {0,3,4,6,0,0,0,0}, {1,3,4,6,0,0,0,0}, {0,1,3,4,6,0,0,0}, {2,3,4,6,0,0,0,0}, {0,2,3,4,6,0,0,0}, {1,2,3,4,6,0,0,0}, {0,1,2,3,4,6,0,0},
+    {5,6,0,0,0,0,0,0}, {0,5,6,0,0,0,0,0}, {1,5,6,0,0,0,0,0}, {0,1,5,6,0,0,0,0}, {2,5,6,0,0,0,0,0}, {0,2,5,6,0,0,0,0}, {1,2,5,6,0,0,0,0}, {0,1,2,5,6,0,0,0},
+    {3,5,6,0,0,0,0,0}, {0,3,5,6,0,0,0,0}, {1,3,5,6,0,0,0,0}, {0,1,3,5,6,0,0,0}, {2,3,5,6,0,0,0,0}, {0,2,3,5,6,0,0,0}, {1,2,3,5,6,0,0,0}, {0,1,2,3,5,6,0,0},
+    {4,5,6,0,0,0,0,0}, {0,4,5,6,0,0,0,0}, {1,4,5,6,0,0,0,0}, {0,1,4,5,6,0,0,0}, {2,4,5,6,0,0,0,0}, {0,2,4,5,6,0,0,0}, {1,2,4,5,6,0,0,0}, {0,1,2,4,5,6,0,0},
+    {3,4,5,6,0,0,0,0}, {0,3,4,5,6,0,0,0}, {1,3,4,5,6,0,0,0}, {0,1,3,4,5,6,0,0}, {2,3,4,5,6,0,0,0}, {0,2,3,4,5,6,0,0}, {1,2,3,4,5,6,0,0}, {0,1,2,3,4,5,6,0},
+    {7,0,0,0,0,0,0,0}, {0,7,0,0,0,0,0,0}, {1,7,0,0,0,0,0,0}, {0,1,7,0,0,0,0,0}, {2,7,0,0,0,0,0,0}, {0,2,7,0,0,0,0,0}, {1,2,7,0,0,0,0,0}, {0,1,2,7,0,0,0,0},
+    {3,7,0,0,0,0,0,0}, {0,3,7,0,0,0,0,0}, {1,3,7,0,0,0,0,0}, {0,1,3,7,0,0,0,0}, {2,3,7,0,0,0,0,0}, {0,2,3,7,0,0,0,0}, {1,2,3,7,0,0,0,0}, {0,1,2,3,7,0,0,0},
+    {4,7,0,0,0,0,0,0}, {0,4,7,0,0,0,0,0}, {1,4,7,0,0,0,0,0}, {0,1,4,7,0,0,0,0}, {2,4,7,0,0,0,0,0}, {0,2,4,7,0,0,0,0}, {1,2,4,7,0,0,0,0}, {0,1,2,4,7,0,0,0},
+    {3,4,7,0,0,0,0,0}, {0,3,4,7,0,0,0,0}, {1,3,4,7,0,0,0,0}, {0,1,3,4,7,0,0,0}, {2,3,4,7,0,0,0,0}, {0,2,3,4,7,0,0,0}, {1,2,3,4,7,0,0,0}, {0,1,2,3,4,7,0,0},
+    {5,7,0,0,0,0,0,0}, {0,5,7,0,0,0,0,0}, {1,5,7,0,0,0,0,0}, {0,1,5,7,0,0,0,0}, {2,5,7,0,0,0,0,0}, {0,2,5,7,0,0,0,0}, {1,2,5,7,0,0,0,0}, {0,1,2,5,7,0,0,0},
+    {3,5,7,0,0,0,0,0}, {0,3,5,7,0,0,0,0}, {1,3,5,7,0,0,0,0}, {0,1,3,5,7,0,0,0}, {2,3,5,7,0,0,0,0}, {0,2,3,5,7,0,0,0}, {1,2,3,5,7,0,0,0}, {0,1,2,3,5,7,0,0},
+    {4,5,7,0,0,0,0,0}, {0,4,5,7,0,0,0,0}, {1,4,5,7,0,0,0,0}, {0,1,4,5,7,0,0,0}, {2,4,5,7,0,0,0,0}, {0,2,4,5,7,0,0,0}, {1,2,4,5,7,0,0,0}, {0,1,2,4,5,7,0,0},
+    {3,4,5,7,0,0,0,0}, {0,3,4,5,7,0,0,0}, {1,3,4,5,7,0,0,0}, {0,1,3,4,5,7,0,0}, {2,3,4,5,7,0,0,0}, {0,2,3,4,5,7,0,0}, {1,2,3,4,5,7,0,0}, {0,1,2,3,4,5,7,0},
+    {6,7,0,0,0,0,0,0}, {0,6,7,0,0,0,0,0}, {1,6,7,0,0,0,0,0}, {0,1,6,7,0,0,0,0}, {2,6,7,0,0,0,0,0}, {0,2,6,7,0,0,0,0}, {1,2,6,7,0,0,0,0}, {0,1,2,6,7,0,0,0},
+    {3,6,7,0,0,0,0,0}, {0,3,6,7,0,0,0,0}, {1,3,6,7,0,0,0,0}, {0,1,3,6,7,0,0,0}, {2,3,6,7,0,0,0,0}, {0,2,3,6,7,0,0,0}, {1,2,3,6,7,0,0,0}, {0,1,2,3,6,7,0,0},
+    {4,6,7,0,0,0,0,0}, {0,4,6,7,0,0,0,0}, {1,4,6,7,0,0,0,0}, {0,1,4,6,7,0,0,0}, {2,4,6,7,0,0,0,0}, {0,2,4,6,7,0,0,0}, {1,2,4,6,7,0,0,0}, {0,1,2,4,6,7,0,0},
+    {3,4,6,7,0,0,0,0}, {0,3,4,6,7,0,0,0}, {1,3,4,6,7,0,0,0}, {0,1,3,4,6,7,0,0}, {2,3,4,6,7,0,0,0}, {0,2,3,4,6,7,0,0}, {1,2,3,4,6,7,0,0}, {0,1,2,3,4,6,7,0},
+    {5,6,7,0,0,0,0,0}, {0,5,6,7,0,0,0,0}, {1,5,6,7,0,0,0,0}, {0,1,5,6,7,0,0,0}, {2,5,6,7,0,0,0,0}, {0,2,5,6,7,0,0,0}, {1,2,5,6,7,0,0,0}, {0,1,2,5,6,7,0,0},
+    {3,5,6,7,0,0,0,0}, {0,3,5,6,7,0,0,0}, {1,3,5,6,7,0,0,0}, {0,1,3,5,6,7,0,0}, {2,3,5,6,7,0,0,0}, {0,2,3,5,6,7,0,0}, {1,2,3,5,6,7,0,0}, {0,1,2,3,5,6,7,0},
+    {4,5,6,7,0,0,0,0}, {0,4,5,6,7,0,0,0}, {1,4,5,6,7,0,0,0}, {0,1,4,5,6,7,0,0}, {2,4,5,6,7,0,0,0}, {0,2,4,5,6,7,0,0}, {1,2,4,5,6,7,0,0}, {0,1,2,4,5,6,7,0},
+    {3,4,5,6,7,0,0,0}, {0,3,4,5,6,7,0,0}, {1,3,4,5,6,7,0,0}, {0,1,3,4,5,6,7,0}, {2,3,4,5,6,7,0,0}, {0,2,3,4,5,6,7,0}, {1,2,3,4,5,6,7,0}, {0,1,2,3,4,5,6,7}
+};
+
+static const uint8_t cscm_byte_pop_lut[256] = {
+    0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4, 1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5, 2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6, 3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7, 4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8
+};
+#endif
+
+/* Emit contiguous ascending run `[base, base + n)` into `dst[0..n)` using 16-wide / 8-wide / SVE iota stores. */
+CSCM_INLINE void cscm_emit_iota_u32(uint32_t *CSCM_RESTRICT dst, uint32_t base, uint32_t n) {
+    uint32_t t = 0u;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512i iota16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    if (n >= 16u) {
+        __m512i vcur = _mm512_add_epi32(iota16, _mm512_set1_epi32((int)base));
+        const __m512i vstep = _mm512_set1_epi32(16);
+        for (; t + 16u <= n; t += 16u) {
+            _mm512_storeu_si512((void *)(dst + t), vcur);
+            vcur = _mm512_add_epi32(vcur, vstep);
+        }
+    }
+    if (t < n) {
+        __mmask16 mk = (__mmask16)cscm_lowmask(n - t);
+        _mm512_mask_storeu_epi32((void *)(dst + t), mk, _mm512_add_epi32(iota16, _mm512_set1_epi32((int)(base + t))));
+        return;
+    }
+#elif defined(__ARM_FEATURE_SVE)
+    const uint32_t vl = (uint32_t)svcntw();
+    while (t < n) {
+        svbool_t pg = svwhilelt_b32_u32(t, n);
+        svst1_u32(pg, dst + t, svindex_u32(base + t, 1u));
+        t += vl;
+    }
+    return;
+#elif defined(__AVX2__)
+    if (n >= 8u) {
+        const __m256i iota8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256i vcur = _mm256_add_epi32(iota8, _mm256_set1_epi32((int)base));
+        const __m256i vstep = _mm256_set1_epi32(8);
+        for (; t + 8u <= n; t += 8u) {
+            _mm256_storeu_si256((__m256i *)(dst + t), vcur);
+            vcur = _mm256_add_epi32(vcur, vstep);
+        }
+    }
+#elif CSCM_ARM64_NEON
+    if (n >= 4u) {
+        static const uint32_t iota_arr[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+        uint32x4_t v0 = vaddq_u32(vld1q_u32(iota_arr), vdupq_n_u32(base));
+        uint32x4_t v1 = vaddq_u32(vld1q_u32(iota_arr + 4), vdupq_n_u32(base));
+        const uint32x4_t vstep8 = vdupq_n_u32(8u);
+        for (; t + 8u <= n; t += 8u) {
+            vst1q_u32(dst + t, v0);
+            vst1q_u32(dst + t + 4u, v1);
+            v0 = vaddq_u32(v0, vstep8);
+            v1 = vaddq_u32(v1, vstep8);
+        }
+        if (t + 4u <= n) {
+            vst1q_u32(dst + t, v0);
+            t += 4u;
+        }
+    }
+#endif
+    for (; t < n; t++) dst[t] = base + t;
+}
 
 /* Carve aligned worker buffers from persistent `cscm_arena` (`pool.h` forward declaration). */
 static int cscm_scratch_carve(cscm_arena *a, const cscm_scratch_spec *spec, cscm_scratch *s) {
@@ -198,7 +312,8 @@ static inline void cscm_ef_unpack_low(const uint8_t *buf, size_t low_pos, uint32
     }
 #elif CSCM_ARM64_NEON
     if (l <= 8 && cnt >= 4u) {
-        const int32x4_t vshift = {0, -l, -2 * l, -3 * l};
+        const int32_t sh_arr[4] = {0, -l, -2 * l, -3 * l};
+        const int32x4_t vshift = vld1q_s32(sh_arr);
         const uint32x4_t vmask = vdupq_n_u32(lmask);
         for (; t + 8u <= cnt; t += 8u) {
             uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(8 * l));
@@ -216,7 +331,8 @@ static inline void cscm_ef_unpack_low(const uint8_t *buf, size_t low_pos, uint32
             t += 4u;
         }
     } else if (l <= 16 && cnt >= 4u) {
-        const int32x4_t vshift = {0, -l, 0, -l};
+        const int32_t sh_arr[4] = {0, -l, 0, -l};
+        const int32x4_t vshift = vld1q_s32(sh_arr);
         const uint32x4_t vmask = vdupq_n_u32(lmask);
         for (; t + 4u <= cnt; t += 4u) {
             uint64_t rw = cscm_get_bits(buf, low_pos + (size_t)t * (size_t)l, (unsigned)(4 * l));
@@ -248,7 +364,8 @@ static inline void cscm_ef_unpack_low(const uint8_t *buf, size_t low_pos, uint32
 }
 
 /* Scan unary high bit-array `hp[0..hlen)` of `SEF-64` (`max_hq > 0`, `0 <= l <= 31`) and combine
-   with pre-unpacked low bits in `seq[0..k)` (`seq[i] = y[i] + i`), using AVX-512 `vpcompressd` when available. */
+   with pre-unpacked low bits in `seq[0..k)` (`seq[i] = y[i] + i`), using AVX-512 `vpcompressd`,
+   ARM64 SVE `svcompact_u32`, or AVX2 / ARM64 NEON 2 KiB byte-LUT unpacking. */
 static inline void cscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hlen, uint32_t k, uint32_t Z,
                                       int l, uint32_t *seq, unsigned *bad_out) {
     unsigned bad = 0u;
@@ -287,6 +404,220 @@ static inline void cscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
                 }
                 _mm512_mask_storeu_epi32(seq + i, lmk, _mm512_add_epi32(vy, vi));
                 i += cnt16;
+            }
+            continue;
+        }
+        while (w && i < k) {
+            uint64_t p = off + (uint64_t)ctz64(w);
+            uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+            if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+            seq[i] = (uint32_t)y64 + i;
+            i++;
+            w &= w - 1ULL;
+        }
+        if (w) bad = 1u;
+    }
+    for (uint32_t t = 1u; t < i; t++) {
+        if (seq[t] <= seq[t - 1u]) { bad = 1u; break; }
+    }
+#elif defined(__ARM_FEATURE_SVE)
+    uint32_t step = (uint32_t)svcntw();
+    if (step > 32u) step = 32u;
+    const svbool_t pg = svwhilelt_b32_u32(0u, step);
+    const svuint32_t idx = svindex_u32(0u, 1u);
+    const svuint32_t bit = svlsl_u32_x(pg, svdup_n_u32(1u), idx);
+    const svuint32_t vZ = svdup_n_u32(Z);
+    const svuint32_t vMaxHq = svdup_n_u32(max_hq);
+    const svuint32_t vsh_l = svdup_n_u32((uint32_t)l);
+    const uint32_t step_mask = (step == 32u) ? ~0u : ((1u << step) - 1u);
+    for (; off < hlen && i < k; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        if (!w) continue;
+        uint32_t c1 = (uint32_t)popcount64(w);
+        if (i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL) {
+            for (uint32_t bit_off = 0u; bit_off < 64u && (w >> bit_off); bit_off += step) {
+                uint32_t sub_w = ((uint32_t)(w >> bit_off)) & step_mask;
+                if (!sub_w) continue;
+                svbool_t mask = svcmpne_n_u32(pg, svand_u32_x(pg, svdup_n_u32(sub_w), bit), 0u);
+                uint32_t cnt = (uint32_t)svcntp_b32(pg, mask);
+                svbool_t lmk = svwhilelt_b32_u32(0u, cnt);
+                svuint32_t vp = svcompact_u32(mask, svadd_n_u32_x(pg, idx, (uint32_t)off + bit_off));
+                svuint32_t vi = svadd_n_u32_x(lmk, idx, i);
+                svbool_t under = svcmplt_u32(lmk, vp, vi);
+                svuint32_t vhq = svsub_u32_x(lmk, vp, vi);
+                svbool_t over_hq = svcmpgt_u32(lmk, vhq, vMaxHq);
+                svuint32_t vlo = svld1_u32(lmk, seq + i);
+                svuint32_t vy = svorr_u32_x(lmk, svlsl_u32_x(lmk, vhq, vsh_l), vlo);
+                svbool_t over_y = svcmpgt_u32(lmk, vy, vZ);
+                svbool_t clamp_m = svorr_b_z(lmk, svorr_b_z(lmk, under, over_hq), over_y);
+                if (svptest_any(lmk, clamp_m)) {
+                    bad = 1u;
+                    vy = svsel_u32(clamp_m, vZ, vy);
+                }
+                svst1_u32(lmk, seq + i, svadd_u32_x(lmk, vy, vi));
+                i += cnt;
+            }
+            continue;
+        }
+        while (w && i < k) {
+            uint64_t p = off + (uint64_t)ctz64(w);
+            uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+            if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+            seq[i] = (uint32_t)y64 + i;
+            i++;
+            w &= w - 1ULL;
+        }
+        if (w) bad = 1u;
+    }
+    for (uint32_t t = 1u; t < i; t++) {
+        if (seq[t] <= seq[t - 1u]) { bad = 1u; break; }
+    }
+#elif defined(__AVX2__)
+    const __m256i iota8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i vZ = _mm256_set1_epi32((int)Z);
+    const __m256i vMaxHq = _mm256_set1_epi32((int)max_hq);
+    const __m128i vsh_l = _mm_cvtsi32_si128(l);
+    uint32_t pbuf[72];
+    for (; off < hlen && i < k; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        if (!w) continue;
+        uint32_t c1 = (uint32_t)popcount64(w);
+        if (c1 >= 8u && i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL && Z <= 0x7FFFFFFFu && k <= 0x7FFFFFFFu) {
+            uint32_t np = 0u;
+            for (unsigned b = 0u; b < 64u; b += 8u) {
+                uint32_t byte = (uint32_t)((w >> b) & 0xFFu);
+                if (!byte) continue;
+                __m256i vp_b = _mm256_add_epi32(
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)cscm_byte_bit_lut[byte])),
+                    _mm256_set1_epi32((int)((uint32_t)off + b)));
+                _mm256_storeu_si256((__m256i *)(pbuf + np), vp_b);
+                np += cscm_byte_pop_lut[byte];
+            }
+            uint32_t t = 0u;
+            for (; t + 8u <= np; t += 8u, i += 8u) {
+                __m256i vp = _mm256_loadu_si256((const __m256i *)(pbuf + t));
+                __m256i vi = _mm256_add_epi32(iota8, _mm256_set1_epi32((int)i));
+                __m256i under = _mm256_cmpgt_epi32(vi, vp);
+                __m256i vhq = _mm256_sub_epi32(vp, vi);
+                __m256i over_hq = _mm256_cmpgt_epi32(vhq, vMaxHq);
+                __m256i vlo = _mm256_loadu_si256((const __m256i *)(seq + i));
+                __m256i vy = _mm256_or_si256(_mm256_sll_epi32(vhq, vsh_l), vlo);
+                __m256i over_y = _mm256_cmpgt_epi32(vy, vZ);
+                __m256i clamp_m = _mm256_or_si256(_mm256_or_si256(under, over_hq), over_y);
+                if (!_mm256_testz_si256(clamp_m, clamp_m)) {
+                    bad = 1u;
+                    vy = _mm256_blendv_epi8(vy, vZ, clamp_m);
+                }
+                _mm256_storeu_si256((__m256i *)(seq + i), _mm256_add_epi32(vy, vi));
+            }
+            for (; t < np; t++, i++) {
+                uint64_t p = (uint64_t)pbuf[t];
+                uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+                uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+                if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+                seq[i] = (uint32_t)y64 + i;
+            }
+            continue;
+        }
+        while (w && i < k) {
+            uint64_t p = off + (uint64_t)ctz64(w);
+            uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+            uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+            if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+            seq[i] = (uint32_t)y64 + i;
+            i++;
+            w &= w - 1ULL;
+        }
+        if (w) bad = 1u;
+    }
+    for (uint32_t t = 1u; t < i; t++) {
+        if (seq[t] <= seq[t - 1u]) { bad = 1u; break; }
+    }
+#elif CSCM_ARM64_NEON
+    static const uint32_t iota_arr[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    const uint32x4_t iota_lo = vld1q_u32(iota_arr);
+    const uint32x4_t iota_hi = vld1q_u32(iota_arr + 4);
+    const int32x4_t vsh_l = vdupq_n_s32(l);
+    const uint32x4_t vMaxHq = vdupq_n_u32(max_hq);
+    const uint32x4_t vZ = vdupq_n_u32(Z);
+    uint32_t pbuf[72];
+    for (; off < hlen && i < k; off += 64ULL) {
+        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
+        uint64_t w = cscm_get_bits(buf, hp + (size_t)off, nb);
+        if (!w) continue;
+        uint32_t c1 = (uint32_t)popcount64(w);
+        if (c1 >= 8u && i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL) {
+            uint32_t np = 0u;
+            for (unsigned b = 0u; b < 64u; b += 8u) {
+                uint32_t byte = (uint32_t)((w >> b) & 0xFFu);
+                if (!byte) continue;
+                uint16x8_t b16 = vmovl_u8(vld1_u8(cscm_byte_bit_lut[byte]));
+                uint32x4_t vbase = vdupq_n_u32((uint32_t)off + b);
+                vst1q_u32(pbuf + np, vaddq_u32(vmovl_u16(vget_low_u16(b16)), vbase));
+                vst1q_u32(pbuf + np + 4u, vaddq_u32(vmovl_u16(vget_high_u16(b16)), vbase));
+                np += cscm_byte_pop_lut[byte];
+            }
+            uint32_t t = 0u;
+            for (; t + 8u <= np; t += 8u, i += 8u) {
+                uint32x4_t vi_base = vdupq_n_u32(i);
+                uint32x4_t vp0 = vld1q_u32(pbuf + t);
+                uint32x4_t vi0 = vaddq_u32(iota_lo, vi_base);
+                uint32x4_t under0 = vcltq_u32(vp0, vi0);
+                uint32x4_t vhq0 = vsubq_u32(vp0, vi0);
+                uint32x4_t over_hq0 = vcgtq_u32(vhq0, vMaxHq);
+                uint32x4_t vlo0 = vld1q_u32(seq + i);
+                uint32x4_t vy0 = vorrq_u32(vshlq_u32(vhq0, vsh_l), vlo0);
+                uint32x4_t over_y0 = vcgtq_u32(vy0, vZ);
+                uint32x4_t clamp0 = vorrq_u32(vorrq_u32(under0, over_hq0), over_y0);
+
+                uint32x4_t vp1 = vld1q_u32(pbuf + t + 4u);
+                uint32x4_t vi1 = vaddq_u32(iota_hi, vi_base);
+                uint32x4_t under1 = vcltq_u32(vp1, vi1);
+                uint32x4_t vhq1 = vsubq_u32(vp1, vi1);
+                uint32x4_t over_hq1 = vcgtq_u32(vhq1, vMaxHq);
+                uint32x4_t vlo1 = vld1q_u32(seq + i + 4u);
+                uint32x4_t vy1 = vorrq_u32(vshlq_u32(vhq1, vsh_l), vlo1);
+                uint32x4_t over_y1 = vcgtq_u32(vy1, vZ);
+                uint32x4_t clamp1 = vorrq_u32(vorrq_u32(under1, over_hq1), over_y1);
+
+                uint64x2_t c_any = vreinterpretq_u64_u32(vorrq_u32(clamp0, clamp1));
+                if ((vgetq_lane_u64(c_any, 0) | vgetq_lane_u64(c_any, 1)) != 0ULL) {
+                    bad = 1u;
+                    vy0 = vbslq_u32(clamp0, vZ, vy0);
+                    vy1 = vbslq_u32(clamp1, vZ, vy1);
+                }
+                vst1q_u32(seq + i, vaddq_u32(vy0, vi0));
+                vst1q_u32(seq + i + 4u, vaddq_u32(vy1, vi1));
+            }
+            if (t + 4u <= np) {
+                uint32x4_t vp0 = vld1q_u32(pbuf + t);
+                uint32x4_t vi0 = vaddq_u32(iota_lo, vdupq_n_u32(i));
+                uint32x4_t under0 = vcltq_u32(vp0, vi0);
+                uint32x4_t vhq0 = vsubq_u32(vp0, vi0);
+                uint32x4_t over_hq0 = vcgtq_u32(vhq0, vMaxHq);
+                uint32x4_t vlo0 = vld1q_u32(seq + i);
+                uint32x4_t vy0 = vorrq_u32(vshlq_u32(vhq0, vsh_l), vlo0);
+                uint32x4_t over_y0 = vcgtq_u32(vy0, vZ);
+                uint32x4_t clamp0 = vorrq_u32(vorrq_u32(under0, over_hq0), over_y0);
+                uint64x2_t c_any = vreinterpretq_u64_u32(clamp0);
+                if ((vgetq_lane_u64(c_any, 0) | vgetq_lane_u64(c_any, 1)) != 0ULL) {
+                    bad = 1u;
+                    vy0 = vbslq_u32(clamp0, vZ, vy0);
+                }
+                vst1q_u32(seq + i, vaddq_u32(vy0, vi0));
+                t += 4u;
+                i += 4u;
+            }
+            for (; t < np; t++, i++) {
+                uint64_t p = (uint64_t)pbuf[t];
+                uint64_t hq = (p >= (uint64_t)i) ? (p - (uint64_t)i) : ((uint64_t)max_hq + 1ULL);
+                uint64_t y64 = (hq <= (uint64_t)max_hq) ? ((uint64_t)seq[i] | (hq << l)) : ((uint64_t)Z + 1ULL);
+                if (y64 > (uint64_t)Z) { y64 = (uint64_t)Z; bad = 1u; }
+                seq[i] = (uint32_t)y64 + i;
             }
             continue;
         }
@@ -355,8 +686,12 @@ static inline void cscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
 static inline size_t cscm_sef64_decode(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t U,
                                        uint32_t *ids, uint8_t *corrupt) {
     if (m == 0u) return pos;
-    if (m >= U) {
-        if (m > U && corrupt) *corrupt = 1;
+    if (m == U) {
+        cscm_emit_iota_u32(ids, 0u, m);
+        return pos;
+    }
+    if (m > U) {
+        if (corrupt) *corrupt = 1;
         for (uint32_t i = 0; i < m; i++) ids[i] = (i < U) ? i : (U ? (U - 1u) : 0u);
         return pos;
     }
@@ -700,6 +1035,94 @@ static inline uint32_t cscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
             }
         } else {
             while (x && m < max_m) { ids[m++] = o + (uint32_t)ctz64(x); x &= x - 1ULL; }
+        }
+    }
+#elif defined(__ARM_FEATURE_SVE)
+    uint32_t step = (uint32_t)svcntw();
+    if (step > 32u) step = 32u;
+    const svbool_t pg = svwhilelt_b32_u32(0u, step);
+    const svuint32_t idx = svindex_u32(0u, 1u);
+    const svuint32_t bit = svlsl_u32_x(pg, svdup_n_u32(1u), idx);
+    const uint32_t step_mask = (step == 32u) ? ~0u : ((1u << step) - 1u);
+    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+        unsigned e = U - o < 64u ? U - o : 64u;
+        uint64_t x = cscm_get_bits(buf, pos + o, e);
+        if (m + (uint32_t)popcount64(x) <= max_m) {
+            for (uint32_t bit_off = 0u; bit_off < 64u && (x >> bit_off); bit_off += step) {
+                uint32_t sub_x = ((uint32_t)(x >> bit_off)) & step_mask;
+                if (!sub_x) continue;
+                svbool_t mask = svcmpne_n_u32(pg, svand_u32_x(pg, svdup_n_u32(sub_x), bit), 0u);
+                uint32_t cnt = (uint32_t)svcntp_b32(pg, mask);
+                svuint32_t v = svcompact_u32(mask, svadd_n_u32_x(pg, idx, o + bit_off));
+                svst1_u32(svwhilelt_b32_u32(0u, cnt), ids + m, v);
+                m += cnt;
+            }
+        } else {
+            while (x && m < max_m) { ids[m++] = o + (uint32_t)ctz64(x); x &= x - 1ULL; }
+        }
+    }
+#elif defined(__AVX2__)
+    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+        unsigned e = U - o < 64u ? U - o : 64u;
+        uint64_t x = cscm_get_bits(buf, pos + o, e);
+        if (!x) continue;
+        if (m + 64u <= max_m) {
+            for (unsigned b = 0u; b < 64u; b += 8u) {
+                uint32_t byte = (uint32_t)((x >> b) & 0xFFu);
+                if (!byte) continue;
+                __m256i v = _mm256_add_epi32(
+                    _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)cscm_byte_bit_lut[byte])),
+                    _mm256_set1_epi32((int)(o + b)));
+                _mm256_storeu_si256((__m256i *)(ids + m), v);
+                m += cscm_byte_pop_lut[byte];
+            }
+            continue;
+        }
+        while (x && m + 8u <= max_m) {
+            unsigned bshift = (unsigned)ctz64(x) & ~7u;
+            uint32_t byte = (uint32_t)((x >> bshift) & 0xFFu);
+            __m256i v = _mm256_add_epi32(
+                _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)cscm_byte_bit_lut[byte])),
+                _mm256_set1_epi32((int)(o + bshift)));
+            _mm256_storeu_si256((__m256i *)(ids + m), v);
+            m += cscm_byte_pop_lut[byte];
+            x &= ~(0xFFULL << bshift);
+        }
+        while (x && m < max_m) {
+            ids[m++] = o + (uint32_t)ctz64(x);
+            x &= x - 1ULL;
+        }
+    }
+#elif CSCM_ARM64_NEON
+    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+        unsigned e = U - o < 64u ? U - o : 64u;
+        uint64_t x = cscm_get_bits(buf, pos + o, e);
+        if (!x) continue;
+        if (m + 64u <= max_m) {
+            for (unsigned b = 0u; b < 64u; b += 8u) {
+                uint32_t byte = (uint32_t)((x >> b) & 0xFFu);
+                if (!byte) continue;
+                uint16x8_t b16 = vmovl_u8(vld1_u8(cscm_byte_bit_lut[byte]));
+                uint32x4_t vbase = vdupq_n_u32(o + b);
+                vst1q_u32(ids + m, vaddq_u32(vmovl_u16(vget_low_u16(b16)), vbase));
+                vst1q_u32(ids + m + 4u, vaddq_u32(vmovl_u16(vget_high_u16(b16)), vbase));
+                m += cscm_byte_pop_lut[byte];
+            }
+            continue;
+        }
+        while (x && m + 8u <= max_m) {
+            unsigned bshift = (unsigned)ctz64(x) & ~7u;
+            uint32_t byte = (uint32_t)((x >> bshift) & 0xFFu);
+            uint16x8_t b16 = vmovl_u8(vld1_u8(cscm_byte_bit_lut[byte]));
+            uint32x4_t vbase = vdupq_n_u32(o + bshift);
+            vst1q_u32(ids + m, vaddq_u32(vmovl_u16(vget_low_u16(b16)), vbase));
+            vst1q_u32(ids + m + 4u, vaddq_u32(vmovl_u16(vget_high_u16(b16)), vbase));
+            m += cscm_byte_pop_lut[byte];
+            x &= ~(0xFFULL << bshift);
+        }
+        while (x && m < max_m) {
+            ids[m++] = o + (uint32_t)ctz64(x);
+            x &= x - 1ULL;
         }
     }
 #else
@@ -1153,10 +1576,14 @@ static inline void cscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
     if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
 #elif CSCM_ARM64_NEON
     if (k >= 4 && e >= 16u) {
-        const uint32x4_t bsel0 = {1u, 2u, 4u, 8u};
-        const uint32x4_t bsel1 = {16u, 32u, 64u, 128u};
-        const uint32x4_t bsel2 = {256u, 512u, 1024u, 2048u};
-        const uint32x4_t bsel3 = {4096u, 8192u, 16384u, 32768u};
+        static const uint32_t bsel_arr[16] = {
+            1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+            256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u, 32768u
+        };
+        const uint32x4_t bsel0 = vld1q_u32(bsel_arr + 0);
+        const uint32x4_t bsel1 = vld1q_u32(bsel_arr + 4);
+        const uint32x4_t bsel2 = vld1q_u32(bsel_arr + 8);
+        const uint32x4_t bsel3 = vld1q_u32(bsel_arr + 12);
         const uint32x4_t vinit = vdupq_n_u32(base_init);
         const uint32x4_t vinc = vdupq_n_u32(1u << k);
         unsigned h = 0u;
@@ -1511,7 +1938,7 @@ static inline uint32_t cscm_seg(const uint8_t *buf, cscm_rec *R, int s, uint32_t
     } else if (tag == CSCM_TAG_ABSEF64) {
         uint32_t z = U - m;
         if (z == 0u) {
-            for (uint32_t g = 0; g < U; g++) ids[g] = g;
+            cscm_emit_iota_u32(ids, 0u, U);
         } else {
             pos = cscm_absef_sefpos(pos, m, U);
             uint8_t abs_corrupt = 0;
@@ -1531,7 +1958,7 @@ static inline uint32_t cscm_seg(const uint8_t *buf, cscm_rec *R, int s, uint32_t
                         abs_corrupt = 1;
                         break;
                     }
-                    for (uint32_t t = 0; t < run; t++) ids[got + t] = cur + t;
+                    if (run) cscm_emit_iota_u32(ids + got, cur, run);
                     got += run;
                     cur = xa + 1u;
                 }
@@ -1539,14 +1966,14 @@ static inline uint32_t cscm_seg(const uint8_t *buf, cscm_rec *R, int s, uint32_t
                     uint32_t tail = U - cur;
                     if (tail != m - got) {
                         abs_corrupt = 1;
-                    } else {
-                        for (uint32_t t = 0; t < tail; t++) ids[got + t] = cur + t;
+                    } else if (tail) {
+                        cscm_emit_iota_u32(ids + got, cur, tail);
                     }
                 }
             }
             if (abs_corrupt) {
                 R->corrupt = 1;
-                for (uint32_t g = 0; g < m; g++) ids[g] = g;
+                cscm_emit_iota_u32(ids, 0u, m);
             }
         }
     } else {

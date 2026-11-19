@@ -23,8 +23,83 @@ typedef unsigned long long u64;
 #define CSCM_KERNEL extern "C" __global__ void
 #endif
 
-#define CSCM_FULL_MASK 0xffffffffu
 #define CSCM_SENT_U32  0xffffffffu
+
+/* Warp / Wavefront parameterization:
+ * - NVIDIA CUDA (`!defined(__HIP_PLATFORM_AMD__)`): 32-lane warps (`CSCM_ITEMS_PER_LANE = 2`), zero overhead.
+ * - AMD ROCm / HIP (`#ifdef __HIP_PLATFORM_AMD__`): 64-lane CDNA wavefronts (`CSCM_ITEMS_PER_LANE = 1`, `u64` masks)
+ *   or 32-lane RDNA wavefronts (`__AMDGCN_WAVEFRONT_SIZE == 32`). */
+#ifdef __HIP_PLATFORM_AMD__
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+#define CSCM_WARP_SIZE       32
+#define CSCM_WARP_SHIFT      5
+#define CSCM_ITEMS_PER_LANE  2
+typedef u32                  cscm_lane_mask_t;
+#define CSCM_FULL_MASK       0xffffffffu
+#else
+#define CSCM_WARP_SIZE       64
+#define CSCM_WARP_SHIFT      6
+#define CSCM_ITEMS_PER_LANE  1
+typedef u64                  cscm_lane_mask_t;
+#define CSCM_FULL_MASK       0xffffffffffffffffull
+#endif
+template <class T>
+CSCM_DEV T cscm_shfl(T v, int src) { return __shfl(v, src, CSCM_WARP_SIZE); }
+template <class T>
+CSCM_DEV T cscm_shfl_up(T v, unsigned delta) { return __shfl_up(v, delta, CSCM_WARP_SIZE); }
+template <class T>
+CSCM_DEV T cscm_shfl_down(T v, unsigned delta) { return __shfl_down(v, delta, CSCM_WARP_SIZE); }
+template <class T>
+CSCM_DEV T cscm_shfl_xor(T v, int mask) { return __shfl_xor(v, mask, CSCM_WARP_SIZE); }
+CSCM_DEV cscm_lane_mask_t cscm_ballot(int pred) { return (cscm_lane_mask_t)__ballot(pred); }
+CSCM_DEV void cscm_syncwarp() {
+#ifdef CSCM_CUDA_EMU
+    __syncwarp();
+#else
+    __builtin_amdgcn_wave_barrier();
+#endif
+}
+#else
+#define CSCM_WARP_SIZE       32
+#define CSCM_WARP_SHIFT      5
+#define CSCM_ITEMS_PER_LANE  2
+typedef u32                  cscm_lane_mask_t;
+#define CSCM_FULL_MASK       0xffffffffu
+template <class T>
+CSCM_DEV T cscm_shfl(T v, int src) { return __shfl_sync(CSCM_FULL_MASK, v, src); }
+template <class T>
+CSCM_DEV T cscm_shfl_up(T v, unsigned delta) { return __shfl_up_sync(CSCM_FULL_MASK, v, delta); }
+template <class T>
+CSCM_DEV T cscm_shfl_down(T v, unsigned delta) { return __shfl_down_sync(CSCM_FULL_MASK, v, delta); }
+template <class T>
+CSCM_DEV T cscm_shfl_xor(T v, int mask) { return __shfl_xor_sync(CSCM_FULL_MASK, v, mask); }
+CSCM_DEV u32 cscm_ballot(int pred) { return __ballot_sync(CSCM_FULL_MASK, pred); }
+CSCM_DEV void cscm_syncwarp() { __syncwarp(); }
+#endif
+
+CSCM_DEV u32 cscm_mask_popc(cscm_lane_mask_t m) {
+#if CSCM_WARP_SIZE == 64
+    return (u32)__popcll((u64)m);
+#else
+    return (u32)__popc((u32)m);
+#endif
+}
+
+CSCM_DEV int cscm_mask_ffs(cscm_lane_mask_t m) {
+#if CSCM_WARP_SIZE == 64
+    return __ffsll((long long)m);
+#else
+    return __ffs((int)m);
+#endif
+}
+
+CSCM_DEV cscm_lane_mask_t cscm_lane_lt_mask(int lane) {
+#if CSCM_WARP_SIZE == 64
+    return (lane <= 0) ? 0ull : ((1ull << lane) - 1ull);
+#else
+    return (1u << lane) - 1u;
+#endif
+}
 
 /* Error codes reported via `atomicExch(err_out, code)` */
 #define CSCM_GPU_ERR_ROW_OOB 1
@@ -194,8 +269,8 @@ CSCM_DEV u32 sef64_get_y_pre(
 
 CSCM_DEV u32 warp_scan_inc(u32 v, int lane) {
 #pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        const u32 up = __shfl_up_sync(CSCM_FULL_MASK, v, (unsigned)d);
+    for (int d = 1; d < CSCM_WARP_SIZE; d <<= 1) {
+        const u32 up = cscm_shfl_up(v, (unsigned)d);
         if (lane >= d) v += up;
     }
     return v;
@@ -203,8 +278,8 @@ CSCM_DEV u32 warp_scan_inc(u32 v, int lane) {
 
 CSCM_DEV u64 warp_scan_inc64(u64 v, int lane) {
 #pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        const u64 up = __shfl_up_sync(CSCM_FULL_MASK, v, (unsigned)d);
+    for (int d = 1; d < CSCM_WARP_SIZE; d <<= 1) {
+        const u64 up = cscm_shfl_up(v, (unsigned)d);
         if (lane >= d) v += up;
     }
     return v;
@@ -212,16 +287,16 @@ CSCM_DEV u64 warp_scan_inc64(u64 v, int lane) {
 
 CSCM_DEV double warp_reduce_sum_f64(double v) {
 #pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) {
-        v += __shfl_xor_sync(CSCM_FULL_MASK, v, d);
+    for (int d = CSCM_WARP_SIZE / 2; d >= 1; d >>= 1) {
+        v += cscm_shfl_xor(v, d);
     }
     return v;
 }
 
 CSCM_DEV i64 warp_reduce_sum_i64(i64 v) {
 #pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) {
-        v += __shfl_xor_sync(CSCM_FULL_MASK, v, d);
+    for (int d = CSCM_WARP_SIZE / 2; d >= 1; d >>= 1) {
+        v += cscm_shfl_xor(v, d);
     }
     return v;
 }
@@ -459,14 +534,18 @@ CSCM_DEV void cscm_warp0_parse_cell(
     const u32 eb0 = p0 ? ((u32)wm_arr[s0] + (u32)wl_arr[s0]) : 0u;
     const u32 inc_eb0 = warp_scan_inc(eb0, lane);
     const u32 tab_off0 = inc_eb0 - eb0;
-    const u32 tot_eb0 = __shfl_sync(CSCM_FULL_MASK, inc_eb0, 31);
+    const u32 tot_eb0 = cscm_shfl(inc_eb0, CSCM_WARP_SIZE - 1);
 
+#if CSCM_WARP_SIZE == 32
     const int s1 = lane + 32;
     const bool p1 = (s1 < S) && (((smask >> s1) & 1ull) != 0ull);
     const u32 eb1 = p1 ? ((u32)wm_arr[s1] + (u32)wl_arr[s1]) : 0u;
     const u32 inc_eb1 = warp_scan_inc(eb1, lane);
     const u32 tab_off1 = tot_eb0 + inc_eb1 - eb1;
-    const u32 tot_tab = tot_eb0 + __shfl_sync(CSCM_FULL_MASK, inc_eb1, 31);
+    const u32 tot_tab = tot_eb0 + cscm_shfl(inc_eb1, 31);
+#else
+    const u32 tot_tab = tot_eb0;
+#endif
 
     const u64 pay_base = tab_base + (u64)tot_tab;
 
@@ -494,9 +573,9 @@ CSCM_DEV void cscm_warp0_parse_cell(
     const bool kp0 = p0 && (seg_keep == nullptr || seg_keep[s0] != 0);
     const u32 chk0 = kp0 ? ((m0 + 63u) >> 6) : 0u;
     const u32 inc_chk0 = warp_scan_inc(chk0, lane);
-    const u32 act_mask0 = __ballot_sync(CSCM_FULL_MASK, kp0);
-    const u32 act_idx0 = (u32)__popc(act_mask0 & ((1u << lane) - 1u));
-    const u32 n_act0 = (u32)__popc(act_mask0);
+    const cscm_lane_mask_t act_mask0 = cscm_ballot(kp0);
+    const u32 act_idx0 = cscm_mask_popc(act_mask0 & cscm_lane_lt_mask(lane));
+    const u32 n_act0 = cscm_mask_popc(act_mask0);
 
     if (s0 < S) {
         sh.seg_pos[s0] = pay_base + (inc_L0 - (u64)L0);
@@ -508,11 +587,12 @@ CSCM_DEV void cscm_warp0_parse_cell(
             sh.chunk_off[act_idx0] = inc_chk0 - chk0;
         }
     }
-    u64 tot_L = __shfl_sync(CSCM_FULL_MASK, inc_L0, 31);
-    u32 tot_m = __shfl_sync(CSCM_FULL_MASK, inc_m0, 31);
-    u32 tot_chk = __shfl_sync(CSCM_FULL_MASK, inc_chk0, 31);
+    u64 tot_L = cscm_shfl(inc_L0, CSCM_WARP_SIZE - 1);
+    u32 tot_m = cscm_shfl(inc_m0, CSCM_WARP_SIZE - 1);
+    u32 tot_chk = cscm_shfl(inc_chk0, CSCM_WARP_SIZE - 1);
     u32 n_act = n_act0;
 
+#if CSCM_WARP_SIZE == 32
     if (S > 32) {
         u32 m1 = 0u, L1 = 0u;
         u8 dt1 = 0u;
@@ -537,9 +617,9 @@ CSCM_DEV void cscm_warp0_parse_cell(
         const bool kp1 = p1 && (seg_keep == nullptr || seg_keep[s1] != 0);
         const u32 chk1 = kp1 ? ((m1 + 63u) >> 6) : 0u;
         const u32 inc_chk1 = warp_scan_inc(chk1, lane);
-        const u32 act_mask1 = __ballot_sync(CSCM_FULL_MASK, kp1);
-        const u32 act_idx1 = n_act0 + (u32)__popc(act_mask1 & ((1u << lane) - 1u));
-        const u32 n_act1 = (u32)__popc(act_mask1);
+        const cscm_lane_mask_t act_mask1 = cscm_ballot(kp1);
+        const u32 act_idx1 = n_act0 + cscm_mask_popc(act_mask1 & cscm_lane_lt_mask(lane));
+        const u32 n_act1 = cscm_mask_popc(act_mask1);
 
         if (s1 < S) {
             sh.seg_pos[s1] = pay_base + tot_L + (inc_L1 - (u64)L1);
@@ -551,16 +631,17 @@ CSCM_DEV void cscm_warp0_parse_cell(
                 sh.chunk_off[act_idx1] = tot_chk + inc_chk1 - chk1;
             }
         }
-        tot_L += __shfl_sync(CSCM_FULL_MASK, inc_L1, 31);
-        tot_m += __shfl_sync(CSCM_FULL_MASK, inc_m1, 31);
-        tot_chk += __shfl_sync(CSCM_FULL_MASK, inc_chk1, 31);
+        tot_L += cscm_shfl(inc_L1, 31);
+        tot_m += cscm_shfl(inc_m1, 31);
+        tot_chk += cscm_shfl(inc_chk1, 31);
         n_act += n_act1;
     }
+#endif
 
     if (pay_base > rec_end || tot_L > (rec_end - pay_base)) {
         bad = true;
     }
-    const bool any_bad = (__ballot_sync(CSCM_FULL_MASK, bad) != 0u);
+    const bool any_bad = (cscm_ballot(bad) != 0);
     if (lane == 0) {
         if (any_bad) {
             sh.elem_off[S] = 0u;
@@ -602,7 +683,9 @@ CSCM_DEV void cscm_decode_subchunk(
         const u32 z = U - m;
         if (z == 0u) {
             id0 = o + (u32)lane;
+#if CSCM_ITEMS_PER_LANE == 2
             id1 = o + (u32)lane + 32u;
+#endif
             vpos = q;
         } else {
             const u32 pcw_p = (m > 64u) ? (u32)bw32(U - 1u) : 0u;
@@ -625,7 +708,9 @@ CSCM_DEV void cscm_decode_subchunk(
             vpos = ef_pos + sef_bits(z, U);
             if (a_lo == a_hi) {
                 id0 = o + (u32)lane + a_lo;
+#if CSCM_ITEMS_PER_LANE == 2
                 id1 = o + (u32)lane + 32u + a_lo;
+#endif
             } else {
                 const int l_a = sef_l(z, U);
                 const u32 max_hq_a = (u32)((u64)m >> l_a);
@@ -647,6 +732,7 @@ CSCM_DEV void cscm_decode_subchunk(
                     }
                     id0 = r0 + lo;
                 }
+#if CSCM_ITEMS_PER_LANE == 2
                 if ((u32)lane + 32u < e) {
                     const u32 r1 = o + (u32)lane + 32u;
                     u32 lo = a_lo, hi = a_hi;
@@ -660,13 +746,16 @@ CSCM_DEV void cscm_decode_subchunk(
                     }
                     id1 = r1 + lo;
                 }
+#endif
             }
         }
     } else if (dtag == 1u) {
         /* Present Strict-EF-64 (`CSCM_TAG_SEF64`, `2 * m <= U`): `y[i] = ids[i] - i` in `[0, U - m]` */
         if (m == U) {
             id0 = o + (u32)lane;
+#if CSCM_ITEMS_PER_LANE == 2
             id1 = o + (u32)lane + 32u;
+#endif
             vpos = q;
         } else {
             const u32 Z = U - m;
@@ -682,12 +771,14 @@ CSCM_DEV void cscm_decode_subchunk(
                     if (y0 > Z) y0 = Z;
                     id0 = y0 + el0;
                 }
+#if CSCM_ITEMS_PER_LANE == 2
                 if ((u32)lane + 32u < e) {
                     const u32 el1 = o + (u32)lane + 32u;
                     u32 y1 = l ? (u32)rd(W, nwords, lo_pos + (u64)el1 * l, l) : 0u;
                     if (y1 > Z) y1 = Z;
                     id1 = y1 + el1;
                 }
+#endif
             } else {
                 const u64 hlen = (u64)m + (u64)max_hq;
                 const u32 pcw = (m > 64u) ? (u32)bw32(max_hq) : 0u;
@@ -696,27 +787,28 @@ CSCM_DEV void cscm_decode_subchunk(
                 const u32 q_base = (c == 0u || pcw == 0u) ? 0u : (u32)rd(W, nwords, cpos + (u64)(c - 1u) * pcw, pcw);
                 u64 cur = ((u64)q_base + (u64)o <= hlen) ? ((u64)q_base + (u64)o) : hlen;
                 u64 pos0 = 0ull, pos1 = 0ull;
+                (void)pos1;
                 u32 seen = 0u;
                 while (seen < e && cur < hlen) {
                     const u64 b = cur + (u64)lane * 32ull;
                     const u32 w = (b < hlen) ? (u32)rd(W, nwords, hi_pos + b, (hlen - b < 32ull) ? (unsigned)(hlen - b) : 32u) : 0u;
                     const u32 cnt = (u32)__popc(w);
                     const u32 inc = warp_scan_inc(cnt, lane);
-                    const u32 tot = __shfl_sync(CSCM_FULL_MASK, inc, 31);
+                    const u32 tot = cscm_shfl(inc, CSCM_WARP_SIZE - 1);
                     if (tot > 0u) {
 #pragma unroll
-                        for (int h = 0; h < 2; h++) {
-                            const u32 idx = (u32)lane + 32u * (u32)h;
+                        for (int h = 0; h < CSCM_ITEMS_PER_LANE; h++) {
+                            const u32 idx = (u32)lane + (u32)(CSCM_WARP_SIZE * h);
                             const bool take = (idx < e) && (idx >= seen) && (idx < seen + tot);
                             const u32 target = take ? (idx - seen) : 0u;
                             int src = 0;
 #pragma unroll
-                            for (int step = 16; step >= 1; step >>= 1) {
-                                const u32 probe = __shfl_sync(CSCM_FULL_MASK, inc, src + step - 1);
+                            for (int step = CSCM_WARP_SIZE / 2; step >= 1; step >>= 1) {
+                                const u32 probe = cscm_shfl(inc, src + step - 1);
                                 if (take && probe <= target) src += step;
                             }
-                            const u32 prev = __shfl_sync(CSCM_FULL_MASK, inc, src > 0 ? src - 1 : 0);
-                            const u32 sw = __shfl_sync(CSCM_FULL_MASK, w, src);
+                            const u32 prev = cscm_shfl(inc, src > 0 ? src - 1 : 0);
+                            const u32 sw = cscm_shfl(w, src);
                             if (take) {
                                 const u32 p_prev = src > 0 ? prev : 0u;
                                 const u64 bitpos = cur + (u64)src * 32ull + (u64)select32(sw, (int)(target - p_prev));
@@ -726,7 +818,7 @@ CSCM_DEV void cscm_decode_subchunk(
                         }
                         seen += tot;
                     }
-                    cur += 1024ull;
+                    cur += (u64)CSCM_WARP_SIZE * 32ull;
                 }
                 if ((u32)lane < e) {
                     const u32 el0 = o + (u32)lane;
@@ -736,6 +828,7 @@ CSCM_DEV void cscm_decode_subchunk(
                                        : (u64)Z;
                     id0 = ((y0 <= (u64)Z) ? (u32)y0 : Z) + el0;
                 }
+#if CSCM_ITEMS_PER_LANE == 2
                 if ((u32)lane + 32u < e) {
                     const u32 el1 = o + (u32)lane + 32u;
                     const u32 lo1 = l ? (u32)rd(W, nwords, lo_pos + (u64)el1 * l, l) : 0u;
@@ -744,6 +837,7 @@ CSCM_DEV void cscm_decode_subchunk(
                                        : (u64)Z;
                     id1 = ((y1 <= (u64)Z) ? (u32)y1 : Z) + el1;
                 }
+#endif
             }
         }
     } else {
@@ -759,28 +853,29 @@ CSCM_DEV void cscm_decode_subchunk(
             skip_ones = 0u;
         }
         u32 pos0 = 0u, pos1 = 0u, seen = 0u;
+        (void)pos1;
         const u32 need_end = skip_ones + e;
         while (seen < need_end && cur < U) {
             const u32 b = cur + (u32)lane * 32u;
             const u32 w = (b < U) ? (u32)rd(W, nwords, bpos + b, (U - b < 32u) ? (U - b) : 32u) : 0u;
             const u32 cnt = (u32)__popc(w);
             const u32 inc = warp_scan_inc(cnt, lane);
-            const u32 tot = __shfl_sync(CSCM_FULL_MASK, inc, 31);
+            const u32 tot = cscm_shfl(inc, CSCM_WARP_SIZE - 1);
             if (tot > 0u) {
 #pragma unroll
-                for (int h = 0; h < 2; h++) {
-                    const u32 idx = (u32)lane + 32u * (u32)h;
+                for (int h = 0; h < CSCM_ITEMS_PER_LANE; h++) {
+                    const u32 idx = (u32)lane + (u32)(CSCM_WARP_SIZE * h);
                     const u32 want = skip_ones + idx;
                     const bool take = (idx < e) && (want >= seen) && (want < seen + tot);
                     const u32 target = take ? (want - seen) : 0u;
                     int src = 0;
 #pragma unroll
-                    for (int step = 16; step >= 1; step >>= 1) {
-                        const u32 probe = __shfl_sync(CSCM_FULL_MASK, inc, src + step - 1);
+                    for (int step = CSCM_WARP_SIZE / 2; step >= 1; step >>= 1) {
+                        const u32 probe = cscm_shfl(inc, src + step - 1);
                         if (take && probe <= target) src += step;
                     }
-                    const u32 prev = __shfl_sync(CSCM_FULL_MASK, inc, src > 0 ? src - 1 : 0);
-                    const u32 sw = __shfl_sync(CSCM_FULL_MASK, w, src);
+                    const u32 prev = cscm_shfl(inc, src > 0 ? src - 1 : 0);
+                    const u32 sw = cscm_shfl(w, src);
                     if (take) {
                         const u32 p_prev = src > 0 ? prev : 0u;
                         const u32 bitpos = cur + (u32)src * 32u + (u32)select32(sw, (int)(target - p_prev));
@@ -790,10 +885,12 @@ CSCM_DEV void cscm_decode_subchunk(
                 }
                 seen += tot;
             }
-            cur += 1024u;
+            cur += (u32)CSCM_WARP_SIZE * 32u;
         }
         id0 = (pos0 < U) ? pos0 : (U - 1u);
+#if CSCM_ITEMS_PER_LANE == 2
         id1 = (pos1 < U) ? pos1 : (U - 1u);
+#endif
     }
 
     /* Value block decode (`k in 0..22` bit-planes + `<= 2` unary planes + sparse/dense-mask overflow) */
@@ -813,21 +910,27 @@ CSCM_DEV void cscm_decode_subchunk(
 
         const u64 my_rem = ((u32)lane < k) ? rd(W, nwords, rpos + (u64)lane * m + o, e) : 0ull;
         u32 r0 = 0u, r1 = 0u;
+        (void)r1;
         for (u32 b = 0u; b < k; b++) {
-            const u64 rw = __shfl_sync(CSCM_FULL_MASK, my_rem, (int)b);
+            const u64 rw = cscm_shfl(my_rem, (int)b);
             r0 |= ((u32)(rw >> lane) & 1u) << b;
+#if CSCM_ITEMS_PER_LANE == 2
             r1 |= ((u32)(rw >> (lane + 32)) & 1u) << b;
+#endif
         }
 
         const u64 qpos = rpos + (u64)k * m;
         u32 q0 = 0u, q1 = 0u;
+        (void)q1;
         u64 opos = qpos;
         const u32 idx_w = (m > 1u) ? (u32)bw32(m - 1u) : 0u;
 
         if (np_u == 1u) {
             const u64 E1 = rd(W, nwords, qpos + o, e);
             q0 = (u32)((E1 >> lane) & 1ull);
+#if CSCM_ITEMS_PER_LANE == 2
             q1 = (u32)((E1 >> (lane + 32)) & 1ull);
+#endif
             opos = qpos + m;
         } else if (np_u == 2u) {
             u32 q1_cnt = (idx_w ? (u32)rd(W, nwords, qpos, idx_w) : 0u) + 1u;
@@ -844,13 +947,17 @@ CSCM_DEV void cscm_decode_subchunk(
             const u32 n1 = (u32)__popcll(E1);
             const u64 X2 = n1 ? rd(W, nwords, q2pos + rk, n1) : 0ull;
             const u32 b0 = (u32)((E1 >> lane) & 1ull);
-            const u32 b1 = (u32)((E1 >> (lane + 32)) & 1ull);
             q0 = b0 ? (1u + (u32)((X2 >> __popcll(E1 & ((1ull << lane) - 1ull))) & 1ull)) : 0u;
+#if CSCM_ITEMS_PER_LANE == 2
+            const u32 b1 = (u32)((E1 >> (lane + 32)) & 1ull);
             q1 = b1 ? (1u + (u32)((X2 >> __popcll(E1 & ((1ull << (lane + 32)) - 1ull))) & 1ull)) : 0u;
+#endif
             opos = q2pos + q1_cnt;
         }
         v0 = 1u + r0 + (q0 << k);
+#if CSCM_ITEMS_PER_LANE == 2
         v1 = 1u + r1 + (q1 << k);
+#endif
 
         if (has_ovf) {
             const u32 ovf_mode = (u32)rd(W, nwords, opos, 1u);
@@ -881,6 +988,7 @@ CSCM_DEV void cscm_decode_subchunk(
                         const u64 v64_0 = (u64)vmax_base + 1ull + (u64)ex0;
                         v0 = (v64_0 <= 0xffffffffull) ? (u32)v64_0 : 0xffffffffu;
                     }
+#if CSCM_ITEMS_PER_LANE == 2
                     if ((M_ov >> (lane + 32)) & 1ull) {
                         const u32 idx1 = ov_rk + (u32)__popcll(M_ov & ((1ull << (lane + 32)) - 1ull));
                         const u32 ex1 = (val_w && idx1 < n_ovf)
@@ -889,11 +997,12 @@ CSCM_DEV void cscm_decode_subchunk(
                         const u64 v64_1 = (u64)vmax_base + 1ull + (u64)ex1;
                         v1 = (v64_1 <= 0xffffffffull) ? (u32)v64_1 : 0xffffffffu;
                     }
+#endif
                 }
             } else {
                 const u32 pe = idx_w + val_w;
                 u32 p0 = 0u;
-                if (n_ovf > 32u && c > 0u) {
+                if (n_ovf > (u32)CSCM_WARP_SIZE && c > 0u) {
                     if (lane == 0) {
                         u32 lo_p = 0u, hi_p = n_ovf;
                         while (lo_p < hi_p) {
@@ -904,25 +1013,27 @@ CSCM_DEV void cscm_decode_subchunk(
                         }
                         p0 = lo_p;
                     }
-                    p0 = __shfl_sync(CSCM_FULL_MASK, p0, 0);
+                    p0 = cscm_shfl(p0, 0);
                 }
 
                 const u32 pi = p0 + (u32)lane;
                 const u64 raw_p = (pi < n_ovf && pe > 0u) ? rd(W, nwords, pbase + (u64)pi * pe, pe) : 0ull;
                 const u32 p_idx = (pi < n_ovf) ? (idx_w ? (u32)(raw_p & lowmask(idx_w)) : 0u) : CSCM_SENT_U32;
                 const bool hit = (p_idx >= o) && (p_idx < o + e);
-                if (__ballot_sync(CSCM_FULL_MASK, hit) != 0u) {
+                if (cscm_ballot(hit) != 0) {
                     sv[lane] = v0;
+#if CSCM_ITEMS_PER_LANE == 2
                     sv[lane + 32] = v1;
+#endif
                     __threadfence_block();
-                    __syncwarp();
+                    cscm_syncwarp();
                     if (hit) {
                         const u32 extra = val_w ? (u32)((raw_p >> idx_w) & lowmask(val_w)) : 0u;
                         const u64 v64_p = (u64)vmax_base + 1ull + (u64)extra;
                         sv[p_idx - o] = (v64_p <= 0xffffffffull) ? (u32)v64_p : 0xffffffffu;
                     }
-                    u32 last_idx = __shfl_sync(CSCM_FULL_MASK, p_idx, 31);
-                    u32 cur_p = p0 + 32u;
+                    u32 last_idx = cscm_shfl(p_idx, CSCM_WARP_SIZE - 1);
+                    u32 cur_p = p0 + (u32)CSCM_WARP_SIZE;
                     while (cur_p < n_ovf && last_idx < o + e) {
                         const u32 pi2 = cur_p + (u32)lane;
                         const u64 rp2 = (pi2 < n_ovf && pe > 0u) ? rd(W, nwords, pbase + (u64)pi2 * pe, pe) : 0ull;
@@ -932,14 +1043,16 @@ CSCM_DEV void cscm_decode_subchunk(
                             const u64 v64_p2 = (u64)vmax_base + 1ull + (u64)ex2;
                             sv[px2 - o] = (v64_p2 <= 0xffffffffull) ? (u32)v64_p2 : 0xffffffffu;
                         }
-                        last_idx = __shfl_sync(CSCM_FULL_MASK, px2, 31);
-                        cur_p += 32u;
+                        last_idx = cscm_shfl(px2, CSCM_WARP_SIZE - 1);
+                        cur_p += (u32)CSCM_WARP_SIZE;
                     }
                     __threadfence_block();
-                    __syncwarp();
+                    cscm_syncwarp();
                     v0 = sv[lane];
+#if CSCM_ITEMS_PER_LANE == 2
                     v1 = sv[lane + 32];
-                    __syncwarp();
+#endif
+                    cscm_syncwarp();
                 }
             }
         }
@@ -970,8 +1083,8 @@ CSCM_DEV void cscm_batch_impl(
     __shared__ CSCMShared<NWARPS> sh;
     const i32 slot = (i32)blockIdx.x;
     if (slot >= nslot) return;
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & (u32)(CSCM_WARP_SIZE - 1));
+    const int wid = (int)(threadIdx.x >> CSCM_WARP_SHIFT);
     const i32 row = rows ? rows[slot] : slot;
     const i64 r_idx = (pipe && pipe->per_slot_row) ? (i64)slot : (i64)row;
     const bool has_dup = (dup_ptr != nullptr);
@@ -1021,8 +1134,8 @@ CSCM_DEV void cscm_batch_impl(
 
         const u32 o = c * 64u;
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            const u32 j_in = (u32)lane + (u32)(half * 32);
+        for (int half = 0; half < CSCM_ITEMS_PER_LANE; half++) {
+            const u32 j_in = (u32)lane + (u32)(half * CSCM_WARP_SIZE);
             if (j_in < e) {
                 const u32 id_h = (half == 0) ? id0 : id1;
                 const u32 v_h = (half == 0) ? v0 : v1;
@@ -1064,8 +1177,8 @@ CSCM_DEV void cscm_batch_impl(
     if (MODE == 2 && max_tok > 0) {
         const i32 cell_m = (S > 0 && S <= 64) ? (i32)sh.elem_off[S] : 0;
         const i32 start_pad = (cell_m < max_tok) ? cell_m : max_tok;
-        const i32 tid_all = (i32)blockIdx.y * (NWARPS * 32) + (i32)threadIdx.x;
-        const i32 stride_all = (i32)gridDim.y * (NWARPS * 32);
+        const i32 tid_all = (i32)blockIdx.y * (NWARPS * CSCM_WARP_SIZE) + (i32)threadIdx.x;
+        const i32 stride_all = (i32)gridDim.y * (NWARPS * CSCM_WARP_SIZE);
         for (i32 t = start_pad + tid_all; t < max_tok; t += stride_all) {
             tok_ids[tok_row_base + t] = -1;
             tok_vals[tok_row_base + t] = (OutT)0;
@@ -1223,11 +1336,11 @@ CSCM_KERNEL cscm_max_tok(
         if (c > local_max) local_max = c;
     }
 #pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) {
-        const i32 o = __shfl_xor_sync(CSCM_FULL_MASK, local_max, d);
+    for (int d = CSCM_WARP_SIZE / 2; d >= 1; d >>= 1) {
+        const i32 o = cscm_shfl_xor(local_max, d);
         if (o > local_max) local_max = o;
     }
-    if ((threadIdx.x & 31u) == 0u && local_max > 0) {
+    if ((threadIdx.x & (u32)(CSCM_WARP_SIZE - 1)) == 0u && local_max > 0) {
         atomicMax(out_max_tok, local_max);
     }
 }
@@ -1249,8 +1362,8 @@ CSCM_KERNEL cscm_csr_sub_count_4w(
     __shared__ i64 warp_cnt[4];
     const i32 slot = (i32)blockIdx.x;
     if (slot >= nslot) return;
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & (u32)(CSCM_WARP_SIZE - 1));
+    const int wid = (int)(threadIdx.x >> CSCM_WARP_SHIFT);
     const i32 row = rows ? rows[slot] : slot;
     const i64 r_idx = (pipe && pipe->per_slot_row) ? (i64)slot : (i64)row;
     const bool has_dup = (dup_ptr != nullptr);
@@ -1285,8 +1398,8 @@ CSCM_KERNEL cscm_csr_sub_count_4w(
                              id0, id1, v0, v1, e);
 
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            const u32 j_in = (u32)lane + (u32)(half * 32);
+        for (int half = 0; half < CSCM_ITEMS_PER_LANE; half++) {
+            const u32 j_in = (u32)lane + (u32)(half * CSCM_WARP_SIZE);
             if (j_in < e) {
                 const i32 sid = lo_gene + (i32)((half == 0) ? id0 : id1);
                 const u32 v_h = (half == 0) ? v0 : v1;
@@ -1339,8 +1452,8 @@ CSCM_DEV void cscm_csr_sub_fill_impl(
     __shared__ u32 row_cursor;
     const i32 slot = (i32)blockIdx.x;
     if (slot >= nslot) return;
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & (u32)(CSCM_WARP_SIZE - 1));
+    const int wid = (int)(threadIdx.x >> CSCM_WARP_SHIFT);
     const i32 row = rows ? rows[slot] : slot;
     const i64 r_idx = (pipe && pipe->per_slot_row) ? (i64)slot : (i64)row;
     const bool has_dup = (dup_ptr != nullptr);
@@ -1377,8 +1490,8 @@ CSCM_DEV void cscm_csr_sub_fill_impl(
                              id0, id1, v0, v1, e);
 
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            const u32 j_in = (u32)lane + (u32)(half * 32);
+        for (int half = 0; half < CSCM_ITEMS_PER_LANE; half++) {
+            const u32 j_in = (u32)lane + (u32)(half * CSCM_WARP_SIZE);
             if (!has_dup) {
                 i32 col = -1;
                 double vf = 0.0;
@@ -1392,13 +1505,13 @@ CSCM_DEV void cscm_csr_sub_fill_impl(
                         emit = (!nz_only || vf != 0.0);
                     }
                 }
-                const u32 mask = __ballot_sync(CSCM_FULL_MASK, emit);
-                if (mask != 0u) {
+                const cscm_lane_mask_t mask = cscm_ballot(emit);
+                if (mask != 0) {
                     u32 wbase = 0u;
-                    if (lane == 0) wbase = atomicAdd(&row_cursor, (u32)__popc(mask));
-                    wbase = __shfl_sync(CSCM_FULL_MASK, wbase, 0);
+                    if (lane == 0) wbase = atomicAdd(&row_cursor, cscm_mask_popc(mask));
+                    wbase = cscm_shfl(wbase, 0);
                     if (emit) {
-                        const i64 rel = (i64)wbase + (i64)__popc(mask & ((1u << lane) - 1u));
+                        const i64 rel = (i64)wbase + (i64)cscm_mask_popc(mask & cscm_lane_lt_mask(lane));
                         if (rel < max_out) {
                             out_idx[base_out + rel] = col;
                             out_val[base_out + rel] = (OutT)vf;
@@ -1472,8 +1585,8 @@ CSCM_DEV void cscm_spmm_impl(
     __shared__ CSCMShared<4> sh;
     const i32 slot = (i32)blockIdx.x;
     if (slot >= nslot) return;
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & (u32)(CSCM_WARP_SIZE - 1));
+    const int wid = (int)(threadIdx.x >> CSCM_WARP_SHIFT);
     const i32 row = rows ? rows[slot] : slot;
     const i64 r_idx = (pipe && pipe->per_slot_row) ? (i64)slot : (i64)row;
     const bool has_dup = (dup_ptr != nullptr);
@@ -1507,24 +1620,24 @@ CSCM_DEV void cscm_spmm_impl(
         cscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
                              id0, id1, v0, v1, e);
 
-        /* Cooperatively broadcast each decoded nonzero in the sub-chunk so all 32 lanes stride across `0..K-1`! */
+        /* Cooperatively broadcast each decoded nonzero in the sub-chunk so all warp/wavefront lanes stride across `0..K-1`! */
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            const u32 base_j = (u32)(half * 32);
-            const u32 rem_e = (e > base_j) ? ((e - base_j < 32u) ? (e - base_j) : 32u) : 0u;
+        for (int half = 0; half < CSCM_ITEMS_PER_LANE; half++) {
+            const u32 base_j = (u32)(half * CSCM_WARP_SIZE);
+            const u32 rem_e = (e > base_j) ? ((e - base_j < (u32)CSCM_WARP_SIZE) ? (e - base_j) : (u32)CSCM_WARP_SIZE) : 0u;
             const i32 my_sid = lo_gene + (i32)((half == 0) ? id0 : id1);
             const u32 my_v = (half == 0) ? v0 : v1;
 
             for (u32 t = 0u; t < rem_e; t++) {
-                const i32 sid = __shfl_sync(CSCM_FULL_MASK, my_sid, (int)t);
-                const u32 vh = __shfl_sync(CSCM_FULL_MASK, my_v, (int)t);
+                const i32 sid = cscm_shfl(my_sid, (int)t);
+                const u32 vh = cscm_shfl(my_v, (int)t);
                 if (!has_dup) {
                     const i32 col = colmap[sid];
                     if (col >= 0) {
                         const T vf = (T)gpu_eval_entry(pipe, sh.lut, r_idx, col, sid, false, vh);
                         if (vf != (T)0) {
                             const T* d_row = rhs + (i64)col * (i64)K;
-                            for (i32 k = lane; k < K; k += 32) {
+                            for (i32 k = lane; k < K; k += CSCM_WARP_SIZE) {
                                 atomicAdd(&y_row[k], vf * d_row[k]);
                             }
                         }
@@ -1536,7 +1649,7 @@ CSCM_DEV void cscm_spmm_impl(
                         const T vf = (T)gpu_eval_entry(pipe, sh.lut, r_idx, col, sid, true, vh);
                         if (vf != (T)0) {
                             const T* d_row = rhs + (i64)col * (i64)K;
-                            for (i32 k = lane; k < K; k += 32) {
+                            for (i32 k = lane; k < K; k += CSCM_WARP_SIZE) {
                                 atomicAdd(&y_row[k], vf * d_row[k]);
                             }
                         }
@@ -1587,8 +1700,8 @@ CSCM_KERNEL cscm_rspmm_4w_f64(
     __shared__ CSCMShared<4> sh;
     const i32 slot = (i32)blockIdx.x;
     if (slot >= nslot) return;
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & (u32)(CSCM_WARP_SIZE - 1));
+    const int wid = (int)(threadIdx.x >> CSCM_WARP_SHIFT);
     const i32 row = rows ? rows[slot] : slot;
     const i64 r_idx = (pipe && pipe->per_slot_row) ? (i64)slot : (i64)row;
     const bool has_dup = (dup_ptr != nullptr);
@@ -1623,22 +1736,22 @@ CSCM_KERNEL cscm_rspmm_4w_f64(
                              id0, id1, v0, v1, e);
 
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            const u32 base_j = (u32)(half * 32);
-            const u32 rem_e = (e > base_j) ? ((e - base_j < 32u) ? (e - base_j) : 32u) : 0u;
+        for (int half = 0; half < CSCM_ITEMS_PER_LANE; half++) {
+            const u32 base_j = (u32)(half * CSCM_WARP_SIZE);
+            const u32 rem_e = (e > base_j) ? ((e - base_j < (u32)CSCM_WARP_SIZE) ? (e - base_j) : (u32)CSCM_WARP_SIZE) : 0u;
             const i32 my_sid = lo_gene + (i32)((half == 0) ? id0 : id1);
             const u32 my_v = (half == 0) ? v0 : v1;
 
             for (u32 t = 0u; t < rem_e; t++) {
-                const i32 sid = __shfl_sync(CSCM_FULL_MASK, my_sid, (int)t);
-                const u32 vh = __shfl_sync(CSCM_FULL_MASK, my_v, (int)t);
+                const i32 sid = cscm_shfl(my_sid, (int)t);
+                const u32 vh = cscm_shfl(my_v, (int)t);
                 if (!has_dup) {
                     const i32 col = colmap[sid];
                     if (col >= 0) {
                         const double vf = gpu_eval_entry(pipe, sh.lut, r_idx, col, sid, false, vh);
                         if (vf != 0.0) {
                             double* z_col = out_z + (i64)col * (i64)K;
-                            for (i32 k = lane; k < K; k += 32) {
+                            for (i32 k = lane; k < K; k += CSCM_WARP_SIZE) {
                                 atomicAdd(&z_col[k], vf * u_row[k]);
                             }
                         }
@@ -1650,7 +1763,7 @@ CSCM_KERNEL cscm_rspmm_4w_f64(
                         const double vf = gpu_eval_entry(pipe, sh.lut, r_idx, col, sid, true, vh);
                         if (vf != 0.0) {
                             double* z_col = out_z + (i64)col * (i64)K;
-                            for (i32 k = lane; k < K; k += 32) {
+                            for (i32 k = lane; k < K; k += CSCM_WARP_SIZE) {
                                 atomicAdd(&z_col[k], vf * u_row[k]);
                             }
                         }
@@ -1679,8 +1792,8 @@ CSCM_KERNEL cscm_reduce_4w(
 
     const i32 slot = (i32)blockIdx.x;
     if (slot >= nslot) return;
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & (u32)(CSCM_WARP_SIZE - 1));
+    const int wid = (int)(threadIdx.x >> CSCM_WARP_SHIFT);
     const i32 row = rows ? rows[slot] : slot;
     const i64 r_idx = (pipe && pipe->per_slot_row) ? (i64)slot : (i64)row;
     const bool has_dup = (dup_ptr != nullptr);
@@ -1716,8 +1829,8 @@ CSCM_KERNEL cscm_reduce_4w(
                              id0, id1, v0, v1, e);
 
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            const u32 j_in = (u32)lane + (u32)(half * 32);
+        for (int half = 0; half < CSCM_ITEMS_PER_LANE; half++) {
+            const u32 j_in = (u32)lane + (u32)(half * CSCM_WARP_SIZE);
             if (j_in < e) {
                 const i32 sid = lo_gene + (i32)((half == 0) ? id0 : id1);
                 const u32 v_h = (half == 0) ? v0 : v1;

@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <barrier>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,16 @@
 #include <vector>
 
 #define CSCM_CUDA_EMU 1
+
+#ifdef CSCM_EMU_WAVE64
+#ifndef __HIP_PLATFORM_AMD__
+#define __HIP_PLATFORM_AMD__ 1
+#endif
+#define __AMDGCN_WAVEFRONT_SIZE 64
+constexpr int CSCM_EMU_WARP_SIZE = 64;
+#else
+constexpr int CSCM_EMU_WARP_SIZE = 32;
+#endif
 
 typedef int8_t             i8;
 typedef uint8_t            u8;
@@ -42,8 +53,8 @@ struct dim3 {
 namespace cscm_emu {
 
 struct Warp {
-    std::barrier<> bar{32};
-    u64 slots[32];
+    std::barrier<> bar{CSCM_EMU_WARP_SIZE};
+    u64 slots[CSCM_EMU_WARP_SIZE];
 };
 
 inline thread_local dim3 tid, bid;
@@ -71,7 +82,7 @@ inline T shfl_exchange(T v, int src_lane) {
     Warp &w = warps[warp_id];
     w.slots[lane_id] = to_bits(v);
     w.bar.arrive_and_wait();
-    u64 raw = (src_lane < 0 || src_lane > 31) ? to_bits(v) : w.slots[src_lane];
+    u64 raw = (src_lane < 0 || src_lane >= CSCM_EMU_WARP_SIZE) ? to_bits(v) : w.slots[src_lane];
     w.bar.arrive_and_wait();
     return from_bits<T>(raw);
 }
@@ -85,7 +96,8 @@ template <class F>
 inline void launch(unsigned gx, unsigned gy, unsigned bx, F body) {
     gdim = {gx, gy, 1};
     bdim = {bx, 1, 1};
-    unsigned nw = (bx + 31u) / 32u;
+    constexpr unsigned ws_u = (unsigned)CSCM_EMU_WARP_SIZE;
+    unsigned nw = (bx + ws_u - 1u) / ws_u;
     for (unsigned by = 0; by < gy; by++) {
         for (unsigned bxi = 0; bxi < gx; bxi++) {
             std::unique_ptr<Warp[]> ws(new Warp[nw]);
@@ -98,8 +110,8 @@ inline void launch(unsigned gx, unsigned gy, unsigned bx, F body) {
                 threads.emplace_back([=, &bb, &ws] {
                     tid = {t, 0, 0};
                     bid = {bxi, by, 0};
-                    warp_id = (int)(t / 32u);
-                    lane_id = (int)(t % 32u);
+                    warp_id = (int)(t / ws_u);
+                    lane_id = (int)(t % ws_u);
                     body();
                     ws[warp_id].bar.arrive_and_drop();
                     bb.arrive_and_drop();
@@ -133,11 +145,37 @@ inline T __shfl_up_sync(unsigned, T v, unsigned delta) {
 template <class T>
 inline T __shfl_down_sync(unsigned, T v, unsigned delta) {
     int src = cscm_emu::lane_id + (int)delta;
-    return cscm_emu::shfl_exchange(v, src > 31 ? cscm_emu::lane_id : src);
+    return cscm_emu::shfl_exchange(v, src >= CSCM_EMU_WARP_SIZE ? cscm_emu::lane_id : src);
 }
 
 template <class T>
 inline T __shfl_xor_sync(unsigned, T v, int mask) {
+    return cscm_emu::shfl_exchange(v, cscm_emu::lane_id ^ mask);
+}
+
+template <class T>
+inline T __shfl(T v, int src, int width = CSCM_EMU_WARP_SIZE) {
+    int base = (cscm_emu::lane_id / width) * width;
+    return cscm_emu::shfl_exchange(v, base + (src & (width - 1)));
+}
+
+template <class T>
+inline T __shfl_up(T v, unsigned delta, int width = CSCM_EMU_WARP_SIZE) {
+    int sub = cscm_emu::lane_id % width;
+    int src = (sub - (int)delta < 0) ? cscm_emu::lane_id : (cscm_emu::lane_id - (int)delta);
+    return cscm_emu::shfl_exchange(v, src);
+}
+
+template <class T>
+inline T __shfl_down(T v, unsigned delta, int width = CSCM_EMU_WARP_SIZE) {
+    int sub = cscm_emu::lane_id % width;
+    int src = (sub + (int)delta >= width) ? cscm_emu::lane_id : (cscm_emu::lane_id + (int)delta);
+    return cscm_emu::shfl_exchange(v, src);
+}
+
+template <class T>
+inline T __shfl_xor(T v, int mask, int width = CSCM_EMU_WARP_SIZE) {
+    (void)width;
     return cscm_emu::shfl_exchange(v, cscm_emu::lane_id ^ mask);
 }
 
@@ -146,8 +184,20 @@ inline unsigned __ballot_sync(unsigned, int pred) {
     w.slots[cscm_emu::lane_id] = pred ? 1ull : 0ull;
     w.bar.arrive_and_wait();
     unsigned mask = 0u;
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 32 && i < CSCM_EMU_WARP_SIZE; i++) {
         mask |= (unsigned)w.slots[i] << i;
+    }
+    w.bar.arrive_and_wait();
+    return mask;
+}
+
+inline u64 __ballot(int pred) {
+    cscm_emu::Warp &w = cscm_emu::warps[cscm_emu::warp_id];
+    w.slots[cscm_emu::lane_id] = pred ? 1ull : 0ull;
+    w.bar.arrive_and_wait();
+    u64 mask = 0ull;
+    for (int i = 0; i < CSCM_EMU_WARP_SIZE; i++) {
+        mask |= (w.slots[i] & 1ull) << i;
     }
     w.bar.arrive_and_wait();
     return mask;
@@ -165,11 +215,11 @@ inline void __threadfence_block() {
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-inline int __popc(u32 x) { return __builtin_popcount(x); }
-inline int __popcll(u64 x) { return __builtin_popcountll(x); }
-inline int __ffs(int x) { return __builtin_ffs(x); }
-inline int __ffsll(long long x) { return __builtin_ffsll(x); }
-inline int __clz(int x) { return x ? __builtin_clz((unsigned)x) : 32; }
+inline int __popc(u32 x) { return std::popcount(x); }
+inline int __popcll(u64 x) { return std::popcount(x); }
+inline int __ffs(int x) { return x ? (std::countr_zero((u32)x) + 1) : 0; }
+inline int __ffsll(long long x) { return x ? (std::countr_zero((u64)x) + 1) : 0; }
+inline int __clz(int x) { return x ? std::countl_zero((u32)x) : 32; }
 
 inline u32 __float_as_uint(float f) {
     u32 u;
@@ -185,27 +235,29 @@ inline float __uint_as_float(u32 u) {
 
 template <class T>
 inline T atomicAdd(T *p, T v) {
-    return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
+    return std::atomic_ref<T>(*p).fetch_add(v, std::memory_order_relaxed);
 }
 
 inline float atomicAdd(float *p, float v) {
     u32 *q = reinterpret_cast<u32 *>(p);
-    u32 old = __atomic_load_n(q, __ATOMIC_RELAXED), nw;
+    std::atomic_ref<u32> aq(*q);
+    u32 old = aq.load(std::memory_order_relaxed), nw;
     do {
         nw = __float_as_uint(__uint_as_float(old) + v);
-    } while (!__atomic_compare_exchange_n(q, &old, nw, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    } while (!aq.compare_exchange_weak(old, nw, std::memory_order_relaxed, std::memory_order_relaxed));
     return __uint_as_float(old);
 }
 
 inline double atomicAdd(double *p, double v) {
     u64 *q = reinterpret_cast<u64 *>(p);
-    u64 old = __atomic_load_n(q, __ATOMIC_RELAXED), nw;
+    std::atomic_ref<u64> aq(*q);
+    u64 old = aq.load(std::memory_order_relaxed), nw;
     do {
         double d;
         std::memcpy(&d, &old, 8);
         d += v;
         std::memcpy(&nw, &d, 8);
-    } while (!__atomic_compare_exchange_n(q, &old, nw, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    } while (!aq.compare_exchange_weak(old, nw, std::memory_order_relaxed, std::memory_order_relaxed));
     double r;
     std::memcpy(&r, &old, 8);
     return r;
@@ -213,22 +265,23 @@ inline double atomicAdd(double *p, double v) {
 
 template <class T>
 inline T atomicAnd(T *p, T v) {
-    return __atomic_fetch_and(p, v, __ATOMIC_RELAXED);
+    return std::atomic_ref<T>(*p).fetch_and(v, std::memory_order_relaxed);
 }
 
 template <class T>
 inline T atomicOr(T *p, T v) {
-    return __atomic_fetch_or(p, v, __ATOMIC_RELAXED);
+    return std::atomic_ref<T>(*p).fetch_or(v, std::memory_order_relaxed);
 }
 
 template <class T>
 inline T atomicExch(T *p, T v) {
-    return __atomic_exchange_n(p, v, __ATOMIC_RELAXED);
+    return std::atomic_ref<T>(*p).exchange(v, std::memory_order_relaxed);
 }
 
 inline int atomicMax(int *p, int v) {
-    int old = __atomic_load_n(p, __ATOMIC_RELAXED);
-    while (old < v && !__atomic_compare_exchange_n(p, &old, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    std::atomic_ref<int> ap(*p);
+    int old = ap.load(std::memory_order_relaxed);
+    while (old < v && !ap.compare_exchange_weak(old, v, std::memory_order_relaxed, std::memory_order_relaxed)) {
     }
     return old;
 }

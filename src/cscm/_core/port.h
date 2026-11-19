@@ -27,12 +27,13 @@
 #if CSCM_MSVC
 #define CSCM_TLS __declspec(thread)
 #define CSCM_UNUSED
-#define CSCM_INLINE __forceinline
+#define CSCM_INLINE static __forceinline
 #else
 #define CSCM_TLS _Thread_local
 #define CSCM_UNUSED __attribute__((unused))
 #define CSCM_INLINE static inline __attribute__((always_inline))
 #endif
+#define CSCM_RESTRICT __restrict
 
 /* ---------------------------------------------------------------- bit intrinsics */
 
@@ -42,9 +43,16 @@ static inline int ctz64(uint64_t x) { unsigned long i; _BitScanForward64(&i, x);
 static inline int clz64(uint64_t x) { unsigned long i; _BitScanReverse64(&i, x); return 63 - (int)i; }
 static inline int ctz32(uint32_t x) { unsigned long i; _BitScanForward(&i, x); return (int)i; }
 static inline int clz32(uint32_t x) { unsigned long i; _BitScanReverse(&i, x); return 31 - (int)i; }
-#if defined(__AVX2__)
+#if defined(_M_X64) && defined(__AVX2__)
 static inline int popcount64(uint64_t x) { return (int)__popcnt64(x); }
 static inline int popcount32(uint32_t x) { return (int)__popcnt(x); }
+#elif defined(_M_ARM64)
+#include <arm64_neon.h>
+static inline int popcount64(uint64_t x) {
+    uint8x8_t c = vcnt_u8(vcreate_u8(x));
+    return (int)vget_lane_u64(vpaddl_u32(vpaddl_u16(vpaddl_u8(c))), 0);
+}
+static inline int popcount32(uint32_t x) { return popcount64((uint64_t)x); }
 #else
 static inline int popcount64(uint64_t x) {
     x = x - ((x >> 1) & 0x5555555555555555ull);
@@ -63,17 +71,23 @@ static inline int popcount64(uint64_t x) { return __builtin_popcountll(x); }
 static inline int popcount32(uint32_t x) { return __builtin_popcount(x); }
 #endif
 
-/* Parallel bit deposit (x86 BMI2 _pdep_u64 when available, portable set-bit loop otherwise). */
-#if (defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))) || (CSCM_MSVC && defined(__AVX2__))
+/* Parallel bit deposit (x86 BMI2 _pdep_u64, ARM64 SVE2-BITPERM svbdep_u64, or branchless early-exit loop). */
+#if (defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))) || (CSCM_MSVC && defined(_M_X64) && defined(__AVX2__))
 #include <immintrin.h>
 static inline uint64_t pdep64(uint64_t val, uint64_t mask) { return _pdep_u64(val, mask); }
+#elif defined(__ARM_FEATURE_SVE2_BITPERM)
+#include <arm_sve.h>
+static inline uint64_t pdep64(uint64_t val, uint64_t mask) {
+    return svlasta_u64(svptrue_b64(), svbdep_u64(svdup_n_u64(val), svdup_n_u64(mask)));
+}
 #else
 static inline uint64_t pdep64(uint64_t val, uint64_t mask) {
     uint64_t res = 0;
-    for (uint64_t bb = 1; mask != 0; bb <<= 1) {
-        uint64_t lowest = mask & (0ull - mask);
-        if (val & bb) res |= lowest;
+    while (val && mask) {
+        uint64_t lowest = mask & (~mask + 1ull);
+        res |= lowest & ~((val & 1ull) - 1ull);
         mask ^= lowest;
+        val >>= 1;
     }
     return res;
 }
@@ -242,11 +256,22 @@ static inline int cpu_runs_v4(void) {
     if (!cpu_runs_v3()) return 0;
     /* OS must save XMM (1), YMM (2), opmask k0-k7 (5), ZMM_Hi256 (6), Hi16_ZMM (7) -> 0xe6 */
     if ((xgetbv0() & 0xe6ull) != 0xe6ull) return 0;
-    unsigned r[4];
-    cpuid_ex(7, 0, r);
-    /* AVX512F (16), AVX512DQ (17), AVX512BW (30), AVX512VL (31) */
+    unsigned r0[4], r7[4];
+    cpuid_ex(0, 0, r0);
+    cpuid_ex(7, 0, r7);
+    /* Classic AVX-512: AVX512F (16), AVX512DQ (17), AVX512BW (30), AVX512VL (31) */
     unsigned need7 = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
-    return (r[1] & need7) == need7;
+    if ((r7[1] & need7) == need7) return 1;
+    /* Converged Intel AVX10.1/512+: CPUID.7.1:EDX[19] && CPUID.0x24.0:EBX[7:0] >= 1 && EBX[18] (512-bit) */
+    if (r0[0] >= 0x24u && r7[0] >= 1u) {
+        unsigned r7_1[4], r24[4];
+        cpuid_ex(7, 1, r7_1);
+        if ((r7_1[3] >> 19) & 1u) {
+            cpuid_ex(0x24u, 0, r24);
+            if ((r24[1] & 0xFFu) >= 1u && ((r24[1] >> 18) & 1u)) return 1;
+        }
+    }
+    return 0;
 }
 #else
 static inline int cpu_runs_v3(void) { return 0; }
@@ -259,6 +284,18 @@ static inline int cpu_has_neon(void) { return 1; }
 #else
 #define CSCM_ARM64_NEON 0
 static inline int cpu_has_neon(void) { return 0; }
+#endif
+
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_SVE
+#define HWCAP_SVE (1UL << 22)
+#endif
+static inline int cpu_runs_sve(void) { return (getauxval(AT_HWCAP) & HWCAP_SVE) != 0UL; }
+#elif defined(__ARM_FEATURE_SVE)
+static inline int cpu_runs_sve(void) { return 1; }
+#else
+static inline int cpu_runs_sve(void) { return 0; }
 #endif
 
 #endif /* CSCM_PORT_H */

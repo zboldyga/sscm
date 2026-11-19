@@ -20,13 +20,18 @@ import argparse
 import gc
 import json
 import os
-import resource
+import platform
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 
 import h5py
 import numpy as np
@@ -51,8 +56,10 @@ def host_rss_mb() -> float:
                     return int(line.split()[1]) / 1024.0
     except OSError:
         pass
-    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return (ru / (1024.0 * 1024.0)) if os.uname().sysname == "Darwin" else (ru / 1024.0)
+    if resource is not None:
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return (ru / (1024.0 * 1024.0)) if platform.system() == "Darwin" else (ru / 1024.0)
+    return 0.0
 
 
 class GpuUtilSampler:

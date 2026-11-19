@@ -1,14 +1,31 @@
-/* Multi-threaded C11 pthread CSR row gather kernel (`csr-gather` companion baseline).
+/* Multi-threaded C11/C17 CSR row gather kernel (`csr-gather` companion baseline).
  *
  * Provides two-pass lock-free parallel row gathering from an in-memory CSR matrix with optional
  * column subset remapping (`col_map[col] >= 0`), supporting int32/int64 indptr & indices and
- * 4-byte or 8-byte data payloads.
+ * 4-byte or 8-byte data payloads across POSIX (`pthread`) and Windows (`_beginthreadex`).
  */
 
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+#define CSCM_BENCH_EXPORT __declspec(dllexport)
+#else
+#include <pthread.h>
+#define CSCM_BENCH_EXPORT
+#endif
+
+#ifdef _MSC_VER
+#define CSCM_BENCH_INLINE static __forceinline
+#else
+#define CSCM_BENCH_INLINE static inline
+#endif
 
 typedef struct {
     int64_t r0;
@@ -28,11 +45,11 @@ typedef struct {
     uint8_t *out_data;
 } gather_job_t;
 
-static inline int64_t read_ip(const void *ip, int ip_i64, int64_t i) {
+CSCM_BENCH_INLINE int64_t read_ip(const void *ip, int ip_i64, int64_t i) {
     return ip_i64 ? ((const int64_t *)ip)[i] : (int64_t)((const int32_t *)ip)[i];
 }
 
-static inline int64_t read_idx(const void *idx, int idx_i64, int64_t p) {
+CSCM_BENCH_INLINE int64_t read_idx(const void *idx, int idx_i64, int64_t p) {
     return idx_i64 ? ((const int64_t *)idx)[p] : (int64_t)((const int32_t *)idx)[p];
 }
 
@@ -112,6 +129,19 @@ static void *scatter_worker(void *arg) {
     return NULL;
 }
 
+#ifdef _WIN32
+typedef struct {
+    void *(*fn)(void *);
+    gather_job_t *job;
+} win_worker_ctx_t;
+
+static unsigned __stdcall win_worker_entry(void *arg) {
+    win_worker_ctx_t *ctx = (win_worker_ctx_t *)arg;
+    ctx->fn(ctx->job);
+    return 0;
+}
+#endif
+
 static void run_parallel(void *(*fn)(void *), gather_job_t *proto, int64_t n_rows, int nthreads) {
     if (n_rows <= 0) {
         return;
@@ -127,23 +157,59 @@ static void run_parallel(void *(*fn)(void *), gather_job_t *proto, int64_t n_row
     if (nt > n_rows) {
         nt = (int)n_rows;
     }
-    pthread_t threads[64];
     gather_job_t jobs[64];
+#ifdef _WIN32
+    HANDLE handles[64];
+    win_worker_ctx_t ctxs[64];
+    DWORD n_spawned = 0;
     for (int t = 0; t < nt; ++t) {
         jobs[t] = *proto;
         jobs[t].r0 = (n_rows * t) / nt;
         jobs[t].r1 = (n_rows * (t + 1)) / nt;
         if (t > 0) {
-            pthread_create(&threads[t], NULL, fn, &jobs[t]);
+            ctxs[t].fn = fn;
+            ctxs[t].job = &jobs[t];
+            uintptr_t h = _beginthreadex(NULL, 0, win_worker_entry, &ctxs[t], 0, NULL);
+            if (h != 0) {
+                handles[n_spawned++] = (HANDLE)h;
+            } else {
+                fn(&jobs[t]);
+            }
+        }
+    }
+    fn(&jobs[0]);
+    if (n_spawned > 0) {
+        WaitForMultipleObjects(n_spawned, handles, TRUE, INFINITE);
+        for (DWORD i = 0; i < n_spawned; ++i) {
+            CloseHandle(handles[i]);
+        }
+    }
+#else
+    pthread_t threads[64];
+    int spawned[64];
+    for (int t = 0; t < nt; ++t) {
+        jobs[t] = *proto;
+        jobs[t].r0 = (n_rows * t) / nt;
+        jobs[t].r1 = (n_rows * (t + 1)) / nt;
+        spawned[t] = 0;
+        if (t > 0) {
+            if (pthread_create(&threads[t], NULL, fn, &jobs[t]) == 0) {
+                spawned[t] = 1;
+            } else {
+                fn(&jobs[t]);
+            }
         }
     }
     fn(&jobs[0]);
     for (int t = 1; t < nt; ++t) {
-        pthread_join(threads[t], NULL);
+        if (spawned[t]) {
+            pthread_join(threads[t], NULL);
+        }
     }
+#endif
 }
 
-int64_t cscm_bench_csr_count(
+CSCM_BENCH_EXPORT int64_t cscm_bench_csr_count(
     const void *indptr,
     int ip_i64,
     const void *indices,
@@ -177,7 +243,7 @@ int64_t cscm_bench_csr_count(
     return acc;
 }
 
-void cscm_bench_csr_scatter(
+CSCM_BENCH_EXPORT void cscm_bench_csr_scatter(
     const void *indptr,
     int ip_i64,
     const void *indices,

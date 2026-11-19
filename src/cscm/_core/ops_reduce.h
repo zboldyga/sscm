@@ -240,8 +240,8 @@ static void cscm_reduce_item(void *vctx, int64_t blk, cscm_scratch *sc) {
     const int64_t r0 = blk * ctx->block_rows;
     const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
 
-    double *csum = NULL, *csumsq = NULL, *cmin = NULL, *cmax = NULL;
-    int64_t *cnnz = NULL, *ccnt = NULL;
+    double *CSCM_RESTRICT csum = NULL, *CSCM_RESTRICT csumsq = NULL, *CSCM_RESTRICT cmin = NULL, *CSCM_RESTRICT cmax = NULL;
+    int64_t *CSCM_RESTRICT cnnz = NULL, *CSCM_RESTRICT ccnt = NULL;
 
     if (ctx->want_col) {
         if (ctx->use_slot_col && sc->slot < ctx->n_slots) {
@@ -1246,9 +1246,9 @@ static void cscm_group_reduce_row(
 
     if (!V->col_of_stored && use_sid && !V->c_post && V->eval_mode != CSCM_EVAL_INLINE) {
         size_t gb = (size_t)g * (size_t)G_out;
-        int64_t *gn = gnnz ? (gnnz + gb) : NULL;
-        double *gs = gsum ? (gsum + gb) : NULL;
-        double *gss = gsumsq ? (gsumsq + gb) : NULL;
+        int64_t *CSCM_RESTRICT gn = gnnz ? (gnnz + gb) : NULL;
+        double *CSCM_RESTRICT gs = gsum ? (gsum + gb) : NULL;
+        double *CSCM_RESTRICT gss = gsumsq ? (gsumsq + gb) : NULL;
         double w1 = (V->eval_mode == CSCM_EVAL_RAW) ? 1.0 : cscm_lut_eval_row(lut, V, 1u);
         double w1_sq = w1 * w1;
         int nz1 = (!nz_only || w1 != 0.0);

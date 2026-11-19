@@ -492,23 +492,26 @@ def path_total_bytes(path: str | os.PathLike[str]) -> int:
     return total
 
 
+def _fsync_single_file(fp: Path) -> None:
+    mode = "r+b" if os.name == "nt" else "rb"
+    try:
+        with open(fp, mode) as f:
+            os.fsync(f.fileno())
+    except (OSError, PermissionError):
+        pass
+
+
 def fsync_tree(path: str | os.PathLike[str]) -> None:
     """Fsync a file or every file in a directory tree for durable write timing."""
     p = Path(path)
     if not p.exists():
         return
     if p.is_file():
-        with open(p, "rb") as f:
-            os.fsync(f.fileno())
+        _fsync_single_file(p)
         return
     for root, _, files in os.walk(p):
         for fn in files:
-            fp = Path(root) / fn
-            try:
-                with open(fp, "rb") as f:
-                    os.fsync(f.fileno())
-            except OSError:
-                pass
+            _fsync_single_file(Path(root) / fn)
 
 
 def write_anndata_zarr_controlled(adata: Any, path: str | os.PathLike[str], *, compression: str = "none") -> None:

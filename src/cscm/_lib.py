@@ -1,10 +1,11 @@
 """Runtime ISA dispatch and C11 extension loader for `cscm`.
 
 Loads portable `cscm._cscm` first (which runs safely on every CPU and includes ARM64 NEON on Apple Silicon /
-aarch64), queries hardware CPUID + OS XGETBV state via `cpu_features()`, and promotes to `cscm._cscm_v4`
-(AVX-512) or `cscm._cscm_v3` (AVX2 + BMI2) when supported and built.
+aarch64), queries hardware CPUID / OS XGETBV / Linux `AT_HWCAP` state via `cpu_features()`, and promotes to
+`cscm._cscm_v4` (AVX-512 / AVX10.1-512), `cscm._cscm_v3` (AVX2 + BMI2), or `cscm._cscm_sve` (ARM64 SVE/SVE2)
+when supported and built.
 
-Set `CSCM_CPU=portable|v3|v4` to force a specific backend in tests and benchmarks.
+Set `CSCM_CPU=portable|neon|sve|v3|v4` to force a specific backend in tests and benchmarks.
 """
 
 from __future__ import annotations
@@ -21,8 +22,19 @@ def _select_backend() -> tuple[ModuleType, str]:
     feats = _portable.cpu_features()
     req = os.environ.get("CSCM_CPU", "").strip().lower()
 
-    if req in ("portable", "scalar", "neon", "base"):
+    if req in ("portable", "scalar", "base"):
         return _portable, str(feats["compiled_isa"])
+
+    if req == "neon":
+        if not feats.get("neon"):
+            raise RuntimeError("CSCM_CPU=neon requested, but host CPU does not support ARM64 NEON")
+        return _portable, str(feats["compiled_isa"])
+
+    if req == "sve":
+        if not feats.get("sve"):
+            raise RuntimeError("CSCM_CPU=sve requested, but host CPU/OS does not support ARM64 SVE")
+        mod = importlib.import_module("._cscm_sve", __package__)
+        return mod, "sve"
 
     if req == "v4":
         if not feats["v4"]:
@@ -38,7 +50,7 @@ def _select_backend() -> tuple[ModuleType, str]:
 
     if req:
         warnings.warn(
-            f"Unknown CSCM_CPU={req!r} (expected 'portable', 'v3', or 'v4'); using automatic ISA detection",
+            f"Unknown CSCM_CPU={req!r} (expected 'portable', 'neon', 'sve', 'v3', or 'v4'); using automatic ISA detection",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -54,6 +66,13 @@ def _select_backend() -> tuple[ModuleType, str]:
         try:
             mod = importlib.import_module("._cscm_v3", __package__)
             return mod, "v3"
+        except ImportError:
+            pass
+
+    if feats.get("sve"):
+        try:
+            mod = importlib.import_module("._cscm_sve", __package__)
+            return mod, "sve"
         except ImportError:
             pass
 

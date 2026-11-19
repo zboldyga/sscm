@@ -688,7 +688,7 @@ class DeviceCSCMMatrix:
         self.backend.launch(
             kname,
             (nslot, split),
-            nw * 32,
+            nw * self.backend.warp_size,
             (
                 ds.W,
                 ds.nwords,
@@ -821,7 +821,7 @@ class DeviceCSCMMatrix:
                 self.backend.launch(
                     f"cscm_csr_{nw}w_{sfx}",
                     (nslot, split),
-                    nw * 32,
+                    nw * self.backend.warp_size,
                     (
                         ds.W,
                         ds.nwords,
@@ -854,7 +854,7 @@ class DeviceCSCMMatrix:
             self.backend.launch(
                 "cscm_csr_sub_count_4w",
                 (nslot,),
-                128,
+                4 * self.backend.warp_size,
                 (
                     ds.W,
                     ds.nwords,
@@ -891,7 +891,7 @@ class DeviceCSCMMatrix:
                 self.backend.launch(
                     f"cscm_csr_sub_fill_4w_{sfx}",
                     (nslot,),
-                    128,
+                    4 * self.backend.warp_size,
                     (
                         ds.W,
                         ds.nwords,
@@ -1023,7 +1023,7 @@ class DeviceCSCMMatrix:
         self.backend.launch(
             f"cscm_tok_{nw}w_f32",
             (nslot, split),
-            nw * 32,
+            nw * self.backend.warp_size,
             (
                 ds.W,
                 ds.nwords,
@@ -1117,7 +1117,7 @@ class DeviceCSCMMatrix:
         self.backend.launch(
             "cscm_reduce_4w",
             (nr,),
-            128,
+            4 * self.backend.warp_size,
             (
                 ds.W,
                 ds.nwords,
@@ -1178,7 +1178,7 @@ class DeviceCSCMMatrix:
         self.backend.launch(
             f"cscm_spmm_4w_{sfx}",
             (nr,),
-            128,
+            4 * self.backend.warp_size,
             (
                 ds.W,
                 ds.nwords,
@@ -1231,7 +1231,7 @@ class DeviceCSCMMatrix:
         self.backend.launch(
             "cscm_rspmm_4w_f64",
             (nr,),
-            128,
+            4 * self.backend.warp_size,
             (
                 ds.W,
                 ds.nwords,
@@ -1508,7 +1508,7 @@ def decode_packed_batch(
             backend.launch(
                 f"cscm_dense_{nw}w_{sfx}",
                 (nslot, 1),
-                nw * 32,
+                nw * backend.warp_size,
                 (
                     W_batch,
                     nwords,
@@ -1558,7 +1558,7 @@ def decode_packed_batch(
                 backend.launch(
                     f"cscm_csr_4w_{sfx}",
                     (nslot, 1),
-                    128,
+                    4 * backend.warp_size,
                     (
                         W_batch,
                         nwords,
@@ -1592,7 +1592,7 @@ def decode_packed_batch(
         backend.launch(
             "cscm_csr_sub_count_4w",
             (nslot,),
-            128,
+            4 * backend.warp_size,
             (
                 W_batch,
                 nwords,
@@ -1629,7 +1629,7 @@ def decode_packed_batch(
             backend.launch(
                 f"cscm_csr_sub_fill_4w_{sfx}",
                 (nslot,),
-                128,
+                4 * backend.warp_size,
                 (
                     W_batch,
                     nwords,
@@ -1688,7 +1688,7 @@ def decode_packed_batch(
             backend.launch(
                 "cscm_tok_4w_f32",
                 (nslot, 1),
-                128,
+                4 * backend.warp_size,
                 (
                     W_batch,
                     nwords,

@@ -20,7 +20,8 @@ def _bootstrap_env() -> None:
     if "MPLCONFIGDIR" not in os.environ:
         default_mpl = Path.home() / ".matplotlib"
         if not os.access(default_mpl if default_mpl.exists() else Path.home(), os.W_OK):
-            mpl_dir = Path(tempfile.gettempdir()) / f"cscm_bench_mpl_{os.getuid()}"
+            uid = getattr(os, "getuid", lambda: 0)()
+            mpl_dir = Path(tempfile.gettempdir()) / f"cscm_bench_mpl_{uid}"
             mpl_dir.mkdir(parents=True, exist_ok=True)
             os.environ["MPLCONFIGDIR"] = str(mpl_dir)
 

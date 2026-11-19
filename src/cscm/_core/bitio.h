@@ -12,13 +12,15 @@ static inline int cscm_bw64(uint64_t x) { return x ? 64 - clz64(x) : 0; }
 static inline uint64_t cscm_lowmask(unsigned n) { return n >= 64u ? ~0ULL : ((1ULL << n) - 1ULL); }
 
 static inline uint64_t cscm_pext64(uint64_t src, uint64_t mask) {
-#if (defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))) || (CSCM_MSVC && defined(__AVX2__))
+#if (defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))) || (CSCM_MSVC && defined(_M_X64) && defined(__AVX2__))
     return _pext_u64(src, mask);
+#elif defined(__ARM_FEATURE_SVE2_BITPERM)
+    return svlasta_u64(svptrue_b64(), svbext_u64(svdup_n_u64(src), svdup_n_u64(mask)));
 #else
     uint64_t r = 0;
     for (uint64_t bb = 1; mask != 0; bb <<= 1) {
-        uint64_t lowest = mask & (0ULL - mask);
-        if (src & lowest) r |= bb;
+        uint64_t lowest = mask & (~mask + 1ULL);
+        r |= bb & ~(((src & lowest) != 0ULL) - 1ULL);
         mask ^= lowest;
     }
     return r;
