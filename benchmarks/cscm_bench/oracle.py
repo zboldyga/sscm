@@ -182,8 +182,10 @@ class ReferenceOracle:
         self._csr_norm32: sp.csr_matrix | None = None
         self._csr_tfidf64: sp.csr_matrix | None = None
         self._csr_tfidf32: sp.csr_matrix | None = None
-        self._pca_cache: dict[bool, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        self._tfidf_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
+        self._tfidf_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
+        self._norm_hvg_cache: dict[bool, sp.csr_matrix] = {}
+        self._ref_cache: dict[Any, Any] = {}
         self._check_cols: np.ndarray | None = None
 
     @property
@@ -228,6 +230,11 @@ class ReferenceOracle:
     def norm_csr(self, holds_norm32: bool) -> sp.csr_matrix:
         return self.csr_norm32 if holds_norm32 else self.csr_norm64
 
+    def norm_hvg_csr(self, holds_norm32: bool) -> sp.csr_matrix:
+        if holds_norm32 not in self._norm_hvg_cache:
+            self._norm_hvg_cache[holds_norm32] = self.norm_csr(holds_norm32)[:, self.bundle.hvg_indices].tocsr()
+        return self._norm_hvg_cache[holds_norm32]
+
     def tfidf_csr(self, holds_norm32: bool) -> sp.csr_matrix:
         if self._csr_tfidf64 is None or self._csr_tfidf32 is None:
             raw = self.csr_raw
@@ -246,17 +253,27 @@ class ReferenceOracle:
         assert self._csr_tfidf64 is not None and self._csr_tfidf32 is not None
         return self._csr_tfidf32 if holds_norm32 else self._csr_tfidf64
 
-    def _tfidf_pca_ref(self, holds_norm32: bool, n_comps: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    @staticmethod
+    def _fast_svd_top(M: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if M.shape[0] > 2 * M.shape[1] and M.shape[1] > 0:
+            gram = M.T @ M
+            evals, evecs = scipy.linalg.eigh(gram)
+            s = np.sqrt(np.maximum(evals[::-1], 0.0))
+            vt = evecs[:, ::-1].T
+            return s, vt
+        _, s, vt = scipy.linalg.svd(M, full_matrices=False)
+        return s, vt
+
+    def _tfidf_pca_ref(self, holds_norm32: bool, n_comps: int) -> tuple[None, np.ndarray, np.ndarray, np.ndarray]:
         if holds_norm32 not in self._tfidf_pca_cache:
             M = self.tfidf_csr(holds_norm32)[:, self.bundle.hvg_indices].toarray().astype(np.float64)
             M -= M.mean(axis=0, keepdims=True)
-            u, s, vt = scipy.linalg.svd(M, full_matrices=False)
-            self._tfidf_pca_cache[holds_norm32] = (u, s, vt)
-        u, s, vt = self._tfidf_pca_cache[holds_norm32]
+            self._tfidf_pca_cache[holds_norm32] = self._fast_svd_top(M)
+        s, vt = self._tfidf_pca_cache[holds_norm32]
         k = min(n_comps, len(s))
         N = self.bundle.n_obs
         var = (s[:k] ** 2) / max(N - 1, 1)
-        return u[:, :k] * s[:k], s[:k], vt[:k], var
+        return None, s[:k], vt[:k], var
 
     @property
     def check_cols(self) -> np.ndarray:
@@ -283,17 +300,16 @@ class ReferenceOracle:
                 self._check_cols = np.sort(base)
         return self._check_cols
 
-    def _pca_ref(self, holds_norm32: bool, n_comps: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _pca_ref(self, holds_norm32: bool, n_comps: int) -> tuple[None, np.ndarray, np.ndarray, np.ndarray]:
         if holds_norm32 not in self._pca_cache:
-            M = self.norm_csr(holds_norm32)[:, self.bundle.hvg_indices].toarray().astype(np.float64)
+            M = self.norm_hvg_csr(holds_norm32).toarray().astype(np.float64)
             M -= M.mean(axis=0, keepdims=True)
-            u, s, vt = scipy.linalg.svd(M, full_matrices=False)
-            self._pca_cache[holds_norm32] = (u, s, vt)
-        u, s, vt = self._pca_cache[holds_norm32]
+            self._pca_cache[holds_norm32] = self._fast_svd_top(M)
+        s, vt = self._pca_cache[holds_norm32]
         k = min(n_comps, len(s))
         N = self.bundle.n_obs
         var = (s[:k] ** 2) / max(N - 1, 1)
-        return u[:, :k] * s[:k], s[:k], vt[:k], var  # type: ignore[return-value]
+        return None, s[:k], vt[:k], var
 
     def verify(
         self,
@@ -325,10 +341,7 @@ class ReferenceOracle:
         if op_name.startswith("batch."):
             assert isinstance(output, BatchStreamOutput)
             is_raw = op_name == "batch.epoch_all_4096"
-            cols = None if is_raw else b.hvg_indices
-            ref_mat = self.csr_raw if is_raw else self.norm_csr(holds_norm32)
-            if cols is not None:
-                ref_mat = ref_mat[:, cols]
+            ref_mat = self.csr_raw if is_raw else self.norm_hvg_csr(holds_norm32)
 
             metrics: dict[str, float] = {}
             if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096") and not output.partial:
@@ -374,7 +387,7 @@ class ReferenceOracle:
         # ---- subset.* & diagnostic.random_1pct_rows ----
         if op_name == "subset.all_perturbations_sweep":
             assert isinstance(output, SweepOutput)
-            ref_hvg = self.norm_csr(holds_norm32)[:, b.hvg_indices]
+            ref_hvg = self.norm_hvg_csr(holds_norm32)
             n_done = len(output.group_ids)
             if n_done == 0:
                 return VerificationResult(verified=False, message="0 groups visited in sweep")
@@ -742,7 +755,7 @@ class ReferenceOracle:
                 is_z = op_name == "transforms.zscore_batch_hvg"
                 mu_h = (mu_g if is_z else mu_ctrl)[hvg][None, :]
                 inv_std_h = (1.0 / std_g[hvg])[None, :] if is_z else None
-                nrm_h = self.norm_csr(holds_norm32)[:, hvg]
+                nrm_h = self.norm_hvg_csr(holds_norm32)
 
                 def _ref_batch_dense(rows_b: np.ndarray) -> np.ndarray:
                     d = nrm_h[rows_b].toarray().astype(np.float64) - mu_h
@@ -778,18 +791,22 @@ class ReferenceOracle:
             n_groups_de = int(params["n_groups"])
             ref_grp = int(params["ref_group"])
 
-            if op_name == "de.wilcoxon_pert_vs_rest":
-                keep_m = (labels_de >= 0) & (labels_de != b.control_group)
-                dense_c = src_mat[keep_m][:, cc].toarray().astype(np.float64)
-                gid_c = labels_de[keep_m]
-                ref_u, ref_z = _exact_wilcoxon_cols(dense_c, gid_c, n_groups_de, -1)
-                ref_u[b.control_group] = 0.0
-                ref_z[b.control_group] = 0.0
-            else:
-                keep_m = labels_de >= 0
-                dense_c = src_mat[keep_m][:, cc].toarray().astype(np.float64)
-                gid_c = labels_de[keep_m]
-                ref_u, ref_z = _exact_wilcoxon_cols(dense_c, gid_c, n_groups_de, ref_grp)
+            w_key = ("wilcoxon", op_name, use_f32)
+            if w_key not in self._ref_cache:
+                if op_name == "de.wilcoxon_pert_vs_rest":
+                    keep_m = (labels_de >= 0) & (labels_de != b.control_group)
+                    dense_c = src_mat[keep_m][:, cc].toarray().astype(np.float64)
+                    gid_c = labels_de[keep_m]
+                    ru, rz = _exact_wilcoxon_cols(dense_c, gid_c, n_groups_de, -1)
+                    ru[b.control_group] = 0.0
+                    rz[b.control_group] = 0.0
+                else:
+                    keep_m = labels_de >= 0
+                    dense_c = src_mat[keep_m][:, cc].toarray().astype(np.float64)
+                    gid_c = labels_de[keep_m]
+                    ru, rz = _exact_wilcoxon_cols(dense_c, gid_c, n_groups_de, ref_grp)
+                self._ref_cache[w_key] = (ru, rz)
+            ref_u, ref_z = self._ref_cache[w_key]
 
             got_z = np.nan_to_num(output.z_scores[:, cc], nan=0.0)
             errs = [_err_pair(got_z, ref_z, denom_floor=1e-5)]
@@ -851,11 +868,15 @@ class ReferenceOracle:
             n_done = len(output.block_sums)
             if n_done == 0:
                 return VerificationResult(verified=False, message="0 feature blocks completed")
+            fb_key = ("feat_blocks_sum", holds_norm32)
+            if fb_key not in self._ref_cache:
+                self._ref_cache[fb_key] = np.asarray(nrm.sum(axis=0), dtype=np.float64).reshape(-1)
+            col_sums_all = self._ref_cache[fb_key]
             errs = []
             for bi in range(min(n_done, 16)):
                 c0 = bi * 256
                 c1 = min(b.n_vars, c0 + 256)
-                errs.append(_err_pair(np.array([output.block_sums[bi]]), np.array([float(nrm[:, c0:c1].sum())])))
+                errs.append(_err_pair(np.array([output.block_sums[bi]]), np.array([float(col_sums_all[c0:c1].sum())])))
             if output.sample_block_csc is not None and output.sample_block_cols is not None:
                 errs.append(_err_pair(output.sample_block_csc.toarray(), nrm[:, output.sample_block_cols].toarray()))
             ma, mr = _combine_errs(errs)

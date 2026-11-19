@@ -666,6 +666,7 @@ class _SciPyAnnDataBase(SystemAdapter):
                 h5ad_norm_path=self._norm_container_path(self.store_dir) if self.name == "csr-h5ad" else None,
                 num_workers=min(4, self.threads),
                 seed=int(params.get("seed", 0)),
+                deadline_s=deadline_s,
             )
 
         # ---- batch.* ----

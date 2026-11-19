@@ -57,6 +57,7 @@ def run_cscm_gpu_operation(
     mat_raw: Any,
     mat_norm: Any,
     seed: int = 0,
+    deadline_s: float | None = None,
 ) -> AdapterCallResult:
     """Execute `gpu_loader.*` or `gpu_train.*` for `cscm-h5ad` / `cscm-zarr`."""
     import torch
@@ -167,8 +168,11 @@ def run_cscm_gpu_operation(
                 cells_done += int(batch.lengths.shape[0])
             else:
                 cells_done += int(batch.shape[0])
+            if deadline_s is not None and len(times_ms) >= 2 and (time.perf_counter() - t_wall0) > deadline_s:
+                break
         torch.cuda.synchronize()
         wall_s = time.perf_counter() - t_wall0
+        eff_epoch_s = wall_s * (N / max(cells_done, 1)) if cells_done < N else wall_s
         st = loader.last_epoch_stats
         dev_bytes = 0 if residence == "stream" else int(loader.dev_matrix.nbytes if loader.dev_matrix is not None else src_mat.store.nbytes)
         h2d_mb = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6 if residence == "stream" else 0.0
@@ -207,7 +211,7 @@ def run_cscm_gpu_operation(
         return AdapterCallResult(
             output=out,
             impl_detail=f"CSCMDataLoader(mode={mode}, residence={residence})",
-            override_elapsed_s=wall_s,
+            override_elapsed_s=eff_epoch_s,
         )
 
     # ---- gpu_train.* (CountVAE & FlashAttention Gene-Token Transformer) ----
@@ -227,7 +231,7 @@ def run_cscm_gpu_operation(
             as_torch=True,
         )
         steps = max(4, min(40, max(1, N // bsz)))
-        metrics = run_vae_benchmark("cscm", loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps, is_cscm=True)
+        metrics = run_vae_benchmark("cscm", loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
         dev_bytes = 0 if loader.residence == "stream" else int(mat_raw.store.nbytes)
         out = GPUOutput(
             kind="train",
@@ -260,7 +264,7 @@ def run_cscm_gpu_operation(
             as_torch=True,
         )
         steps = max(3, min(8, max(1, N // bsz)))
-        metrics = run_transformer_benchmark("cscm", loader, N, G, warmup_steps=2, timed_steps=steps, is_cscm=True)
+        metrics = run_transformer_benchmark("cscm", loader, N, G, warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
         dev_bytes = 0 if loader.residence == "stream" else int(mat_norm.store.nbytes)
         out = GPUOutput(
             kind="train",
@@ -293,6 +297,7 @@ def run_scipy_gpu_operation(
     h5ad_norm_path: Path | None = None,
     num_workers: int = 4,
     seed: int = 0,
+    deadline_s: float | None = None,
 ) -> AdapterCallResult:
     """Execute PyTorch / CuPy GPU baselines for `csr-mem` and `csr-h5ad`."""
     import torch
@@ -315,7 +320,7 @@ def run_scipy_gpu_operation(
     device = torch.device("cuda:0")
     N, G = bundle.n_obs, bundle.n_vars
     nnz = max(bundle.nnz, 1)
-    nw = min(max(0, int(num_workers)), 4)
+    nw = 1 if system_name == "csr-h5ad" else min(max(0, int(num_workers)), 4)
 
     if op_name.startswith("gpu_loader."):
         is_raw = op_name == "gpu_loader.dense_all_4096"
@@ -352,7 +357,10 @@ def run_scipy_gpu_operation(
                     torch.cuda.synchronize()
                     times_ms.append((time.perf_counter() - t0) * 1e3)
                     cells_done += int(sub.shape[0])
+                    if deadline_s is not None and len(times_ms) >= 2 and (time.perf_counter() - t_wall0) > deadline_s:
+                        break
                 wall_s = time.perf_counter() - t_wall0
+                eff_csr_s = wall_s * (N / max(cells_done, 1)) if cells_done < N else wall_s
                 out = GPUOutput(
                     kind="loader",
                     throughput_cells_per_s=cells_done / max(wall_s, 1e-9),
@@ -363,7 +371,7 @@ def run_scipy_gpu_operation(
                     sample_rows=sample_rows,
                     sample_csr=src_c[sample_rows],
                 )
-                return AdapterCallResult(output=out, impl_detail="PyTorch CSR slice + H2D", override_elapsed_s=wall_s)
+                return AdapterCallResult(output=out, impl_detail="PyTorch CSR slice + H2D", override_elapsed_s=eff_csr_s)
             else:
                 ds = SciPyCSRDenseDataset(src_c, cols)
 
@@ -413,7 +421,10 @@ def run_scipy_gpu_operation(
                     cells_done += int(x_b.shape[0])
                 torch.cuda.synchronize()
                 times_ms.append((time.perf_counter() - t0) * 1e3)
+                if deadline_s is not None and len(times_ms) >= 2 and (time.perf_counter() - t_wall0) > deadline_s:
+                    break
             wall_s = time.perf_counter() - t_wall0
+            eff_ldr_s = wall_s * (N / max(cells_done, 1)) if cells_done < N else wall_s
             del loader
 
             s_rows = draw_random_rows(N, min(bsz, 64), seed + 77)
@@ -444,7 +455,7 @@ def run_scipy_gpu_operation(
         return AdapterCallResult(
             output=out,
             impl_detail=f"torch.DataLoader({system_name}, num_workers={nw})",
-            override_elapsed_s=wall_s,
+            override_elapsed_s=eff_ldr_s,
         )
 
     if op_name == "gpu_train.count_vae_epoch":
@@ -458,7 +469,15 @@ def run_scipy_gpu_operation(
         try:
             loader = make_torch_batch_loader(ds_v, batch_size=bsz, num_workers=nw, seed=seed)
             steps = max(4, min(40, max(1, N // bsz)))
-            metrics = run_vae_benchmark(system_name, loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps)
+            metrics = run_vae_benchmark(
+                system_name,
+                loader,
+                N,
+                len(bundle.hvg_indices),
+                warmup_steps=1 if system_name == "csr-h5ad" else 2,
+                timed_steps=steps,
+                max_wall_s=deadline_s,
+            )
             del loader
         finally:
             close_v = getattr(ds_v, "close", None)
@@ -488,7 +507,7 @@ def run_scipy_gpu_operation(
         ds_t = SciPyCSRTokenDataset(csr_norm.astype(np.float32), max_tokens=min(1024, G))
         loader = make_torch_batch_loader(ds_t, batch_size=bsz, num_workers=nw, seed=seed)
         steps = max(3, min(8, max(1, N // bsz)))
-        metrics = run_transformer_benchmark(system_name, loader, N, G, warmup_steps=2, timed_steps=steps)
+        metrics = run_transformer_benchmark(system_name, loader, N, G, warmup_steps=2, timed_steps=steps, max_wall_s=deadline_s)
         del loader
         out = GPUOutput(
             kind="train",

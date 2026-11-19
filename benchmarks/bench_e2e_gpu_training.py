@@ -312,7 +312,9 @@ class H5ADCSRDenseDataset(Dataset):
         out = np.zeros((B, len(self.hvg_cols)), dtype=np.float32)
         col_map = self._col_map
         indptr = self._indptr
-        for bi, r in enumerate(indices):
+        order = sorted(range(B), key=indices.__getitem__)
+        for bi in order:
+            r = int(indices[bi])
             p0 = int(indptr[r])
             p1 = int(indptr[r + 1])
             if p1 > p0:
@@ -443,6 +445,7 @@ def run_vae_benchmark(
     warmup_steps: int,
     timed_steps: int,
     is_cscm: bool = False,
+    max_wall_s: float | None = None,
 ) -> dict[str, Any]:
     gc.collect()
     torch.cuda.empty_cache()
@@ -502,10 +505,13 @@ def run_vae_benchmark(
         data_wait_list.append(1e3 * (t_d1 - t_s0))
         step_list.append(1e3 * (t_s1 - t_s0))
         cells_done += int(x.shape[0])
+        if max_wall_s is not None and len(step_list) >= 3 and (time.perf_counter() - t_wall0) > max_wall_s:
+            break
 
     wall_s = time.perf_counter() - t_wall0
     gpu_sm_pct, gpu_mem_pct = sampler.stop()
     loss_val = float(loss.detach().cpu().item())
+    n_done_steps = max(1, len(step_list))
 
     if is_cscm and loader.residence == "stream":
         st = loader.last_epoch_stats
@@ -516,11 +522,11 @@ def run_vae_benchmark(
         st = loader.last_epoch_stats
         h2d_mb_per_batch = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6
     else:
-        h2d_mb_per_batch = (h2d_bytes_accum / max(1, timed_steps)) / 1e6
+        h2d_mb_per_batch = (h2d_bytes_accum / n_done_steps) / 1e6
 
     cells_per_s = cells_done / wall_s
     sec_per_epoch = n_total_cells / cells_per_s
-    batches_per_epoch = n_total_cells / (cells_done / timed_steps)
+    batches_per_epoch = n_total_cells / (cells_done / n_done_steps)
     peak_vram = current_total_vram_mb(loader if is_cscm else None)
     mean_data_ms = float(np.mean(data_wait_list))
     mean_step_ms = float(np.mean(step_list))
@@ -560,6 +566,7 @@ def run_transformer_benchmark(
     warmup_steps: int,
     timed_steps: int,
     is_cscm: bool = False,
+    max_wall_s: float | None = None,
 ) -> dict[str, Any]:
     gc.collect()
     torch.cuda.empty_cache()
@@ -626,10 +633,13 @@ def run_transformer_benchmark(
         step_list.append(1e3 * (t_s1 - t_s0))
         cells_done += int(gids.shape[0])
         tokens_done += int(lens.sum().item())
+        if max_wall_s is not None and len(step_list) >= 3 and (time.perf_counter() - t_wall0) > max_wall_s:
+            break
 
     wall_s = time.perf_counter() - t_wall0
     gpu_sm_pct, gpu_mem_pct = sampler.stop()
     loss_val = float(loss.detach().cpu().item())
+    n_done_steps = max(1, len(step_list))
 
     if is_cscm and loader.residence in ("stream", "cpu"):
         st = loader.last_epoch_stats
@@ -637,12 +647,12 @@ def run_transformer_benchmark(
     elif is_cscm and loader.residence == "vram":
         h2d_mb_per_batch = 0.0
     else:
-        h2d_mb_per_batch = (h2d_bytes_accum / max(1, timed_steps)) / 1e6
+        h2d_mb_per_batch = (h2d_bytes_accum / n_done_steps) / 1e6
 
     cells_per_s = cells_done / wall_s
     tokens_per_s = tokens_done / wall_s
     sec_per_epoch = n_total_cells / cells_per_s
-    batches_per_epoch = n_total_cells / (cells_done / timed_steps)
+    batches_per_epoch = n_total_cells / (cells_done / n_done_steps)
     peak_vram = current_total_vram_mb(loader if is_cscm else None)
     mean_data_ms = float(np.mean(data_wait_list))
     mean_step_ms = float(np.mean(step_list))

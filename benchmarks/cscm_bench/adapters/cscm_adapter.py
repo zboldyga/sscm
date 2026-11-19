@@ -251,6 +251,7 @@ class _CSCMContainerBase(SystemAdapter):
                 mat_raw=a.layers["counts"],
                 mat_norm=a.X,
                 seed=int(params.get("seed", 0)),
+                deadline_s=deadline_s,
             )
 
         # ---- batch.* ----

@@ -684,7 +684,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 use_watchdog = not spec.uncapped and not spec.is_stream and not spec.gpu_only
                                 stream_deadline = (
                                     config.call_timeout_s
-                                    if ((spec.is_stream or spec.name.startswith("de.wilcoxon_")) and config.call_timeout_s > 0)
+                                    if ((spec.is_stream or spec.gpu_only or spec.name.startswith("de.wilcoxon_")) and config.call_timeout_s > 0)
                                     else None
                                 )
 
