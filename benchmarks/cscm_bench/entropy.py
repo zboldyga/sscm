@@ -604,10 +604,52 @@ def nb_eval(c: Counts, p: NBParams, lab: np.ndarray, *, threads: int = 4) -> tup
         raise ValueError("Nonzero count encountered in a zero-probability feature")
     s = _offsets(c, p.depth)
     th = p.theta
+    nt = max(1, int(threads))
+
+    # Fast exact path when `p.mu` has K == 1 cluster (`level_1` has 1 unique `s`; `level_2` on 42M-bin Stereo-seq
+    # has ~250 unique integer library sizes `s` instead of evaluating `N * G = 1.1e12` dense `log1p` terms!)
+    if p.mu.shape[0] == 1:
+        u_s, inv_s = np.unique(s, return_inverse=True)
+        if len(u_s) * 2 <= c.N or c.N * len(p.genes) >= 100_000_000:
+            u_step = max(1, int(16_000_000 // max(len(p.genes), 1)))
+            allterm_u = np.empty(len(u_s), dtype=np.float64)
+            u_ranges = list(range(0, len(u_s), u_step))
+
+            def _u_block(u0: int) -> None:
+                u1 = min(len(u_s), u0 + u_step)
+                m_u = p.mu[0][None, :] * u_s[u0:u1, None]
+                allterm_u[u0:u1] = -(th[None, :] * np.log1p(m_u / th[None, :])).sum(axis=1)
+
+            if nt == 1 or len(u_ranges) == 1:
+                for u0 in u_ranges:
+                    _u_block(u0)
+            else:
+                with ThreadPoolExecutor(nt) as ex:
+                    list(ex.map(_u_block, u_ranges))
+
+            nz_pos = np.zeros(c.N, dtype=np.float64)
+            nz_val = np.zeros(c.N, dtype=np.float64)
+            nz_step = 8_000_000
+            for q0 in range(0, c.nnz, nz_step):
+                q1 = min(c.nnz, q0 + nz_step)
+                r = c.rows[q0:q1]
+                x = c.x[q0:q1]
+                g = gpos[c.idx[q0:q1]]
+                t = th[g]
+                m_nz = np.maximum(p.mu[0, g] * s[r], 1e-300)
+                logp0 = -t * np.log1p(m_nz / t)
+                log1m = np.log(np.maximum(-np.expm1(logp0), 1e-300))
+                lognb = gammaln(x + t) - gammaln(t) - gammaln(x + 1.0) + logp0 + x * (np.log(m_nz) - np.log(t + m_nz))
+                nz_pos += np.bincount(r, weights=logp0 - log1m, minlength=c.N)
+                nz_val += np.bincount(r, weights=lognb - log1m, minlength=c.N)
+
+            pos_cell = -(allterm_u[inv_s] - nz_pos) / LN2
+            val_cell = -nz_val / LN2
+            return pos_cell, val_cell
+
     pos_cell = np.empty(c.N, dtype=np.float64)
     val_cell = np.empty(c.N, dtype=np.float64)
     step = max(256, int(16_000_000 // max(len(p.genes), 1)))
-    nt = max(1, int(threads))
 
     def block(c0: int) -> None:
         sl = slice(c0, min(c0 + step, c.N))
@@ -1095,8 +1137,8 @@ def measure_archival_containers(
                 br = BPCellsWorkerBridge(threads=max(1, int(threads or 4)))
                 try:
                     bp_src = root / "_bp_unpacked_src"
-                    if csr_i32.nnz >= 1_500_000_000 or n_obs >= 5_000_000:
-                        ch_step = 2_000_000 if n_obs >= 5_000_000 else 200_000
+                    if csr_i32.nnz >= 1_500_000_000:
+                        ch_step = 200_000
                         ch_dirs: list[str] = []
                         for ci, r0 in enumerate(range(0, n_obs, ch_step)):
                             r1 = min(n_obs, r0 + ch_step)
