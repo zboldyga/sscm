@@ -850,7 +850,7 @@ class ReferenceOracle:
         if op_name.startswith(("gpu_loader.", "gpu_train.")):
             assert isinstance(output, GPUOutput)
             if output.kind == "train":
-                ok = output.throughput_cells_per_s > 0.0 and (output.final_loss is None or np.isfinite(output.final_loss))
+                ok = bool(output.throughput_cells_per_s > 0.0 and (output.final_loss is None or bool(np.isfinite(output.final_loss))))
                 return VerificationResult(verified=ok, message="ok" if ok else "invalid GPU training loss/throughput")
             errs = []
             if output.sample_rows is not None and output.sample_dense is not None:

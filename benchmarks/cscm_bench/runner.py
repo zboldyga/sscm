@@ -316,13 +316,26 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     elif ckpt_path is not None and ckpt_path.exists() and not config.resume:
         ckpt_path.write_text("", encoding="utf-8")
 
+    def _json_default(obj: Any) -> Any:
+        if isinstance(obj, np.bool_):
+            return bool(obj)
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.floating):
+            return float(obj)
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, Path):
+            return str(obj)
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
     def _append_ckpt(rec: dict[str, Any]) -> None:
         key = (rec["dataset"], rec["system"], rec["operation"], rec["mode"])
         completed_map[key] = rec
         if ckpt_path is not None:
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
             with open(ckpt_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
+                f.write(json.dumps(rec, default=_json_default) + "\n")
                 f.flush()
 
     own_tmp = config.work_dir is None
@@ -915,7 +928,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     }
     if config.output_json is not None:
         config.output_json.parent.mkdir(parents=True, exist_ok=True)
-        config.output_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        config.output_json.write_text(json.dumps(payload, indent=2, default=_json_default) + "\n", encoding="utf-8")
     return payload
 
 
