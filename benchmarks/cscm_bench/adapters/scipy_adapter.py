@@ -12,11 +12,14 @@ Implements all 7 uncompressed baseline systems:
 
 from __future__ import annotations
 
+import importlib.util as _ilu
 import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
+
+os.environ.setdefault("NUMBA_THREADING_LAYER", "tbb" if _ilu.find_spec("tbb") is not None else "workqueue")
 
 import anndata as ad
 import h5py
@@ -62,6 +65,36 @@ def _has_pkg(mod_name: str) -> bool:
         return True
     except ImportError:
         return False
+
+
+_NUMBA_WARMED = False
+
+
+def _warm_numba_kernels_once() -> None:
+    """Pre-compile Scanpy / `fast-array-utils` Numba kernels once outside `SIGALRM` watchdogs."""
+    global _NUMBA_WARMED
+    if _NUMBA_WARMED:
+        return
+    _NUMBA_WARMED = True
+    try:
+        x_i32 = sp.csr_matrix(
+            (np.array([1, 2, 3, 4], dtype=np.int32), np.array([0, 2, 1, 3], dtype=np.int32), np.array([0, 1, 2, 3, 4], dtype=np.int32)),
+            shape=(4, 4),
+        )
+        var_df = pd.DataFrame({"mt": [True, False, False, False]}, index=["g0", "g1", "g2", "g3"])
+        obs_df = pd.DataFrame(index=["c0", "c1", "c2", "c3"])
+        ad_i32 = ad.AnnData(X=x_i32, obs=obs_df, var=var_df)
+        sc.pp.calculate_qc_metrics(ad_i32, qc_vars=["mt"], percent_top=None, log1p=False, inplace=False)
+        sc.pp.calculate_qc_metrics(ad.AnnData(X=x_i32.tocsc(), obs=obs_df, var=var_df), qc_vars=["mt"], percent_top=None, log1p=False, inplace=False)
+        if _has_pkg("fast_array_utils"):
+            from fast_array_utils import stats as fau_stats
+
+            for dt in (np.int32, np.float32, np.float64):
+                m_csr = x_i32.astype(dt)
+                fau_stats.mean_var(m_csr, axis=0, correction=0)
+                fau_stats.mean_var(m_csr.tocsc(), axis=0, correction=0)
+    except Exception:
+        pass
 
 
 def _major_pieces(indptr: np.ndarray, piece: int = PIECE_NNZ) -> list[tuple[int, int]]:
@@ -270,6 +303,8 @@ class _SciPyAnnDataBase(SystemAdapter):
             import numba
 
             try:
+                if os.environ.get("NUMBA_THREADING_LAYER") in ("tbb", "workqueue"):
+                    numba.config.THREADING_LAYER = os.environ["NUMBA_THREADING_LAYER"]
                 numba.set_num_threads(self.threads)
             except Exception:
                 pass
@@ -277,6 +312,7 @@ class _SciPyAnnDataBase(SystemAdapter):
             from threadpoolctl import threadpool_limits
 
             self._blas_lim = threadpool_limits(limits=self.threads)
+        _warm_numba_kernels_once()
 
     def _raw_container_path(self, store_dir: Path) -> Path:
         if self.storage_backend == "mem":

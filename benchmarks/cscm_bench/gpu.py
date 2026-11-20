@@ -48,7 +48,6 @@ def _clear_gpu_pools() -> None:
         import cupy as cp
 
         cp.get_default_memory_pool().free_all_blocks()
-        cp.get_default_pinned_memory_pool().free_all_blocks()
     except Exception:
         pass
     try:
@@ -127,26 +126,31 @@ def run_cscm_gpu_operation(
 
         if op_name == "gpu_loader.perturbation_sets":
             dev_mat = DeviceCSCMMatrix(src_mat[:, cols] if cols is not None else src_mat)
-            set_batches = draw_perturbation_set_batches(bundle, seed)[: min(32, max(5, N // 32))]
-            # Warmup
-            for sb in set_batches[:2]:
-                _ = dev_mat[sb].toarray()
-            torch.cuda.synchronize()
-            times_ms: list[float] = []
-            sample_dense = None
-            sample_rows = set_batches[0]
-            t_wall0 = time.perf_counter()
-            for i, sb in enumerate(set_batches):
-                t0 = time.perf_counter()
-                arr_d = dev_mat[sb].toarray()
+            try:
+                set_batches = draw_perturbation_set_batches(bundle, seed)[: min(32, max(5, N // 32))]
+                # Warmup
+                for sb in set_batches[:2]:
+                    _ = dev_mat[sb].toarray()
                 torch.cuda.synchronize()
-                times_ms.append((time.perf_counter() - t0) * 1e3)
-                if i == 0:
-                    sample_dense = np.asarray(arr_d.get() if hasattr(arr_d, "get") else arr_d, dtype=np.float32)
-            wall_s = time.perf_counter() - t_wall0
-            cells_done = sum(len(sb) for sb in set_batches)
-            dev_bytes = int(dev_mat.nbytes)
-            peak_mb = _current_peak_gpu_mb()
+                times_ms: list[float] = []
+                sample_dense = None
+                sample_rows = set_batches[0]
+                t_wall0 = time.perf_counter()
+                arr_d = None
+                for i, sb in enumerate(set_batches):
+                    t0 = time.perf_counter()
+                    arr_d = dev_mat[sb].toarray()
+                    torch.cuda.synchronize()
+                    times_ms.append((time.perf_counter() - t0) * 1e3)
+                    if i == 0:
+                        sample_dense = np.asarray(arr_d.get() if hasattr(arr_d, "get") else arr_d, dtype=np.float32)
+                wall_s = time.perf_counter() - t_wall0
+                cells_done = sum(len(sb) for sb in set_batches)
+                dev_bytes = int(dev_mat.nbytes)
+                peak_mb = _current_peak_gpu_mb()
+            finally:
+                del arr_d, dev_mat
+                _clear_gpu_pools()
             out = GPUOutput(
                 kind="loader",
                 throughput_cells_per_s=cells_done / max(wall_s, 1e-9),
@@ -171,32 +175,51 @@ def run_cscm_gpu_operation(
             residence=residence,  # type: ignore[arg-type]
             as_torch=True,
         )
-        # Warmup 1 epoch or 3 batches
-        for bi, _ in enumerate(loader):
-            if bi >= 2:
-                break
-        torch.cuda.synchronize()
-
-        times_ms = []
-        cells_done = 0
-        t_wall0 = time.perf_counter()
-        for batch in loader:
-            t0 = time.perf_counter()
+        batch = None
+        try:
+            # Warmup 1 epoch or 3 batches
+            it_w = iter(loader)
+            try:
+                for bi, _ in enumerate(it_w):
+                    if bi >= 2:
+                        break
+            finally:
+                close_w = getattr(it_w, "close", None)
+                if callable(close_w):
+                    close_w()
+                del it_w
             torch.cuda.synchronize()
-            times_ms.append((time.perf_counter() - t0) * 1e3)
-            if mode == "tokens":
-                cells_done += int(batch.lengths.shape[0])
-            else:
-                cells_done += int(batch.shape[0])
-            if deadline_s is not None and len(times_ms) >= 2 and (time.perf_counter() - t_wall0) > deadline_s:
-                break
-        torch.cuda.synchronize()
-        wall_s = time.perf_counter() - t_wall0
-        eff_epoch_s = wall_s * (N / max(cells_done, 1)) if cells_done < N else wall_s
-        st = loader.last_epoch_stats
-        dev_bytes = 0 if residence == "stream" else int(loader.dev_matrix.nbytes if loader.dev_matrix is not None else src_mat.store.nbytes)
-        h2d_mb = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6 if residence == "stream" else 0.0
-        peak_mb = _current_peak_gpu_mb()
+
+            times_ms = []
+            cells_done = 0
+            t_wall0 = time.perf_counter()
+            it_m = iter(loader)
+            try:
+                for batch in it_m:
+                    t0 = time.perf_counter()
+                    torch.cuda.synchronize()
+                    times_ms.append((time.perf_counter() - t0) * 1e3)
+                    if mode == "tokens":
+                        cells_done += int(batch.lengths.shape[0])
+                    else:
+                        cells_done += int(batch.shape[0])
+                    if deadline_s is not None and len(times_ms) >= 2 and (time.perf_counter() - t_wall0) > deadline_s:
+                        break
+            finally:
+                close_m = getattr(it_m, "close", None)
+                if callable(close_m):
+                    close_m()
+                del it_m
+            torch.cuda.synchronize()
+            wall_s = time.perf_counter() - t_wall0
+            eff_epoch_s = wall_s * (N / max(cells_done, 1)) if cells_done < N else wall_s
+            st = loader.last_epoch_stats
+            dev_bytes = 0 if residence == "stream" else int(loader.dev_matrix.nbytes if loader.dev_matrix is not None else src_mat.store.nbytes)
+            h2d_mb = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6 if residence == "stream" else 0.0
+            peak_mb = _current_peak_gpu_mb()
+        finally:
+            del batch, loader
+            _clear_gpu_pools()
 
         # Deterministic sample batch check outside timed loop
         sample_rows = draw_random_rows(N, min(bsz, 64), seed + 77)
@@ -250,9 +273,14 @@ def run_cscm_gpu_operation(
             residence="auto",
             as_torch=True,
         )
-        steps = max(4, min(40, max(1, N // bsz)))
-        metrics = run_vae_benchmark("cscm", loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
-        dev_bytes = 0 if loader.residence == "stream" else int(mat_raw.store.nbytes)
+        res_mode = loader.residence
+        try:
+            steps = max(4, min(40, max(1, N // bsz)))
+            metrics = run_vae_benchmark("cscm", loader, N, len(bundle.hvg_indices), warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
+            dev_bytes = 0 if res_mode == "stream" else int(mat_raw.store.nbytes)
+        finally:
+            del loader
+            _clear_gpu_pools()
         out = GPUOutput(
             kind="train",
             throughput_cells_per_s=float(metrics["cells_per_sec"]),
@@ -266,7 +294,7 @@ def run_cscm_gpu_operation(
         )
         return AdapterCallResult(
             output=out,
-            impl_detail=f"CountVAE + CSCMDataLoader(residence={loader.residence})",
+            impl_detail=f"CountVAE + CSCMDataLoader(residence={res_mode})",
             override_elapsed_s=float(metrics["sec_per_epoch"]),
         )
 
@@ -284,10 +312,11 @@ def run_cscm_gpu_operation(
             max_vram_store_bytes=2 << 30,
             as_torch=True,
         )
+        res_mode_t = loader.residence
         try:
             steps = max(3, min(8, max(1, N // bsz)))
             metrics = run_transformer_benchmark("cscm", loader, N, G, warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
-            dev_bytes = 0 if loader.residence == "stream" else int(mat_norm.store.nbytes)
+            dev_bytes = 0 if res_mode_t == "stream" else int(mat_norm.store.nbytes)
         finally:
             del loader
             _clear_gpu_pools()
@@ -304,7 +333,7 @@ def run_cscm_gpu_operation(
         )
         return AdapterCallResult(
             output=out,
-            impl_detail=f"GeneTokenFoundationModel + CSCMDataLoader(residence={loader.residence})",
+            impl_detail=f"GeneTokenFoundationModel + CSCMDataLoader(residence={res_mode_t})",
             override_elapsed_s=float(metrics["step_ms_mean"]) * 1e-3 * (N / max(bsz, 1)),
         )
 
