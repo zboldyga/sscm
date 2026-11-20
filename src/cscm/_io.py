@@ -26,6 +26,11 @@ from typing import Any
 import numpy as np
 
 from . import _memory
+from ._h5_parallel import (
+    read_h5_coalesced_spans,
+    read_h5_contiguous_slice_into,
+    read_h5_into_padded_u8,
+)
 from ._lib import CorruptFormatError, HEADER_BYTES, M, PAD_BYTES
 from ._matrix import CSCMMatrix, _MultiPipelineState, _normalize_1d_indexer
 from ._plan import Layout
@@ -100,71 +105,6 @@ def _zarr_create_u8_1d(grp: Any, name: str, data_mv: memoryview | np.ndarray, *,
         grp.create_dataset(name, data=arr, shape=(n,), chunks=chunks, dtype="uint8", compressor=None, overwrite=True)
 
 
-def _h5_can_pread(ds: Any) -> tuple[str, int] | None:
-    """If `ds` is contiguous, unfiltered, on a local file, and `os.pread` is available, return `(path, offset)`."""
-    if not hasattr(os, "pread"):
-        return None
-    try:
-        import h5py
-
-        plist = ds.id.get_create_plist()
-        if plist.get_layout() != h5py.h5d.CONTIGUOUS or plist.get_nfilters() != 0:
-            return None
-        off = int(ds.id.get_offset())
-        if off < 0 or off == int(h5py.h5f.ADDR_UNDEF):
-            return None
-        fn = ds.file.filename
-        if not fn or not os.path.isfile(fn):
-            return None
-        if ds.file.mode != "r":
-            ds.file.flush()
-        return str(fn), off
-    except Exception:
-        return None
-
-
-def _pread_into_padded(path: str, file_offset: int, d_size: int) -> np.ndarray:
-    """Read `d_size` bytes starting at `file_offset` via parallel `os.pread` into `uint8[d_size + 64]`."""
-    buf = np.empty(d_size + PAD_BYTES, dtype=np.uint8)
-    buf[d_size:] = 0
-    if d_size == 0:
-        return buf
-
-    mv = memoryview(buf)[:d_size]
-    nt = min(16, get_num_threads(), max(1, (d_size + _PREAD_PIECE_BYTES - 1) // _PREAD_PIECE_BYTES))
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        if nt <= 1 or d_size < _PREAD_MIN_BYTES:
-            pos = 0
-            while pos < d_size:
-                chunk = os.pread(fd, min(d_size - pos, 64 << 20), file_offset + pos)
-                if not chunk:
-                    raise OSError(f"Unexpected EOF in os.pread at offset {file_offset + pos}")
-                mv[pos : pos + len(chunk)] = chunk
-                pos += len(chunk)
-        else:
-            spans = [
-                (off, min(_PREAD_PIECE_BYTES, d_size - off))
-                for off in range(0, d_size, _PREAD_PIECE_BYTES)
-            ]
-
-            def _read_piece(span: tuple[int, int]) -> None:
-                rel_off, sz = span
-                got = 0
-                while got < sz:
-                    b = os.pread(fd, sz - got, file_offset + rel_off + got)
-                    if not b:
-                        raise OSError(f"Unexpected EOF in parallel os.pread at {file_offset + rel_off + got}")
-                    mv[rel_off + got : rel_off + got + len(b)] = b
-                    got += len(b)
-
-            with ThreadPoolExecutor(max_workers=nt) as ex:
-                list(ex.map(_read_piece, spans))
-    finally:
-        os.close(fd)
-    return buf
-
-
 def _read_h5_store(grp: Any, *, verify_checksum: bool = True) -> Store:
     ds_data = grp["data"]
     ds_aux = grp["aux"]
@@ -175,9 +115,9 @@ def _read_h5_store(grp: Any, *, verify_checksum: bool = True) -> Store:
     cache_key: tuple[int, int] | None = None
     try:
         fid_hash = hash(grp.file.id)
-        off_id = int(ds_data.id.get_offset())
-        if off_id > 0:
-            cache_key = (fid_hash, off_id)
+        off_id = ds_data.id.get_offset()
+        if off_id is not None and int(off_id) > 0:
+            cache_key = (fid_hash, int(off_id))
             ref = _H5_READ_CACHE.get(cache_key)
             if ref is not None:
                 cached_st = ref()
@@ -192,18 +132,8 @@ def _read_h5_store(grp: Any, *, verify_checksum: bool = True) -> Store:
         _memory.READ_ADVICE,
     )
 
-    pread_info = _h5_can_pread(ds_data)
-    if pread_info is not None and d_size >= _PREAD_MIN_BYTES:
-        data_arr = _pread_into_padded(pread_info[0], pread_info[1], d_size)
-    else:
-        data_arr = np.empty(d_size + PAD_BYTES, dtype=np.uint8)
-        data_arr[d_size:] = 0
-        if d_size > 0:
-            ds_data.read_direct(data_arr[:d_size])
-
-    aux_arr = np.empty(a_size, dtype=np.uint8)
-    if a_size > 0:
-        ds_aux.read_direct(aux_arr)
+    data_arr = read_h5_into_padded_u8(ds_data, PAD_BYTES, min_bytes=_PREAD_MIN_BYTES)
+    aux_arr = read_h5_into_padded_u8(ds_aux, 0, min_bytes=_PREAD_MIN_BYTES)
 
     st = Store(data_arr, aux_arr, data_logical_len=d_size, verify_checksum=verify_checksum)
     if cache_key is not None:
@@ -769,46 +699,10 @@ def read_rows(
         if out_payload_bytes > 0 and total_nnz > 0:
             start_off = HEADER_BYTES + b_lo
             end_off = HEADER_BYTES + b_hi
-            pread_info = None if is_zarr else _h5_can_pread(ds_data)
-            if pread_info is not None:
-                fn, base_off = pread_info
-                file_off = base_off + start_off
-                pmv = memoryview(payload)
-                nt = min(
-                    16,
-                    get_num_threads(),
-                    max(1, (out_payload_bytes + _PREAD_PIECE_BYTES - 1) // _PREAD_PIECE_BYTES),
-                )
-                fd = os.open(fn, os.O_RDONLY)
-                try:
-                    if nt <= 1 or out_payload_bytes < _PREAD_MIN_BYTES:
-                        pos = 0
-                        while pos < out_payload_bytes:
-                            chunk = os.pread(fd, min(out_payload_bytes - pos, 64 << 20), file_off + pos)
-                            if not chunk:
-                                raise OSError(f"Unexpected EOF in os.pread at offset {file_off + pos}")
-                            pmv[pos : pos + len(chunk)] = chunk
-                            pos += len(chunk)
-                    else:
-                        pieces = [
-                            (off, min(_PREAD_PIECE_BYTES, out_payload_bytes - off))
-                            for off in range(0, out_payload_bytes, _PREAD_PIECE_BYTES)
-                        ]
-
-                        def _read_contig_piece(sp_piece: tuple[int, int]) -> None:
-                            rel_off, sz = sp_piece
-                            got = 0
-                            while got < sz:
-                                buf_b = os.pread(fd, sz - got, file_off + rel_off + got)
-                                if not buf_b:
-                                    raise OSError(f"Unexpected EOF in parallel os.pread at {file_off + rel_off + got}")
-                                pmv[rel_off + got : rel_off + got + len(buf_b)] = buf_b
-                                got += len(buf_b)
-
-                        with ThreadPoolExecutor(max_workers=nt) as ex:
-                            list(ex.map(_read_contig_piece, pieces))
-                finally:
-                    os.close(fd)
+            if not is_zarr and read_h5_contiguous_slice_into(
+                ds_data, start_off, end_off, payload, min_bytes=_PREAD_MIN_BYTES
+            ):
+                pass
             elif is_zarr and out_payload_bytes >= _PREAD_MIN_BYTES:
                 chunk_len = int(ds_data.chunks[0]) if getattr(ds_data, "chunks", None) else _ZARR_CHUNK_BYTES
                 chunk_len = max(chunk_len, 1)
@@ -893,30 +787,21 @@ def read_rows(
                     cur_lo, cur_hi, u_lo = s_i, e_i, ui
             spans.append((cur_lo, cur_hi, u_lo, len(u_st)))
 
-            # Read coalesced spans (using os.pread if local unfiltered HDF5!)
-            pread_info = None if is_zarr else _h5_can_pread(ds_data)
-            span_buffers: list[bytes | np.ndarray] = [b""] * len(spans)
-
-            if pread_info is not None:
-                fn, base_off = pread_info
-                fd = os.open(fn, os.O_RDONLY)
-                try:
-                    nt = min(16, get_num_threads(), len(spans))
-                    if nt <= 1:
-                        for si, (blo, bhi, _, _) in enumerate(spans):
-                            span_buffers[si] = os.pread(fd, bhi - blo, base_off + HEADER_BYTES + blo)
-                    else:
-                        def _pread_span(idx_sp: tuple[int, tuple[int, int, int, int]]) -> None:
-                            si, (blo, bhi, _, _) = idx_sp
-                            span_buffers[si] = os.pread(fd, bhi - blo, base_off + HEADER_BYTES + blo)
-
-                        with ThreadPoolExecutor(max_workers=nt) as ex:
-                            list(ex.map(_pread_span, enumerate(spans)))
-                finally:
-                    os.close(fd)
+            # Read coalesced spans across threads (Linux, macOS, and Windows!) when local unfiltered HDF5
+            h5_span_bufs = (
+                None
+                if is_zarr
+                else read_h5_coalesced_spans(
+                    ds_data, [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans]
+                )
+            )
+            if h5_span_bufs is not None:
+                span_buffers: list[bytes | np.ndarray] = list(h5_span_bufs)
             else:
-                for si, (blo, bhi, _, _) in enumerate(spans):
-                    span_buffers[si] = np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
+                span_buffers = [
+                    np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
+                    for blo, bhi, _, _ in spans
+                ]
 
             # Map each unique stored row `ui` to `(span_idx, offset_in_span, length)` and scatter into `payload`
             u_buf_slice: list[memoryview] = [memoryview(b"")] * len(u_st)
