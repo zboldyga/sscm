@@ -682,33 +682,6 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 seed_salt = hash(spec.family) % 10_000
                                 rep_seed = config.seed + rep_num * 997 + seed_salt
 
-                                try:
-                                    op_work = sys_store_dir / "_op_scratch" / spec.name.replace(".", "_")
-                                    if op_work.exists():
-                                        shutil.rmtree(op_work, ignore_errors=True)
-                                    params = _build_op_params(
-                                        spec.name,
-                                        bundle,
-                                        rep_seed=rep_seed,
-                                        work_dir=op_work,
-                                        adapter=adapter,
-                                        w4_cache=w4_cache,
-                                    )
-                                    adapter.prepare_call(spec.name, mode=mode)
-                                except UnsupportedOperationError as uexc:
-                                    unsupported_msg = str(uexc)
-                                    break
-
-                                snap_before = None
-                                if mode == "cold":
-                                    cold_ctrl.drop_caches()
-                                    reopen_s = adapter.reopen_for_cold()
-                                    _ = reopen_s
-                                    # Drop cache again in case reopen read metadata/file pages (`N4` fairness fix)
-                                    cold_ctrl.drop_caches()
-                                    snap_before = cold_ctrl.snapshot_io(sys_store_dir, adapter.worker_pids())
-
-                                clean_gc(full=bundle.n_obs >= 5000)
                                 is_curation = spec.name.startswith("curation.")
                                 use_watchdog = (is_curation and config.call_timeout_s > 0) or (
                                     not spec.uncapped and not spec.is_stream and not spec.gpu_only
@@ -723,6 +696,56 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     if ((spec.is_stream or spec.gpu_only or spec.name.startswith("de.wilcoxon_")) and config.call_timeout_s > 0)
                                     else None
                                 )
+
+                                prep_watchdog = None
+                                try:
+                                    adapter.prepare_call(spec.name, mode=mode)
+                                    op_work = sys_store_dir / "_op_scratch" / spec.name.replace(".", "_")
+                                    if op_work.exists():
+                                        shutil.rmtree(op_work, ignore_errors=True)
+                                    with CallWatchdog(
+                                        eff_watchdog_s,
+                                        enabled=(is_curation and config.call_timeout_s > 0),
+                                        on_timeout=adapter.kill_workers_on_timeout,
+                                    ) as prep_watchdog:
+                                        params = _build_op_params(
+                                            spec.name,
+                                            bundle,
+                                            rep_seed=rep_seed,
+                                            work_dir=op_work,
+                                            adapter=adapter,
+                                            w4_cache=w4_cache,
+                                        )
+                                except UnsupportedOperationError as uexc:
+                                    unsupported_msg = str(uexc)
+                                    break
+                                except CallTimeoutError:
+                                    capped = True
+                                    timed_s.append(eff_watchdog_s)
+                                    peak_mbs.append(0.0)
+                                    break
+                                except MemoryError:
+                                    err_msg = "out_of_memory"
+                                    break
+                                except Exception as exc:
+                                    if prep_watchdog is not None and prep_watchdog.triggered:
+                                        capped = True
+                                        timed_s.append(eff_watchdog_s)
+                                        peak_mbs.append(0.0)
+                                        break
+                                    err_msg = f"{type(exc).__name__}: {exc}"
+                                    break
+
+                                snap_before = None
+                                if mode == "cold":
+                                    cold_ctrl.drop_caches()
+                                    reopen_s = adapter.reopen_for_cold()
+                                    _ = reopen_s
+                                    # Drop cache again in case reopen read metadata/file pages (`N4` fairness fix)
+                                    cold_ctrl.drop_caches()
+                                    snap_before = cold_ctrl.snapshot_io(sys_store_dir, adapter.worker_pids())
+
+                                clean_gc(full=bundle.n_obs >= 5000)
 
                                 try:
                                     with (

@@ -288,10 +288,14 @@ class CallWatchdog:
         self._timer: threading.Timer | None = None
         self._prev_handler: Any = None
         self._used_itimer = False
+        self._callback_fired = False
         self.triggered = False
 
     def _fire_callback(self) -> None:
         self.triggered = True
+        if self._callback_fired:
+            return
+        self._callback_fired = True
         if self.on_timeout is not None:
             try:
                 self.on_timeout()
@@ -323,6 +327,8 @@ class CallWatchdog:
             signal.setitimer(signal.ITIMER_REAL, 0.0)
             if self._prev_handler is not None:
                 signal.signal(signal.SIGALRM, self._prev_handler)
+        if self.triggered or exc_type is CallTimeoutError:
+            self._fire_callback()
 
 
 # ---------------------------------------------------------------------------

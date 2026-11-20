@@ -248,6 +248,12 @@ class BPCellsAdapter(SystemAdapter):
         return probe_bpcells_runtime()
 
     def _ensure_bridge(self, bundle: DatasetBundle, *, reopen_store: bool = True) -> BPCellsWorkerBridge:
+        if self._bridge is not None and self._bridge.proc.poll() is not None:
+            try:
+                self._bridge.close()
+            except Exception:
+                pass
+            self._bridge = None
         if self._bridge is None:
             self._bridge = BPCellsWorkerBridge(worker_cmd=self._worker_cmd, threads=self.threads)
             sf = np.where(bundle.size_factors > 0.0, bundle.size_factors, 1e4)
