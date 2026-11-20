@@ -441,6 +441,34 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
                 adapter = create_adapter(sys_name)
                 adapter.set_threads(config.threads)
+                if config.resume:
+                    sel_set = {s.name for s in exec_ops}
+                    has_pending = False
+                    for p_op in prereq_names:
+                        if p_op in sel_set and (bundle.name, sys_name, p_op, "warm") not in completed_map:
+                            has_pending = True
+                        if (
+                            p_op == "storage.footprint_and_open"
+                            and "cold" in modes
+                            and not adapter.in_memory_only
+                            and (bundle.name, sys_name, p_op, "cold") not in completed_map
+                        ):
+                            has_pending = True
+                    if not has_pending:
+                        for spec_chk in exec_ops:
+                            if spec_chk.name.startswith("storage."):
+                                continue
+                            for mode_chk in modes:
+                                if mode_chk == "cold" and (not spec_chk.supports_cold or adapter.in_memory_only):
+                                    continue
+                                if (bundle.name, sys_name, spec_chk.name, mode_chk) not in completed_map:
+                                    has_pending = True
+                                    break
+                            if has_pending:
+                                break
+                    if not has_pending:
+                        adapter.close()
+                        continue
                 w4_cache: dict[str, tuple[list[Any], list[Path]]] = {}
                 store_bytes_known = 0
 

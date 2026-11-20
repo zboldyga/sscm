@@ -482,20 +482,24 @@ class ReferenceOracle:
         # ---- stats.* ----
         if op_name == "stats.full_qc_raw":
             assert isinstance(output, RawQCOutput)
-            raw = self.csr_raw
-            N, _ = raw.shape
-            c_tot = np.asarray(raw.sum(axis=1)).reshape(-1).astype(np.float64)
-            c_nnz = np.diff(raw.indptr).astype(np.float64)
-            c_mt = (
-                np.asarray(raw[:, b.mt_indices].sum(axis=1)).reshape(-1).astype(np.float64)
-                if len(b.mt_indices) > 0
-                else np.zeros(N, dtype=np.float64)
-            )
-            g_nnz = np.asarray(raw.getnnz(axis=0), dtype=np.float64)
-            g_sum = np.asarray(raw.sum(axis=0)).reshape(-1).astype(np.float64)
-            g_sq = np.asarray(raw.power(2).sum(axis=0)).reshape(-1).astype(np.float64)
-            g_mean = g_sum / max(N, 1)
-            g_var = np.maximum(g_sq / max(N, 1) - g_mean * g_mean, 0.0)
+            qc_key = ("full_qc_raw",)
+            if qc_key not in self._ref_cache:
+                raw = self.csr_raw
+                N, _ = raw.shape
+                c_tot = np.asarray(raw.sum(axis=1)).reshape(-1).astype(np.float64)
+                c_nnz = np.diff(raw.indptr).astype(np.float64)
+                c_mt = (
+                    np.asarray(raw[:, b.mt_indices].sum(axis=1)).reshape(-1).astype(np.float64)
+                    if len(b.mt_indices) > 0
+                    else np.zeros(N, dtype=np.float64)
+                )
+                g_nnz = np.asarray(raw.getnnz(axis=0), dtype=np.float64)
+                g_sum = np.asarray(raw.sum(axis=0)).reshape(-1).astype(np.float64)
+                g_sq = np.asarray(raw.astype(np.float64).power(2).sum(axis=0)).reshape(-1).astype(np.float64)
+                g_mean = g_sum / max(N, 1)
+                g_var = np.maximum(g_sq / max(N, 1) - g_mean * g_mean, 0.0)
+                self._ref_cache[qc_key] = (c_tot, c_nnz, c_mt, g_nnz, g_sum, g_var)
+            c_tot, c_nnz, c_mt, g_nnz, g_sum, g_var = self._ref_cache[qc_key]
             errs = [
                 _err_pair(output.cell_total, c_tot),
                 _err_pair(output.cell_nnz, c_nnz),

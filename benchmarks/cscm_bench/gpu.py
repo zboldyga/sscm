@@ -36,6 +36,27 @@ def cuda_gpu_available() -> tuple[bool, str]:
         return False, f"CUDA probe failed: {exc}"
 
 
+def _clear_gpu_pools() -> None:
+    import torch
+
+    gc.collect()
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        pass
+    try:
+        import cupy as cp
+
+        cp.get_default_memory_pool().free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+    except Exception:
+        pass
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _current_peak_gpu_mb() -> float:
     import torch
 
@@ -65,8 +86,7 @@ def run_cscm_gpu_operation(
     from cscm.cuda import DeviceCSCMMatrix
     from cscm.torch import CSCMDataLoader
 
-    gc.collect()
-    torch.cuda.empty_cache()
+    _clear_gpu_pools()
     torch.cuda.reset_peak_memory_stats()
 
     N, G = bundle.n_obs, bundle.n_vars
@@ -261,11 +281,16 @@ def run_cscm_gpu_operation(
             mode="tokens",
             max_tokens=min(1024, G),
             residence="auto",
+            max_vram_store_bytes=2 << 30,
             as_torch=True,
         )
-        steps = max(3, min(8, max(1, N // bsz)))
-        metrics = run_transformer_benchmark("cscm", loader, N, G, warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
-        dev_bytes = 0 if loader.residence == "stream" else int(mat_norm.store.nbytes)
+        try:
+            steps = max(3, min(8, max(1, N // bsz)))
+            metrics = run_transformer_benchmark("cscm", loader, N, G, warmup_steps=2, timed_steps=steps, is_cscm=True, max_wall_s=deadline_s)
+            dev_bytes = 0 if loader.residence == "stream" else int(mat_norm.store.nbytes)
+        finally:
+            del loader
+            _clear_gpu_pools()
         out = GPUOutput(
             kind="train",
             throughput_cells_per_s=float(metrics["cells_per_sec"]),
@@ -314,8 +339,7 @@ def run_scipy_gpu_operation(
     if op_name == "gpu_loader.dense_hvg_4096_stream":
         raise UnsupportedOperationError(f"{system_name} has no compressed record stream mode")
 
-    gc.collect()
-    torch.cuda.empty_cache()
+    _clear_gpu_pools()
     torch.cuda.reset_peak_memory_stats()
     device = torch.device("cuda:0")
     N, G = bundle.n_obs, bundle.n_vars
