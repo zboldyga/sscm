@@ -43,7 +43,7 @@ Comprehensive, reproducible evaluation of **Compressed Sparse Count Matrix (`csc
 | **8. Full Linux+L4 `pytest` & `BPCells` E2E** | Full Python/CUDA test suite + 4-variant `BPCells` warm/cold E2E gate | `pytest`: `169 passed, 5 warnings in 213.92s (0:03:33)`; `BPCells`: `PASS (288 verified warm+cold records, 0 failures)` |
 | **9. Multi-System L4 GPU + H5AD Gate** | Back-to-back `csr-mem`, `cscm-h5ad`, `cscm-zarr`, `csr-h5ad` GPU loader/training & f32 oracle gate | `PASS (23 verified GPU+CPU multi-system records, 0 errors)` |
 
-### 2.2 Multi-ISA Runtime Dispatch Scaling (`gwps_quick`, `20,000 x 8,248`, `nnz = 64.0M`)
+### 2.2 Multi-ISA Runtime Dispatch Scaling (`gwps_quick`, `100,000 x 8,248`, `nnz = 315.9M`)
 
 Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + BMI2` 2 KiB byte-LUT unpackers), and `v4` (`AVX-512` `VPCOMPRESSD` + `VPOPCNTDQ`): **`True`**.
 
@@ -252,7 +252,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_train.token_transformer` | `cscm-zarr` | 6594.90 s | 152 | 841.84 ms | 0.00 | 17,882 | 99.8% |
 | `gpu_train.token_transformer` | `csr-mem` | 6245.51 s | 160 | 800.20 ms | 1.05 | 16,114 | 99.8% |
 
-### 4.2 Tabula Sapiens 1M (`ts_1m`, `1,000,000 x 58,870`, `nnz = 3.37B`)
+### 4.2 Tabula Sapiens 1M (`ts_1m`, `1,025,717 x 60,606`, `nnz = 3.37B`)
 
 #### Storage Footprint, Open RAM & Chunked Ingestion
 
@@ -375,7 +375,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 ## 5. Shuffled vs Condition-Sorted Ordering Tradeoff (`gwps_quick`, `ts_quick`, `gwps_1m`)
 
-### GWPS Quick (`20k` cells, sorted by `perturbation`)
+### GWPS Quick (`100k` cells, sorted by `perturbation`)
 
 | Metric / Operation | Mode | `cscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -394,7 +394,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `de.wilcoxon_pert_vs_control` | `warm` | 2.26 s -> **2.04 s** | 26.37 s -> **26.20 s** | 27.86 s -> **27.51 s** | >=118410.94 s -> **>=88945.32 s** | >=116349.20 s -> **>=87410.19 s** |
 | `de.wilcoxon_cluster_vs_rest` | `warm` | 1.93 s -> **1.74 s** | 3.47 s -> **2.72 s** | 4.03 s -> **4.00 s** | >=409.25 s -> **>=361.25 s** | >=353.89 s -> **>=377.43 s** |
 
-### Tabula Sapiens Quick (`20k` cells, sorted by `donor_celltype`)
+### Tabula Sapiens Quick (`100k` cells, sorted by `donor_celltype`)
 
 | Metric / Operation | Mode | `cscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
 |---|---:|---:|---:|---:|---:|---:|
