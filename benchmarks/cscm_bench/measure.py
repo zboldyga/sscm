@@ -369,6 +369,13 @@ def package_versions() -> dict[str, str | None]:
                     out[p] = getattr(cscm, "__version__", None)
                 except Exception:
                     out[p] = None
+            elif p == "cupy":
+                for alt in ("cupy-cuda12x", "cupy-cuda13x"):
+                    try:
+                        out[p] = md.version(alt)
+                        break
+                    except md.PackageNotFoundError:
+                        out[p] = None
             else:
                 out[p] = None
     return out
