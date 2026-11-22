@@ -9,15 +9,15 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import cscm
-from cscm.cuda import DeviceCSCMMatrix, DeviceStore, is_available
-from cscm.torch import CSCMDataLoader, CSCMDataset
+import sscm
+from sscm.cuda import DeviceSSCMMatrix, DeviceStore, is_available
+from sscm.torch import SSCMDataLoader, SSCMDataset
 
 
 pytestmark = pytest.mark.skipif(not is_available(), reason="CUDA GPU + cupy not available")
 
 
-def _make_mixed_matrix(n_rows: int = 256, n_cols: int = 320, seed: int = 11) -> tuple[sp.csr_matrix, cscm.CSCMMatrix]:
+def _make_mixed_matrix(n_rows: int = 256, n_cols: int = 320, seed: int = 11) -> tuple[sp.csr_matrix, sscm.SSCMMatrix]:
     rng = np.random.default_rng(seed)
     dense = np.zeros((n_rows, n_cols), dtype=np.uint32)
     dense[:, :64] = np.where(rng.random((n_rows, 64)) < 0.93, rng.integers(1, 25, size=(n_rows, 64)), 0)
@@ -25,7 +25,7 @@ def _make_mixed_matrix(n_rows: int = 256, n_cols: int = 320, seed: int = 11) -> 
     dense[:, 128:] = np.where(rng.random((n_rows, n_cols - 128)) < 0.06, rng.integers(1, 300, size=(n_rows, n_cols - 128)), 0)
     dense[3, :] = 0
     csr = sp.csr_matrix(dense)
-    return csr, cscm.CSCMMatrix(csr)
+    return csr, sscm.SSCMMatrix(csr)
 
 
 def test_cupy_backend_exact_parity_all_modes() -> None:
@@ -42,7 +42,7 @@ def test_cupy_backend_exact_parity_all_modes() -> None:
     cols = np.sort(rng.choice(X.shape[1], size=50, replace=False)).astype(np.int64)
 
     for mat in (X, X_lut, X_inl):
-        gmat = DeviceCSCMMatrix(mat, _dev_store=dstore, backend=dstore.backend)
+        gmat = DeviceSSCMMatrix(mat, _dev_store=dstore, backend=dstore.backend)
         np.testing.assert_allclose(cp.asnumpy(gmat.read_dense(rows)), mat[rows].toarray(), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(cp.asnumpy(gmat.read_dense(rows, cols=cols)), mat[rows][:, cols].toarray(), rtol=1e-5, atol=1e-5)
 
@@ -74,7 +74,7 @@ def test_torch_cuda_dataloader_vram_stream_cpu() -> None:
 
     ref_dense = N[:, hvg].toarray()
     for res in ("vram", "stream", "cpu"):
-        ldr = CSCMDataLoader(
+        ldr = SSCMDataLoader(
             N,
             batch_size=64,
             shuffle=False,
@@ -97,7 +97,7 @@ def test_torch_cuda_dataloader_vram_stream_cpu() -> None:
         np.testing.assert_array_equal(np.concatenate(ys), labels)
 
         # Tokens mode
-        ldr_tok = CSCMDataLoader(
+        ldr_tok = SSCMDataLoader(
             N,
             batch_size=64,
             shuffle=False,
@@ -111,8 +111,8 @@ def test_torch_cuda_dataloader_vram_stream_cpu() -> None:
             assert gids.is_cuda and vals.is_cuda and lens.is_cuda
             assert gids.shape == vals.shape and gids.shape[1] <= 128
 
-    # Also test PyTorch native DataLoader + CSCMDataset
-    ds = CSCMDataset(N[:, hvg], mode="dense", as_torch=True)
+    # Also test PyTorch native DataLoader + SSCMDataset
+    ds = SSCMDataset(N[:, hvg], mode="dense", as_torch=True)
     sampler = torch.utils.data.BatchSampler(torch.utils.data.SequentialSampler(ds), batch_size=50, drop_last=False)
     t_ldr = torch.utils.data.DataLoader(ds, batch_sampler=sampler, collate_fn=lambda x: x, num_workers=2, pin_memory=True)
     chunks = [b.to("cuda:0", non_blocking=True).cpu().numpy() for b in t_ldr]

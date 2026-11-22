@@ -1,11 +1,11 @@
-# CSCM Binary Format Specification (`v1.0` — `2codec-lean`)
+# SSCM Binary Format Specification (`v1.0`)
 
-Status: **Finalized `2codec-lean` Wire Specification** (`version_major = 1`, `version_minor = 0`).
+Status: **Finalized `SSCM v1.0` Wire Specification** (`version_major = 1`, `version_minor = 0`).
 
-A Compressed Sparse Count Matrix (`CSCM`) store represents an immutable `N x G` 2D non-negative integer count matrix (`0 <= count <= 2^32 - 1`) in two self-contained little-endian byte streams:
+A Succinct Sparse Count Matrix (`SSCM`) store represents an immutable `N x G` 2D non-negative integer count matrix (`0 <= count <= 2^32 - 1`) in two self-contained little-endian byte streams:
 
-1. **`data` (`CSCMDAT\x01`)**: 64-byte framed header followed by `N` concatenated, byte-aligned `2codec-lean` compressed row records.
-2. **`aux` (`CSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 `FOR-256`/Rice-compressed metadata sections (`row_byte_len`, `cell_nnz`, `cell_excess`, `gene_nnz_st`, `src_of_stored`, and optional `row_order`).
+1. **`data` (`SSCMDAT\x01`)**: 64-byte framed header followed by `N` concatenated, byte-aligned compressed row records.
+2. **`aux` (`SSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 `FOR-256`/Rice-compressed metadata sections (`row_byte_len`, `cell_nnz`, `cell_excess`, `gene_nnz_st`, `src_of_stored`, and optional `row_order`).
 
 All multi-byte integers are unsigned or two's-complement signed **little-endian**. All bitstreams are **LSB-first** within bytes (`bit_pos` resides at byte `bit_pos >> 3`, bit `bit_pos & 7`).
 
@@ -17,7 +17,7 @@ All multi-byte integers are unsigned or two's-complement signed **little-endian*
 
 | Byte Offset | Type | Field | Description |
 |---|---|---|---|
-| `0..8` | `char[8]` | `magic` | Exact ASCII + version tag `"CSCMDAT\x01"` (`43 53 43 4D 44 41 54 01`). |
+| `0..8` | `char[8]` | `magic` | Exact ASCII + version tag `"SSCMDAT\x01"` (`53 53 43 4D 44 41 54 01`). |
 | `8..10` | `uint16` | `version_major` | `1` (readers MUST reject `version_major != 1`). |
 | `10..12` | `uint16` | `version_minor` | `0` (readers MUST accept `>= 0` when `flags` has no unknown bits). |
 | `12..13` | `uint8` | `endianness` | `1` = little-endian (readers MUST reject `!= 1`). |
@@ -31,7 +31,7 @@ All multi-byte integers are unsigned or two's-complement signed **little-endian*
 | `48..56` | `uint64` | `payload_xxh64` | `XXH64(data[64 : 64 + payload_bytes], seed=0)`. |
 | `56..64` | `uint64` | `header_xxh64` | `XXH64(data[0 : 56], seed=0)`. |
 
-**In-Memory Tail Padding (`CSCM_PAD = 64`):**
+**In-Memory Tail Padding (`SSCM_PAD = 64`):**
 When loaded into RAM, implementations MUST allocate at least **`64` trailing zero bytes** immediately after `data[64 + payload_bytes]` so branchless 64-bit, 128-bit NEON, 256-bit AVX2, and 512-bit AVX-512 bit-readers never read past heap bounds on the final record.
 
 ---
@@ -42,7 +42,7 @@ When loaded into RAM, implementations MUST allocate at least **`64` trailing zer
 
 | Byte Offset | Type | Field | Description |
 |---|---|---|---|
-| `0..8` | `char[8]` | `magic` | Exact tag `"CSCMAUX\x01"` (`43 53 43 4D 41 55 58 01`). |
+| `0..8` | `char[8]` | `magic` | Exact tag `"SSCMAUX\x01"` (`53 53 43 4D 41 55 58 01`). |
 | `8..10` | `uint16` | `version_major` | `1`. |
 | `10..12` | `uint16` | `version_minor` | `0`. |
 | `12..13` | `uint8` | `endianness` | `1` (little-endian). |
@@ -97,12 +97,12 @@ Given `n` `uint32` integers (`0` bytes when `n == 0`), values are partitioned in
    - `33 <= mode <= 55` (`Rice-k`, `k = mode - 33 in 0..22`):
      - If `k > 0`: `cnt` consecutive `k`-bit low remainders `r[i]`.
      - `cnt` unary quotients `q[i]`: `q[i]` zero bits terminated by a `1` bit, reconstructed as `mn + r[i] + (q[i] << k)`.
-   - `mode > 55`: Invalid (MUST be rejected as `CSCM_ECORRUPT`).
+   - `mode > 55`: Invalid (MUST be rejected as `SSCM_ECORRUPT`).
 3. **Byte Alignment:** `(8 - (bit_pos & 7)) & 7` zero bits pad the end of the array to an exact byte boundary.
 
 ---
 
-## 3. `2codec-lean` Cell Record Bitstream (`data[64 + row_byte_off[r] : 64 + row_byte_off[r+1]]`)
+## 3. Cell Record Bitstream (`data[64 + row_byte_off[r] : 64 + row_byte_off[r+1]]`)
 
 Let `b0 = row_byte_off[r]`, `b1 = row_byte_off[r+1]`, `rec_bytes = b1 - b0`:
 
@@ -111,10 +111,10 @@ Let `b0 = row_byte_off[r]`, `b1 = row_byte_off[r+1]`, `rec_bytes = b1 - b0`:
   1. **Zone 0 — Record Mask, Packed 1-Bit Sparse Tags, & Active Segment Table:**
      - **`seg_mask` (`S` bits):** Bit `s` (`0 <= s < S`) is `1` iff segment `s` has `m_s >= 1` nonzeros in row `r` (`seg_mask != 0`).
      - **`tag_bits` (`n_sp` bits, where `n_sp = popcount(seg_mask & ~((1 << ndense) - 1)) <= 64`):** A single contiguous `n_sp`-bit word (`0` bits when `n_sp == 0`). Bit `j` (`0 <= j < n_sp`) corresponds to the `j`-th active sparse segment `s >= ndense` in ascending order:
-       - `tbit == 0`: **`Bitmap-64`** (`CSCM_TAG_BITMAP64 = 0`).
+       - `tbit == 0`: **`Bitmap-64`** (`SSCM_TAG_BITMAP64 = 0`).
        - `tbit == 1`: **`Minority-SEF-64`**, whose polarity is implied by `(m_s, U_s)` with `0` extra bits:
-         - `2 * m_s <= U_s`: **`Present SEF-64`** (`CSCM_TAG_SEF64 = 1`).
-         - `2 * m_s > U_s`: **`Absent SEF-64`** (`CSCM_TAG_ABSEF64 = 2`).
+         - `2 * m_s <= U_s`: **`Present SEF-64`** (`SSCM_TAG_SEF64 = 1`).
+         - `2 * m_s > U_s`: **`Absent SEF-64`** (`SSCM_TAG_ABSEF64 = 2`).
        - Dense bands (`s < ndense`) store `0` tag bits and always use **`Bitmap-64`** (`0`).
      - **Active Segment `(m_s, L_s)` Entries** (for each set bit `s` of `seg_mask` in ascending order):
        - `(m_s - 1)` in `wm[s]` bits (`m_s = 1` when `wm[s] == 0`). Readers MUST verify `1 <= m_s <= U_s = seg_lo[s+1] - seg_lo[s]`.
@@ -146,7 +146,7 @@ Let `b0 = row_byte_off[r]`, `b1 = row_byte_off[r+1]`, `rec_bytes = b1 - b0`:
      - **Value Block (`1 <= vals[0..m-1] <= max_value`):**
        - Bit `0` == `1`: **All-ones fast path** (`vals[0..m-1] = 1`, `1` bit total).
        - Bit `0` == `0`: **7-bit base header `vhdr`** (`k_hdr = (vhdr >> 1) & 7`, `np_u = (vhdr >> 4) & 3`, `has_ovf = (vhdr >> 6) & 1`):
-         - Readers MUST reject `np_u > 2` as `CSCM_ECORRUPT`.
+         - Readers MUST reject `np_u > 2` as `SSCM_ECORRUPT`.
          - **Escape-uncapped `k in 0..22`:** if `k_hdr < 7`, `k = k_hdr` (`0` extra bits); if `k_hdr == 7`, read `4`-bit `k_ext` (`0..15`) immediately after `vhdr` and set `k = 7 + k_ext` (`7..22`).
          - Let `vmax_base = (np_u + 1) << k` and `idx_w = bit_length(m - 1)` if `m > 1` else `0`.
          - `k` transposed remainder bit-planes `R[0..k-1]` of `m` bits each (overflow positions MUST store `0` across all base remainder and quotient planes).
@@ -165,12 +165,12 @@ Let `b0 = row_byte_off[r]`, `b1 = row_byte_off[r+1]`, `rec_bytes = b1 - b0`:
 
 ---
 
-## 4. `.h5ad` and `.zarr` Container Encoding (`IOSpec("cscm_matrix", "1.0.0")`)
+## 4. `.h5ad` and `.zarr` Container Encoding (`IOSpec("sscm_matrix", "1.0.0")`)
 
 Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
 
 - Group attributes:
-  - `encoding-type`: `"cscm_matrix"`
+  - `encoding-type`: `"sscm_matrix"`
   - `encoding-version`: `"1.0.0"`
   - `shape`: `[N, G]` (`int64[2]`)
   - `logical_dtype`: NumPy dtype string (e.g., `"int32"`, `"int64"`, `"uint32"`, `"float32"`, `"float64"`)

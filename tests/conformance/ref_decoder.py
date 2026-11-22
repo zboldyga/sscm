@@ -1,7 +1,7 @@
-"""Clean-room pure-Python reference decoder & validator for CSCM (`2codec-lean`, `spec/FORMAT.md`).
+"""Clean-room pure-Python reference decoder & validator for SSCM (`2codec-lean`, `spec/FORMAT.md`).
 
 Implemented strictly from `spec/FORMAT.md` using only the Python standard library, NumPy, and SciPy
-(zero imports from `cscm._core` or any C/CUDA extension) to serve as an independent differential
+(zero imports from `sscm._core` or any C/CUDA extension) to serve as an independent differential
 oracle for conformance and unit testing.
 """
 
@@ -13,8 +13,8 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.sparse as sp
 
-MAGIC_DATA = b"CSCMDAT\x01"
-MAGIC_AUX = b"CSCMAUX\x01"
+MAGIC_DATA = b"SSCMDAT\x01"
+MAGIC_AUX = b"SSCMAUX\x01"
 HEADER_BYTES = 64
 AUX_TABLE_BYTES = 480
 

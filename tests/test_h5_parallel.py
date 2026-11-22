@@ -1,4 +1,4 @@
-"""Cross-platform unit tests for `cscm._h5_parallel` and `_io` multithreaded HDF5 reads."""
+"""Cross-platform unit tests for `sscm._h5_parallel` and `_io` multithreaded HDF5 reads."""
 
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import cscm
-from cscm import _h5_parallel as h5p
+import sscm
+from sscm import _h5_parallel as h5p
 
 
 @pytest.fixture
 def any_size(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(h5p, "_MIN_BYTES", 0)
-    monkeypatch.setattr(cscm._io, "_PREAD_MIN_BYTES", 0)
+    monkeypatch.setattr(sscm._io, "_PREAD_MIN_BYTES", 0)
 
 
 def _rand_bytes(n: int, seed: int = 0) -> np.ndarray:
@@ -172,33 +172,33 @@ def test_ineligible_cases_fall_back_cleanly(tmp_path: Path, any_size, monkeypatc
     np.testing.assert_array_equal(res[: len(real_bytes)], real_bytes)
 
 
-def test_cscm_h5ad_full_and_selective_read_rows_use_parallel_handles(tmp_path: Path, any_size, monkeypatch) -> None:
+def test_sscm_h5ad_full_and_selective_read_rows_use_parallel_handles(tmp_path: Path, any_size, monkeypatch) -> None:
     rng = np.random.default_rng(42)
     X = sp.random_array((512, 384), density=0.12, format="csr", random_state=rng)
     X = sp.csr_matrix((rng.integers(1, 30, size=X.nnz, dtype=np.int32), X.indices, X.indptr), shape=X.shape)
-    mat = cscm.CSCMMatrix(X)
+    mat = sscm.SSCMMatrix(X)
 
     h5_path = tmp_path / "mat.h5ad"
     with h5py.File(h5_path, "w") as f:
-        cscm.write_elem(f, "X", mat)
+        sscm.write_elem(f, "X", mat)
 
     # Full `read_elem` engages `_do_parallel_read_into`
     full_calls = _spy(monkeypatch, "_do_parallel_read_into")
     with h5py.File(h5_path, "r") as f:
-        loaded = cscm.read_elem(f["X"])
+        loaded = sscm.read_elem(f["X"])
     assert len(full_calls) >= 1
     np.testing.assert_array_equal(loaded.toarray(), X.toarray())
 
     # Contiguous `read_rows(slice)` engages `_Handles` + `_read_pieces_into_view`
     slice_calls = _spy(monkeypatch, "_read_pieces_into_view")
-    sub_slice = cscm.read_rows(h5_path, slice(50, 210))
+    sub_slice = sscm.read_rows(h5_path, slice(50, 210))
     assert len(slice_calls) == 1
     np.testing.assert_array_equal(sub_slice.toarray(), X[50:210].toarray())
 
     # Scattered `read_rows(idx)` engages `_Handles` + `_read_exact`
     exact_calls = _spy(monkeypatch, "_read_exact")
     idx = np.array([500, 3, 250, 3, 19], dtype=np.int64)
-    sub_idx = cscm.read_rows(h5_path, idx)
+    sub_idx = sscm.read_rows(h5_path, idx)
     assert len(exact_calls) >= 1
     np.testing.assert_array_equal(sub_idx.toarray(), X[idx].toarray())
 

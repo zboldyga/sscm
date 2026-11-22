@@ -10,8 +10,8 @@ import pytest
 import scipy.sparse as sp
 import zarr
 
-import cscm
-import cscm._io as _io_mod
+import sscm
+import sscm._io as _io_mod
 
 
 def _make_csr(seed: int, shape: tuple[int, int], density: float = 0.16) -> sp.csr_matrix:
@@ -23,27 +23,27 @@ def _make_csr(seed: int, shape: tuple[int, int], density: float = 0.16) -> sp.cs
 
 def test_standalone_save_and_load_store_atomic(tmp_path: Path):
     csr = _make_csr(10, (120, 80))
-    st = cscm.encode_csr(csr, validate=True)
-    dst = tmp_path / "my_store.cscm"
+    st = sscm.encode_csr(csr, validate=True)
+    dst = tmp_path / "my_store.sscm"
 
-    cscm.save_store(st, dst)
+    sscm.save_store(st, dst)
     assert (dst / "data.bin").is_file()
     assert (dst / "aux.bin").is_file()
 
     with pytest.raises(FileExistsError):
-        cscm.save_store(st, dst, overwrite=False)
+        sscm.save_store(st, dst, overwrite=False)
 
-    loaded = cscm.load_store(dst, verify_checksum=True, validate_records=True)
-    np.testing.assert_array_equal(cscm.CSCMMatrix(loaded).toarray(), csr.toarray())
+    loaded = sscm.load_store(dst, verify_checksum=True, validate_records=True)
+    np.testing.assert_array_equal(sscm.SSCMMatrix(loaded).toarray(), csr.toarray())
 
     # Overwrite atomically with a new store
     csr2 = _make_csr(11, (60, 40))
-    st2 = cscm.encode_csr(csr2)
-    cscm.save_store(st2, dst, overwrite=True)
-    loaded2 = cscm.load_store(dst, validate_records=True)
-    np.testing.assert_array_equal(cscm.CSCMMatrix(loaded2).toarray(), csr2.toarray())
+    st2 = sscm.encode_csr(csr2)
+    sscm.save_store(st2, dst, overwrite=True)
+    loaded2 = sscm.load_store(dst, validate_records=True)
+    np.testing.assert_array_equal(sscm.SSCMMatrix(loaded2).toarray(), csr2.toarray())
     # Verify no leftover temp dirs
-    assert [p.name for p in tmp_path.iterdir()] == ["my_store.cscm"]
+    assert [p.name for p in tmp_path.iterdir()] == ["my_store.sscm"]
 
 
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
@@ -58,7 +58,7 @@ def test_container_roundtrip_pipelines_dedup_and_selective_read_rows(
     rng = np.random.default_rng(2026)
     N, G = 160, 90
     csr = _make_csr(22, (N, G), density=0.2)
-    X_raw = cscm.CSCMMatrix(csr, dtype=np.float32)
+    X_raw = sscm.SSCMMatrix(csr, dtype=np.float32)
 
     r_w = rng.uniform(0.4, 2.1, size=(N, 1))
     c_w = rng.uniform(0.6, 1.5, size=(1, G))
@@ -71,48 +71,48 @@ def test_container_roundtrip_pipelines_dedup_and_selective_read_rows(
     X_norm = (
         (np.log1p(X_raw.astype(np.float64) * r_w) * c_w)
         .add_group_offset(gid, tab, row_scale=rng.uniform(0.5, 1.5, size=N), subtract=True)
-        .add_offset(cscm.LowRankOffset(u_lr, v_lr))
+        .add_offset(sscm.LowRankOffset(u_lr, v_lr))
     )
     assert X_norm.store is X_raw.store
 
     # Also build a multi-formula `vstack` matrix
-    m_a = np.log1p(cscm.CSCMMatrix(_make_csr(31, (40, G)), dtype=np.float64))
-    m_b = np.sqrt(cscm.CSCMMatrix(_make_csr(32, (30, G)), dtype=np.float64)) - rng.normal(0, 0.1, size=(1, G))
-    m_c = np.log1p(cscm.CSCMMatrix(_make_csr(33, (50, G)), dtype=np.float64))
-    X_multi = cscm.vstack([m_a, m_b, m_c])
+    m_a = np.log1p(sscm.SSCMMatrix(_make_csr(31, (40, G)), dtype=np.float64))
+    m_b = np.sqrt(sscm.SSCMMatrix(_make_csr(32, (30, G)), dtype=np.float64)) - rng.normal(0, 0.1, size=(1, G))
+    m_c = np.log1p(sscm.SSCMMatrix(_make_csr(33, (50, G)), dtype=np.float64))
+    X_multi = sscm.vstack([m_a, m_b, m_c])
     assert X_multi._multi is not None and X_multi._multi.n_pipes == 2
 
     target = tmp_path / f"container.{fmt}"
     if fmt == "h5ad":
         with h5py.File(target, "w") as f:
-            cscm.write_elem(f, "X", X_norm)
+            sscm.write_elem(f, "X", X_norm)
             layers = f.create_group("layers")
-            cscm.write_elem(layers, "counts", X_raw)
-            cscm.write_elem(layers, "multi", X_multi)
-            cscm.write_elem(layers, "transposed", X_raw.T)
+            sscm.write_elem(layers, "counts", X_raw)
+            sscm.write_elem(layers, "multi", X_multi)
+            sscm.write_elem(layers, "transposed", X_raw.T)
             # Verify HDF5 hard-link deduplication: `X/data` and `layers/counts/data` share the exact file offset!
             f.flush()
             assert f["X/data"].id.get_offset() > 0
             assert f["X/data"].id.get_offset() == f["layers/counts/data"].id.get_offset()
 
         with h5py.File(target, "r") as f:
-            got_norm = cscm.read_elem(f["X"])
-            got_raw = cscm.read_elem(f["layers/counts"])
-            got_multi = cscm.read_elem(f["layers/multi"])
-            got_t = cscm.read_elem(f["layers/transposed"])
+            got_norm = sscm.read_elem(f["X"])
+            got_raw = sscm.read_elem(f["layers/counts"])
+            got_multi = sscm.read_elem(f["layers/multi"])
+            got_t = sscm.read_elem(f["layers/transposed"])
     else:
         root = zarr.open_group(str(target), mode="w")
-        cscm.write_elem(root, "X", X_norm)
+        sscm.write_elem(root, "X", X_norm)
         layers = root.create_group("layers")
-        cscm.write_elem(layers, "counts", X_raw)
-        cscm.write_elem(layers, "multi", X_multi)
-        cscm.write_elem(layers, "transposed", X_raw.T)
+        sscm.write_elem(layers, "counts", X_raw)
+        sscm.write_elem(layers, "multi", X_multi)
+        sscm.write_elem(layers, "transposed", X_raw.T)
 
         root_r = zarr.open_group(str(target), mode="r")
-        got_norm = cscm.read_elem(root_r["X"])
-        got_raw = cscm.read_elem(root_r["layers/counts"])
-        got_multi = cscm.read_elem(root_r["layers/multi"])
-        got_t = cscm.read_elem(root_r["layers/transposed"])
+        got_norm = sscm.read_elem(root_r["X"])
+        got_raw = sscm.read_elem(root_r["layers/counts"])
+        got_multi = sscm.read_elem(root_r["layers/multi"])
+        got_t = sscm.read_elem(root_r["layers/transposed"])
 
     # Verify in-memory `Store` deduplication across `X` and `layers/counts`!
     assert got_norm.store is got_raw.store
@@ -123,19 +123,19 @@ def test_container_roundtrip_pipelines_dedup_and_selective_read_rows(
 
     # Selective `read_rows` (non-contiguous + duplicate rows, single & multi-formula, without loading full store!)
     sel_rows = np.array([145, 3, 77, 3, 0, 112], dtype=np.int64)
-    sub_norm = cscm.read_rows(target, sel_rows, elem_path="X", max_gap_bytes=0)
+    sub_norm = sscm.read_rows(target, sel_rows, elem_path="X", max_gap_bytes=0)
     assert sub_norm.shape == (len(sel_rows), G)
     np.testing.assert_allclose(sub_norm.toarray(), X_norm.toarray()[sel_rows], rtol=1e-12, atol=1e-12)
 
     sel_multi = np.array([110, 5, 55, 42, 12, 95], dtype=np.int64)
-    sub_multi = cscm.read_rows(target, sel_multi, elem_path="layers/multi", max_gap_bytes=0)
+    sub_multi = sscm.read_rows(target, sel_multi, elem_path="layers/multi", max_gap_bytes=0)
     np.testing.assert_allclose(sub_multi.toarray(), X_multi.toarray()[sel_multi], rtol=1e-12, atol=1e-12)
 
 
 def test_convert_h5ad_streaming(tmp_path: Path):
     csr = _make_csr(99, (130, 75), density=0.18).astype(np.float32)
     src_csr = tmp_path / "src_csr.h5ad"
-    dst_csr = tmp_path / "dst_cscm.h5ad"
+    dst_csr = tmp_path / "dst_sscm.h5ad"
 
     with h5py.File(src_csr, "w") as f:
         g = f.create_group("X")
@@ -148,11 +148,11 @@ def test_convert_h5ad_streaming(tmp_path: Path):
         obs = f.create_group("obs")
         obs.create_dataset("_index", data=np.arange(130, dtype=np.int64))
 
-    cscm.convert_h5ad(src_csr, dst_csr, chunk_rows=32)
+    sscm.convert_h5ad(src_csr, dst_csr, chunk_rows=32)
     with h5py.File(dst_csr, "r") as f:
-        assert f["X"].attrs["encoding-type"] == "cscm_matrix"
+        assert f["X"].attrs["encoding-type"] == "sscm_matrix"
         assert "_index" in f["obs"]
-        X_conv = cscm.read_elem(f["X"])
+        X_conv = sscm.read_elem(f["X"])
     assert X_conv.dtype == np.dtype("float32")
     np.testing.assert_array_equal(X_conv.toarray(), csr.toarray())
 
@@ -160,7 +160,7 @@ def test_convert_h5ad_streaming(tmp_path: Path):
 def test_three_introspection_surfaces_repr_advisories_and_privacy_diagnostics():
     # Build >256 KiB compressed store so UNCOMPACTED_VIEW check triggers realistically
     csr = _make_csr(555, (1800, 1200), density=0.18)
-    X = cscm.CSCMMatrix(csr, dtype=np.float32)
+    X = sscm.SSCMMatrix(csr, dtype=np.float32)
     assert X.store.nbytes > (256 << 10)
 
     # 1. `__repr__`: concise 2-line format, NO CSR ratio, NO C tier jargon
@@ -201,7 +201,7 @@ def test_three_introspection_surfaces_repr_advisories_and_privacy_diagnostics():
     secret_val = 987654.321
     X_secret = X_fast - np.full((1, 1200), secret_val, dtype=np.float64)
     diag = X_secret.diagnostics()
-    assert "CSCMDiagnostics" in diag
+    assert "SSCMDiagnostics" in diag
     assert "TIER_FAST_LUT16" in diag
     assert "LowRankOffset" in diag
     assert "987654" not in diag

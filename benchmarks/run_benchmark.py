@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin standalone CLI wrapper for `cscm_bench` (`python benchmarks/run_benchmark.py ...`)."""
+"""Thin standalone CLI wrapper for `sscm_bench` (`python benchmarks/run_benchmark.py ...`)."""
 
 from __future__ import annotations
 
@@ -21,13 +21,13 @@ def _bootstrap_env() -> None:
         default_mpl = Path.home() / ".matplotlib"
         if not os.access(default_mpl if default_mpl.exists() else Path.home(), os.W_OK):
             uid = getattr(os, "getuid", lambda: 0)()
-            mpl_dir = Path(tempfile.gettempdir()) / f"cscm_bench_mpl_{uid}"
+            mpl_dir = Path(tempfile.gettempdir()) / f"sscm_bench_mpl_{uid}"
             mpl_dir.mkdir(parents=True, exist_ok=True)
             os.environ["MPLCONFIGDIR"] = str(mpl_dir)
 
 
 if __name__ == "__main__":
     _bootstrap_env()
-    from cscm_bench.cli import main
+    from sscm_bench.cli import main
 
     raise SystemExit(main())

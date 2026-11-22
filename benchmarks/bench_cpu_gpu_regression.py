@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CPU (multi-ISA portable / AVX2 / AVX-512) + CUDA GPU (`CupyBackend`) regression
-benchmark suite for `cscm` v1.0 against `SciPy CSR` and `CuPy Device CSR`.
+benchmark suite for `sscm` v1.0 against `SciPy CSR` and `CuPy Device CSR`.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import h5py
 import numpy as np
 import scipy.sparse as sp
 
-import cscm
+import sscm
 
 
 def load_csr_dataset(path: str) -> sp.csr_matrix:
@@ -50,12 +50,12 @@ def load_csr_dataset(path: str) -> sp.csr_matrix:
     raise ValueError(f"Unsupported dataset path: {path}")
 
 
-def verify_cross_isa_bit_identity(X: cscm.CSCMMatrix) -> dict[str, Any]:
+def verify_cross_isa_bit_identity(X: sscm.SSCMMatrix) -> dict[str, Any]:
     """Verify portable C11 == x86-64-v3 (AVX2+BMI2) == x86-64-v4 (AVX-512) bit-identically."""
     import subprocess
     import sys
 
-    feats = cscm.cpu_features()
+    feats = sscm.cpu_features()
     targets = ["portable"]
     if feats.get("v3"):
         targets.append("v3")
@@ -66,25 +66,25 @@ def verify_cross_isa_bit_identity(X: cscm.CSCMMatrix) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as td:
         h5p = os.path.join(td, "isa.h5")
         with h5py.File(h5p, "w") as f:
-            cscm.write_elem(f, "X", sub)
+            sscm.write_elem(f, "X", sub)
 
         code = (
-            "import h5py, json, numpy as np, cscm; "
-            "f = h5py.File(r'" + h5p + "', 'r'); X = cscm.read_elem(f['X']); "
+            "import h5py, json, numpy as np, sscm; "
+            "f = h5py.File(r'" + h5p + "', 'r'); X = sscm.read_elem(f['X']); "
             "rng = np.random.default_rng(42); "
             "W = rng.standard_normal((X.shape[1], 4), dtype=np.float64); "
             "U = rng.standard_normal((X.shape[0], 4), dtype=np.float64); "
             "mv = X.mean_var(axis=0); "
             "mm = X @ W; rmm = X.T @ U; "
             "csr = X.tocsr(); csc = X.tocsc(); "
-            "print(json.dumps({'isa': cscm.active_isa(), 'mv0': mv[0].tolist(), 'mv1': mv[1].tolist(), "
+            "print(json.dumps({'isa': sscm.active_isa(), 'mv0': mv[0].tolist(), 'mv1': mv[1].tolist(), "
             "'mm': float(mm.sum()), 'rmm': float(rmm.sum()), 'csr_sum': int(csr.data.sum()), 'csc_sum': int(csc.data.sum())}))"
         )
         ref = None
         tested = []
         for tgt in targets:
             env = dict(os.environ)
-            env["CSCM_CPU"] = tgt
+            env["SSCM_CPU"] = tgt
             try:
                 out = subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip()
             except subprocess.CalledProcessError:
@@ -103,7 +103,7 @@ def verify_cross_isa_bit_identity(X: cscm.CSCMMatrix) -> dict[str, Any]:
             tested.append(f"{tgt}->{rec['isa']}")
 
     return {
-        "active_isa": cscm.active_isa(),
+        "active_isa": sscm.active_isa(),
         "cpu_features": feats,
         "verified_backends": tested,
     }
@@ -121,7 +121,7 @@ def median_sec(fn, warmup: int = 1, repeats: int = 3) -> float:
 
 
 def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy", nthreads: int = 16) -> dict[str, Any]:
-    cscm.set_num_threads(nthreads)
+    sscm.set_num_threads(nthreads)
     n_rows, n_cols = csr.shape
     nnz = int(csr.nnz)
     csr_bytes = int(csr.data.nbytes + csr.indices.nbytes + csr.indptr.nbytes)
@@ -129,13 +129,13 @@ def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy
     print(f"\n=== Dataset `{name}`: shape=({n_rows:,}, {n_cols:,}), nnz={nnz:,}, CSR={csr_bytes / 1e6:.1f} MB ===", flush=True)
 
     t0 = time.perf_counter()
-    X = cscm.CSCMMatrix(csr)
+    X = sscm.SSCMMatrix(csr)
     write_s = time.perf_counter() - t0
 
-    cscm_bytes = int(X.store.nbytes)
-    bpnz = (8.0 * cscm_bytes) / max(1, nnz)
-    comp_x = csr_bytes / max(1, cscm_bytes)
-    print(f"  [compress] {cscm_bytes / 1e6:.2f} MB ({bpnz:.2f} bits/nnz, {comp_x:.2f}x smaller than CSR), encode={write_s:.3f}s", flush=True)
+    sscm_bytes = int(X.store.nbytes)
+    bpnz = (8.0 * sscm_bytes) / max(1, nnz)
+    comp_x = csr_bytes / max(1, sscm_bytes)
+    print(f"  [compress] {sscm_bytes / 1e6:.2f} MB ({bpnz:.2f} bits/nnz, {comp_x:.2f}x smaller than CSR), encode={write_s:.3f}s", flush=True)
 
     res: dict[str, Any] = {
         "dataset": name,
@@ -143,7 +143,7 @@ def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy
         "n_cols": n_cols,
         "nnz": nnz,
         "csr_mb": csr_bytes / 1e6,
-        "cscm_mb": cscm_bytes / 1e6,
+        "sscm_mb": sscm_bytes / 1e6,
         "bits_per_nnz": bpnz,
         "compression_ratio_vs_csr": comp_x,
         "encode_sec": write_s,
@@ -154,12 +154,12 @@ def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy
         h5p = os.path.join(td, "test.h5")
         t0 = time.perf_counter()
         with h5py.File(h5p, "w") as f:
-            cscm.write_elem(f, "X", X)
+            sscm.write_elem(f, "X", X)
         h5_write_s = time.perf_counter() - t0
 
         t0 = time.perf_counter()
         with h5py.File(h5p, "r") as f:
-            X_re = cscm.read_elem(f["X"])
+            X_re = sscm.read_elem(f["X"])
         h5_read_s = time.perf_counter() - t0
         assert X_re.nnz == X.nnz
         res["h5_write_sec"] = h5_write_s
@@ -181,16 +181,16 @@ def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy
     warmup = 0 if nnz > 500_000_000 else 1
 
     cpu_res: dict[str, Any] = {}
-    cpu_res["cscm_mean_var_s"] = median_sec(lambda: N_norm.mean_var(axis=0), warmup=warmup, repeats=repeats)
-    cpu_res["cscm_group_mean_var_s"] = median_sec(lambda: N_norm.group_mean_var(groups, 20), warmup=warmup, repeats=repeats)
-    cpu_res["cscm_spmm_k32_s"] = median_sec(lambda: N_norm @ W32, warmup=warmup, repeats=repeats)
-    cpu_res["cscm_rspmm_k32_s"] = median_sec(lambda: N_norm.T @ U32, warmup=warmup, repeats=repeats)
-    cpu_res["cscm_subset_1k_csr_ms"] = 1e3 * median_sec(lambda: N_norm[rand_1k].tocsr(), warmup=1, repeats=5)
+    cpu_res["sscm_mean_var_s"] = median_sec(lambda: N_norm.mean_var(axis=0), warmup=warmup, repeats=repeats)
+    cpu_res["sscm_group_mean_var_s"] = median_sec(lambda: N_norm.group_mean_var(groups, 20), warmup=warmup, repeats=repeats)
+    cpu_res["sscm_spmm_k32_s"] = median_sec(lambda: N_norm @ W32, warmup=warmup, repeats=repeats)
+    cpu_res["sscm_rspmm_k32_s"] = median_sec(lambda: N_norm.T @ U32, warmup=warmup, repeats=repeats)
+    cpu_res["sscm_subset_1k_csr_ms"] = 1e3 * median_sec(lambda: N_norm[rand_1k].tocsr(), warmup=1, repeats=5)
     if n_cols <= 25_000 and nnz <= 400_000_000:
-        cpu_res["cscm_pca32_zero_center_s"] = median_sec(
-            lambda: cscm.pca(N_norm, n_components=32, zero_center=True, random_state=0), warmup=0, repeats=1
+        cpu_res["sscm_pca32_zero_center_s"] = median_sec(
+            lambda: sscm.pca(N_norm, n_components=32, zero_center=True, random_state=0), warmup=0, repeats=1
         )
-        cpu_res["cscm_wilcoxon_20g_s"] = median_sec(lambda: N_norm.wilcoxon(groups, 20), warmup=0, repeats=1)
+        cpu_res["sscm_wilcoxon_20g_s"] = median_sec(lambda: N_norm.wilcoxon(groups, 20), warmup=0, repeats=1)
 
     if nnz <= 600_000_000:
         csr_norm = csr.astype(np.float32).multiply(sf[:, None].astype(np.float32)).tocsr()
@@ -198,18 +198,18 @@ def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy
         cpu_res["scipy_spmm_k32_s"] = median_sec(lambda: csr_norm @ W32, warmup=warmup, repeats=repeats)
         cpu_res["scipy_rspmm_k32_s"] = median_sec(lambda: csr_norm.T @ U32, warmup=warmup, repeats=repeats)
         cpu_res["scipy_subset_1k_csr_ms"] = 1e3 * median_sec(lambda: csr_norm[rand_1k], warmup=1, repeats=5)
-        cpu_res["spmm_speedup_vs_scipy"] = cpu_res["scipy_spmm_k32_s"] / max(1e-9, cpu_res["cscm_spmm_k32_s"])
-        cpu_res["rspmm_speedup_vs_scipy"] = cpu_res["scipy_rspmm_k32_s"] / max(1e-9, cpu_res["cscm_rspmm_k32_s"])
+        cpu_res["spmm_speedup_vs_scipy"] = cpu_res["scipy_spmm_k32_s"] / max(1e-9, cpu_res["sscm_spmm_k32_s"])
+        cpu_res["rspmm_speedup_vs_scipy"] = cpu_res["scipy_rspmm_k32_s"] / max(1e-9, cpu_res["sscm_rspmm_k32_s"])
         del csr_norm
 
     res["cpu"] = cpu_res
     print(f"  [cpu] {json.dumps(cpu_res)}", flush=True)
 
     if gpu_backend is not None:
-        from cscm.cuda import DeviceCSCMMatrix, DeviceStore
+        from sscm.cuda import DeviceSSCMMatrix, DeviceStore
 
         dstore = DeviceStore(X.store, backend=gpu_backend)
-        g_norm = DeviceCSCMMatrix(N_norm.astype(np.float32), _dev_store=dstore, backend=dstore.backend)
+        g_norm = DeviceSSCMMatrix(N_norm.astype(np.float32), _dev_store=dstore, backend=dstore.backend)
 
         B = min(4096, n_rows)
         n_batches = 40 if gpu_backend == "cupy" else 3
@@ -231,7 +231,7 @@ def bench_dataset(name: str, csr: sp.csr_matrix, gpu_backend: str | None = "cupy
         t4_tok_s = time_gpu_batches(lambda r: g_norm.read_tokens(r))
         gpu_res: dict[str, Any] = {
             "backend": gpu_backend,
-            "cscm_vram_mb": dstore.nbytes / 1e6,
+            "sscm_vram_mb": dstore.nbytes / 1e6,
             "batch_size": B,
             "t1_hvg2000_ms": 1e3 * t1_hvg_s,
             "t1_hvg2000_cells_per_s": B / t1_hvg_s,
@@ -306,7 +306,7 @@ def main() -> None:
         name, path = spec.split("=", 1)
         csr = load_csr_dataset(path)
         if not checked_isa:
-            X_small = cscm.CSCMMatrix(csr[: min(2048, csr.shape[0])])
+            X_small = sscm.SSCMMatrix(csr[: min(2048, csr.shape[0])])
             out_records["isa_verification"] = verify_cross_isa_bit_identity(X_small)
             print(f"[isa] {json.dumps(out_records['isa_verification'])}", flush=True)
             checked_isa = True

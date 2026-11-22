@@ -1,4 +1,4 @@
-"""Behavioral and numerical accuracy tests for `cscm.linalg.pca` and `CSCMMatrix.wilcoxon`."""
+"""Behavioral and numerical accuracy tests for `sscm.linalg.pca` and `SSCMMatrix.wilcoxon`."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import scipy.linalg
 import scipy.sparse as sp
 from scipy.stats import mannwhitneyu
 
-import cscm
-from cscm._transforms import LowRankOffset
+import sscm
+from sscm._transforms import LowRankOffset
 
 
 def _structured_count_matrix(seed: int = 42, n_rows: int = 240, n_cols: int = 90) -> sp.csr_matrix:
@@ -41,7 +41,7 @@ def test_pca_solvers_and_offsets_without_dense_decode(solver: str, dt, zero_cent
     rng = np.random.default_rng(29)
 
     r_norm = rng.uniform(0.5, 2.0, size=(N, 1)).astype(dt)
-    X_log = np.log1p(cscm.CSCMMatrix(csr, dtype=dt) * r_norm)
+    X_log = np.log1p(sscm.SSCMMatrix(csr, dtype=dt) * r_norm)
     # Add a GroupOffset (e.g. batch control means) + LowRankOffset so Layer 1 + Layer 2 are both active!
     gid = rng.integers(-1, 3, size=N, dtype=np.int32)
     batch_means = rng.normal(0.0, 0.25, size=(3, G))
@@ -55,8 +55,8 @@ def test_pca_solvers_and_offsets_without_dense_decode(solver: str, dt, zero_cent
 
     k = 4
     # Enforce a tight decode limit smaller than `N * G * itemsize` so `.toarray()` would fail if called!
-    with cscm.decode_limit(48_000):
-        res = cscm.pca(X, n_components=k, zero_center=zero_center, svd_solver=solver, random_state=0)
+    with sscm.decode_limit(48_000):
+        res = sscm.pca(X, n_components=k, zero_center=zero_center, svd_solver=solver, random_state=0)
 
     assert res.X_pca.shape == (N, k)
     assert res.components.shape == (k, G)
@@ -85,9 +85,9 @@ def test_pca_sparse_gram_csr_path():
     mask = rng.random((N, G)) < 0.04
     vals = rng.poisson(4.0, size=(N, G)).astype(np.int32)
     csr = sp.csr_matrix(np.where(mask, vals, 0))
-    X = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64))
+    X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64))
 
-    res = cscm.pca(X, n_components=5, svd_solver="covariance_eigh")
+    res = sscm.pca(X, n_components=5, svd_solver="covariance_eigh")
     ref = X.toarray()
     ref_c = ref - ref.mean(axis=0, keepdims=True)
     _, s_svd, _ = scipy.linalg.svd(ref_c, full_matrices=False)
@@ -106,7 +106,7 @@ def _scipy_wilcoxon_oracle(
             continue
         if ref_group < 0:
             # vs-rest: unselected observations (`gid == -1`) remain part of the `'rest'` reference pool,
-            # matching `cscm_wilcoxon` (`ops_impl.h`) and `scanpy.tl.rank_genes_groups(..., reference='rest')`.
+            # matching `sscm_wilcoxon` (`ops_impl.h`) and `scanpy.tl.rank_genes_groups(..., reference='rest')`.
             sub_d = dense
             m1 = gid == k
             m2 = gid != k
@@ -159,21 +159,21 @@ def test_wilcoxon_matches_scipy_mannwhitneyu(ref_group: int, tie_correct: bool, 
     gid = rng.integers(-1, K, size=N, dtype=np.int32)  # includes `-1` excluded cells
 
     if mode == "raw":
-        X = cscm.CSCMMatrix(csr, dtype=np.float64)
+        X = sscm.SSCMMatrix(csr, dtype=np.float64)
     elif mode == "log1p_colshift":
         # Constant-across-rows column shift preserves exact within-column ranks -> uses fast C kernel!
         r_w = rng.uniform(0.6, 1.8, size=(N, 1))
         col_shift = rng.normal(0.0, 1.0, size=(1, G))
-        X = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64) * r_w) - col_shift
+        X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * r_w) - col_shift
     else:
         # Row-varying GroupOffset changes cross-batch ranks -> uses bounded column-chunk fallback!
         b_id = rng.integers(0, 3, size=N, dtype=np.int32)
         b_tab = rng.normal(0.0, 0.5, size=(3, G))
-        X = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64)).add_group_offset(b_id, b_tab, subtract=True)
+        X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64)).add_group_offset(b_id, b_tab, subtract=True)
 
     dense = X.toarray()
     expected = _scipy_wilcoxon_oracle(dense, gid, K, ref_group, tie_correct)
-    with cscm.decode_limit(40_000):
+    with sscm.decode_limit(40_000):
         got = X.wilcoxon(gid, K, ref_group=ref_group, tie_correct=tie_correct)
     np.testing.assert_allclose(got, expected, rtol=1e-11, atol=1e-11)
 
@@ -183,16 +183,16 @@ def test_pca_and_gram_matrix_explicit_gram_dtype_controls():
     rng = np.random.default_rng(303)
     r_w = rng.uniform(0.5, 2.0, size=(200, 1)).astype(np.float32)
 
-    X32 = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float32) * r_w)
+    X32 = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float32) * r_w)
     X64 = X32.astype(np.float64)
 
     ref64 = X64.toarray()
     gram_exact = ref64.T @ ref64
 
     # 1. `gram_dtype="float64"` on a `float32` view forces exact `float64` `dsyrk`/`gram_csr`!
-    g_auto_32, cs_auto_32 = cscm.linalg.gram_matrix(X32, gram_dtype="auto")
-    g_f64_on_32, cs_f64_on_32 = cscm.linalg.gram_matrix(X32, gram_dtype="float64")
-    g_f32_on_64, cs_f32_on_64 = cscm.linalg.gram_matrix(X64, gram_dtype="float32")
+    g_auto_32, cs_auto_32 = sscm.linalg.gram_matrix(X32, gram_dtype="auto")
+    g_f64_on_32, cs_f64_on_32 = sscm.linalg.gram_matrix(X32, gram_dtype="float64")
+    g_f32_on_64, cs_f32_on_64 = sscm.linalg.gram_matrix(X64, gram_dtype="float32")
 
     np.testing.assert_allclose(g_f64_on_32, gram_exact, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(cs_f64_on_32, ref64.sum(axis=0), rtol=1e-12, atol=1e-12)
@@ -200,15 +200,15 @@ def test_pca_and_gram_matrix_explicit_gram_dtype_controls():
     np.testing.assert_allclose(g_f32_on_64, g_auto_32, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(cs_f32_on_64, cs_auto_32, rtol=1e-12, atol=1e-12)
 
-    # 2. `cscm.pca(..., gram_dtype="float64")` on `X32` achieves float64-exact singular values (`< 1e-11` vs SVD)
-    res_f64 = cscm.pca(X32, n_components=5, svd_solver="covariance_eigh", gram_dtype="float64", dtype=np.float64)
-    res_f32 = cscm.pca(X64, n_components=5, svd_solver="covariance_eigh", gram_dtype="float32", dtype=np.float64)
+    # 2. `sscm.pca(..., gram_dtype="float64")` on `X32` achieves float64-exact singular values (`< 1e-11` vs SVD)
+    res_f64 = sscm.pca(X32, n_components=5, svd_solver="covariance_eigh", gram_dtype="float64", dtype=np.float64)
+    res_f32 = sscm.pca(X64, n_components=5, svd_solver="covariance_eigh", gram_dtype="float32", dtype=np.float64)
     _, s_ref, _ = scipy.linalg.svd(ref64 - ref64.mean(axis=0, keepdims=True), full_matrices=False)
     np.testing.assert_allclose(res_f64.singular_values, s_ref[:5], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(res_f32.singular_values, s_ref[:5], rtol=1e-5, atol=1e-5)
 
     with pytest.raises(ValueError, match="gram_dtype"):
-        cscm.pca(X32, n_components=3, gram_dtype="float16")  # type: ignore[arg-type]
+        sscm.pca(X32, n_components=3, gram_dtype="float16")  # type: ignore[arg-type]
 
 
 def test_wilcoxon_rank_dtype_float64_vs_view_float32_ties():
@@ -226,7 +226,7 @@ def test_wilcoxon_rank_dtype_float64_vs_view_float32_ties():
     gid = np.zeros(N, dtype=np.int32)
     gid[10:25] = 1
 
-    X_f32 = np.log1p(cscm.CSCMMatrix(sp.csr_matrix(counts), dtype=np.float32) * r_mult).astype(np.float32)
+    X_f32 = np.log1p(sscm.SSCMMatrix(sp.csr_matrix(counts), dtype=np.float32) * r_mult).astype(np.float32)
     csr_f32_dense = X_f32.tocsr().toarray().astype(np.float64)
     f64_dense = X_f32.astype(np.float64).toarray()
     # Confirm the two dense representations genuinely have different tie counts on column 0!

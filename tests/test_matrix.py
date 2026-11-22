@@ -1,4 +1,4 @@
-"""Behavioral unit tests for `CSCMMatrix`, indexing, `.copy()` compaction, `reindex`, `vstack`, and `hstack`."""
+"""Behavioral unit tests for `SSCMMatrix`, indexing, `.copy()` compaction, `reindex`, `vstack`, and `hstack`."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import cscm
+import sscm
 
 
 def _rand_csr(seed: int, shape: tuple[int, int], density: float = 0.15) -> sp.csr_matrix:
@@ -22,21 +22,21 @@ def _rand_csr(seed: int, shape: tuple[int, int], density: float = 0.15) -> sp.cs
 
 def test_strict_non_count_input_rejection():
     # Negative integer
-    with pytest.raises(cscm.NonCountInputError):
-        cscm.CSCMMatrix(np.array([[1, -1], [0, 2]], dtype=np.int32))
+    with pytest.raises(sscm.NonCountInputError):
+        sscm.SSCMMatrix(np.array([[1, -1], [0, 2]], dtype=np.int32))
     # Catchable as both TypeError and ValueError per Decision 3
     with pytest.raises(TypeError):
-        cscm.CSCMMatrix(sp.csr_matrix(np.array([[0.0, 1.25], [2.0, 0.0]], dtype=np.float32)))
+        sscm.SSCMMatrix(sp.csr_matrix(np.array([[0.0, 1.25], [2.0, 0.0]], dtype=np.float32)))
     with pytest.raises(ValueError):
-        cscm.CSCMMatrix(np.array([[0.0, np.nan], [1.0, 0.0]], dtype=np.float64))
-    with pytest.raises(cscm.NonCountInputError):
-        cscm.CSCMMatrix(np.array([[0.0, np.inf], [1.0, 0.0]], dtype=np.float64))
-    with pytest.raises(cscm.NonCountInputError):
-        cscm.CSCMMatrix(np.array([["1", "0"], ["0", "2"]], dtype=object))
+        sscm.SSCMMatrix(np.array([[0.0, np.nan], [1.0, 0.0]], dtype=np.float64))
+    with pytest.raises(sscm.NonCountInputError):
+        sscm.SSCMMatrix(np.array([[0.0, np.inf], [1.0, 0.0]], dtype=np.float64))
+    with pytest.raises(sscm.NonCountInputError):
+        sscm.SSCMMatrix(np.array([["1", "0"], ["0", "2"]], dtype=object))
 
     # Float32/Float64 integer counts ARE accepted and preserve original dtype!
     f32_counts = sp.csr_matrix(np.array([[0.0, 3.0, 1.0], [12.0, 0.0, 2.0]], dtype=np.float32))
-    X = cscm.CSCMMatrix(f32_counts)
+    X = sscm.SSCMMatrix(f32_counts)
     assert X.dtype == np.dtype("float32")
     assert X.toarray().dtype == np.dtype("float32")
     np.testing.assert_array_equal(X.toarray(), f32_counts.toarray())
@@ -48,10 +48,10 @@ def test_unsorted_duplicate_csr_and_dense_and_degenerate_shapes():
     indices = np.array([4, 1, 4, 0, 2, 2], dtype=np.int32)
     indptr = np.array([0, 3, 6], dtype=np.int32)
     raw_csr = sp.csr_matrix((data, indices, indptr), shape=(2, 6))
-    # Do NOT call sum_duplicates() on raw_csr before passing to CSCMMatrix!
+    # Do NOT call sum_duplicates() on raw_csr before passing to SSCMMatrix!
     assert not raw_csr.has_sorted_indices
 
-    X = cscm.CSCMMatrix(raw_csr, validate=True)
+    X = sscm.SSCMMatrix(raw_csr, validate=True)
     expected = raw_csr.toarray()
     np.testing.assert_array_equal(X.toarray(), expected)
     assert X.nnz == int(np.count_nonzero(expected))
@@ -60,14 +60,14 @@ def test_unsorted_duplicate_csr_and_dense_and_degenerate_shapes():
 
     # Dense streaming encoder & CSC/COO ingestion
     dense_big = _rand_csr(101, (300, 80), density=0.25).toarray()
-    Xd = cscm.CSCMMatrix(dense_big, validate=True)
+    Xd = sscm.SSCMMatrix(dense_big, validate=True)
     np.testing.assert_array_equal(Xd.toarray(), dense_big)
-    Xcsc = cscm.CSCMMatrix(sp.csc_matrix(dense_big))
+    Xcsc = sscm.SSCMMatrix(sp.csc_matrix(dense_big))
     np.testing.assert_array_equal(Xcsc.tocsc().toarray(), dense_big)
 
     # Row-order physical permutation preserves exact logical row indexing
     perm = np.random.default_rng(77).permutation(300)
-    Xp = cscm.CSCMMatrix(sp.csr_matrix(dense_big), row_order=perm, validate=True)
+    Xp = sscm.SSCMMatrix(sp.csr_matrix(dense_big), row_order=perm, validate=True)
     assert Xp.store.has_row_order
     np.testing.assert_array_equal(Xp.toarray(), dense_big)
     np.testing.assert_array_equal(Xp.sum(axis=1), dense_big.sum(axis=1))
@@ -75,7 +75,7 @@ def test_unsorted_duplicate_csr_and_dense_and_degenerate_shapes():
     # Degenerate & all-zero shapes
     for shape in [(0, 0), (0, 25), (25, 0), (30, 40)]:
         z = np.zeros(shape, dtype=np.uint16)
-        Xz = cscm.CSCMMatrix(z, validate=True)
+        Xz = sscm.SSCMMatrix(z, validate=True)
         assert Xz.shape == shape
         assert Xz.nnz == 0
         np.testing.assert_array_equal(Xz.toarray(), z)
@@ -85,7 +85,7 @@ def test_unsorted_duplicate_csr_and_dense_and_degenerate_shapes():
 def test_indexing_duck_typing_guards_and_inplace_rebinding():
     csr = _rand_csr(202, (90, 70), density=0.18)
     arr = csr.toarray()
-    X = cscm.CSCMMatrix(csr)
+    X = sscm.SSCMMatrix(csr)
 
     # Explicit duck-typing guards required by Scverse integration
     with pytest.raises(TypeError, match="Implicit dense conversion"):
@@ -127,7 +127,7 @@ def test_indexing_duck_typing_guards_and_inplace_rebinding():
 
     # Whole-matrix in-place ops (`X /= s[:, None]`, `np.log1p(X, out=X)`) rebind `X` WITHOUT mutating `raw_alias`!
     raw_alias = X
-    X_work = cscm.CSCMMatrix(X)  # shares `Store` with `raw_alias`
+    X_work = sscm.SSCMMatrix(X)  # shares `Store` with `raw_alias`
     assert X_work.store is raw_alias.store
     lib_size = np.maximum(arr.sum(axis=1, keepdims=True), 1).astype(np.float64)
     X_work /= lib_size
@@ -141,7 +141,7 @@ def test_indexing_duck_typing_guards_and_inplace_rebinding():
 def test_copy_compacts_view_and_releases_parent_store_ram():
     csr = _rand_csr(303, (400, 160), density=0.2)
     arr = csr.toarray()
-    parent = cscm.CSCMMatrix(csr, dtype=np.float32) * 2.0
+    parent = sscm.SSCMMatrix(csr, dtype=np.float32) * 2.0
     parent_store_ref = weakref.ref(parent.store)
 
     r_keep = np.array([350, 10, 10, 42, 199], dtype=np.int64)
@@ -173,7 +173,7 @@ def test_reindex_rows_and_cols_with_minus_one_zero_fill():
     c_w = rng.uniform(0.4, 1.7, size=(1, 45))
     mu = rng.normal(0.0, 0.3, size=(1, 45))
 
-    X = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64) * r_w) * c_w - mu
+    X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * r_w) * c_w - mu
     ref = np.log1p(arr * r_w) * c_w - mu
 
     # Column reindex with `-1` zero columns, permutation, and duplicates
@@ -207,21 +207,21 @@ def test_vstack_shared_core_coalescing_and_interleaved_multi_formula_dispatch():
     ctrl_b = rng.normal(0.0, 0.2, size=(1, G))
 
     # 1. Shared `phi_core` (`log1p(X * r)`) + distinct control-mean offsets (with `ctrl_a` reused on s1 & s3!)
-    s1 = np.log1p(cscm.CSCMMatrix(c1, dtype=np.float64) * r1) - ctrl_a
-    s2 = np.log1p(cscm.CSCMMatrix(c2, dtype=np.float64) * r2) - ctrl_b
-    s3 = np.log1p(cscm.CSCMMatrix(c3, dtype=np.float64) * r3) - ctrl_a
+    s1 = np.log1p(sscm.SSCMMatrix(c1, dtype=np.float64) * r1) - ctrl_a
+    s2 = np.log1p(sscm.SSCMMatrix(c2, dtype=np.float64) * r2) - ctrl_b
+    s3 = np.log1p(sscm.SSCMMatrix(c3, dtype=np.float64) * r3) - ctrl_a
 
-    stacked_shared = cscm.vstack([s1, s2, s3])
-    # Coalesced into ONE single-pipeline CSCMMatrix with a 2-row deduplicated GroupOffset!
+    stacked_shared = sscm.vstack([s1, s2, s3])
+    # Coalesced into ONE single-pipeline SSCMMatrix with a 2-row deduplicated GroupOffset!
     assert stacked_shared._multi is None
-    assert isinstance(stacked_shared.pipeline.offset, cscm.GroupOffset)
+    assert isinstance(stacked_shared.pipeline.offset, sscm.GroupOffset)
     assert stacked_shared.pipeline.offset.n_groups == 2
     ref_shared = np.vstack([s1.toarray(), s2.toarray(), s3.toarray()])
     np.testing.assert_allclose(stacked_shared.toarray(), ref_shared, rtol=1e-12, atol=1e-12)
 
     # 2. Non-contiguous interleaved formulas: `[s1: log1p, m2: sqrt, s3: log1p]` -> `P == 2` pipelines!
-    m2 = np.sqrt(cscm.CSCMMatrix(c2, dtype=np.float64) * r2) - ctrl_b
-    stacked_multi = cscm.vstack([s1, m2, s3])
+    m2 = np.sqrt(sscm.SSCMMatrix(c2, dtype=np.float64) * r2) - ctrl_b
+    stacked_multi = sscm.vstack([s1, m2, s3])
     assert stacked_multi._multi is not None
     assert stacked_multi._multi.n_pipes == 2
 
@@ -249,33 +249,33 @@ def test_vstack_shared_core_coalescing_and_interleaved_multi_formula_dispatch():
     assert only_a._multi is None
     np.testing.assert_allclose(only_a.toarray(), ref_multi[[80, 2, 60, 15]], rtol=1e-12, atol=1e-12)
 
-    # Nested vstack on already multi-pipeline `CSCMMatrix`
-    nested = cscm.vstack([stacked_multi, m2])
+    # Nested vstack on already multi-pipeline `SSCMMatrix`
+    nested = sscm.vstack([stacked_multi, m2])
     assert nested._multi is not None and nested._multi.n_pipes == 2
     np.testing.assert_allclose(nested.toarray(), np.vstack([ref_multi, m2.toarray()]), rtol=1e-12, atol=1e-12)
 
     # `P > 8` distinct formulas triggers `UserWarning`
     nine_blocks = [
-        (cscm.CSCMMatrix(_rand_csr(600 + k, (6, 20), density=0.3), dtype=np.float64) ** (1.1 + 0.1 * k))
+        (sscm.SSCMMatrix(_rand_csr(600 + k, (6, 20), density=0.3), dtype=np.float64) ** (1.1 + 0.1 * k))
         for k in range(9)
     ]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        many_p = cscm.vstack(nine_blocks)
+        many_p = sscm.vstack(nine_blocks)
     assert many_p._multi is not None and many_p._multi.n_pipes == 9
     assert any(issubclass(w.category, UserWarning) and "9 distinct" in str(w.message) for w in caught)
 
     # `hstack` on raw counts + column scales
-    h1 = cscm.CSCMMatrix(_rand_csr(701, (40, 30))) * np.linspace(0.5, 1.5, 30)
-    h2 = cscm.CSCMMatrix(_rand_csr(702, (40, 25)))
-    hs = cscm.hstack([h1, h2])
+    h1 = sscm.SSCMMatrix(_rand_csr(701, (40, 30))) * np.linspace(0.5, 1.5, 30)
+    h2 = sscm.SSCMMatrix(_rand_csr(702, (40, 25)))
+    hs = sscm.hstack([h1, h2])
     np.testing.assert_allclose(hs.toarray(), np.hstack([h1.toarray(), h2.toarray()]), rtol=1e-12, atol=1e-12)
 
 
 def test_domain_neutral_store_properties_and_scan_raw_shared_aliases():
     csr = _rand_csr(808, (60, 45), density=0.22)
     perm_rows = np.random.default_rng(808).permutation(60)
-    X = cscm.CSCMMatrix(csr, row_order=perm_rows)
+    X = sscm.SSCMMatrix(csr, row_order=perm_rows)
     st = X.store
     dense = csr.toarray()
 

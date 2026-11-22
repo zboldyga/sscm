@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import cscm
-from cscm._lib import M
-from cscm._transforms import CompositeOffset, GroupOffset, LowRankOffset
+import sscm
+from sscm._lib import M
+from sscm._transforms import CompositeOffset, GroupOffset, LowRankOffset
 
 
 def _make_counts(seed: int = 11, shape: tuple[int, int] = (140, 96), density: float = 0.14) -> sp.csr_matrix:
@@ -26,7 +26,7 @@ def test_trailing_scales_hoist_to_lut16_tier():
     r = rng.uniform(0.2, 3.0, size=(N, 1))
     c = rng.uniform(-2.0, 2.5, size=(1, G))
 
-    X = cscm.CSCMMatrix(csr, dtype=np.float64)
+    X = sscm.SSCMMatrix(csr, dtype=np.float64)
     # Standard workflow: normalize rows -> log1p -> column scale (e.g. unit-variance scaling)
     Y = np.log1p(X * r) * c
 
@@ -43,7 +43,7 @@ def test_colmul_commutation_positive_vs_ieee754_nonpositive_guards():
     csr = _make_counts(seed=3, shape=(64, 48), density=0.2)
     _, G = csr.shape
     rng = np.random.default_rng(4)
-    X = cscm.CSCMMatrix(csr, dtype=np.float64)
+    X = sscm.SSCMMatrix(csr, dtype=np.float64)
     dense = csr.toarray().astype(np.float64)
 
     # 1. Strictly positive finite column weights commute past sqrt and pow(p) -> stays on LUT16!
@@ -62,7 +62,7 @@ def test_colmul_commutation_positive_vs_ieee754_nonpositive_guards():
     # Ensure column 3 has at least one nonzero entry
     dense_with_c3 = dense.copy()
     dense_with_c3[0, 3] = 5.0
-    X2 = cscm.CSCMMatrix(sp.csr_matrix(dense_with_c3.astype(np.int32)), dtype=np.float64)
+    X2 = sscm.SSCMMatrix(sp.csr_matrix(dense_with_c3.astype(np.int32)), dtype=np.float64)
     with np.errstate(invalid="ignore"):
         Y_neg_sqrt = np.sqrt(X2 * w_neg)
         ref_neg_sqrt = np.sqrt(dense_with_c3 * w_neg)
@@ -88,7 +88,7 @@ def test_colmul_commutation_positive_vs_ieee754_nonpositive_guards():
 def test_adjacent_folding_and_log1p_expm1_cancellation():
     csr = _make_counts(seed=7, shape=(50, 40))
     N, _ = csr.shape
-    X = cscm.CSCMMatrix(csr, dtype=np.float64)
+    X = sscm.SSCMMatrix(csr, dtype=np.float64)
     dense = csr.toarray().astype(np.float64)
 
     # Adjacent scalar muls, row muls, clips, and log1p -> expm1 cancellation
@@ -103,7 +103,7 @@ def test_adjacent_folding_and_log1p_expm1_cancellation():
     # Negative inputs before log1p MUST NOT cancel expm1(log1p(-2)) (since log1p(-2) is NaN!)
     dense_neg = dense.copy()
     dense_neg[0, 0] = 4.0
-    Xn = cscm.CSCMMatrix(sp.csr_matrix(dense_neg.astype(np.int32)), dtype=np.float64)
+    Xn = sscm.SSCMMatrix(sp.csr_matrix(dense_neg.astype(np.int32)), dtype=np.float64)
     with np.errstate(invalid="ignore"):
         Yn = np.expm1(np.log1p(Xn * (-1.0)))
     assert len(Yn.pipeline.ops) >= 2
@@ -123,7 +123,7 @@ def test_layer2_offsets_exact_algebra_without_full_decode(offset_mode: str):
 
     r_scale = rng.uniform(0.3, 2.2, size=(N, 1))
     c_scale = rng.uniform(0.5, 1.8, size=(1, G))
-    X_base = (np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64) * r_scale)) * c_scale
+    X_base = (np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * r_scale)) * c_scale
     Z_ref = np.log1p(csr.toarray().astype(np.float64) * r_scale) * c_scale
 
     if offset_mode == "col_vec":
@@ -173,8 +173,8 @@ def test_layer2_offsets_exact_algebra_without_full_decode(offset_mode: str):
     u_vec = rng.standard_normal(N)
     codes = rng.integers(-1, 4, size=N, dtype=np.int32)
 
-    with cscm.decode_limit(64_000):
-        with pytest.raises(cscm.CSCMMemoryError):
+    with sscm.decode_limit(64_000):
+        with pytest.raises(sscm.SSCMMemoryError):
             _ = Y.toarray()
 
         np.testing.assert_allclose(Y.sum(), ref.sum(), rtol=1e-11, atol=1e-11)

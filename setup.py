@@ -1,9 +1,9 @@
-"""Build configuration for cscm's C11 extension modules (src/cscm/_core).
+"""Build configuration for sscm's C11 extension modules (src/sscm/_core).
 
-Always builds `cscm._cscm` (portable C11; includes baseline ARM64 NEON on aarch64/arm64).
-On x86-64, also builds `cscm._cscm_v3` (AVX2 + BMI1/BMI2 + POPCNT + LZCNT) and `cscm._cscm_v4`
+Always builds `sscm._sscm` (portable C11; includes baseline ARM64 NEON on aarch64/arm64).
+On x86-64, also builds `sscm._sscm_v3` (AVX2 + BMI1/BMI2 + POPCNT + LZCNT) and `sscm._sscm_v4`
 (AVX-512F/BW/VL/DQ / AVX10.1-512), selected at import time via CPUID + OS XGETBV checks.
-On Linux aarch64, conditionally builds `cscm._cscm_sve` (ARM64 SVE / SVE2) when the C compiler
+On Linux aarch64, conditionally builds `sscm._sscm_sve` (ARM64 SVE / SVE2) when the C compiler
 cleanly supports `<arm_sve.h>`, selected at import time via `getauxval(AT_HWCAP) & HWCAP_SVE`.
 
 Uses Python's Stable ABI (`Py_LIMITED_API = 0x030B0000`, one `abi3` wheel per platform for Python >= 3.11),
@@ -48,7 +48,7 @@ def _probe_linux_sve_flags() -> list[str] | None:
     """Probe `<arm_sve.h>` compiler support on Linux aarch64 without breaking older toolchains."""
     if not LINUX_AARCH64:
         return None
-    cc_raw = os.environ.get("CSCM_CC") or os.environ.get("CC") or sysconfig.get_config_var("CC") or "cc"
+    cc_raw = os.environ.get("SSCM_CC") or os.environ.get("CC") or sysconfig.get_config_var("CC") or "cc"
     cc_cmd = shlex.split(cc_raw)
     if not cc_cmd or shutil.which(cc_cmd[0]) is None:
         for cand in ("cc", "gcc", "clang"):
@@ -74,10 +74,10 @@ def _probe_linux_sve_flags() -> list[str] | None:
         "    return svlasta_u64(svptrue_b64(), svbdep_u64(svdup_n_u64(a), svdup_n_u64(b)));\n"
         "}\n"
     )
-    with tempfile.TemporaryDirectory(prefix="cscm_sve_probe_") as td:
+    with tempfile.TemporaryDirectory(prefix="sscm_sve_probe_") as td:
         src_p = Path(td) / "probe.c"
         obj_p = Path(td) / "probe.o"
-        if os.environ.get("CSCM_SVE2_BITPERM", "").strip() == "1":
+        if os.environ.get("SSCM_SVE2_BITPERM", "").strip() == "1":
             src_p.write_text(sve_probe + sve2_probe, encoding="utf-8")
             try:
                 subprocess.run(
@@ -114,11 +114,11 @@ class BuildExt(build_ext):
         if msvc:
             if not self.compiler.initialized:
                 self.compiler.initialize()
-            cc = os.environ.get("CSCM_CC")
+            cc = os.environ.get("SSCM_CC")
             if cc:
                 self.compiler.cc = shutil.which(cc) or cc
             clang_cl = "clang" in os.path.basename(self.compiler.cc).lower()
-        extra = os.environ.get("CSCM_CFLAGS", "").split()
+        extra = os.environ.get("SSCM_CFLAGS", "").split()
         for ext in self.extensions:
             v3 = ext.name.endswith("_v3")
             v4 = ext.name.endswith("_v4")
@@ -158,12 +158,12 @@ CORE_HEADERS = (
 
 
 def make_ext(name: str, sources: list[str], extra_macros: list[tuple[str, str]] | None = None) -> Extension:
-    core = "src/cscm/_core"
+    core = "src/sscm/_core"
     macros = list(extra_macros or [])
     if not FREE_THREADED:
         macros.append(("Py_LIMITED_API", "0x030B0000"))
     return Extension(
-        f"cscm.{name}",
+        f"sscm.{name}",
         sources=[f"{core}/{s}" for s in sources],
         depends=[f"{core}/{h}" for h in CORE_HEADERS],
         define_macros=macros,
@@ -171,12 +171,12 @@ def make_ext(name: str, sources: list[str], extra_macros: list[tuple[str, str]] 
     )
 
 
-ext_modules = [make_ext("_cscm", ["cscm_portable.c"])]
+ext_modules = [make_ext("_sscm", ["sscm_portable.c"])]
 if X86_64:
-    ext_modules.append(make_ext("_cscm_v3", ["cscm_v3.c"], [("CSCM_BUILD_V3", "1")]))
-    ext_modules.append(make_ext("_cscm_v4", ["cscm_v4.c"], [("CSCM_BUILD_V4", "1")]))
+    ext_modules.append(make_ext("_sscm_v3", ["sscm_v3.c"], [("SSCM_BUILD_V3", "1")]))
+    ext_modules.append(make_ext("_sscm_v4", ["sscm_v4.c"], [("SSCM_BUILD_V4", "1")]))
 elif UNIX_SVE is not None:
-    ext_modules.append(make_ext("_cscm_sve", ["cscm_sve.c"], [("CSCM_BUILD_SVE", "1")]))
+    ext_modules.append(make_ext("_sscm_sve", ["sscm_sve.c"], [("SSCM_BUILD_SVE", "1")]))
 
 options = {} if FREE_THREADED else {"bdist_wheel": {"py_limited_api": "cp311"}}
 setup(ext_modules=ext_modules, cmdclass={"build_ext": BuildExt}, options=options)

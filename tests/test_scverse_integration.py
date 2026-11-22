@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-import cscm
+import sscm
 
 fau = pytest.importorskip("fast_array_utils")
 ad = pytest.importorskip("anndata")
@@ -15,14 +15,14 @@ sc = pytest.importorskip("scanpy")
 
 
 def test_register_all_idempotent() -> None:
-    status1 = cscm.scverse.register_all()
-    status2 = cscm.scverse.register_all()
+    status1 = sscm.scverse.register_all()
+    status2 = sscm.scverse.register_all()
     assert status1 == {"fast_array_utils": True, "anndata": True, "scanpy": True}
     assert status2 == status1
 
 
 def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
-    cscm.scverse.register_all()
+    sscm.scverse.register_all()
     rng = np.random.default_rng(77)
     rates = np.full((120, 64), 0.3, dtype=np.float64)
     rates[:40, :16] = 6.0
@@ -31,7 +31,7 @@ def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
     counts = rng.poisson(rates).astype(np.int32)
 
     csr = sp.csr_matrix(counts, dtype=np.float32)
-    mat = cscm.CSCMMatrix(csr, dtype=np.float32)
+    mat = sscm.SSCMMatrix(csr, dtype=np.float32)
 
     obs = pd.DataFrame(
         {"cluster": pd.Categorical(["c0"] * 40 + ["c1"] * 40 + ["c2"] * 40)},
@@ -43,19 +43,19 @@ def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
     adata_ref = ad.AnnData(X=csr.copy(), obs=obs.copy(), var=var.copy(), layers={"counts": csr.astype(np.int32)})
 
     # fast-array-utils stats
-    m_cscm, v_cscm = fau.stats.mean_var(adata.X, axis=0, correction=1)
+    m_sscm, v_sscm = fau.stats.mean_var(adata.X, axis=0, correction=1)
     m_ref, v_ref = fau.stats.mean_var(adata_ref.X, axis=0, correction=1)
-    np.testing.assert_allclose(m_cscm, m_ref, rtol=1e-6, atol=1e-7)
-    np.testing.assert_allclose(v_cscm, v_ref, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(m_sscm, m_ref, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(v_sscm, v_ref, rtol=1e-6, atol=1e-7)
 
     # Scanpy pipeline under tight decode_limit (never materializes full CSR/dense!)
-    with cscm.decode_limit(8192):
+    with sscm.decode_limit(8192):
         sc.pp.normalize_total(adata, target_sum=1e4)
         sc.pp.log1p(adata)
         sc.pp.highly_variable_genes(adata, n_top_genes=32)
         sc.tl.rank_genes_groups(adata, "cluster", method="wilcoxon", tie_correct=True)
         sc.pp.scale(adata, zero_center=True)
-        assert isinstance(adata.X, cscm.CSCMMatrix)
+        assert isinstance(adata.X, sscm.SSCMMatrix)
         assert adata.X.has_offset
         assert adata.X.store is adata.layers["counts"].store
         sc.pp.pca(adata, n_comps=4, svd_solver="covariance_eigh")
@@ -84,7 +84,7 @@ def test_end_to_end_scverse_workflow(tmp_path: Path) -> None:
 
     rt_h5 = ad.read_h5ad(h5)
     rt_zr = ad.read_zarr(zr)
-    assert isinstance(rt_h5.X, cscm.CSCMMatrix)
-    assert isinstance(rt_zr.X, cscm.CSCMMatrix)
+    assert isinstance(rt_h5.X, sscm.SSCMMatrix)
+    assert isinstance(rt_zr.X, sscm.SSCMMatrix)
     np.testing.assert_allclose(rt_h5.X.toarray(), adata_ref.X, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(rt_zr.X.toarray(), adata_ref.X, rtol=1e-5, atol=1e-5)

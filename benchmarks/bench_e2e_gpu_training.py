@@ -7,10 +7,10 @@ Benchmarks real forward + backward + `AdamW.step()` training throughput across:
      Transformer on `[B, max_tokens]` `(gene_id, log1p_val, lengths)`)
 
 Comparing side-by-side:
-  - `cscm (residence="vram")`: compressed store co-resident in GPU VRAM alongside model
-  - `cscm (residence="stream")`: host-RAM store -> pinned compressed cell-record gather ->
+  - `sscm (residence="vram")`: compressed store co-resident in GPU VRAM alongside model
+  - `sscm (residence="stream")`: host-RAM store -> pinned compressed cell-record gather ->
     async PCIe H2D on prefetch CUDA stream -> GPU warp decode (`0 B` store in VRAM!)
-  - `cscm (residence="cpu")`: host `CSCM_POOL` decode -> pinned H2D -> GPU
+  - `sscm (residence="cpu")`: host `SSCM_POOL` decode -> pinned H2D -> GPU
   - `scipy_csr` (`torch.utils.data.DataLoader`, `num_workers = 1, 4, 8`, `pin_memory=True`)
   - `h5ad_csr` (`torch.utils.data.DataLoader`, `num_workers = 4`, backed `.h5ad` on NVMe)
 """
@@ -41,8 +41,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import BatchSampler, DataLoader, Dataset, RandomSampler
 
-import cscm
-from cscm.torch import CSCMDataLoader
+import sscm
+from sscm.torch import SSCMDataLoader
 
 
 # ------------------------------------------------------------------ Hardware Telemetry Helpers
@@ -103,7 +103,7 @@ class GpuUtilSampler:
         return sm, mem
 
 
-def current_total_vram_mb(extra_cscm_loader: CSCMDataLoader | None = None) -> float:
+def current_total_vram_mb(extra_sscm_loader: SSCMDataLoader | None = None) -> float:
     torch_peak = torch.cuda.max_memory_allocated()
     cupy_used = 0
     try:
@@ -444,7 +444,7 @@ def run_vae_benchmark(
     n_hvg: int,
     warmup_steps: int,
     timed_steps: int,
-    is_cscm: bool = False,
+    is_sscm: bool = False,
     max_wall_s: float | None = None,
 ) -> dict[str, Any]:
     gc.collect()
@@ -513,12 +513,12 @@ def run_vae_benchmark(
     loss_val = float(loss.detach().cpu().item())
     n_done_steps = max(1, len(step_list))
 
-    if is_cscm and loader.residence == "stream":
+    if is_sscm and loader.residence == "stream":
         st = loader.last_epoch_stats
         h2d_mb_per_batch = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6
-    elif is_cscm and loader.residence == "vram":
+    elif is_sscm and loader.residence == "vram":
         h2d_mb_per_batch = 0.0
-    elif is_cscm and loader.residence == "cpu":
+    elif is_sscm and loader.residence == "cpu":
         st = loader.last_epoch_stats
         h2d_mb_per_batch = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6
     else:
@@ -527,7 +527,7 @@ def run_vae_benchmark(
     cells_per_s = cells_done / wall_s
     sec_per_epoch = n_total_cells / cells_per_s
     batches_per_epoch = n_total_cells / (cells_done / n_done_steps)
-    peak_vram = current_total_vram_mb(loader if is_cscm else None)
+    peak_vram = current_total_vram_mb(loader if is_sscm else None)
     mean_data_ms = float(np.mean(data_wait_list))
     mean_step_ms = float(np.mean(step_list))
 
@@ -565,7 +565,7 @@ def run_transformer_benchmark(
     n_genes: int,
     warmup_steps: int,
     timed_steps: int,
-    is_cscm: bool = False,
+    is_sscm: bool = False,
     max_wall_s: float | None = None,
 ) -> dict[str, Any]:
     gc.collect()
@@ -641,10 +641,10 @@ def run_transformer_benchmark(
     loss_val = float(loss.detach().cpu().item())
     n_done_steps = max(1, len(step_list))
 
-    if is_cscm and loader.residence in ("stream", "cpu"):
+    if is_sscm and loader.residence in ("stream", "cpu"):
         st = loader.last_epoch_stats
         h2d_mb_per_batch = (st.h2d_payload_bytes / max(1, st.batches)) / 1e6
-    elif is_cscm and loader.residence == "vram":
+    elif is_sscm and loader.residence == "vram":
         h2d_mb_per_batch = 0.0
     else:
         h2d_mb_per_batch = (h2d_bytes_accum / n_done_steps) / 1e6
@@ -653,7 +653,7 @@ def run_transformer_benchmark(
     tokens_per_s = tokens_done / wall_s
     sec_per_epoch = n_total_cells / cells_per_s
     batches_per_epoch = n_total_cells / (cells_done / n_done_steps)
-    peak_vram = current_total_vram_mb(loader if is_cscm else None)
+    peak_vram = current_total_vram_mb(loader if is_sscm else None)
     mean_data_ms = float(np.mean(data_wait_list))
     mean_step_ms = float(np.mean(step_list))
 
@@ -727,11 +727,11 @@ def benchmark_dataset_e2e(
     print(f"Uncompressed CSR={csr_bytes / 1e9:.2f} GB", flush=True)
     print(f"======================================================================", flush=True)
 
-    cscm.set_num_threads(8)
-    X_raw = cscm.CSCMMatrix(csr)
-    cscm_bytes = int(X_raw.store.nbytes)
-    print(f"Encoded cscm Store: {cscm_bytes / 1e6:.1f} MB ({8.0 * cscm_bytes / max(1, nnz):.2f} bits/nnz, "
-          f"{csr_bytes / max(1, cscm_bytes):.1f}x smaller than CSR)", flush=True)
+    sscm.set_num_threads(8)
+    X_raw = sscm.SSCMMatrix(csr)
+    sscm_bytes = int(X_raw.store.nbytes)
+    print(f"Encoded sscm Store: {sscm_bytes / 1e6:.1f} MB ({8.0 * sscm_bytes / max(1, nnz):.2f} bits/nnz, "
+          f"{csr_bytes / max(1, sscm_bytes):.1f}x smaller than CSR)", flush=True)
 
     tot = np.asarray(X_raw.sum(axis=1)).ravel().astype(np.float64)
     sf = np.where(tot > 0, 1e4 / np.maximum(tot, 1.0), 0.0)
@@ -749,9 +749,9 @@ def benchmark_dataset_e2e(
     # ---- 1. Dense HVG Count VAE (`[B, 2000]`, raw counts as float32) ----
     print(f"\n--- Workload 1: scVI-style Negative-Binomial Count VAE (B={vae_batch}, HVG={n_hvg}) ---", flush=True)
     for res_mode, nt in (("vram", 4), ("stream", 4), ("stream", 8), ("cpu", 4), ("cpu", 8)):
-        cscm.set_num_threads(nt)
-        lbl = f"cscm_{res_mode}" if res_mode == "vram" else f"cscm_{res_mode}_nt{nt}"
-        ldr = CSCMDataLoader(
+        sscm.set_num_threads(nt)
+        lbl = f"sscm_{res_mode}" if res_mode == "vram" else f"sscm_{res_mode}_nt{nt}"
+        ldr = SSCMDataLoader(
             X_raw,
             batch_size=vae_batch,
             shuffle=True,
@@ -763,7 +763,7 @@ def benchmark_dataset_e2e(
             dtype=np.float32,
             as_torch=True,
         )
-        vae_results.append(run_vae_benchmark(lbl, ldr, n_rows, n_hvg, warmup_steps=8, timed_steps=vae_steps, is_cscm=True))
+        vae_results.append(run_vae_benchmark(lbl, ldr, n_rows, n_hvg, warmup_steps=8, timed_steps=vae_steps, is_sscm=True))
         del ldr
         try:
             import cupy as cp
@@ -794,9 +794,9 @@ def benchmark_dataset_e2e(
     # ---- 2. Gene-Token Foundation Transformer (`[B, max_tokens]`, bf16 FlashAttention) ----
     print(f"\n--- Workload 2: Gene-Token Foundation Transformer (B={tf_batch}, max_tok={max_tokens}, bf16 SDPA) ---", flush=True)
     for res_mode, nt in (("vram", 4), ("stream", 4), ("cpu", 4)):
-        cscm.set_num_threads(nt)
-        lbl = f"cscm_{res_mode}" if res_mode == "vram" else f"cscm_{res_mode}_nt{nt}"
-        ldr = CSCMDataLoader(
+        sscm.set_num_threads(nt)
+        lbl = f"sscm_{res_mode}" if res_mode == "vram" else f"sscm_{res_mode}_nt{nt}"
+        ldr = SSCMDataLoader(
             N_norm,
             batch_size=tf_batch,
             shuffle=True,
@@ -808,7 +808,7 @@ def benchmark_dataset_e2e(
             dtype=np.float32,
             as_torch=True,
         )
-        tf_results.append(run_transformer_benchmark(lbl, ldr, n_rows, n_cols, warmup_steps=6, timed_steps=tf_steps, is_cscm=True))
+        tf_results.append(run_transformer_benchmark(lbl, ldr, n_rows, n_cols, warmup_steps=6, timed_steps=tf_steps, is_sscm=True))
         del ldr
         try:
             import cupy as cp
@@ -845,8 +845,8 @@ def benchmark_dataset_e2e(
         "n_cols": n_cols,
         "nnz": nnz,
         "csr_gb": csr_bytes / 1e9,
-        "cscm_gb": cscm_bytes / 1e9,
-        "bits_per_nnz": 8.0 * cscm_bytes / max(1, nnz),
+        "sscm_gb": sscm_bytes / 1e9,
+        "bits_per_nnz": 8.0 * sscm_bytes / max(1, nnz),
         "vae_batch_size": vae_batch,
         "tf_batch_size": tf_batch,
         "max_tokens": max_tokens,

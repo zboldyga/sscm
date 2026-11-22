@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import cscm
-from cscm import CorruptFormatError
+import sscm
+from sscm import CorruptFormatError
 from .conformance.ref_decoder import (
     CorruptFormatError as RefCorruptError,
     decode_store_ref as decode_store_to_csr,
@@ -23,7 +23,7 @@ from .conformance.ref_decoder import (
 
 
 def _rehash_stream(raw: bytes | bytearray) -> bytes:
-    """Recompute both payload `xxh64` (offset 48) and header `xxh64` (offset 56) on a 64B-framed CSCM stream."""
+    """Recompute both payload `xxh64` (offset 48) and header `xxh64` (offset 56) on a 64B-framed SSCM stream."""
     b = bytearray(raw)
     assert len(b) >= 64
     pay_hash = xxh64_ref(memoryview(b)[64:])
@@ -37,7 +37,7 @@ def _valid_pair() -> tuple[bytes, bytes]:
     rng = np.random.default_rng(7)
     arr = rng.poisson(2.0, size=(12, 48)).astype(np.uint32)
     arr[0, :40] = 5  # high occupancy
-    st = cscm.encode_csr(sp.csr_matrix(arr), band=16, RG=4, row_order=np.arange(12)[::-1], validate=True)
+    st = sscm.encode_csr(sp.csr_matrix(arr), band=16, RG=4, row_order=np.arange(12)[::-1], validate=True)
     return bytes(st.framed_data_view()), bytes(st.framed_aux_view())
 
 
@@ -47,10 +47,10 @@ def test_truncations_and_random_bitflips_caught() -> None:
     # 1. Truncated headers & payloads
     for cut in (0, 1, 7, 31, 63, 64, len(data_b) - 1):
         with pytest.raises((CorruptFormatError, ValueError)):
-            cscm.Store(data_b[:cut], aux_b, verify_checksum=True)
+            sscm.Store(data_b[:cut], aux_b, verify_checksum=True)
     for cut in (0, 1, 63, 64, 200, 543, len(aux_b) - 1):
         with pytest.raises((CorruptFormatError, ValueError)):
-            cscm.Store(data_b, aux_b[:cut], verify_checksum=True)
+            sscm.Store(data_b, aux_b[:cut], verify_checksum=True)
 
     # 2. 30 deterministic single-bit flips across `data` and `aux` caught by xxHash64
     rng = np.random.default_rng(99)
@@ -58,7 +58,7 @@ def test_truncations_and_random_bitflips_caught() -> None:
         mut = bytearray(data_b)
         mut[int(pos)] ^= 1 << int(rng.integers(0, 8))
         with pytest.raises(CorruptFormatError):
-            cscm.Store(bytes(mut), aux_b, verify_checksum=True)
+            sscm.Store(bytes(mut), aux_b, verify_checksum=True)
         with pytest.raises(RefCorruptError):
             decode_store_to_csr(bytes(mut), aux_b)
 
@@ -66,7 +66,7 @@ def test_truncations_and_random_bitflips_caught() -> None:
         mut = bytearray(aux_b)
         mut[int(pos)] ^= 1 << int(rng.integers(0, 8))
         with pytest.raises(CorruptFormatError):
-            cscm.Store(data_b, bytes(mut), verify_checksum=True)
+            sscm.Store(data_b, bytes(mut), verify_checksum=True)
         with pytest.raises(RefCorruptError):
             decode_store_to_csr(data_b, bytes(mut))
 
@@ -79,7 +79,7 @@ def test_structural_header_and_aux_invariants_with_valid_checksums() -> None:
         d_rh = _rehash_stream(d_mut)
         a_rh = _rehash_stream(a_mut)
         with pytest.raises(CorruptFormatError):
-            cscm.Store(d_rh, a_rh, verify_checksum=True, validate_records=True)
+            sscm.Store(d_rh, a_rh, verify_checksum=True, validate_records=True)
         with pytest.raises(RefCorruptError):
             decode_store_to_csr(d_rh, a_rh)
 
@@ -150,14 +150,14 @@ def test_structural_header_and_aux_invariants_with_valid_checksums() -> None:
         return rebuilt
 
     # 12. Non-bijective `src_of_stored` (`sec_idx == 4`) and non-bijective `row_order` (`sec_idx == 5`)
-    st_orig = cscm.Store(data_b, aux_b)
+    st_orig = sscm.Store(data_b, aux_b)
     bad_sos = st_orig.src_of_stored.astype(np.uint32).copy()
     bad_sos[0] = bad_sos[1]
-    _expect_reject(data_b, _replace_aux_section(aux_b, 4, bytes(cscm._lib.M.pack_u32(bad_sos))))
+    _expect_reject(data_b, _replace_aux_section(aux_b, 4, bytes(sscm._lib.M.pack_u32(bad_sos))))
 
     bad_ro = np.arange(st_orig.n_rows, dtype=np.uint32)
     bad_ro[0] = bad_ro[1]
-    _expect_reject(data_b, _replace_aux_section(aux_b, 5, bytes(cscm._lib.M.pack_u32(bad_ro))))
+    _expect_reject(data_b, _replace_aux_section(aux_b, 5, bytes(sscm._lib.M.pack_u32(bad_ro))))
 
     # 13. Corrupt `FOR-256` block mode (`mode == 63 > 55`) in `row_byte_len` (`sec_idx == 0`)
     _expect_reject(data_b, _replace_aux_section(aux_b, 0, b"\xff" * 16))
@@ -179,7 +179,7 @@ def test_malicious_cell_record_bitstreams_rejected_and_never_crash() -> None:
     arr[0, :6] = [1, 3, 2, 5, 1, 4]
     arr[1, 6:15] = 2
     arr[2, :] = np.arange(1, 21, dtype=np.uint32)
-    st = cscm.encode_csr(sp.csr_matrix(arr), band=10, RG=4, validate=True)
+    st = sscm.encode_csr(sp.csr_matrix(arr), band=10, RG=4, validate=True)
     data_b = bytes(st.framed_data_view())
     aux_b = bytes(st.framed_aux_view())
 
@@ -198,8 +198,8 @@ def test_malicious_cell_record_bitstreams_rejected_and_never_crash() -> None:
         d_mal = _rehash_stream(data_b[:64] + pat)
         #Even without `validate_records=True`, all decode entry points must either raise `CorruptFormatError`
         #or clamp safely in bounds — NEVER segfault, hang, or corrupt heap/shared memory!
-        st_unval = cscm.Store(d_mal, aux_b, verify_checksum=True, validate_records=False)
-        mat = cscm.CSCMMatrix(st_unval, dtype=np.float64)
+        st_unval = sscm.Store(d_mal, aux_b, verify_checksum=True, validate_records=False)
+        mat = sscm.SSCMMatrix(st_unval, dtype=np.float64)
         for fn in (
             lambda: st_unval.validate_records(),
             lambda: mat.toarray(),

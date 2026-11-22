@@ -21,28 +21,28 @@ jobs:
           - label: linux-x86_64-gcc
             os: ubuntu-latest
             python: "3.12"
-            cscm_cc: ""
-            cscm_cflags: "-Wall -Wextra -Werror"
+            sscm_cc: ""
+            sscm_cflags: "-Wall -Wextra -Werror"
           - label: linux-arm64-gcc-sve
             os: ubuntu-24.04-arm
             python: "3.12"
-            cscm_cc: ""
-            cscm_cflags: "-Wall -Wextra -Werror"
+            sscm_cc: ""
+            sscm_cflags: "-Wall -Wextra -Werror"
           - label: macos-arm64-clang
             os: macos-14
             python: "3.12"
-            cscm_cc: ""
-            cscm_cflags: "-Wall -Wextra -Werror"
+            sscm_cc: ""
+            sscm_cflags: "-Wall -Wextra -Werror"
           - label: windows-x86_64-msvc
             os: windows-latest
             python: "3.12"
-            cscm_cc: ""
-            cscm_cflags: "/WX"
+            sscm_cc: ""
+            sscm_cflags: "/WX"
           - label: windows-x86_64-clang-cl
             os: windows-latest
             python: "3.12"
-            cscm_cc: "clang-cl"
-            cscm_cflags: ""
+            sscm_cc: "clang-cl"
+            sscm_cflags: ""
 
     steps:
       - name: Checkout repository
@@ -57,21 +57,21 @@ jobs:
       - name: Upgrade build toolchain
         run: python -m pip install --upgrade pip "setuptools>=77" wheel
 
-      - name: Build and install cscm with test dependencies
+      - name: Build and install sscm with test dependencies
         env:
-          CSCM_CC: ${{ matrix.cscm_cc }}
-          CSCM_CFLAGS: ${{ matrix.cscm_cflags }}
+          SSCM_CC: ${{ matrix.sscm_cc }}
+          SSCM_CFLAGS: ${{ matrix.sscm_cflags }}
         run: python -m pip install --no-build-isolation -e ".[test]"
 
       - name: Inspect active ISA and CPU feature flags
         run: |
-          python -c "import cscm; print('version:', cscm.__version__); print('active_isa:', cscm.active_isa()); print('cpu_features:', cscm.cpu_features())"
+          python -c "import sscm; print('version:', sscm.__version__); print('active_isa:', sscm.active_isa()); print('cpu_features:', sscm.cpu_features())"
 
       - name: Verify cross-ISA parity (portable vs SIMD dispatch)
         shell: python
         run: |
           import os, subprocess, sys
-          feats = __import__("cscm").cpu_features()
+          feats = __import__("sscm").cpu_features()
           targets = ["portable"]
           if feats.get("v3"):
               targets.append("v3")
@@ -80,16 +80,16 @@ jobs:
           if feats.get("sve"):
               targets.append("sve")
           code = (
-              "import numpy as np, scipy.sparse as sp, cscm; "
+              "import numpy as np, scipy.sparse as sp, sscm; "
               "rng = np.random.default_rng(7); "
               "X = sp.random_array((128, 192), density=0.18, format='csr', random_state=rng); "
               "X = sp.csr_matrix((rng.integers(1, 25, size=X.nnz, dtype=np.int32), X.indices, X.indptr), shape=X.shape); "
-              "M = cscm.CSCMMatrix(X); "
+              "M = sscm.SSCMMatrix(X); "
               "assert np.array_equal(M.toarray(), X.toarray()); "
-              "print('OK:', cscm.active_isa())"
+              "print('OK:', sscm.active_isa())"
           )
           for t in targets:
-              env = dict(os.environ, CSCM_CPU=t)
+              env = dict(os.environ, SSCM_CPU=t)
               subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
       - name: Run full pytest suite

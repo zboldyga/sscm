@@ -1,4 +1,4 @@
-"""Concurrency, multi-thread contention, `os.fork()` safety, and RSS soak tests for `cscm`."""
+"""Concurrency, multi-thread contention, `os.fork()` safety, and RSS soak tests for `sscm`."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ except ImportError:
 import numpy as np
 import scipy.sparse as sp
 
-import cscm
+import sscm
 
 
 def _current_rss_bytes() -> int:
@@ -68,8 +68,8 @@ def _fork_worker_check(mat_csr_tuple: tuple[np.ndarray, np.ndarray, np.ndarray, 
     """Executed inside a forked child process after parent's C worker pool was active."""
     data, indices, indptr, shape = mat_csr_tuple
     csr = sp.csr_matrix((data, indices, indptr), shape=shape)
-    with cscm.num_threads(4):
-        X = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64) * 1.25)
+    with sscm.num_threads(4):
+        X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * 1.25)
         m, v = X.mean_var(axis=0, correction=1)
         gid = (np.arange(shape[0], dtype=np.int32) % 3)
         z = X.wilcoxon(gid, 3, ref_group=-1, tie_correct=True)
@@ -80,7 +80,7 @@ def test_multithread_shared_store_contention() -> None:
     rng = np.random.default_rng(2026)
     N, G = 320, 96
     counts = rng.poisson(1.4, size=(N, G)).astype(np.int32)
-    X_raw = cscm.CSCMMatrix(counts, dtype=np.float64)
+    X_raw = sscm.SSCMMatrix(counts, dtype=np.float64)
     X_log = np.log1p(X_raw * rng.uniform(0.5, 1.8, size=(N, 1)))
 
     ref_dense = X_log.toarray()
@@ -111,7 +111,7 @@ def test_multithread_shared_store_contention() -> None:
                 buf = np.empty(65536, dtype=np.uint8)
                 rbo = np.empty(33, dtype=np.uint64)
                 cnnz = np.empty(32, dtype=np.uint32)
-                nb = cscm._lib.M.pack_batch_records(X_raw.store.core, rows, buf, rbo, cnnz, 2)
+                nb = sscm._lib.M.pack_batch_records(X_raw.store.core, rows, buf, rbo, cnnz, 2)
                 assert nb > 0
                 np.testing.assert_array_equal(cnnz, X_raw.store.cell_nnz[rows])
             else:
@@ -131,7 +131,7 @@ def test_fork_safety_after_active_thread_pool() -> None:
     rng = np.random.default_rng(77)
     csr = sp.csr_matrix(rng.poisson(1.2, size=(180, 64)).astype(np.int32))
     # Activate C worker pool in parent process BEFORE forking!
-    with cscm.num_threads(6):
+    with sscm.num_threads(6):
         parent_res = _fork_worker_check((csr.data, csr.indices, csr.indptr, csr.shape))
 
     ctx = mp.get_context("fork")
@@ -152,12 +152,12 @@ def test_memory_soak_no_unbounded_rss_growth() -> None:
 
     # Warm up pool & allocator
     for _ in range(15):
-        m = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float32) * 1.5)
+        m = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float32) * 1.5)
         _ = m[10:80, 5:40].copy().mean_var(axis=0)
 
     rss_before = _current_rss_bytes()
     for i in range(250):
-        m = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float32) * float(1.0 + (i % 5) * 0.1))
+        m = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float32) * float(1.0 + (i % 5) * 0.1))
         sub = m[5:95, 3:50].copy()
         _ = sub.mean_var(axis=0)
         _ = sub.tocsr()

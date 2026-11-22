@@ -1,18 +1,18 @@
 /* fuzz_open_and_decode.c: Pure-C11 sanitizer, concurrency stress, and libFuzzer / mutation-fuzzing
- * harness for `cscm` v1.0 (`validate.c`, `encode.c`, `decode.h`, `val_eval.h`, `ops_impl.h`, `pool.h`).
+ * harness for `sscm` v1.0 (`validate.c`, `encode.c`, `decode.h`, `val_eval.h`, `ops_impl.h`, `pool.h`).
  *
  * Build modes:
  *   1. ASan + UBSan standalone self-test + 8-thread stress + 60k mutation fuzz:
  *        clang -O1 -g -std=gnu11 -pthread -fsanitize=address,undefined -fno-omit-frame-pointer \
  *              -fno-sanitize-recover=all -Wall -Wextra -Werror -Wno-unused-function \
- *              -Icscm/src/cscm/_core cscm/fuzz/fuzz_open_and_decode.c -lm -o /tmp/cscm_asan
+ *              -Isscm/src/sscm/_core sscm/fuzz/fuzz_open_and_decode.c -lm -o /tmp/sscm_asan
  *   2. TSan standalone self-test + 8-thread contention + mutation fuzz:
  *        clang -O1 -g -std=gnu11 -pthread -fsanitize=thread -fno-omit-frame-pointer \
  *              -Wall -Wextra -Werror -Wno-unused-function \
- *              -Icscm/src/cscm/_core cscm/fuzz/fuzz_open_and_decode.c -lm -o /tmp/cscm_tsan
- *   3. LLVM libFuzzer (`-DCSCM_LIBFUZZER`):
- *        clang -O1 -g -std=gnu11 -pthread -DCSCM_LIBFUZZER -fsanitize=fuzzer,address,undefined \
- *              -Icscm/src/cscm/_core cscm/fuzz/fuzz_open_and_decode.c -lm -o /tmp/cscm_fuzzer
+ *              -Isscm/src/sscm/_core sscm/fuzz/fuzz_open_and_decode.c -lm -o /tmp/sscm_tsan
+ *   3. LLVM libFuzzer (`-DSSCM_LIBFUZZER`):
+ *        clang -O1 -g -std=gnu11 -pthread -DSSCM_LIBFUZZER -fsanitize=fuzzer,address,undefined \
+ *              -Isscm/src/sscm/_core sscm/fuzz/fuzz_open_and_decode.c -lm -o /tmp/sscm_fuzzer
  */
 
 #include <assert.h>
@@ -27,7 +27,7 @@
 #include "encode.c"
 #include "ops_impl.h"
 
-static void init_full_raw_view(const cscm_store *St, cscm_view *V) {
+static void init_full_raw_view(const sscm_store *St, sscm_view *V) {
     memset(V, 0, sizeof(*V));
     V->n_out_rows = St->n_rows;
     V->n_out_cols = St->n_cols;
@@ -35,16 +35,16 @@ static void init_full_raw_view(const cscm_store *St, cscm_view *V) {
     for (int s = 0; s < St->L.S; s++) V->seg_all[s] = 1u;
     V->is_full_rows = 1u;
     V->is_full_cols = 1u;
-    V->eval_mode = CSCM_EVAL_RAW;
-    V->vt = CSCM_VT_F64;
+    V->eval_mode = SSCM_EVAL_RAW;
+    V->vt = SSCM_VT_F64;
 }
 
-/* Exercise read/decode kernels on a header-validated `cscm_store`, EVEN IF cell records are corrupt!
+/* Exercise read/decode kernels on a header-validated `sscm_store`, EVEN IF cell records are corrupt!
  * All kernels must cleanly handle corrupt records (`R.corrupt` / bounds clamping) without any
  * out-of-bounds access, undefined shift, uninitialized read, or crash. */
-static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t selector) {
+static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t selector) {
     int64_t bad_row = -1;
-    (void)cscm_validate_records(St, nt, &bad_row);
+    (void)sscm_validate_records(St, nt, &bad_row);
 
     const int64_t N = St->n_rows;
     const int64_t G = St->n_cols;
@@ -63,7 +63,7 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         uint8_t *cmask = (uint8_t *)malloc(g_alloc);
         if (gnnz && gsum && gssq && rmsum && cmask) {
             for (int64_t c = 0; c < G; c++) cmask[c] = (uint8_t)((c & 1) == 0);
-            (void)cscm_scan_raw(St, (selector & 1u) ? cmask : NULL, nt, gnnz, gsum, gssq, rmsum);
+            (void)sscm_scan_raw(St, (selector & 1u) ? cmask : NULL, nt, gnnz, gsum, gssq, rmsum);
         }
         free(gnnz);
         free(gsum);
@@ -72,11 +72,11 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         free(cmask);
     }
 
-    cscm_view V;
+    sscm_view V;
     init_full_raw_view(St, &V);
 
     /* Optionally attach a LUT16 or INLINE transform pipeline */
-    int32_t op_codes[3] = {CSCM_OP_ROWMUL, CSCM_OP_LOG1P, CSCM_OP_COLMUL};
+    int32_t op_codes[3] = {SSCM_OP_ROWMUL, SSCM_OP_LOG1P, SSCM_OP_COLMUL};
     double op_args[3] = {0.0, 0.0, 0.0};
     double op_args2[3] = {0.0, 0.0, 0.0};
     double *rvec = NULL, *cvec = NULL, *rpost = NULL, *cpost = NULL, *cpost_st = NULL;
@@ -111,7 +111,7 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
             V.r_post = rpost;
             V.c_post = cpost;
             V.c_post_st = cpost_st;
-            V.eval_mode = cscm_classify_eval_mode(&V);
+            V.eval_mode = sscm_classify_eval_mode(&V);
         }
     }
 
@@ -128,13 +128,13 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         double *cmin = (double *)calloc(g_alloc, sizeof(double));
         double *cmax = (double *)calloc(g_alloc, sizeof(double));
         if (rsum && rssq && rnnz && rmin && rmax && csum && cssq && cnnz && cmin && cmax) {
-            (void)cscm_reduce(St, &V, 0, nt, rsum, rssq, rnnz, rmin, rmax, csum, cssq, cnnz, cmin, cmax);
+            (void)sscm_reduce(St, &V, 0, nt, rsum, rssq, rnnz, rmin, rmax, csum, cssq, cnnz, cmin, cmax);
         }
         free(rsum); free(rssq); free(rnnz); free(rmin); free(rmax);
         free(csum); free(cssq); free(cnnz); free(cmin); free(cmax);
     }
 
-    if (V.eval_mode == CSCM_EVAL_RAW) {
+    if (V.eval_mode == SSCM_EVAL_RAW) {
         uint64_t *rsum = (uint64_t *)calloc(n_alloc, sizeof(uint64_t));
         int64_t *rnnz = (int64_t *)calloc(n_alloc, sizeof(int64_t));
         uint32_t *rmin = (uint32_t *)calloc(n_alloc, sizeof(uint32_t));
@@ -144,7 +144,7 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         uint32_t *cmin = (uint32_t *)calloc(g_alloc, sizeof(uint32_t));
         uint32_t *cmax = (uint32_t *)calloc(g_alloc, sizeof(uint32_t));
         if (rsum && rnnz && rmin && rmax && csum && cnnz && cmin && cmax) {
-            (void)cscm_reduce_u64(St, &V, nt, rsum, rnnz, rmin, rmax, csum, cnnz, cmin, cmax);
+            (void)sscm_reduce_u64(St, &V, nt, rsum, rnnz, rmin, rmax, csum, cnnz, cmin, cmax);
         }
         free(rsum); free(rnnz); free(rmin); free(rmax);
         free(csum); free(cnnz); free(cmin); free(cmax);
@@ -154,7 +154,7 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
     if ((selector & 8u) != 0u) {
         int32_t ns[2] = {1, 5};
         double *top_out = (double *)calloc(n_alloc * 2u, sizeof(double));
-        if (top_out) (void)cscm_row_topn(St, &V, ns, 2, nt, top_out);
+        if (top_out) (void)sscm_row_topn(St, &V, ns, 2, nt, top_out);
         free(top_out);
 
         int32_t *codes = (int32_t *)malloc(sizeof(int32_t) * n_alloc);
@@ -163,7 +163,7 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         double *gssq = (double *)calloc(3u * g_alloc, sizeof(double));
         if (codes && gnnz && gsum && gssq) {
             for (int64_t r = 0; r < N; r++) codes[r] = (r % 4 == 3) ? -1 : (int32_t)(r % 3);
-            (void)cscm_group_reduce(St, &V, codes, 3, NULL, 0, 0, nt, gnnz, gsum, gssq);
+            (void)sscm_group_reduce(St, &V, codes, 3, NULL, 0, 0, nt, gnnz, gsum, gssq);
         }
         free(codes); free(gnnz); free(gsum); free(gssq);
     }
@@ -178,8 +178,8 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         if (D && Y && U_mat && Z) {
             for (size_t i = 0; i < g_alloc * (size_t)K; i++) D[i] = 0.1 * (double)((i & 7u) + 1u);
             for (size_t i = 0; i < n_alloc * (size_t)K; i++) U_mat[i] = 0.2 * (double)((i & 3u) + 1u);
-            (void)cscm_matmul(St, &V, D, K, K, CSCM_OK_F64, nt, Y, K);
-            (void)cscm_rmatmul(St, &V, U_mat, K, K, CSCM_OK_F64, nt, Z, K);
+            (void)sscm_matmul(St, &V, D, K, K, SSCM_OK_F64, nt, Y, K);
+            (void)sscm_rmatmul(St, &V, U_mat, K, K, SSCM_OK_F64, nt, Z, K);
         }
         free(D); free(Y); free(U_mat); free(Z);
     }
@@ -187,14 +187,14 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
     /* 5. CSR, CSC, Dense, Shifted Dense, Wilcoxon, and Transcode */
     if ((selector & 32u) != 0u) {
         int64_t *indptr = (int64_t *)calloc((size_t)(N + 1), sizeof(int64_t));
-        if (indptr && cscm_to_csr_indptr(St, &V, 0, nt, indptr) == CSCM_OK) {
+        if (indptr && sscm_to_csr_indptr(St, &V, 0, nt, indptr) == SSCM_OK) {
             int64_t tot = indptr[N];
             if (tot >= 0 && tot <= 262144) {
                 size_t ta = (size_t)(tot > 0 ? tot : 1);
                 int32_t *indices = (int32_t *)malloc(sizeof(int32_t) * ta);
                 double *vals = (double *)malloc(sizeof(double) * ta);
                 if (indices && vals) {
-                    (void)cscm_to_csr_fill(St, &V, 0, indptr, indices, 0, vals, CSCM_OK_F64, nt);
+                    (void)sscm_to_csr_fill(St, &V, 0, indptr, indices, 0, vals, SSCM_OK_F64, nt);
                 }
                 free(indices);
                 free(vals);
@@ -203,14 +203,14 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         free(indptr);
 
         int64_t *cindptr = (int64_t *)calloc((size_t)(G + 1), sizeof(int64_t));
-        if (cindptr && cscm_to_csc_indptr(St, &V, 0, nt, cindptr) == CSCM_OK) {
+        if (cindptr && sscm_to_csc_indptr(St, &V, 0, nt, cindptr) == SSCM_OK) {
             int64_t tot = cindptr[G];
             if (tot >= 0 && tot <= 262144) {
                 size_t ta = (size_t)(tot > 0 ? tot : 1);
                 int32_t *cindices = (int32_t *)malloc(sizeof(int32_t) * ta);
                 double *cvals = (double *)malloc(sizeof(double) * ta);
                 if (cindices && cvals) {
-                    (void)cscm_to_csc_fill(St, &V, 0, cindptr, cindices, 0, cvals, CSCM_OK_F64, nt);
+                    (void)sscm_to_csc_fill(St, &V, 0, cindptr, cindices, 0, cvals, SSCM_OK_F64, nt);
                 }
                 free(cindices);
                 free(cvals);
@@ -222,8 +222,8 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
         double *dense = (double *)calloc(dense_elems, sizeof(double));
         float *shifted = (float *)calloc(dense_elems, sizeof(float));
         double *accum_cs = (double *)calloc(g_alloc, sizeof(double));
-        if (dense) (void)cscm_to_dense(St, &V, dense, CSCM_OK_F64, (int)(selector & 1u), nt);
-        if (shifted && accum_cs) (void)cscm_dense_f32_shifted(St, &V, 0, N, NULL, nt, shifted, accum_cs);
+        if (dense) (void)sscm_to_dense(St, &V, dense, SSCM_OK_F64, (int)(selector & 1u), nt);
+        if (shifted && accum_cs) (void)sscm_dense_f32_shifted(St, &V, 0, N, NULL, nt, shifted, accum_cs);
         free(dense);
         free(shifted);
         free(accum_cs);
@@ -233,7 +233,7 @@ static void exercise_store_kernels(const cscm_store *St, int nt, uint32_t select
             double *z = (double *)calloc(2u * g_alloc, sizeof(double));
             if (gid && z) {
                 for (int64_t r = 0; r < N; r++) gid[r] = (int32_t)(r & 1);
-                (void)cscm_wilcoxon(St, &V, gid, 2, -1, 1, nt, z);
+                (void)sscm_wilcoxon(St, &V, gid, 2, -1, 1, nt, z);
             }
             free(gid);
             free(z);
@@ -255,8 +255,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (dlen > body_len) dlen = body_len / 2u;
     size_t alen = body_len - dlen;
 
-    /* Allocate exact byte-granular ASan redzones around `dbuf` (`dlen + CSCM_PAD`) and `abuf` (`alen`). */
-    uint8_t *dbuf = (uint8_t *)malloc(dlen + CSCM_PAD);
+    /* Allocate exact byte-granular ASan redzones around `dbuf` (`dlen + SSCM_PAD`) and `abuf` (`alen`). */
+    uint8_t *dbuf = (uint8_t *)malloc(dlen + SSCM_PAD);
     uint8_t *abuf = (uint8_t *)malloc(alen > 0u ? alen : 1u);
     if (!dbuf || !abuf) {
         free(dbuf);
@@ -264,17 +264,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
     if (dlen > 0u) memcpy(dbuf, body, dlen);
-    memset(dbuf + dlen, 0, CSCM_PAD);
+    memset(dbuf + dlen, 0, SSCM_PAD);
     if (alen > 0u) memcpy(abuf, body + dlen, alen);
 
-    cscm_store St;
-    cscm_store_owned ow;
+    sscm_store St;
+    sscm_store_owned ow;
     int verify_cksum = (selector & 64u) ? 1 : 0;
-    int rc = cscm_open_and_validate_store(dbuf, dlen + CSCM_PAD, abuf, alen, verify_cksum, &St, &ow);
-    if (rc == CSCM_OK) {
+    int rc = sscm_open_and_validate_store(dbuf, dlen + SSCM_PAD, abuf, alen, verify_cksum, &St, &ow);
+    if (rc == SSCM_OK) {
         int nt = ((selector & 128u) != 0u) ? 2 : 1;
         exercise_store_kernels(&St, nt, selector);
-        cscm_store_owned_free(&ow);
+        sscm_store_owned_free(&ow);
     }
 
     free(dbuf);
@@ -282,12 +282,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     return 0;
 }
 
-#ifndef CSCM_LIBFUZZER
+#ifndef SSCM_LIBFUZZER
 
 /* ---------------------------------------------------------------- Seed Corpus & Sanitizer Suite */
 
 typedef struct {
-    uint8_t *data;      /* framed data (`data_len` bytes, allocated with `+ CSCM_PAD` zeroed) */
+    uint8_t *data;      /* framed data (`data_len` bytes, allocated with `+ SSCM_PAD` zeroed) */
     size_t data_len;    /* `64 + payload_bytes` */
     uint8_t *aux;       /* framed aux (`aux_len` bytes) */
     size_t aux_len;
@@ -351,7 +351,7 @@ static void build_csr_seed(
     }
     indptr[N] = nnz;
 
-    cscm_layout L;
+    sscm_layout L;
     memset(&L, 0, sizeof(L));
     L.G = G;
     L.S = (nnz == 0) ? 0 : S;
@@ -379,7 +379,7 @@ static void build_csr_seed(
         }
         for (int s = 0; s < L.S; s++) {
             uint32_t u = (uint32_t)(L.seg_lo[s + 1] - L.seg_lo[s]);
-            L.wm[s] = (uint8_t)cscm_bw32(u);
+            L.wm[s] = (uint8_t)sscm_bw32(u);
             L.wl[s] = 24u;
         }
     } else {
@@ -398,21 +398,21 @@ static void build_csr_seed(
 
     uint8_t *payload = NULL;
     size_t payload_len = 0u;
-    cscm_enc_stats stats;
+    sscm_enc_stats stats;
     memset(&stats, 0, sizeof(stats));
 
-    int rc = cscm_encode_csr_payload(
-        &L, N, nnz, indptr, 1, indices, 0, vals, CSCM_IN_U32, NULL,
+    int rc = sscm_encode_csr_payload(
+        &L, N, nnz, indptr, 1, indices, 0, vals, SSCM_IN_U32, NULL,
         4, &payload, &payload_len, row_len, cell_nnz, cell_tot, &stats
     );
-    assert(rc == CSCM_OK);
+    assert(rc == SSCM_OK);
 
     const uint8_t *chunks[1] = {payload};
     size_t chunk_lens[1] = {payload_len};
-    rc = cscm_frame_data_chunks(&L, (uint64_t)N, (uint64_t)nnz,
+    rc = sscm_frame_data_chunks(&L, (uint64_t)N, (uint64_t)nnz,
                                 payload ? chunks : NULL, payload ? chunk_lens : NULL,
                                 payload ? 1u : 0u, &out->data, &out->data_len);
-    assert(rc == CSCM_OK);
+    assert(rc == SSCM_OK);
 
     int64_t *row_order = NULL;
     if (with_row_order && N > 0) {
@@ -421,18 +421,18 @@ static void build_csr_seed(
         for (int64_t r = 0; r < N; r++) row_order[r] = N - 1 - r;
     }
 
-    rc = cscm_build_aux(&L, N, (uint64_t)nnz, row_len, cell_nnz, cell_tot, gene_nnz_st,
+    rc = sscm_build_aux(&L, N, (uint64_t)nnz, row_len, cell_nnz, cell_tot, gene_nnz_st,
                         row_order, &out->aux, &out->aux_len);
-    assert(rc == CSCM_OK);
+    assert(rc == SSCM_OK);
 
     /* Verify round-trip open + deep record validation */
-    cscm_store St;
-    cscm_store_owned ow;
-    rc = cscm_open_and_validate_store(out->data, out->data_len + CSCM_PAD, out->aux, out->aux_len, 1, &St, &ow);
-    assert(rc == CSCM_OK);
+    sscm_store St;
+    sscm_store_owned ow;
+    rc = sscm_open_and_validate_store(out->data, out->data_len + SSCM_PAD, out->aux, out->aux_len, 1, &St, &ow);
+    assert(rc == SSCM_OK);
     int64_t bad_row = -1;
-    rc = cscm_validate_records(&St, 4, &bad_row);
-    assert(rc == CSCM_OK && bad_row == -1);
+    rc = sscm_validate_records(&St, 4, &bad_row);
+    assert(rc == SSCM_OK && bad_row == -1);
     exercise_store_kernels(&St, 4, 0xFFu);
 
     /* Also exercise transcode_rows & shuffle_copy on non-empty stores */
@@ -449,14 +449,14 @@ static void build_csr_seed(
         uint8_t *tr_data = NULL;
         size_t tr_dlen = 0u;
         uint64_t wmask = (L.S == 64) ? ~0ULL : ((1ULL << L.S) - 1ULL);
-        rc = cscm_transcode_rows(&St, &St.L, st_rows, n_sub, new_st, NULL, NULL, wmask,
+        rc = sscm_transcode_rows(&St, &St.L, st_rows, n_sub, new_st, NULL, NULL, wmask,
                                  2, &tr_data, &tr_dlen, tr_len, tr_nnz, tr_tot);
-        assert(rc == CSCM_OK);
+        assert(rc == SSCM_OK);
         free(tr_data);
         free(st_rows); free(new_st); free(tr_len); free(tr_nnz); free(tr_tot);
     }
 
-    cscm_store_owned_free(&ow);
+    sscm_store_owned_free(&ow);
     free(row_order);
     free(payload);
     free(row_len); free(cell_nnz); free(cell_tot);
@@ -468,7 +468,7 @@ static void build_csr_seed(
 /* ---------------------------------------------------------------- 8-Thread TSan / ASan Contention Suite */
 
 typedef struct {
-    const cscm_store *St;
+    const sscm_store *St;
     double expected_total;
     int tid;
     int iters;
@@ -476,11 +476,11 @@ typedef struct {
 
 static void *thread_stress_worker(void *varg) {
     thread_stress_arg *arg = (thread_stress_arg *)varg;
-    const cscm_store *St = arg->St;
+    const sscm_store *St = arg->St;
     const int64_t N = St->n_rows;
     const int64_t G = St->n_cols;
 
-    cscm_view V;
+    sscm_view V;
     init_full_raw_view(St, &V);
 
     double *rsum = (double *)malloc(sizeof(double) * (size_t)N);
@@ -494,11 +494,11 @@ static void *thread_stress_worker(void *varg) {
     for (int64_t i = 0; i < G * 4; i++) D[i] = 1.0;
 
     for (int it = 0; it < arg->iters; it++) {
-        int nt = (it % 3 == 0) ? 1 : 4; /* contends heavily on CSCM_POOL lock! */
+        int nt = (it % 3 == 0) ? 1 : 4; /* contends heavily on SSCM_POOL lock! */
         memset(rsum, 0, sizeof(double) * (size_t)N);
         memset(csum, 0, sizeof(double) * (size_t)G);
-        int rc = cscm_reduce(St, &V, 0, nt, rsum, NULL, NULL, NULL, NULL, csum, NULL, NULL, NULL, NULL);
-        assert(rc == CSCM_OK);
+        int rc = sscm_reduce(St, &V, 0, nt, rsum, NULL, NULL, NULL, NULL, csum, NULL, NULL, NULL, NULL);
+        assert(rc == SSCM_OK);
 
         double tot_r = 0.0, tot_c = 0.0;
         for (int64_t r = 0; r < N; r++) tot_r += rsum[r];
@@ -506,22 +506,22 @@ static void *thread_stress_worker(void *varg) {
         assert(fabs(tot_r - arg->expected_total) == 0.0);
         assert(fabs(tot_c - arg->expected_total) == 0.0);
 
-        rc = cscm_matmul(St, &V, D, 4, 4, CSCM_OK_F64, nt, Y, 4);
-        assert(rc == CSCM_OK);
+        rc = sscm_matmul(St, &V, D, 4, 4, SSCM_OK_F64, nt, Y, 4);
+        assert(rc == SSCM_OK);
         double tot_y = 0.0;
         for (int64_t r = 0; r < N; r++) tot_y += Y[r * 4];
         assert(fabs(tot_y - arg->expected_total) == 0.0);
 
-        rc = cscm_rmatmul(St, &V, Y, 4, 4, CSCM_OK_F64, nt, Z, 4);
-        assert(rc == CSCM_OK);
+        rc = sscm_rmatmul(St, &V, Y, 4, 4, SSCM_OK_F64, nt, Z, 4);
+        assert(rc == SSCM_OK);
 
-        rc = cscm_to_csr_indptr(St, &V, 0, nt, indptr);
-        assert(rc == CSCM_OK);
+        rc = sscm_to_csr_indptr(St, &V, 0, nt, indptr);
+        assert(rc == SSCM_OK);
         assert((uint64_t)indptr[N] == St->total_nnz);
 
         int64_t bad_row = -1;
-        rc = cscm_validate_records(St, nt, &bad_row);
-        assert(rc == CSCM_OK && bad_row == -1);
+        rc = sscm_validate_records(St, nt, &bad_row);
+        assert(rc == SSCM_OK && bad_row == -1);
     }
 
     free(rsum); free(csum); free(D); free(Y); free(Z); free(indptr);
@@ -558,15 +558,15 @@ int main(int argc, char **argv) {
     build_csr_seed(48, 768, 3, 0, 0, 1, 1, 0, &seeds[4]); /* Wide U=256 Absent-EF-64 + CRice-64 */
     build_csr_seed(64, 96, 6, 2, 0, 0, 0, 1, &seeds[5]);  /* Multi-segment mixed planes */
 
-    printf("[2/3] Running 8-thread concurrent caller + CSCM_POOL contention stress test...\n");
+    printf("[2/3] Running 8-thread concurrent caller + SSCM_POOL contention stress test...\n");
     {
-        cscm_store St;
-        cscm_store_owned ow;
-        int rc = cscm_open_and_validate_store(
-            seeds[3].data, seeds[3].data_len + CSCM_PAD,
+        sscm_store St;
+        sscm_store_owned ow;
+        int rc = sscm_open_and_validate_store(
+            seeds[3].data, seeds[3].data_len + SSCM_PAD,
             seeds[3].aux, seeds[3].aux_len, 1, &St, &ow
         );
-        assert(rc == CSCM_OK);
+        assert(rc == SSCM_OK);
         double expected = 0.0;
         for (int64_t r = 0; r < St.n_rows; r++) expected += (double)St.cell_total[r];
 
@@ -585,7 +585,7 @@ int main(int argc, char **argv) {
             int prc = pthread_join(th[t], NULL);
             assert(prc == 0);
         }
-        cscm_store_owned_free(&ow);
+        sscm_store_owned_free(&ow);
     }
 
     printf("[3/3] Running %d structure-aware + havoc mutation fuzz iterations...\n", fuzz_iters);
@@ -666,4 +666,4 @@ int main(int argc, char **argv) {
     return 0;
 }
 
-#endif /* !CSCM_LIBFUZZER */
+#endif /* !SSCM_LIBFUZZER */

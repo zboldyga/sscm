@@ -11,48 +11,48 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-import cscm
-from cscm.cuda import DeviceCSCMMatrix, EmuBackend, decode_packed_batch, get_backend
+import sscm
+from sscm.cuda import DeviceSSCMMatrix, EmuBackend, decode_packed_batch, get_backend
 
 
 def test_cpu_features_and_isa_env_dispatch() -> None:
-    feats = cscm.cpu_features()
+    feats = sscm.cpu_features()
     assert {"arch", "compiled_isa", "neon", "sve", "v3", "v4", "abi_version", "active_isa"}.issubset(feats.keys())
     assert isinstance(feats["sve"], bool)
     assert feats["compiled_isa"] in ("portable", "neon", "sve", "v3", "v4", "avx2", "avx512")
 
-    # Unknown CSCM_CPU value warns cleanly and falls back to automatic ISA detection
-    env_bad = dict(os.environ, CSCM_CPU="invalid_isa_target")
+    # Unknown SSCM_CPU value warns cleanly and falls back to automatic ISA detection
+    env_bad = dict(os.environ, SSCM_CPU="invalid_isa_target")
     proc = subprocess.run(
-        [sys.executable, "-c", "import cscm"],
+        [sys.executable, "-c", "import sscm"],
         env=env_bad,
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0
-    assert "Unknown CSCM_CPU" in proc.stderr
+    assert "Unknown SSCM_CPU" in proc.stderr
 
     # Requesting an unsupported hardware ISA (e.g. sve or v4 when absent) raises RuntimeError
     for hw_isa in ("sve", "v3", "v4"):
         if not feats[hw_isa]:
-            env_unsup = dict(os.environ, CSCM_CPU=hw_isa)
+            env_unsup = dict(os.environ, SSCM_CPU=hw_isa)
             proc_u = subprocess.run(
-                [sys.executable, "-c", "import cscm"],
+                [sys.executable, "-c", "import sscm"],
                 env=env_unsup,
                 capture_output=True,
                 text=True,
             )
             assert proc_u.returncode != 0
-            assert f"CSCM_CPU={hw_isa} requested" in proc_u.stderr
+            assert f"SSCM_CPU={hw_isa} requested" in proc_u.stderr
 
     # Valid host-supported ISA overrides import cleanly and decode identically
     valid_targets = ["portable"] + [t for t in ("neon", "sve", "v3", "v4") if feats.get(t)]
     for target in valid_targets:
-        env_ok = dict(os.environ, CSCM_CPU=target)
+        env_ok = dict(os.environ, SSCM_CPU=target)
         code = (
-            "import numpy as np, cscm; "
+            "import numpy as np, sscm; "
             "a = np.array([[0, 3, 0, 1], [2, 0, 5, 0]], dtype=np.int32); "
-            "m = cscm.CSCMMatrix(a); "
+            "m = sscm.SSCMMatrix(a); "
             "assert np.array_equal(m.toarray(), a)"
         )
         subprocess.run([sys.executable, "-c", code], env=env_ok, check=True)
@@ -60,7 +60,7 @@ def test_cpu_features_and_isa_env_dispatch() -> None:
 
 @pytest.mark.parametrize("m_count", [1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 211])
 def test_bitmap_sef_absef_lut_and_iota_boundaries(m_count: int) -> None:
-    """Exercise every byte-LUT (`m + 8 <= max_m`), scalar-tail, and `cscm_emit_iota_u32` boundary."""
+    """Exercise every byte-LUT (`m + 8 <= max_m`), scalar-tail, and `sscm_emit_iota_u32` boundary."""
     rng = np.random.default_rng(10_000 + m_count)
     n_rows = 24
     # U = 1200 ensures both U > 1024 bitmap checkpoints and sparse/dense segment regimes are exercised
@@ -77,14 +77,14 @@ def test_bitmap_sef_absef_lut_and_iota_boundaries(m_count: int) -> None:
             k = min(max(m_count, 180), n_cols)
             cols = np.sort(rng.choice(n_cols, size=k, replace=False))
         elif r % 4 == 2:
-            # High density (`2 * m > U`) with long contiguous runs -> Absent SEF-64 + `cscm_emit_iota_u32`
+            # High density (`2 * m > U`) with long contiguous runs -> Absent SEF-64 + `sscm_emit_iota_u32`
             cols = np.arange(n_cols, dtype=np.int64)
             n_drop = min(m_count % 37, n_cols // 4)
             if n_drop > 0:
                 drop = rng.choice(n_cols, size=n_drop, replace=False)
                 cols = np.setdiff1d(cols, drop, assume_unique=True)
         else:
-            # Fully populated segment (`m == U`) -> `cscm_emit_iota_u32` full-segment fast path
+            # Fully populated segment (`m == U`) -> `sscm_emit_iota_u32` full-segment fast path
             cols = np.arange(n_cols, dtype=np.int64)
 
         vals = rng.integers(1, 45, size=len(cols), dtype=np.int32)
@@ -94,13 +94,13 @@ def test_bitmap_sef_absef_lut_and_iota_boundaries(m_count: int) -> None:
     # Single-band (`band=n_cols`) forces a single U=1200 sparse segment (`ndense=0`) on sparse matrix,
     # and default band exercises multi-segment (`ndense > 0` + sparse segments) simultaneously!
     for band in (256, n_cols):
-        X = cscm.CSCMMatrix(csr_ref, band=band, dtype=np.float64)
+        X = sscm.SSCMMatrix(csr_ref, band=band, dtype=np.float64)
         X.store.validate_records(2)
         np.testing.assert_array_equal(X.toarray(), dense)
         np.testing.assert_array_equal(X.tocsr().toarray(), dense)
         np.testing.assert_array_equal(X.tocsc().toarray(), dense)
 
-        # Subset column & row reads (hits `max_m` early-exit in `cscm_bitmap_ids` & `cscm_sef_high_scan`)
+        # Subset column & row reads (hits `max_m` early-exit in `sscm_bitmap_ids` & `sscm_sef_high_scan`)
         sub_cols = np.array([0, 7, 8, 63, 64, 65, 511, 512, 1023, 1024, 1199], dtype=np.int64)
         sub_rows = np.array([0, 1, 2, 3, 11, 23], dtype=np.int64)
         np.testing.assert_array_equal(X[sub_rows][:, sub_cols].toarray(), dense[np.ix_(sub_rows, sub_cols)])
@@ -125,7 +125,7 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
     assert be64.is_hip is True
 
     rng = np.random.default_rng(202611)
-    # 40 segments (`band=64`, `G=2560` -> `S = 40 > 32`) exercises single-pass 64-lane `cscm_warp0_parse_cell`!
+    # 40 segments (`band=64`, `G=2560` -> `S = 40 > 32`) exercises single-pass 64-lane `sscm_warp0_parse_cell`!
     N, G = 42, 2560
     dense = np.zeros((N, G), dtype=np.int32)
     for r in range(N):
@@ -144,11 +144,11 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
     # Also test a large-segment (`band=512`, `m > 130` per segment) store so multi-subchunk (`c >= 1`, checkpoints,
     # and >64 sparse overflows) is tested on 64-lane wavefronts!
     for band in (64, 512):
-        X_raw = cscm.CSCMMatrix(sp.csr_matrix(dense), band=band, dtype=np.float64)
+        X_raw = sscm.SSCMMatrix(sp.csr_matrix(dense), band=band, dtype=np.float64)
         sf = rng.uniform(0.6, 1.7, size=(N, 1))
         col_w = rng.uniform(0.8, 1.3, size=(1, G))
         X_cpu = np.log1p(X_raw * sf) * col_w
-        X_dev = DeviceCSCMMatrix(X_cpu, backend=be64)
+        X_dev = DeviceSSCMMatrix(X_cpu, backend=be64)
 
         ref = X_cpu.toarray()
         np.testing.assert_allclose(X_dev.read_dense(dtype=np.float64), ref, rtol=1e-13, atol=1e-13)
@@ -171,13 +171,13 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         csr_sub = sp.csr_matrix((iv, ix, ip), shape=(len(rows), len(cols)))
         np.testing.assert_allclose(csr_sub.toarray(), ref[np.ix_(rows, cols)], rtol=1e-13, atol=1e-13)
 
-        # Filtered `OP_GT` CSR (`cscm_csr_sub_count_4w` + `cscm_csr_sub_fill_4w` wave64 ballot/popcll)
+        # Filtered `OP_GT` CSR (`sscm_csr_sub_count_4w` + `sscm_csr_sub_fill_4w` wave64 ballot/popcll)
         X_gt_cpu = (X_raw > 3).astype(np.float32)
-        X_gt_dev = DeviceCSCMMatrix(X_gt_cpu, backend=be64)
+        X_gt_dev = DeviceSSCMMatrix(X_gt_cpu, backend=be64)
         np.testing.assert_array_equal(X_gt_dev.tocsr().toarray(), X_gt_cpu.toarray())
 
-        # Jagged token decode (`cscm_max_tok` + `cscm_tok_4w/8w_f32` wave64)
-        t_ids, t_vals, t_lens = DeviceCSCMMatrix(X_raw.astype(np.float32), backend=be64).read_tokens(rows=rows)
+        # Jagged token decode (`sscm_max_tok` + `sscm_tok_4w/8w_f32` wave64)
+        t_ids, t_vals, t_lens = DeviceSSCMMatrix(X_raw.astype(np.float32), backend=be64).read_tokens(rows=rows)
         for bi, r in enumerate(rows):
             ln = int(t_lens[bi])
             assert ln == int(np.count_nonzero(dense[r]))
@@ -194,7 +194,7 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         U64 = rng.standard_normal((N, 64))
         np.testing.assert_allclose(X_dev @ D64, ref @ D64, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(
-            DeviceCSCMMatrix(X_cpu.astype(np.float32), backend=be64) @ D96,
+            DeviceSSCMMatrix(X_cpu.astype(np.float32), backend=be64) @ D96,
             ref.astype(np.float32) @ D96,
             rtol=1e-4,
             atol=1e-4,
@@ -205,7 +205,7 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         gid = (np.arange(N, dtype=np.int32) % 3)
         gtab = rng.standard_normal((3, G)) * 0.2
         X_off_cpu = X_cpu.add_group_offset(gid, gtab)
-        X_off_dev = DeviceCSCMMatrix(X_off_cpu, backend=be64)
+        X_off_dev = DeviceSSCMMatrix(X_off_cpu, backend=be64)
         ref_off = X_off_cpu.toarray()
         np.testing.assert_allclose(X_off_dev.toarray(), ref_off, rtol=1e-12, atol=1e-12)
         m_dev, v_dev = X_off_dev.mean_var(axis=0, correction=1)
@@ -219,7 +219,7 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         pack_u8 = np.zeros(((cap_bytes + 7) // 8 + 32) * 8, dtype=np.uint8)
         rbo_b = np.zeros(len(b_rows) + 1, dtype=np.uint64)
         cnnz_b = np.zeros(len(b_rows), dtype=np.uint32)
-        cscm._lib.M.pack_batch_records(st.core, b_rows, pack_u8, rbo_b, cnnz_b, 1)
+        sscm._lib.M.pack_batch_records(st.core, b_rows, pack_u8, rbo_b, cnnz_b, 1)
         W_b = pack_u8.view(np.uint64)
         out_b = decode_packed_batch(
             be64,
@@ -252,11 +252,11 @@ def test_windows_safe_bench_helpers(tmp_path: Path) -> None:
     if str(bench_root) not in sys.path:
         sys.path.insert(0, str(bench_root))
 
-    from cscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather
-    from cscm_bench.entropy import fsync_tree
+    from sscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather
+    from sscm_bench.entropy import fsync_tree
 
     f_single = tmp_path / "sample.bin"
-    f_single.write_bytes(b"hello-cscm")
+    f_single.write_bytes(b"hello-sscm")
     fsync_tree(f_single)
 
     d_tree = tmp_path / "dir_store"

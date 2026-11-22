@@ -1,4 +1,4 @@
-"""End-to-end verification tests for `cscm_bench` (`benchmarks/cscm_bench/`)."""
+"""End-to-end verification tests for `sscm_bench` (`benchmarks/sscm_bench/`)."""
 
 from __future__ import annotations
 
@@ -12,20 +12,20 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
-# Ensure `cscm/benchmarks` is importable even when running `pytest` without setting `PYTHONPATH=benchmarks`
+# Ensure `sscm/benchmarks` is importable even when running `pytest` without setting `PYTHONPATH=benchmarks`
 _BENCH_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
 if str(_BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(_BENCH_DIR))
 
-from cscm_bench.adapters import ALL_SYSTEM_NAMES, BPCellsAdapter, probe_all_systems, resolve_systems  # noqa: E402
-from cscm_bench.cli import main as bench_cli_main  # noqa: E402
-from cscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather  # noqa: E402
-from cscm_bench.data import DatasetBundle, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle  # noqa: E402
-from cscm_bench.entropy import compute_entropy_floor, measure_archival_containers  # noqa: E402
-from cscm_bench.measure import PeakRSSMonitor  # noqa: E402
-from cscm_bench.registry import FAMILIES, OPERATIONS, filter_operations  # noqa: E402
-from cscm_bench.report import compile_summary  # noqa: E402
-from cscm_bench.runner import BenchmarkConfig, run_benchmark  # noqa: E402
+from sscm_bench.adapters import ALL_SYSTEM_NAMES, BPCellsAdapter, probe_all_systems, resolve_systems  # noqa: E402
+from sscm_bench.cli import main as bench_cli_main  # noqa: E402
+from sscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather  # noqa: E402
+from sscm_bench.data import DatasetBundle, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle  # noqa: E402
+from sscm_bench.entropy import compute_entropy_floor, measure_archival_containers  # noqa: E402
+from sscm_bench.measure import PeakRSSMonitor  # noqa: E402
+from sscm_bench.registry import FAMILIES, OPERATIONS, filter_operations  # noqa: E402
+from sscm_bench.report import compile_summary  # noqa: E402
+from sscm_bench.runner import BenchmarkConfig, run_benchmark  # noqa: E402
 
 EXPECTED_61_OPERATIONS = {
     # storage
@@ -130,8 +130,8 @@ def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.Capture
 
     # System resolution & CLI list commands
     assert set(ALL_SYSTEM_NAMES) == {
-        "cscm-h5ad",
-        "cscm-zarr",
+        "sscm-h5ad",
+        "sscm-zarr",
         "csr-mem",
         "csr-gather",
         "csr-h5ad",
@@ -144,7 +144,7 @@ def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.Capture
         "bpcells-cell-h5",
         "bpcells-feature-h5",
     }
-    assert resolve_systems("cscm-*,csr-mem") == ["cscm-h5ad", "cscm-zarr", "csr-mem"]
+    assert resolve_systems("sscm-*,csr-mem") == ["sscm-h5ad", "sscm-zarr", "csr-mem"]
 
     assert bench_cli_main(["list-ops", "--tiers", "A,B", "--no-gpu"]) == 0
     out_ops = capsys.readouterr().out
@@ -153,7 +153,7 @@ def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.Capture
 
     assert bench_cli_main(["list-systems"]) == 0
     out_sys = capsys.readouterr().out
-    assert "cscm-h5ad" in out_sys
+    assert "sscm-h5ad" in out_sys
     assert "bpcells-cell-h5" in out_sys
 
 
@@ -179,14 +179,14 @@ def test_make_mini_prepare_data_and_entropy_floor_invariants(tmp_path: Path) -> 
     l2 = ef["level_2_feature_plus_depth"]
     assert l0 >= l1 >= l2 > 0.0, f"Expected level_0 >= level_1 >= level_2 > 0, got {l0}, {l1}, {l2}"
 
-    # Verify CLI `entropy` command + archival container builders (cscm, uncompressed, gzip4, lzf, zstd, zstd22, lzma9e)
+    # Verify CLI `entropy` command + archival container builders (sscm, uncompressed, gzip4, lzf, zstd, zstd22, lzma9e)
     ent_json = tmp_path / "entropy_out.json"
     assert bench_cli_main(["entropy", str(mini_dir), "--out", str(ent_json), "--threads", "2"]) == 0
     ent_data = json.loads(ent_json.read_text(encoding="utf-8"))
     cont = ent_data["containers"]
     for req_key in (
-        "cscm-h5ad",
-        "cscm-zarr",
+        "sscm-h5ad",
+        "sscm-zarr",
         "csr-h5ad",
         "csr-h5ad-gzip4",
         "csr-h5ad-lzf",
@@ -264,8 +264,8 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     make_mini_bundle(mini_dir, modality="screen", n_obs=240, n_vars=120, seed=2026)
 
     python_systems = [
-        "cscm-h5ad",
-        "cscm-zarr",
+        "sscm-h5ad",
+        "sscm-zarr",
         "csr-mem",
         "csr-gather",
         "csr-h5ad",
@@ -314,7 +314,7 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
 
     # Check derived ratios (`ratio_to_csr_mem`, `subset_vs_full_time_ratio`, `right_over_left_symmetry_ratio`, `norm_over_raw_spmm_ratio`, PCA `subspace_min_cosine`)
     by_key = {(r["system"], r["operation"]): r for r in recs if r["mode"] == "warm"}
-    for sys_name in ("cscm-h5ad", "cscm-zarr", "csr-h5ad", "csc-h5ad"):
+    for sys_name in ("sscm-h5ad", "sscm-zarr", "csr-h5ad", "csc-h5ad"):
         assert by_key[(sys_name, "batch.epoch_hvg_256")]["ratio_to_csr_mem"] > 0.0
         assert by_key[(sys_name, "stats.subset_0p1pct_norm")]["metrics"]["subset_vs_full_time_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["right_over_left_symmetry_ratio"] > 0.0
@@ -322,12 +322,12 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
         assert by_key[(sys_name, "linalg.pca_hvg_50")]["metrics"]["subspace_min_cosine"] >= 0.999
         assert by_key[(sys_name, "transforms.tfidf_pca_50")]["metrics"]["subspace_min_cosine"] >= 0.999
 
-    # Also test matched `float32` PCA gram_dtype on `cscm-h5ad` and `csr-mem`
+    # Also test matched `float32` PCA gram_dtype on `sscm-h5ad` and `csr-mem`
     f32_json = tmp_path / "pca_f32.json"
     res_f32 = run_benchmark(
         BenchmarkConfig(
             dataset_paths=[mini_dir],
-            systems=["csr-mem", "cscm-h5ad"],
+            systems=["csr-mem", "sscm-h5ad"],
             ops="linalg.pca_hvg_50",
             warm_warmup=0,
             warm_reps=1,
@@ -344,7 +344,7 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     # Test `--resume` checkpoint reuse (completes instantaneously without re-running completed keys)
     cfg_resume = BenchmarkConfig(
         dataset_paths=[mini_dir],
-        systems=["csr-mem", "cscm-h5ad"],
+        systems=["csr-mem", "sscm-h5ad"],
         ops="batch.epoch_hvg_256",
         warm_warmup=0,
         warm_reps=1,
@@ -491,7 +491,7 @@ for line in sys.stdin:
         assert r_open.override_elapsed_s == pytest.approx(0.0025)
         assert r_mv.override_elapsed_s == pytest.approx(0.0025)
 
-        from cscm_bench.oracle import ReferenceOracle
+        from sscm_bench.oracle import ReferenceOracle
 
         vr = ReferenceOracle(bundle).verify("stats.full_mean_var_norm", r_mv.output, params={}, holds_norm32=False)
         assert vr.verified is True
@@ -532,11 +532,11 @@ def test_condition_sorted_bundle_and_sparsebench_schema_compat(tmp_path: Path) -
     assert sort_runs == n_present  # contiguous blocks per perturbation!
     assert b_sort.nnz == b_shuf.nnz
 
-    # Run condition-coupled ops on `b_sort` across `cscm-h5ad` and `csr-mem` with oracle verification
+    # Run condition-coupled ops on `b_sort` across `sscm-h5ad` and `csr-mem` with oracle verification
     res_s = run_benchmark(
         BenchmarkConfig(
             dataset_paths=[sort_dir],
-            systems=["csr-mem", "cscm-h5ad"],
+            systems=["csr-mem", "sscm-h5ad"],
             ops="subset.perturbation_raw,subset.perturbation_norm_hvg,stats.grouped_all_perturbations,de.wilcoxon_pert_vs_control",
             warm_warmup=0,
             warm_reps=1,
@@ -604,35 +604,35 @@ def test_condition_sorted_bundle_and_sparsebench_schema_compat(tmp_path: Path) -
 
 
 def test_gpu_emu_pipe_cache_token_truncation_and_h5ad_concurrent_read(tmp_path: Path) -> None:
-    """Verify DeviceCSCMMatrix col/pipe cache, token truncation (`max_tokens < row_nnz`), early iterator exit, and concurrent H5AD read."""
+    """Verify DeviceSSCMMatrix col/pipe cache, token truncation (`max_tokens < row_nnz`), early iterator exit, and concurrent H5AD read."""
     import h5py
 
-    import cscm
-    from cscm.cuda import DeviceCSCMMatrix
-    from cscm.torch import CSCMDataLoader
+    import sscm
+    from sscm.cuda import DeviceSSCMMatrix
+    from sscm.torch import SSCMDataLoader
 
     rng = np.random.default_rng(20261119)
     X_csr = sp.random(128, 160, density=0.45, format="csr", random_state=rng, data_rvs=lambda n: rng.integers(1, 20, size=n, dtype=np.int32))
     X_csr.sort_indices()
     rs = np.asarray(X_csr.sum(axis=1)).ravel().astype(np.float64)
     inv_sf = np.where(rs > 0, 1e4 / rs, 1.0)[:, None]
-    X_cscm = np.log1p(cscm.CSCMMatrix(X_csr, dtype=np.int32).astype(np.float64) * inv_sf).astype(np.float32)
+    X_sscm = np.log1p(sscm.SSCMMatrix(X_csr, dtype=np.int32).astype(np.float64) * inv_sf).astype(np.float32)
 
-    dev_m = DeviceCSCMMatrix(X_cscm, backend="emu")
+    dev_m = DeviceSSCMMatrix(X_sscm, backend="emu")
     hvg = np.arange(0, 120, 2, dtype=np.int64)
     rows_a = np.arange(0, 32, dtype=np.int64)
     rows_b = np.arange(32, 64, dtype=np.int64)
     d_a = dev_m.read_dense(rows_a, cols=hvg)
     d_b = dev_m.read_dense(rows_b, cols=hvg)
     assert len(dev_m._cached_col_pipes) == 1
-    np.testing.assert_allclose(d_a, X_cscm[rows_a][:, hvg].toarray(), rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(d_b, X_cscm[rows_b][:, hvg].toarray(), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(d_a, X_sscm[rows_a][:, hvg].toarray(), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(d_b, X_sscm[rows_b][:, hvg].toarray(), rtol=1e-6, atol=1e-6)
 
     # Verify token truncation when `max_tokens < row_nnz` (`0.45 * 160 ~ 72 > 24`)
     ids, vals, lens = dev_m.read_tokens(rows_a, max_tokens=24)
     assert ids.shape == (32, 24) and vals.shape == (32, 24)
     assert int(lens.max()) == 24
-    ldr = CSCMDataLoader(dev_m, batch_size=16, mode="tokens", max_tokens=24, backend="emu", as_torch=False)
+    ldr = SSCMDataLoader(dev_m, batch_size=16, mode="tokens", max_tokens=24, backend="emu", as_torch=False)
     for bi, _ in enumerate(ldr):
         if bi >= 1:
             break

@@ -1,28 +1,28 @@
-# CSCM Publication Benchmark Evaluation Report
+# SSCM Publication Benchmark Evaluation Report
 
-Comprehensive, reproducible evaluation of **Compressed Sparse Count Matrix (`cscm`)** (`cscm-h5ad`, `cscm-zarr`) against in-memory and disk-backed **CSR** (`csr-mem`, `csr-gather`, `csr-h5ad`, `csr-zarr`), **CSC** (`csc-mem`, `csc-h5ad`, `csc-zarr`), all four **BPCells** variants (`bpcells-cell`, `bpcells-feature`, `bpcells-cell-h5`, `bpcells-feature-h5`), general-purpose archival codecs (`csr-h5ad-gzip4`, `csr-h5ad-lzf`, `csr-zarr-zstd`, `csr/csc-byteshuffle-zstd22`, `csr/csc-lzma-9e`), and exact information-theoretic compression-floor bounds across **17 single-cell and multi-omics datasets** and **61 canonical `<family>.<operation>` workloads** (`5,956` executed benchmark records across 9 suites with **`0` runtime errors, `0` oracle verification failures, and `0` OOMs**) up to **1,000,000 cells (`3.37B` nonzeros)**.
+Comprehensive, reproducible evaluation of **Succinct Sparse Count Matrix (`sscm`)** (`sscm-h5ad`, `sscm-zarr`) against in-memory and disk-backed **CSR** (`csr-mem`, `csr-gather`, `csr-h5ad`, `csr-zarr`), **CSC** (`csc-mem`, `csc-h5ad`, `csc-zarr`), all four **BPCells** variants (`bpcells-cell`, `bpcells-feature`, `bpcells-cell-h5`, `bpcells-feature-h5`), general-purpose archival codecs (`csr-h5ad-gzip4`, `csr-h5ad-lzf`, `csr-zarr-zstd`, `csr/csc-byteshuffle-zstd22`, `csr/csc-lzma-9e`), and exact information-theoretic compression-floor bounds across **17 single-cell and multi-omics datasets** and **61 canonical `<family>.<operation>` workloads** (`5,956` executed benchmark records across 9 suites with **`0` runtime errors, `0` oracle verification failures, and `0` OOMs**) up to **1,000,000 cells (`3.37B` nonzeros)**.
 
 ## Executive Summary & Key Findings
 
-1. **Storage Footprint vs Information-Theoretic Floors & Offline Max-Compression Codecs (`17` Datasets):** Across all `11/11` reference single-cell transcriptomic atlases and CRISPR screens (and `15/17` datasets overall including `peaks` scATAC `6.73` vs `8.29 bits/nnz`, `visium8` spatial HD `8.01` vs `9.53 bits/nnz`, `tiles` genome bins `8.13` vs `9.55 bits/nnz`, and `longread` isoforms `8.25` vs `9.13 bits/nnz`), `cscm-h5ad` and `cscm-zarr` achieve smaller on-disk footprints than even offline maximum-effort **`CSC + 4B ByteShuffle + Zstd(level=22)`** and **`LZMA-9e`** (17-dataset geomean **`7.59 bits/nnz`** for `cscm-h5ad` vs `8.41` for `csc-byteshuffle-zstd22`, `9.24` for `csc-lzma-9e`, `11.99` for `bpcells-feature`, `16.56` for `bpcells-cell`, and `65.54` for uncompressed `CSR`, with `4.45` vs `5.79 bits/nnz` on `replogle_k562_gwps`, `5.04` vs `6.01 bits/nnz` on `abc_mouse_brain`, and `6.12` vs `7.28 bits/nnz` on `tabula_sapiens_10x`), sitting within **`1.26x`** (Ref-11 geomean, `1.16x–1.37x`) of the distribution-free Cover (1973) `Stratified-Best` combinatorial bound and **`1.25x`** (`1.07x–1.32x` across 16/17 datasets) of the generative `NB level_2` floor — while remaining directly queryable without decompression. At **1,000,000 cells (`3.16B–3.37B` nonzeros)** when both raw counts and log-normalized views are needed (`Both States bits/nnz`), `cscm`'s zero-byte lazy `TransformPipeline` (`4.48–6.42 bits/nnz`) is **`30.0x–42.9x`** smaller than two-copy `CSR`/`CSC` (`192.0–192.3 bits/nnz`) and **`1.71x–2.71x`** smaller than `BPCells` (`8.40–13.75 bits/nnz`), while ingesting `10,000`-row count chunks in `43.8–45.1 s` (faster than `bpcells-cell` at `46.6–51.1 s`, `3.1x–3.5x` faster than `csr-h5ad`, and `4.6x–5.2x` faster than `bpcells-feature`) and opening `3.16B–3.37B`-nonzero `.h5ad` stores in **`1.35–1.57 s`** via multithreaded `_h5_parallel` (`38x–42x` faster than `csr-h5ad`). The two expected multi-omics boundary cases are unbinned subcellular `stereo` (`42.1M` spots at `1.90 nnz/spot`, where fixed per-spot row-offset framing dominates `1.9`-nonzero rows — whereas standard `8 um` binned `visium8` compresses to `8.01 bits/nnz`) and `33%`-dense `bulk` RNA-seq (`10.24 bits/nnz`, `6.25x` smaller than raw CSR `64.03`, `1.62x` smaller than `bpcells-feature` `16.62`, and within `1.01x` of `csc-lzma-9e` `10.13` / `1.05x` of `csc-byteshuffle-zstd22` `9.71`).
-2. **Elimination of the Orientation Tax Across Row, Column, Linear Algebra, & Curation Workloads:** Conventional `CSR` (`csr-h5ad`, `csr-zarr`) and `BPCells` cell-major (`bpcells-cell`) stall or cap on feature-axis slices and all-gene sweeps, whereas `CSC` (`csc-h5ad`, `csc-zarr`) and `BPCells` feature-major (`bpcells-feature`) stall on random cell minibatches and row subsets. `cscm`'s 2D segmented `SEF-64 / Bitmap-64 / AbSEF-64` layout with per-segment bit-plane values supports fast execution along **both** axes simultaneously from a single compressed `Store`, plus zero-decode `slice_store_rows`, `concat_stores`, and memoized `AnnData[perm].copy()`.
-3. **Multi-ISA CPU Vectorization & Modulo-64 (`x & 63`) Value-LUT Architecture:** `cscm` produces bit-identical decoded values across `portable` C11, `x86-64 v3` (`AVX2+BMI2` 2 KiB byte-LUT), `x86-64 v4` (`AVX-512` `VPCOMPRESSD`), `ARM64 NEON`, and `ARM64 SVE2-BITPERM`, delivering up to **`1.71x–2.36x`** kernel speedups over scalar C11. On Cascade Lake Xeon, pure-integer `AVX2` LUT unpacking nearly matches `AVX-512` `VPCOMPRESSD`, while 512-bit floating-point reductions and SpMM gain an additional speedup under `v4`. In `val_eval.h`, pairing eager `x == 1` (`w1`) precomputation with the `O(1)` generation-tagged `64`-slot modulo-64 (`x & 63`) high-count cache raises per-row `log1p` LUT hit rates on `x >= 64` from `0.0%` to **`14.1%–19.3%`** on heavy-tailed UMI atlases and **`79.7%`** on unimodal CITE-seq ADT (`97.98%–98.67%` overall per-row hit rate on UMI atlases; `51.3%–79.7%` on Smart-seq2 and CITE-seq).
-4. **Direct On-GPU Warp Decoding & End-to-End PyTorch `bf16` Training (`NVIDIA L4`, `1,000,000` Cells):** Keeping the `1.76 GB` compressed `cscm` `Store` in GPU VRAM (`residence='vram'`) or streaming compact compressed cell records over PCIe (`residence='stream'`, `0 B` store in VRAM) eliminates host CSR materialization and dense PCIe bottlenecks. At `1,000,000` cells, `cscm-h5ad` decodes normalized `4,096 x 2,000` HVG minibatches at **`2.73M–3.61M cells/s` (`0.28–0.37 s/epoch`)** — **`31.9x–42.1x`** faster than in-RAM `csr-mem` (`85.7k cells/s`) and **`668x–902x`** faster than disk-backed `csr-h5ad` (`4.0k–4.1k cells/s`) — while zero-VRAM PCIe compressed streaming (`residence='stream'`) reaches **`1.39M–1.55M cells/s` (`0.65–0.74 s/epoch`)** and padded token decoding reaches **`2.14M–2.60M cells/s`** (`120x–2,221x` faster than `csr-mem`). In end-to-end PyTorch `bf16` `CountVAE` training (`forward + backward + AdamW`), `cscm` finishes a `1,000,000`-cell epoch in **`4.25 s` (`235k–241k cells/s`)**, **`8.4x–8.9x`** faster than `csr-mem` (`35.6–38.0 s`) and **`50.9x–57.8x`** faster than `csr-h5ad` (`216.5–245.8 s`).
+1. **Storage Footprint vs Information-Theoretic Floors & Offline Max-Compression Codecs (`17` Datasets):** Across all `11/11` reference single-cell transcriptomic atlases and CRISPR screens (and `15/17` datasets overall including `peaks` scATAC `6.73` vs `8.29 bits/nnz`, `visium8` spatial HD `8.01` vs `9.53 bits/nnz`, `tiles` genome bins `8.13` vs `9.55 bits/nnz`, and `longread` isoforms `8.25` vs `9.13 bits/nnz`), `sscm-h5ad` and `sscm-zarr` achieve smaller on-disk footprints than even offline maximum-effort **`CSC + 4B ByteShuffle + Zstd(level=22)`** and **`LZMA-9e`** (17-dataset geomean **`7.59 bits/nnz`** for `sscm-h5ad` vs `8.41` for `csc-byteshuffle-zstd22`, `9.24` for `csc-lzma-9e`, `11.99` for `bpcells-feature`, `16.56` for `bpcells-cell`, and `65.54` for uncompressed `CSR`, with `4.45` vs `5.79 bits/nnz` on `replogle_k562_gwps`, `5.04` vs `6.01 bits/nnz` on `abc_mouse_brain`, and `6.12` vs `7.28 bits/nnz` on `tabula_sapiens_10x`), sitting within **`1.26x`** (Ref-11 geomean, `1.16x–1.37x`) of the distribution-free Cover (1973) `Stratified-Best` combinatorial bound and **`1.25x`** (`1.07x–1.32x` across 16/17 datasets) of the generative `NB level_2` floor — while remaining directly queryable without decompression. At **1,000,000 cells (`3.16B–3.37B` nonzeros)** when both raw counts and log-normalized views are needed (`Both States bits/nnz`), `sscm`'s zero-byte lazy `TransformPipeline` (`4.48–6.42 bits/nnz`) is **`30.0x–42.9x`** smaller than two-copy `CSR`/`CSC` (`192.0–192.3 bits/nnz`) and **`1.71x–2.71x`** smaller than `BPCells` (`8.40–13.75 bits/nnz`), while ingesting `10,000`-row count chunks in `43.8–45.1 s` (faster than `bpcells-cell` at `46.6–51.1 s`, `3.1x–3.5x` faster than `csr-h5ad`, and `4.6x–5.2x` faster than `bpcells-feature`) and opening `3.16B–3.37B`-nonzero `.h5ad` stores in **`1.35–1.57 s`** via multithreaded `_h5_parallel` (`38x–42x` faster than `csr-h5ad`). The two expected multi-omics boundary cases are unbinned subcellular `stereo` (`42.1M` spots at `1.90 nnz/spot`, where fixed per-spot row-offset framing dominates `1.9`-nonzero rows — whereas standard `8 um` binned `visium8` compresses to `8.01 bits/nnz`) and `33%`-dense `bulk` RNA-seq (`10.24 bits/nnz`, `6.25x` smaller than raw CSR `64.03`, `1.62x` smaller than `bpcells-feature` `16.62`, and within `1.01x` of `csc-lzma-9e` `10.13` / `1.05x` of `csc-byteshuffle-zstd22` `9.71`).
+2. **Elimination of the Orientation Tax Across Row, Column, Linear Algebra, & Curation Workloads:** Conventional `CSR` (`csr-h5ad`, `csr-zarr`) and `BPCells` cell-major (`bpcells-cell`) stall or cap on feature-axis slices and all-gene sweeps, whereas `CSC` (`csc-h5ad`, `csc-zarr`) and `BPCells` feature-major (`bpcells-feature`) stall on random cell minibatches and row subsets. `sscm`'s 2D segmented `SEF-64 / Bitmap-64 / AbSEF-64` layout with per-segment bit-plane values supports fast execution along **both** axes simultaneously from a single compressed `Store`, plus zero-decode `slice_store_rows`, `concat_stores`, and memoized `AnnData[perm].copy()`.
+3. **Multi-ISA CPU Vectorization & Modulo-64 (`x & 63`) Value-LUT Architecture:** `sscm` produces bit-identical decoded values across `portable` C11, `x86-64 v3` (`AVX2+BMI2` 2 KiB byte-LUT), `x86-64 v4` (`AVX-512` `VPCOMPRESSD`), `ARM64 NEON`, and `ARM64 SVE2-BITPERM`, delivering up to **`1.71x–2.36x`** kernel speedups over scalar C11. On Cascade Lake Xeon, pure-integer `AVX2` LUT unpacking nearly matches `AVX-512` `VPCOMPRESSD`, while 512-bit floating-point reductions and SpMM gain an additional speedup under `v4`. In `val_eval.h`, pairing eager `x == 1` (`w1`) precomputation with the `O(1)` generation-tagged `64`-slot modulo-64 (`x & 63`) high-count cache raises per-row `log1p` LUT hit rates on `x >= 64` from `0.0%` to **`14.1%–19.3%`** on heavy-tailed UMI atlases and **`79.7%`** on unimodal CITE-seq ADT (`97.98%–98.67%` overall per-row hit rate on UMI atlases; `51.3%–79.7%` on Smart-seq2 and CITE-seq).
+4. **Direct On-GPU Warp Decoding & End-to-End PyTorch `bf16` Training (`NVIDIA L4`, `1,000,000` Cells):** Keeping the `1.76 GB` compressed `sscm` `Store` in GPU VRAM (`residence='vram'`) or streaming compact compressed cell records over PCIe (`residence='stream'`, `0 B` store in VRAM) eliminates host CSR materialization and dense PCIe bottlenecks. At `1,000,000` cells, `sscm-h5ad` decodes normalized `4,096 x 2,000` HVG minibatches at **`2.73M–3.61M cells/s` (`0.28–0.37 s/epoch`)** — **`31.9x–42.1x`** faster than in-RAM `csr-mem` (`85.7k cells/s`) and **`668x–902x`** faster than disk-backed `csr-h5ad` (`4.0k–4.1k cells/s`) — while zero-VRAM PCIe compressed streaming (`residence='stream'`) reaches **`1.39M–1.55M cells/s` (`0.65–0.74 s/epoch`)** and padded token decoding reaches **`2.14M–2.60M cells/s`** (`120x–2,221x` faster than `csr-mem`). In end-to-end PyTorch `bf16` `CountVAE` training (`forward + backward + AdamW`), `sscm` finishes a `1,000,000`-cell epoch in **`4.25 s` (`235k–241k cells/s`)**, **`8.4x–8.9x`** faster than `csr-mem` (`35.6–38.0 s`) and **`50.9x–57.8x`** faster than `csr-h5ad` (`216.5–245.8 s`).
 
 ## 1. Hardware, Software & Fairness Protocol
 
 | Component | Specification |
 |---|---|
 | **Cloud Instance & CPU** | GCP `g2-standard-32` — Intel(R) Xeon(R) CPU @ 2.20GHz (`x86_64`, `16` physical / `32` logical vCPUs, `125.78 GB` RAM) |
-| **Active CPU SIMD Tier** | `cscm` runtime dispatch `v4` (`AVX-512F/BW/DQ/VL + BMI2`; also benchmarked under `v3` `AVX2+BMI2` and `portable` C11) |
+| **Active CPU SIMD Tier** | `sscm` runtime dispatch `v4` (`AVX-512F/BW/DQ/VL + BMI2`; also benchmarked under `v3` `AVX2+BMI2` and `portable` C11) |
 | **GPU Accelerator** | `NVIDIA L4` (`22.03 GB` GDDR6 VRAM, Compute Capability `8.9`, CUDA `12.9`) |
 | **Storage Subsystem** | Local NVMe SSD (`/mnt/lssd`, `375 GB` ext4 `noatime`) + OS page-cache flush helper (`/proc/sys/vm/drop_caches`) and `/proc/<pid>/io` + `/proc/diskstats` physical read accounting |
-| **Python & Core Stack** | Python `3.13.18`, `cscm==1.0.0`, `numpy==2.5.5`, `scipy==1.18.1`, `anndata==0.13.4` (`cscm` branch), `scanpy==1.13.0` (`cscm` branch), `fast-array-utils==1.5.1` (`cscm` branch), `h5py==3.16.0`, `zarr==3.4.2`, `illico==0.7.1`, `torch==2.15.0`, `cupy==14.2.0` |
+| **Python & Core Stack** | Python `3.13.18`, `sscm==1.0.0`, `numpy==2.5.5`, `scipy==1.18.1`, `anndata==0.13.4` (`sscm` branch), `scanpy==1.13.0` (`sscm` branch), `fast-array-utils==1.5.1` (`sscm` branch), `h5py==3.16.0`, `zarr==3.4.2`, `illico==0.7.1`, `torch==2.15.0`, `cupy==14.2.0` |
 | **R / Seurat v5 Ecosystem** | `R 4.5` + `BPCells 0.3.1` (`bpcells-cell`, `bpcells-feature`, `bpcells-cell-h5`, `bpcells-feature-h5`) via persistent JSON-line IPC worker timing strictly inside R (`Sys.time()` + `proc.time()`) |
 | **Thread & Precision Parity** | `16` worker threads across C11/OpenMP/BLAS/Numba/Illico/BPCells; matched `--pca-gram-dtype float64`; float64 reference oracle verification enabled on all Quick & Sorted Quick suites |
 
 ### Fairness & Accounting Disclosures
-- **Single-Store vs Two-Copy Normalization:** `cscm` and `BPCells` store raw integer counts once (`norm_bytes = 0`) and evaluate `log1p((X / libsize) * 1e4)` lazily on the fly; `CSR` and `CSC` baselines materialize a second `float32` normalized matrix (`storage.materialize_normalized`), reflected in `Both States bits/nnz`.
+- **Single-Store vs Two-Copy Normalization:** `sscm` and `BPCells` store raw integer counts once (`norm_bytes = 0`) and evaluate `log1p((X / libsize) * 1e4)` lazily on the fly; `CSR` and `CSC` baselines materialize a second `float32` normalized matrix (`storage.materialize_normalized`), reflected in `Both States bits/nnz`.
 - **Cold-Cache Fairness:** Before every `--modes cold` measurement, the harness flushes OS page caches (`sync; echo 3 > /proc/sys/vm/drop_caches`), reopens file handles, flushes any metadata pages faulted during reopen, and records physical bytes read (`amp = cold_disk_bytes_read / store_bytes`).
 - **Archival Codec Disclosure:** Note that `numcodecs.Blosc('zstd', clevel=9, shuffle=SHUFFLE)` clamps `clevel <= 9` inside C-Blosc. To test the true offline maximum-compression ceiling of conventional CSR/CSC arrays without format redesign, `entropy.py` explicitly benchmarks standalone **`ByteShuffle(4B) + Zstd(level=22)`** (`--ultra` 128 MiB window) and **`LZMA-9e`** (`PRESET_EXTREME` level 9) over `262,144`-nnz balanced chunks.
 - **Stratified Combinatorial Floor Disclosure:** On `row_nnz`-sorted cells, exact variable-band dynamic programming (`Sparsity-DP`) differs from power-of-2 uniform banding (`Sparsity-Unif`) by `< 0.6%` (`0.001–0.038 bits/nnz`) across all 11 reference single-cell datasets because library depth varies smoothly across cells.
@@ -33,7 +33,7 @@ Comprehensive, reproducible evaluation of **Compressed Sparse Count Matrix (`csc
 
 | Verification Gate | Toolchain / Target | Result |
 |---|---|---|
-| **1. Benchmark System Availability** | All 13 target adapters (`cscm-*`, `csr-*`, `csc-*`, `bpcells-*`) | `13/13` |
+| **1. Benchmark System Availability** | All 13 target adapters (`sscm-*`, `csr-*`, `csc-*`, `bpcells-*`) | `13/13` |
 | **2. Windows x86-64 Cross-Execution** | `x86_64-w64-mingw32-gcc -O3 -mavx2 -mbmi2` under `wine64` | `PASS pdep64_chk=1347461280 nnz=52333 y_chk=-466.135280 fuzz=0` |
 | **3. ARM64 SVE2-BITPERM Cross-Execution** | `aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+sve+sve2-bitperm` under `qemu-aarch64 -cpu max` | `PASS pdep64_chk=1347461280 nnz=52333 y_chk=-466.135280 fuzz=0` *(bit-identical to x86-64)* |
 | **4. ASan + UBSan 50,000-Store Fuzzer** | `clang -fsanitize=address,undefined -mavx512f/bw/dq/vl` (50k adversarial bit-flip stores) | `PASS pdep64_chk=1347461280 nnz=52333 y_chk=-466.135280 fuzz=50000` |
@@ -41,7 +41,7 @@ Comprehensive, reproducible evaluation of **Compressed Sparse Count Matrix (`csc
 | **6. NVIDIA L4 `compute-sanitizer`** | CUDA `12.9` `memcheck`, `synccheck`, `initcheck`, `racecheck` on `kernels.cu` | `{"memcheck": "0 errors", "synccheck": "0 errors", "initcheck": "0 errors", "racecheck": "0 errors"}` |
 | **7. AMD ROCm / HIP Dual-Wavefront AST** | `clang++ -std=c++17 -fsyntax-only` CDNA `wave64` + RDNA `wave32` | `0 warnings/errors (CDNA wave64 + RDNA wave32)` |
 | **8. Full Linux+L4 `pytest` & `BPCells` E2E** | Full Python/CUDA test suite + 4-variant `BPCells` warm/cold E2E gate | `pytest`: `169 passed, 5 warnings in 213.92s (0:03:33)`; `BPCells`: `PASS (288 verified warm+cold records, 0 failures)` |
-| **9. Multi-System L4 GPU + H5AD Gate** | Back-to-back `csr-mem`, `cscm-h5ad`, `cscm-zarr`, `csr-h5ad` GPU loader/training & f32 oracle gate | `PASS (23 verified GPU+CPU multi-system records, 0 errors)` |
+| **9. Multi-System L4 GPU + H5AD Gate** | Back-to-back `csr-mem`, `sscm-h5ad`, `sscm-zarr`, `csr-h5ad` GPU loader/training & f32 oracle gate | `PASS (23 verified GPU+CPU multi-system records, 0 errors)` |
 
 ### 2.2 Multi-ISA Runtime Dispatch Scaling (`gwps_quick`, `100,000 x 8,248`, `nnz = 315.9M`)
 
@@ -96,7 +96,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 ### 3.2 Container & Max-Compression Archival Footprints Across All 17 Datasets (`bits/nnz`)
 
-| Dataset | `Strat-Best` | `NB L2` | `cscm-h5ad` | `cscm-zarr` | `bp-cell` | `bp-feat` | `bp-cell-h5` | `bp-feat-h5` | `csr-gzip4` | `csr-zarr-zstd` | `csr-bshuf-z22` | `csc-bshuf-z22` | `csr-lzma9e` | `csc-lzma9e` | `csr-raw` | `cscm` / `Strat-Best` | `cscm` / `NB L2` |
+| Dataset | `Strat-Best` | `NB L2` | `sscm-h5ad` | `sscm-zarr` | `bp-cell` | `bp-feat` | `bp-cell-h5` | `bp-feat-h5` | `csr-gzip4` | `csr-zarr-zstd` | `csr-bshuf-z22` | `csc-bshuf-z22` | `csr-lzma9e` | `csc-lzma9e` | `csr-raw` | `sscm` / `Strat-Best` | `sscm` / `NB L2` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `pbmc3k` | 5.08 | 5.09 | **6.47** | 6.67 | 16.96 | 13.22 | 17.34 | 13.56 | 22.36 | 14.14 | 10.16 | 7.80 | 9.70 | 8.10 | 69.16 | 1.27x | 1.27x |
 | `mouse_brain_1m3` | 4.20 | 4.18 | **5.20** | 5.21 | 14.80 | 9.53 | 14.95 | 9.63 | 18.36 | 12.10 | 8.86 | 6.78 | 8.61 | 7.82 | 64.42 | 1.24x | 1.25x |
@@ -125,8 +125,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 | System | Raw `bits/nnz` | Both States `bits/nnz` | Open RAM Growth | Warm Open | Cold Open (`amp`) | Chunked Ingest |
 |---|---:|---:|---:|---:|---:|---:|
-| `cscm-h5ad` | 4.60 | 4.60 | 1753.0 MB | 1.35 s | 3.65 s (1.00x) | 45.13 s |
-| `cscm-zarr` | 4.48 | 4.48 | 1793.8 MB | 1.30 s | 3.34 s (1.01x) | 59.60 s |
+| `sscm-h5ad` | 4.60 | 4.60 | 1753.0 MB | 1.35 s | 3.65 s (1.00x) | 45.13 s |
+| `sscm-zarr` | 4.48 | 4.48 | 1793.8 MB | 1.30 s | 3.34 s (1.01x) | 59.60 s |
 | `csr-mem` | 96.02 | 192.04 | 36291.9 MB | 47.21 s | — | 138.67 s |
 | `csr-gather` | 96.02 | 192.04 | 36169.2 MB | 55.87 s | — | 153.79 s |
 | `csr-h5ad` | 96.17 | 192.34 | 36227.9 MB | 56.71 s | 56.72 s (0.50x) | 155.95 s |
@@ -141,7 +141,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 #### Warm Latency Across CPU Operations (`16` Threads)
 
-| Operation | `cscm-h5ad` | `cscm-zarr` | `csr-mem` | `csr-gather` | `csr-h5ad` | `csr-zarr` | `csc-mem` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
+| Operation | `sscm-h5ad` | `sscm-zarr` | `csr-mem` | `csr-gather` | `csr-h5ad` | `csr-zarr` | `csc-mem` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `batch.epoch_hvg_256` | >=20.36 s | >=21.20 s | >=39.99 s | 9.18 s | >=217919.03 s | >=2218.51 s | >=36847.11 s | >=242010.78 s | >=286876.86 s | >=561.35 s | >=11614.65 s | >=2943.68 s | >=31276.04 s |
 | `batch.epoch_all_4096` | 8.08 s | 8.17 s | >=7578.40 s | >=7325.10 s | >=1012.48 s | >=2943.98 s | >=16408.59 s | >=16301.68 s | >=19513.37 s | >=278.02 s | >=5349.71 s | >=1138.59 s | >=8880.61 s |
@@ -194,7 +194,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 #### Cold-Cache Latency & Physical Disk Read Amplification (`amp = disk_read / store_bytes`)
 
-| Operation | `cscm-h5ad` | `cscm-zarr` | `csr-h5ad` | `csr-zarr` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
+| Operation | `sscm-h5ad` | `sscm-zarr` | `csr-h5ad` | `csr-zarr` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `storage.footprint_and_open` | 3.65 s (1.00x) | 3.34 s (1.01x) | 56.72 s (0.50x) | 57.66 s (0.50x) | 56.71 s (0.50x) | 57.67 s (0.50x) | 877.2 ms (0.01x) | 863.1 ms (0.02x) | 1.85 s (0.02x) | 1.72 s (0.03x) |
 | `batch.epoch_hvg_256` | >=298.04 s (0.22x) | >=1956.43 s (1.00x) | >=217868.15 s (0.50x) | >=2216.34 s (0.18x) | >=241913.63 s (0.50x) | >=314066.94 s (0.50x) | >=562.21 s (0.55x) | >=11616.07 s (0.45x) | >=2566.97 s (0.58x) | >=31177.88 s (0.55x) |
@@ -221,35 +221,35 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 | GPU Operation | System | Median Wall / Epoch | Throughput (`cells/s`) | Batch Median | H2D (`MB/batch`) | Peak GPU (`MB`) | SM Util |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 2.01 s | 497,628 | 0.03 ms | 0.00 | 1,697 | 0.0% |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 2.04 s | 491,243 | 0.03 ms | 0.00 | 1,697 | 0.0% |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 2.01 s | 497,628 | 0.03 ms | 0.00 | 1,697 | 0.0% |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 2.04 s | 491,243 | 0.03 ms | 0.00 | 1,697 | 0.0% |
 | `gpu_loader.dense_hvg_256` | `csr-mem` | 9.35 s | 107,005 | 0.24 ms | 2.05 | 4 | 0.0% |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 251.67 s | 3,973 | 0.29 ms | 2.05 | 4 | 0.0% |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 365.9 ms | 2,732,777 | 0.94 ms | 0.00 | 1,873 | 0.0% |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 376.9 ms | 2,653,005 | 0.97 ms | 0.00 | 1,873 | 0.0% |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 365.9 ms | 2,732,777 | 0.94 ms | 0.00 | 1,873 | 0.0% |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 376.9 ms | 2,653,005 | 0.97 ms | 0.00 | 1,873 | 0.0% |
 | `gpu_loader.dense_hvg_4096` | `csr-mem` | 11.67 s | 85,675 | 2.75 ms | 32.77 | 64 | 0.0% |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 244.40 s | 4,092 | 2.77 ms | 32.77 | 64 | 0.0% |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 646.0 ms | 1,547,902 | 0.78 ms | 7.20 | 216 | 0.0% |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 649.9 ms | 1,538,759 | 0.79 ms | 7.20 | 216 | 0.0% |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 531.2 ms | 1,882,593 | 1.63 ms | 0.00 | 2,451 | 0.0% |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 535.7 ms | 1,866,871 | 1.67 ms | 0.00 | 2,451 | 0.0% |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 646.0 ms | 1,547,902 | 0.78 ms | 7.20 | 216 | 0.0% |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 649.9 ms | 1,538,759 | 0.79 ms | 7.20 | 216 | 0.0% |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 531.2 ms | 1,882,593 | 1.63 ms | 0.00 | 2,451 | 0.0% |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 535.7 ms | 1,866,871 | 1.67 ms | 0.00 | 2,451 | 0.0% |
 | `gpu_loader.dense_all_4096` | `csr-mem` | 19.38 s | 51,605 | 11.13 ms | 135.14 | 258 | 0.0% |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 246.59 s | 4,055 | 11.06 ms | 135.14 | 258 | 0.0% |
-| `gpu_loader.perturbation_sets` | `cscm-h5ad` | 41.2 ms | 845,971 | 1.19 ms | 0.00 | 1,703 | 0.0% |
-| `gpu_loader.perturbation_sets` | `cscm-zarr` | 40.7 ms | 856,219 | 1.21 ms | 0.00 | 1,703 | 0.0% |
+| `gpu_loader.perturbation_sets` | `sscm-h5ad` | 41.2 ms | 845,971 | 1.19 ms | 0.00 | 1,703 | 0.0% |
+| `gpu_loader.perturbation_sets` | `sscm-zarr` | 40.7 ms | 856,219 | 1.21 ms | 0.00 | 1,703 | 0.0% |
 | `gpu_loader.perturbation_sets` | `csr-mem` | 1.20 s | 28,983 | 37.42 ms | 0.00 | 17 | 0.0% |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 465.9 ms | 2,146,494 | 0.03 ms | 0.00 | 2,382 | 0.0% |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 475.8 ms | 2,101,506 | 0.03 ms | 0.00 | 2,382 | 0.0% |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 465.9 ms | 2,146,494 | 0.03 ms | 0.00 | 2,382 | 0.0% |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 475.8 ms | 2,101,506 | 0.03 ms | 0.00 | 2,382 | 0.0% |
 | `gpu_loader.sparse_csr_4096` | `csr-mem` | 71.88 s | 13,912 | 58.97 ms | 0.00 | 200 | 0.0% |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 384.1 ms | 2,603,250 | 0.03 ms | 0.00 | 1,782 | 0.0% |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 392.2 ms | 2,549,432 | 0.03 ms | 0.00 | 1,782 | 0.0% |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 384.1 ms | 2,603,250 | 0.03 ms | 0.00 | 1,782 | 0.0% |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 392.2 ms | 2,549,432 | 0.03 ms | 0.00 | 1,782 | 0.0% |
 | `gpu_loader.tokens_4096` | `csr-mem` | 45.95 s | 21,763 | 2.83 ms | 33.57 | 48 | 0.0% |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 4.25 s | 235,091 | 17.41 ms | 0.00 | 2,528 | 87.8% |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 4.29 s | 232,915 | 17.58 ms | 0.00 | 2,528 | 93.3% |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 4.25 s | 235,091 | 17.41 ms | 0.00 | 2,528 | 87.8% |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 4.29 s | 232,915 | 17.58 ms | 0.00 | 2,528 | 93.3% |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 35.56 s | 28,122 | 55.28 ms | 32.77 | 704 | 13.1% |
 | `gpu_train.count_vae_epoch` | `csr-h5ad` | 245.75 s | 4,069 | 1055.91 ms | 32.77 | 704 | 2.6% |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 6268.16 s | 159 | 801.53 ms | 0.00 | 17,882 | 99.8% |
-| `gpu_train.token_transformer` | `cscm-zarr` | 6594.90 s | 152 | 841.84 ms | 0.00 | 17,882 | 99.8% |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 6268.16 s | 159 | 801.53 ms | 0.00 | 17,882 | 99.8% |
+| `gpu_train.token_transformer` | `sscm-zarr` | 6594.90 s | 152 | 841.84 ms | 0.00 | 17,882 | 99.8% |
 | `gpu_train.token_transformer` | `csr-mem` | 6245.51 s | 160 | 800.20 ms | 1.05 | 16,114 | 99.8% |
 
 ### 4.2 Tabula Sapiens 1M (`ts_1m`, `1,025,717 x 60,606`, `nnz = 3.37B`)
@@ -258,8 +258,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 | System | Raw `bits/nnz` | Both States `bits/nnz` | Open RAM Growth | Warm Open | Cold Open (`amp`) | Chunked Ingest |
 |---|---:|---:|---:|---:|---:|---:|
-| `cscm-h5ad` | 6.42 | 6.42 | 2558.7 MB | 1.57 s | 5.05 s (1.00x) | 43.83 s |
-| `cscm-zarr` | 6.30 | 6.30 | 2653.2 MB | 1.72 s | 4.73 s (1.00x) | 69.98 s |
+| `sscm-h5ad` | 6.42 | 6.42 | 2558.7 MB | 1.57 s | 5.05 s (1.00x) | 43.83 s |
+| `sscm-zarr` | 6.30 | 6.30 | 2653.2 MB | 1.72 s | 4.73 s (1.00x) | 69.98 s |
 | `csr-mem` | 96.02 | 192.04 | 38680.7 MB | 59.75 s | — | 143.20 s |
 | `csr-gather` | 96.02 | 192.04 | 38594.8 MB | 59.83 s | — | 163.72 s |
 | `csr-h5ad` | 96.17 | 192.34 | 38606.5 MB | 60.57 s | 60.54 s (0.50x) | 139.05 s |
@@ -274,7 +274,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 #### Warm Latency Across CPU Operations (`16` Threads)
 
-| Operation | `cscm-h5ad` | `cscm-zarr` | `csr-mem` | `csr-gather` | `csr-h5ad` | `csr-zarr` | `csc-mem` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
+| Operation | `sscm-h5ad` | `sscm-zarr` | `csr-mem` | `csr-gather` | `csr-h5ad` | `csr-zarr` | `csc-mem` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `batch.epoch_hvg_256` | 18.77 s | 18.26 s | >=29.83 s | 8.39 s | >=540754.67 s | >=2395.89 s | >=51800.83 s | >=242158.21 s | >=327466.23 s | >=596.70 s | >=1772.58 s | >=3012.68 s | >=7678.18 s |
 | `batch.epoch_all_4096` | 9.56 s | 9.06 s | >=8895.67 s | >=15058.63 s | >=1109.14 s | >=3130.82 s | >=18427.56 s | >=18424.34 s | >=22118.39 s | >=332.64 s | >=6424.34 s | >=1458.90 s | >=8995.38 s |
@@ -320,7 +320,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 #### Cold-Cache Latency & Physical Disk Read Amplification (`amp = disk_read / store_bytes`)
 
-| Operation | `cscm-h5ad` | `cscm-zarr` | `csr-h5ad` | `csr-zarr` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
+| Operation | `sscm-h5ad` | `sscm-zarr` | `csr-h5ad` | `csr-zarr` | `csc-h5ad` | `csc-zarr` | `bpcells-cell` | `bpcells-feature` | `bpcells-cell-h5` | `bpcells-feature-h5` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `storage.footprint_and_open` | 5.05 s (1.00x) | 4.73 s (1.00x) | 60.54 s (0.50x) | 61.38 s (0.50x) | 60.47 s (0.50x) | 61.42 s (0.50x) | 961.7 ms (0.01x) | 949.0 ms (0.01x) | 1.94 s (0.02x) | 1.88 s (0.02x) |
 | `batch.epoch_hvg_256` | >=361.90 s (0.14x) | >=2277.11 s (1.00x) | >=238515.75 s (0.50x) | >=2393.76 s (0.17x) | >=241911.60 s (0.50x) | >=357277.41 s (0.50x) | >=624.31 s (0.45x) | >=1844.69 s (0.10x) | >=3162.01 s (0.44x) | >=7593.21 s (0.17x) |
@@ -345,39 +345,39 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 | GPU Operation | System | Median Wall / Epoch | Throughput (`cells/s`) | Batch Median | H2D (`MB/batch`) | Peak GPU (`MB`) | SM Util |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 2.12 s | 484,632 | 0.03 ms | 0.00 | 2,541 | 0.0% |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 2.16 s | 475,903 | 0.03 ms | 0.00 | 2,541 | 0.0% |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 2.12 s | 484,632 | 0.03 ms | 0.00 | 2,541 | 0.0% |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 2.16 s | 475,903 | 0.03 ms | 0.00 | 2,541 | 0.0% |
 | `gpu_loader.dense_hvg_256` | `csr-mem` | 7.57 s | 135,494 | 0.24 ms | 2.05 | 4 | 0.0% |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 249.69 s | 4,108 | 0.36 ms | 2.05 | 4 | 0.0% |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 284.3 ms | 3,607,952 | 0.53 ms | 0.00 | 2,717 | 0.0% |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 281.1 ms | 3,649,069 | 0.52 ms | 0.00 | 2,717 | 0.0% |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 284.3 ms | 3,607,952 | 0.53 ms | 0.00 | 2,717 | 0.0% |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 281.1 ms | 3,649,069 | 0.52 ms | 0.00 | 2,717 | 0.0% |
 | `gpu_loader.dense_hvg_4096` | `csr-mem` | 11.97 s | 85,673 | 2.76 ms | 32.77 | 64 | 0.0% |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 256.48 s | 3,999 | 2.77 ms | 32.77 | 64 | 0.0% |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 739.8 ms | 1,386,522 | 0.48 ms | 10.55 | 228 | 0.0% |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 730.2 ms | 1,404,655 | 0.48 ms | 10.55 | 228 | 0.0% |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 1.84 s | 556,224 | 6.79 ms | 0.00 | 8,203 | 0.0% |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 1.84 s | 556,891 | 6.79 ms | 0.00 | 8,203 | 0.0% |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 739.8 ms | 1,386,522 | 0.48 ms | 10.55 | 228 | 0.0% |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 730.2 ms | 1,404,655 | 0.48 ms | 10.55 | 228 | 0.0% |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 1.84 s | 556,224 | 6.79 ms | 0.00 | 8,203 | 0.0% |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 1.84 s | 556,891 | 6.79 ms | 0.00 | 8,203 | 0.0% |
 | `gpu_loader.dense_all_4096` | `csr-mem` | 96.26 s | 10,656 | 80.69 ms | 992.97 | 1,894 | 0.0% |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 370.38 s | 2,769 | 80.61 ms | 992.97 | 1,894 | 0.0% |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 577.9 ms | 1,774,791 | 0.03 ms | 0.00 | 3,463 | 0.0% |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 567.5 ms | 1,807,299 | 0.03 ms | 0.00 | 3,463 | 0.0% |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 577.9 ms | 1,774,791 | 0.03 ms | 0.00 | 3,463 | 0.0% |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 567.5 ms | 1,807,299 | 0.03 ms | 0.00 | 3,463 | 0.0% |
 | `gpu_loader.sparse_csr_4096` | `csr-mem` | 114.32 s | 8,973 | 100.63 ms | 0.00 | 208 | 0.0% |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 480.1 ms | 2,136,449 | 0.03 ms | 0.00 | 2,625 | 0.0% |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 477.8 ms | 2,146,782 | 0.03 ms | 0.00 | 2,625 | 0.0% |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 480.1 ms | 2,136,449 | 0.03 ms | 0.00 | 2,625 | 0.0% |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 477.8 ms | 2,146,782 | 0.03 ms | 0.00 | 2,625 | 0.0% |
 | `gpu_loader.tokens_4096` | `csr-mem` | 1066.60 s | 962 | 8.74 ms | 33.57 | 48 | 0.0% |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 4.25 s | 241,415 | 16.96 ms | 0.00 | 3,413 | 92.7% |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 4.24 s | 241,733 | 16.92 ms | 0.00 | 3,413 | 95.2% |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 4.25 s | 241,415 | 16.96 ms | 0.00 | 3,413 | 92.7% |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 4.24 s | 241,733 | 16.92 ms | 0.00 | 3,413 | 95.2% |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 37.98 s | 27,008 | 35.27 ms | 32.77 | 704 | 9.4% |
 | `gpu_train.count_vae_epoch` | `csr-h5ad` | 216.53 s | 4,737 | 928.64 ms | 32.77 | 704 | 2.1% |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 6501.70 s | 158 | 811.63 ms | 0.36 | 16,440 | 99.6% |
-| `gpu_train.token_transformer` | `cscm-zarr` | 6477.44 s | 158 | 808.85 ms | 0.36 | 16,440 | 99.7% |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 6501.70 s | 158 | 811.63 ms | 0.36 | 16,440 | 99.6% |
+| `gpu_train.token_transformer` | `sscm-zarr` | 6477.44 s | 158 | 808.85 ms | 0.36 | 16,440 | 99.7% |
 | `gpu_train.token_transformer` | `csr-mem` | 6530.15 s | 157 | 818.17 ms | 1.05 | 16,436 | 99.7% |
 
 ## 5. Shuffled vs Condition-Sorted Ordering Tradeoff (`gwps_quick`, `ts_quick`, `gwps_1m`)
 
 ### GWPS Quick (`100k` cells, sorted by `perturbation`)
 
-| Metric / Operation | Mode | `cscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
+| Metric / Operation | Mode | `sscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
 |---|---:|---:|---:|---:|---:|---:|
 | `storage.footprint_and_open` (`bits/nnz`) | `warm` | 4.62 -> **4.62** | 64.18 -> **64.18** | 64.17 -> **64.17** | 12.45 -> **12.43** | 8.44 -> **8.45** |
 | `curation.sort_by_condition` (1-time sort) | `warm` | 719.1 ms | 10.85 s | 33.56 s | 5.57 s | 22.22 s |
@@ -396,7 +396,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 ### Tabula Sapiens Quick (`100k` cells, sorted by `donor_celltype`)
 
-| Metric / Operation | Mode | `cscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
+| Metric / Operation | Mode | `sscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
 |---|---:|---:|---:|---:|---:|---:|
 | `storage.footprint_and_open` (`bits/nnz`) | `warm` | 6.50 -> **6.50** | 64.23 -> **64.23** | 64.23 -> **64.23** | 13.76 -> **13.73** | 11.11 -> **10.65** |
 | `curation.sort_by_condition` (1-time sort) | `warm` | 838.5 ms | 10.50 s | 33.66 s | 5.53 s | 23.02 s |
@@ -407,7 +407,7 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 ### GWPS Standard (`1,000,000` cells, sorted by `perturbation`)
 
-| Metric / Operation | Mode | `cscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
+| Metric / Operation | Mode | `sscm-h5ad` (Shuffled -> Sorted) | `csr-h5ad` (Shuffled -> Sorted) | `csc-h5ad` (Shuffled -> Sorted) | `bpcells-cell` (Shuffled -> Sorted) | `bpcells-feature` (Shuffled -> Sorted) |
 |---|---:|---:|---:|---:|---:|---:|
 | `storage.footprint_and_open` (`bits/nnz`) | `warm` | 4.60 -> **4.60** | 96.17 -> **96.17** | 96.15 -> **96.15** | 12.45 -> **12.43** | 8.40 -> **8.45** |
 | `curation.sort_by_condition` (1-time sort) | `warm` | 7.30 s | >=180.00 s | >=180.00 s | 60.54 s | >=180.00 s |
@@ -435,8 +435,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 64.01 | 128.02 | 17.82x | 4826.6 MB | 1.532 s | 9.584 s |
-| `cscm-h5ad` | 4.62 | 4.62 | 1.29x | 167.0 MB | 206.6 ms | 3.635 s |
-| `cscm-zarr` | 4.51 | 4.51 | 1.26x | 222.8 MB | 178.0 ms | 6.450 s |
+| `sscm-h5ad` | 4.62 | 4.62 | 1.29x | 167.0 MB | 206.6 ms | 3.635 s |
+| `sscm-zarr` | 4.51 | 4.51 | 1.26x | 222.8 MB | 178.0 ms | 6.450 s |
 | `csr-gather` | 64.01 | 128.02 | 17.82x | 4820.1 MB | 1.560 s | 12.159 s |
 | `csr-h5ad` | 64.18 | 128.36 | 17.87x | 4820.1 MB | 2.310 s | 10.316 s |
 | `csr-zarr` | 64.03 | 128.05 | 17.85x | 5141.7 MB | 5.371 s | 13.799 s |
@@ -472,52 +472,52 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.random_4096` | `warm` | `csr-mem` | 45.3 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.random_1000` | `warm` | `csr-mem` | 15.0 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.all_perturbations_sweep` | `warm` | `csr-mem` * | >=28.525 s | 1.00x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 3.635 s | 0.38x | 5062.8 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 206.6 ms | 0.13x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 399.6 ms | 0.26x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-h5ad` | 1.968 s | 0.56x | 0.0 MB | producer=1.898 s, rho=1.000, rho=0.9998<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-h5ad` | 7.625 s | 2.16x | 0.0 MB | rho=1.000, amp=0.97x, rho=0.9998<=1.05 | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-h5ad` | 902.7 ms | 0.66x | 237.7 MB | producer=675.6 ms, rho=1.000, rho=1.0000<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-h5ad` | 2.806 s | 2.06x | 227.0 MB | rho=1.000, amp=0.96x, rho=1.0000<=1.05 | PASS |
-| `batch.perturbation_sets` | `warm` | `cscm-h5ad` | 3.062 s | 0.51x | 0.0 MB | producer=2.940 s | PASS |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 13.8 ms | 0.62x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 323.0 ms | 14.56x | 0.0 MB | amp=0.44x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 13.8 ms | 0.77x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 330.4 ms | 18.44x | 0.0 MB | amp=0.46x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 16.4 ms | 0.33x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 327.0 ms | 6.49x | 0.0 MB | amp=0.46x | PASS |
-| `subset.perturbation_raw` | `warm` | `cscm-h5ad` | 4.31 ms | 1.08x | 0.0 MB | — | PASS |
-| `subset.perturbation_raw` | `cold` | `cscm-h5ad` | 41.2 ms | 10.34x | 0.0 MB | amp=0.04x | PASS |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-h5ad` | 4.89 ms | 0.84x | 0.0 MB | — | PASS |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-h5ad` | 40.2 ms | 6.88x | 0.0 MB | amp=0.04x | PASS |
-| `subset.random_4096` | `warm` | `cscm-h5ad` | 27.7 ms | 0.61x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-h5ad` | 311.7 ms | 6.88x | 0.0 MB | amp=0.62x | PASS |
-| `subset.random_1000` | `warm` | `cscm-h5ad` | 9.14 ms | 0.61x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-h5ad` | 200.9 ms | 13.35x | 0.0 MB | amp=0.29x | PASS |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-h5ad` | >=33.073 s | 1.16x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 6.450 s | 0.67x | 5059.4 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 178.0 ms | 0.12x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 381.8 ms | 0.25x | 0.0 MB | amp=1.01x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-zarr` | 2.018 s | 0.57x | 0.0 MB | producer=1.976 s, rho=1.000, rho=0.9998<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-zarr` | >=156.012 s | 44.12x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-zarr` | 914.2 ms | 0.67x | 217.4 MB | producer=682.1 ms, rho=1.000, rho=1.0000<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-zarr` | >=34.414 s | 25.26x | 169.9 MB | amp=0.99x | PASS |
-| `batch.perturbation_sets` | `warm` | `cscm-zarr` | 3.078 s | 0.51x | 0.0 MB | producer=2.958 s | PASS |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 15.3 ms | 0.69x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 1.560 s | 70.27x | 0.0 MB | amp=0.99x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 15.4 ms | 0.86x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 1.562 s | 87.18x | 0.0 MB | amp=0.99x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 15.6 ms | 0.31x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 1.573 s | 31.25x | 0.0 MB | amp=1.00x | PASS |
-| `subset.perturbation_raw` | `warm` | `cscm-zarr` | 4.14 ms | 1.04x | 0.0 MB | — | PASS |
-| `subset.perturbation_raw` | `cold` | `cscm-zarr` | 279.0 ms | 70.07x | 0.0 MB | amp=0.92x | PASS |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-zarr` | 4.95 ms | 0.85x | 0.0 MB | — | PASS |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-zarr` | 274.8 ms | 47.03x | 0.0 MB | amp=0.93x | PASS |
-| `subset.random_4096` | `warm` | `cscm-zarr` | 29.3 ms | 0.65x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-zarr` | 1.516 s | 33.49x | 17.6 MB | amp=0.99x | PASS |
-| `subset.random_1000` | `warm` | `cscm-zarr` | 9.86 ms | 0.66x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-zarr` | 1.228 s | 81.65x | 0.0 MB | amp=0.99x | PASS |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-zarr` | >=33.367 s | 1.17x | 0.0 MB | — | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 3.635 s | 0.38x | 5062.8 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 206.6 ms | 0.13x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 399.6 ms | 0.26x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-h5ad` | 1.968 s | 0.56x | 0.0 MB | producer=1.898 s, rho=1.000, rho=0.9998<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-h5ad` | 7.625 s | 2.16x | 0.0 MB | rho=1.000, amp=0.97x, rho=0.9998<=1.05 | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-h5ad` | 902.7 ms | 0.66x | 237.7 MB | producer=675.6 ms, rho=1.000, rho=1.0000<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-h5ad` | 2.806 s | 2.06x | 227.0 MB | rho=1.000, amp=0.96x, rho=1.0000<=1.05 | PASS |
+| `batch.perturbation_sets` | `warm` | `sscm-h5ad` | 3.062 s | 0.51x | 0.0 MB | producer=2.940 s | PASS |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 13.8 ms | 0.62x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 323.0 ms | 14.56x | 0.0 MB | amp=0.44x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 13.8 ms | 0.77x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 330.4 ms | 18.44x | 0.0 MB | amp=0.46x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 16.4 ms | 0.33x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 327.0 ms | 6.49x | 0.0 MB | amp=0.46x | PASS |
+| `subset.perturbation_raw` | `warm` | `sscm-h5ad` | 4.31 ms | 1.08x | 0.0 MB | — | PASS |
+| `subset.perturbation_raw` | `cold` | `sscm-h5ad` | 41.2 ms | 10.34x | 0.0 MB | amp=0.04x | PASS |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-h5ad` | 4.89 ms | 0.84x | 0.0 MB | — | PASS |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-h5ad` | 40.2 ms | 6.88x | 0.0 MB | amp=0.04x | PASS |
+| `subset.random_4096` | `warm` | `sscm-h5ad` | 27.7 ms | 0.61x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-h5ad` | 311.7 ms | 6.88x | 0.0 MB | amp=0.62x | PASS |
+| `subset.random_1000` | `warm` | `sscm-h5ad` | 9.14 ms | 0.61x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-h5ad` | 200.9 ms | 13.35x | 0.0 MB | amp=0.29x | PASS |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-h5ad` | >=33.073 s | 1.16x | 0.0 MB | — | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 6.450 s | 0.67x | 5059.4 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 178.0 ms | 0.12x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 381.8 ms | 0.25x | 0.0 MB | amp=1.01x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-zarr` | 2.018 s | 0.57x | 0.0 MB | producer=1.976 s, rho=1.000, rho=0.9998<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-zarr` | >=156.012 s | 44.12x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-zarr` | 914.2 ms | 0.67x | 217.4 MB | producer=682.1 ms, rho=1.000, rho=1.0000<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-zarr` | >=34.414 s | 25.26x | 169.9 MB | amp=0.99x | PASS |
+| `batch.perturbation_sets` | `warm` | `sscm-zarr` | 3.078 s | 0.51x | 0.0 MB | producer=2.958 s | PASS |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 15.3 ms | 0.69x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 1.560 s | 70.27x | 0.0 MB | amp=0.99x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 15.4 ms | 0.86x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 1.562 s | 87.18x | 0.0 MB | amp=0.99x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 15.6 ms | 0.31x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 1.573 s | 31.25x | 0.0 MB | amp=1.00x | PASS |
+| `subset.perturbation_raw` | `warm` | `sscm-zarr` | 4.14 ms | 1.04x | 0.0 MB | — | PASS |
+| `subset.perturbation_raw` | `cold` | `sscm-zarr` | 279.0 ms | 70.07x | 0.0 MB | amp=0.92x | PASS |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-zarr` | 4.95 ms | 0.85x | 0.0 MB | — | PASS |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-zarr` | 274.8 ms | 47.03x | 0.0 MB | amp=0.93x | PASS |
+| `subset.random_4096` | `warm` | `sscm-zarr` | 29.3 ms | 0.65x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-zarr` | 1.516 s | 33.49x | 17.6 MB | amp=0.99x | PASS |
+| `subset.random_1000` | `warm` | `sscm-zarr` | 9.86 ms | 0.66x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-zarr` | 1.228 s | 81.65x | 0.0 MB | amp=0.99x | PASS |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-zarr` | >=33.367 s | 1.17x | 0.0 MB | — | PASS |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 12.159 s | 1.27x | 5299.8 MB | — | PASS |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 1.560 s | 1.02x | 0.0 MB | — | PASS |
 | `batch.epoch_hvg_256` | `warm` | `csr-gather` | 1.034 s | 0.29x | 0.0 MB | producer=689.3 ms, rho=1.000, rho=0.9998<=1.05 | PASS |
@@ -741,24 +741,24 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_loader.tokens_4096` | `csr-mem` | 54,334 | 2.83 ms | 0.00 | 48.0 MB | 33.57 MB | PASS |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 115,043 | 18.57 ms | 0.00 | 704.0 MB | 32.77 MB | PASS |
 | `gpu_train.token_transformer` | `csr-mem` | 162 | 787.01 ms | 0.00 | 16113.6 MB | 1.05 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 523,309 | 0.03 ms | 0.56 | 180.3 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 2,877,557 | 0.81 ms | 0.56 | 368.7 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 1,501,250 | 0.79 ms | 0.00 | 584.4 MB | 7.05 MB | PASS |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 1,932,192 | 1.56 ms | 0.56 | 1329.7 MB | 0.00 MB | PASS |
-| `gpu_loader.perturbation_sets` | `cscm-h5ad` | 395,424 | 0.90 ms | 0.56 | 1338.5 MB | 0.00 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 2,145,870 | 0.03 ms | 0.56 | 1833.3 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 2,741,895 | 0.03 ms | 0.56 | 1833.3 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 229,432 | 17.77 ms | 0.56 | 2789.5 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 156 | 821.73 ms | 0.56 | 18231.5 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 505,681 | 0.03 ms | 0.56 | 2033.4 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 2,880,148 | 0.82 ms | 0.56 | 2221.7 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 1,530,543 | 0.79 ms | 0.00 | 2437.4 MB | 7.05 MB | PASS |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 1,955,589 | 1.56 ms | 0.56 | 3182.7 MB | 0.00 MB | PASS |
-| `gpu_loader.perturbation_sets` | `cscm-zarr` | 392,265 | 0.92 ms | 0.56 | 3182.7 MB | 0.00 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 2,192,778 | 0.03 ms | 0.56 | 3281.7 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 2,735,770 | 0.03 ms | 0.56 | 3281.7 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 229,956 | 17.69 ms | 0.56 | 4308.3 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-zarr` | 155 | 825.94 ms | 0.56 | 19750.3 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 523,309 | 0.03 ms | 0.56 | 180.3 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 2,877,557 | 0.81 ms | 0.56 | 368.7 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 1,501,250 | 0.79 ms | 0.00 | 584.4 MB | 7.05 MB | PASS |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 1,932,192 | 1.56 ms | 0.56 | 1329.7 MB | 0.00 MB | PASS |
+| `gpu_loader.perturbation_sets` | `sscm-h5ad` | 395,424 | 0.90 ms | 0.56 | 1338.5 MB | 0.00 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 2,145,870 | 0.03 ms | 0.56 | 1833.3 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 2,741,895 | 0.03 ms | 0.56 | 1833.3 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 229,432 | 17.77 ms | 0.56 | 2789.5 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 156 | 821.73 ms | 0.56 | 18231.5 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 505,681 | 0.03 ms | 0.56 | 2033.4 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 2,880,148 | 0.82 ms | 0.56 | 2221.7 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 1,530,543 | 0.79 ms | 0.00 | 2437.4 MB | 7.05 MB | PASS |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 1,955,589 | 1.56 ms | 0.56 | 3182.7 MB | 0.00 MB | PASS |
+| `gpu_loader.perturbation_sets` | `sscm-zarr` | 392,265 | 0.92 ms | 0.56 | 3182.7 MB | 0.00 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 2,192,778 | 0.03 ms | 0.56 | 3281.7 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 2,735,770 | 0.03 ms | 0.56 | 3281.7 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 229,956 | 17.69 ms | 0.56 | 4308.3 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-zarr` | 155 | 825.94 ms | 0.56 | 19750.3 MB | 0.00 MB | PASS |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 5,464 | 0.28 ms | 0.00 | 3.9 MB | 2.05 MB | PASS |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 5,967 | 2.76 ms | 0.00 | 64.0 MB | 32.77 MB | PASS |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 6,112 | 11.06 ms | 0.00 | 257.8 MB | 135.14 MB | PASS |
@@ -791,56 +791,56 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `de.wilcoxon_cluster_vs_rest` | `warm` | `csr-mem` | 3.534 s | 1.00x | 817.5 MB | — | PASS |
 | `de.wilcoxon_pert_vs_control` | `warm` | `csr-mem` | 26.764 s | 1.00x | 4232.7 MB | — | PASS |
 | `de.wilcoxon_pert_vs_rest` | `warm` | `csr-mem` | 26.619 s | 1.00x | 6273.2 MB | — | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-h5ad` | 654.2 ms | 0.10x | 300.2 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-h5ad` | 1.893 s | 0.08x | 404.8 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-h5ad` | 719.1 ms | 0.07x | 166.6 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-h5ad` | 4.66 ms | 0.00x | 0.0 MB | prop=0.011 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-h5ad` | 5.50 ms | 0.90x | 0.0 MB | prop=0.039 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 9.67 ms | 0.14x | 2.4 MB | prop=0.069 | PASS |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-h5ad` | 2.826 s | 0.45x | 1862.3 MB | — | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-h5ad` | 309.3 ms | 0.03x | 0.0 MB | R/L=0.84, norm/raw=1.04x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-h5ad` | 367.8 ms | 0.04x | 0.0 MB | R/L=0.84 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-h5ad` | 6.27 ms | 0.45x | 0.0 MB | prop=0.017 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 19.0 ms | 0.05x | 0.0 MB | prop=0.052 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-h5ad` | 1.890 s | 0.19x | 175.8 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-h5ad` | 2.227 s | 0.22x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-h5ad` | 1.149 s | 0.11x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-h5ad` | 2.377 s | 0.24x | 165.4 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-h5ad` | 5.233 s | 2.02x | 2482.9 MB | — | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-h5ad` | 569.7 ms | 0.06x | 122.1 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-h5ad` | 298.6 ms | 0.48x | 0.0 MB | producer=275.2 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-h5ad` | 2.170 s | 3.45x | 0.0 MB | amp=0.97x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-h5ad` | 583.6 ms | 0.06x | 122.1 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-h5ad` | 344.5 ms | 0.54x | 0.0 MB | producer=327.5 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-h5ad` | 2.248 s | 3.51x | 0.0 MB | amp=0.97x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 1.927 s | 0.55x | 1094.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-h5ad` | 2.258 s | 0.08x | 1098.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-h5ad` | 2.090 s | 0.08x | 1057.3 MB | — | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-zarr` | 888.9 ms | 0.13x | 301.3 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-zarr` | 2.294 s | 0.10x | 404.7 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-zarr` | 927.6 ms | 0.10x | 170.6 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-zarr` | 4.68 ms | 0.00x | 0.0 MB | prop=0.011 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-zarr` | 5.19 ms | 0.85x | 0.0 MB | prop=0.037 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 10.8 ms | 0.16x | 0.0 MB | prop=0.076 | PASS |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-zarr` | 2.846 s | 0.46x | 1862.6 MB | — | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-zarr` | 314.4 ms | 0.03x | 0.0 MB | R/L=0.89, norm/raw=1.06x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-zarr` | 355.0 ms | 0.04x | 0.0 MB | R/L=0.89 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-zarr` | 6.25 ms | 0.45x | 0.0 MB | prop=0.018 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 17.8 ms | 0.04x | 0.0 MB | prop=0.050 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-zarr` | 1.869 s | 0.19x | 164.4 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-zarr` | 2.224 s | 0.22x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-zarr` | 1.170 s | 0.12x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-zarr` | 2.325 s | 0.23x | 165.1 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-zarr` | 5.185 s | 2.00x | 2482.8 MB | — | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-zarr` | 572.7 ms | 0.06x | 122.1 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-zarr` | 297.9 ms | 0.47x | 0.0 MB | producer=274.1 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-zarr` | >=26.003 s | 41.38x | 0.0 MB | amp=1.00x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-zarr` | 604.2 ms | 0.06x | 122.1 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-zarr` | 338.6 ms | 0.53x | 0.0 MB | producer=328.1 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-zarr` | >=25.858 s | 40.32x | 0.0 MB | amp=1.00x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 1.910 s | 0.54x | 1094.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-zarr` | 2.268 s | 0.08x | 1098.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-zarr` | 2.057 s | 0.08x | 1057.3 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-h5ad` | 654.2 ms | 0.10x | 300.2 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-h5ad` | 1.893 s | 0.08x | 404.8 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-h5ad` | 719.1 ms | 0.07x | 166.6 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-h5ad` | 4.66 ms | 0.00x | 0.0 MB | prop=0.011 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-h5ad` | 5.50 ms | 0.90x | 0.0 MB | prop=0.039 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 9.67 ms | 0.14x | 2.4 MB | prop=0.069 | PASS |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-h5ad` | 2.826 s | 0.45x | 1862.3 MB | — | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-h5ad` | 309.3 ms | 0.03x | 0.0 MB | R/L=0.84, norm/raw=1.04x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-h5ad` | 367.8 ms | 0.04x | 0.0 MB | R/L=0.84 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-h5ad` | 6.27 ms | 0.45x | 0.0 MB | prop=0.017 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 19.0 ms | 0.05x | 0.0 MB | prop=0.052 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-h5ad` | 1.890 s | 0.19x | 175.8 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-h5ad` | 2.227 s | 0.22x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-h5ad` | 1.149 s | 0.11x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-h5ad` | 2.377 s | 0.24x | 165.4 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-h5ad` | 5.233 s | 2.02x | 2482.9 MB | — | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-h5ad` | 569.7 ms | 0.06x | 122.1 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-h5ad` | 298.6 ms | 0.48x | 0.0 MB | producer=275.2 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-h5ad` | 2.170 s | 3.45x | 0.0 MB | amp=0.97x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-h5ad` | 583.6 ms | 0.06x | 122.1 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-h5ad` | 344.5 ms | 0.54x | 0.0 MB | producer=327.5 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-h5ad` | 2.248 s | 3.51x | 0.0 MB | amp=0.97x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 1.927 s | 0.55x | 1094.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-h5ad` | 2.258 s | 0.08x | 1098.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-h5ad` | 2.090 s | 0.08x | 1057.3 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-zarr` | 888.9 ms | 0.13x | 301.3 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-zarr` | 2.294 s | 0.10x | 404.7 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-zarr` | 927.6 ms | 0.10x | 170.6 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-zarr` | 4.68 ms | 0.00x | 0.0 MB | prop=0.011 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-zarr` | 5.19 ms | 0.85x | 0.0 MB | prop=0.037 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 10.8 ms | 0.16x | 0.0 MB | prop=0.076 | PASS |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-zarr` | 2.846 s | 0.46x | 1862.6 MB | — | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-zarr` | 314.4 ms | 0.03x | 0.0 MB | R/L=0.89, norm/raw=1.06x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-zarr` | 355.0 ms | 0.04x | 0.0 MB | R/L=0.89 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-zarr` | 6.25 ms | 0.45x | 0.0 MB | prop=0.018 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 17.8 ms | 0.04x | 0.0 MB | prop=0.050 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-zarr` | 1.869 s | 0.19x | 164.4 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-zarr` | 2.224 s | 0.22x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-zarr` | 1.170 s | 0.12x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-zarr` | 2.325 s | 0.23x | 165.1 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-zarr` | 5.185 s | 2.00x | 2482.8 MB | — | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-zarr` | 572.7 ms | 0.06x | 122.1 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-zarr` | 297.9 ms | 0.47x | 0.0 MB | producer=274.1 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-zarr` | >=26.003 s | 41.38x | 0.0 MB | amp=1.00x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-zarr` | 604.2 ms | 0.06x | 122.1 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-zarr` | 338.6 ms | 0.53x | 0.0 MB | producer=328.1 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-zarr` | >=25.858 s | 40.32x | 0.0 MB | amp=1.00x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 1.910 s | 0.54x | 1094.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-zarr` | 2.268 s | 0.08x | 1098.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-zarr` | 2.057 s | 0.08x | 1057.3 MB | — | PASS |
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-gather` | 177.8 ms | 0.28x | 0.0 MB | producer=150.0 ms | PASS |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-gather` | 188.1 ms | 0.29x | 0.0 MB | producer=162.4 ms, scale_hvg=763 MB | PASS |
 | `curation.shuffle_subset_80pct` | `warm` | `csr-h5ad` | 14.944 s | 2.24x | 4073.8 MB | — | PASS |
@@ -1084,46 +1084,46 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.single_low` | `warm` | `csr-mem` | 575.6 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_dense_norm` | `warm` | `csr-mem` | 755.5 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_sparse_raw` | `warm` | `csr-mem` | 817.3 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-h5ad` | 502.5 ms | 0.26x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-h5ad` | 897.2 ms | 0.47x | 165.8 MB | amp=1.00x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-h5ad` | 417.3 ms | 0.06x | 0.0 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-h5ad` | 839.9 ms | 0.11x | 164.5 MB | amp=1.00x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-h5ad` | 140.9 ms | 0.14x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 187.3 ms | 0.09x | 0.0 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-h5ad` | 157.4 ms | 0.20x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-h5ad` | 349.9 ms | 0.09x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-h5ad` | 298.7 ms | 0.03x | 0.0 MB | norm/raw=1.04x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-h5ad` | 57.5 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-h5ad` | 458.9 ms | 0.79x | 166.6 MB | amp=1.00x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-h5ad` | 57.5 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-h5ad` | 456.5 ms | 0.79x | 166.6 MB | amp=1.00x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-h5ad` | 57.3 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-h5ad` | 458.7 ms | 0.80x | 166.6 MB | amp=1.00x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-h5ad` | 121.6 ms | 0.16x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-h5ad` | 524.0 ms | 0.69x | 142.6 MB | amp=1.00x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-h5ad` | 172.9 ms | 0.21x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-h5ad` | 573.6 ms | 0.70x | 147.3 MB | amp=1.00x | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-zarr` | 505.4 ms | 0.26x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-zarr` | 878.3 ms | 0.46x | 165.9 MB | amp=1.01x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-zarr` | 424.2 ms | 0.06x | 0.0 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-zarr` | 812.4 ms | 0.11x | 164.8 MB | amp=1.01x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-zarr` | 142.0 ms | 0.14x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 189.0 ms | 0.09x | 0.0 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-zarr` | 154.6 ms | 0.20x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-zarr` | 348.0 ms | 0.09x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-zarr` | 297.8 ms | 0.03x | 0.0 MB | norm/raw=1.06x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-zarr` | 57.9 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-zarr` | 436.7 ms | 0.75x | 166.7 MB | amp=1.01x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-zarr` | 58.0 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-zarr` | 442.1 ms | 0.77x | 166.8 MB | amp=1.01x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-zarr` | 57.6 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-zarr` | 440.1 ms | 0.76x | 166.6 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-zarr` | 121.9 ms | 0.16x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-zarr` | 515.6 ms | 0.68x | 142.6 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-zarr` | 172.3 ms | 0.21x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-zarr` | 558.7 ms | 0.68x | 147.3 MB | amp=1.01x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-h5ad` | 502.5 ms | 0.26x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-h5ad` | 897.2 ms | 0.47x | 165.8 MB | amp=1.00x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-h5ad` | 417.3 ms | 0.06x | 0.0 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-h5ad` | 839.9 ms | 0.11x | 164.5 MB | amp=1.00x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-h5ad` | 140.9 ms | 0.14x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 187.3 ms | 0.09x | 0.0 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-h5ad` | 157.4 ms | 0.20x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-h5ad` | 349.9 ms | 0.09x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-h5ad` | 298.7 ms | 0.03x | 0.0 MB | norm/raw=1.04x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-h5ad` | 57.5 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-h5ad` | 458.9 ms | 0.79x | 166.6 MB | amp=1.00x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-h5ad` | 57.5 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-h5ad` | 456.5 ms | 0.79x | 166.6 MB | amp=1.00x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-h5ad` | 57.3 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-h5ad` | 458.7 ms | 0.80x | 166.6 MB | amp=1.00x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-h5ad` | 121.6 ms | 0.16x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-h5ad` | 524.0 ms | 0.69x | 142.6 MB | amp=1.00x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-h5ad` | 172.9 ms | 0.21x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-h5ad` | 573.6 ms | 0.70x | 147.3 MB | amp=1.00x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-zarr` | 505.4 ms | 0.26x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-zarr` | 878.3 ms | 0.46x | 165.9 MB | amp=1.01x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-zarr` | 424.2 ms | 0.06x | 0.0 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-zarr` | 812.4 ms | 0.11x | 164.8 MB | amp=1.01x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-zarr` | 142.0 ms | 0.14x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 189.0 ms | 0.09x | 0.0 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-zarr` | 154.6 ms | 0.20x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-zarr` | 348.0 ms | 0.09x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-zarr` | 297.8 ms | 0.03x | 0.0 MB | norm/raw=1.06x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-zarr` | 57.9 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-zarr` | 436.7 ms | 0.75x | 166.7 MB | amp=1.01x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-zarr` | 58.0 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-zarr` | 442.1 ms | 0.77x | 166.8 MB | amp=1.01x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-zarr` | 57.6 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-zarr` | 440.1 ms | 0.76x | 166.6 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-zarr` | 121.9 ms | 0.16x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-zarr` | 515.6 ms | 0.68x | 142.6 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-zarr` | 172.3 ms | 0.21x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-zarr` | 558.7 ms | 0.68x | 147.3 MB | amp=1.01x | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-gather` | 11.316 s | 1.00x | 5362.1 MB | eager_float32_copy | PASS |
 | `subset.all_obs_norm_hvg` | `warm` | `csr-gather` | 126.9 ms | 0.07x | 0.0 MB | — | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-h5ad` | 12.519 s | 1.10x | 5362.9 MB | eager_float32_copy | PASS |
@@ -1306,12 +1306,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 |---|---:|---|---:|---:|---:|---|:---:|
 | `diagnostic.random_1pct_rows` | `warm` | `csr-mem` | 13.0 ms | 1.00x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-mem` | >=24.654 s | 1.00x | 234.8 MB | — | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-h5ad` | 9.90 ms | 0.76x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-h5ad` | >=15.512 s | 0.63x | 158.4 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-h5ad` | >=16.188 s | 0.66x | 325.4 MB | amp=1.00x | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-zarr` | 9.74 ms | 0.75x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-zarr` | >=15.636 s | 0.63x | 158.4 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-zarr` | >=16.473 s | 0.67x | 325.4 MB | amp=1.01x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-h5ad` | 9.90 ms | 0.76x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-h5ad` | >=15.512 s | 0.63x | 158.4 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-h5ad` | >=16.188 s | 0.66x | 325.4 MB | amp=1.00x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-zarr` | 9.74 ms | 0.75x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-zarr` | >=15.636 s | 0.63x | 158.4 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-zarr` | >=16.473 s | 0.67x | 325.4 MB | amp=1.01x | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-gather` | 2.39 ms | 0.18x | 0.0 MB | — | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-h5ad` | 97.9 ms | 7.52x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-h5ad` | >=73.496 s | 2.98x | 2526.0 MB | — | PASS |
@@ -1385,8 +1385,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 64.01 | 128.02 | 12.97x | 5033.2 MB | 1.631 s | 9.931 s |
-| `cscm-h5ad` | 6.50 | 6.50 | 1.32x | 245.4 MB | 265.0 ms | 4.330 s |
-| `cscm-zarr` | 6.38 | 6.38 | 1.29x | 348.3 MB | 219.1 ms | 7.192 s |
+| `sscm-h5ad` | 6.50 | 6.50 | 1.32x | 245.4 MB | 265.0 ms | 4.330 s |
+| `sscm-zarr` | 6.38 | 6.38 | 1.29x | 348.3 MB | 219.1 ms | 7.192 s |
 | `csr-gather` | 64.01 | 128.02 | 12.97x | 5015.8 MB | 1.609 s | 12.647 s |
 | `csr-h5ad` | 64.23 | 128.46 | 13.01x | 5015.8 MB | 2.370 s | 10.466 s |
 | `csr-zarr` | 64.02 | 128.05 | 12.97x | 5747.3 MB | 5.435 s | 14.288 s |
@@ -1418,40 +1418,40 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.cluster_norm_hvg` | `warm` | `csr-mem` | 53.3 ms | 1.00x | 105.6 MB | — | PASS |
 | `subset.random_4096` | `warm` | `csr-mem` | 45.0 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.random_1000` | `warm` | `csr-mem` | 12.2 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 4.330 s | 0.44x | 5264.2 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 265.0 ms | 0.16x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 546.3 ms | 0.33x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-h5ad` | 1.539 s | 0.65x | 0.0 MB | producer=1.538 s, rho=1.000, rho=0.9996<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-h5ad` | 8.810 s | 3.71x | 0.0 MB | rho=1.000, amp=0.97x, rho=0.9996<=1.05 | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-h5ad` | 894.0 ms | 0.66x | 248.7 MB | producer=640.6 ms, rho=1.000, rho=0.9999<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-h5ad` | 3.570 s | 2.62x | 246.4 MB | rho=1.000, amp=0.97x, rho=0.9999<=1.05 | PASS |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 27.2 ms | 0.51x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 492.6 ms | 9.30x | 25.7 MB | amp=0.58x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 17.0 ms | 0.54x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 327.6 ms | 10.52x | 0.0 MB | amp=0.29x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 9.33 ms | 0.18x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 316.3 ms | 5.93x | 0.0 MB | amp=0.29x | PASS |
-| `subset.random_4096` | `warm` | `cscm-h5ad` | 30.8 ms | 0.68x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-h5ad` | 465.5 ms | 10.35x | 0.0 MB | amp=0.54x | PASS |
-| `subset.random_1000` | `warm` | `cscm-h5ad` | 10.4 ms | 0.85x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-h5ad` | 220.4 ms | 18.03x | 0.0 MB | amp=0.21x | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 7.192 s | 0.72x | 5268.4 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 219.1 ms | 0.13x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 513.6 ms | 0.31x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-zarr` | 1.507 s | 0.63x | 0.0 MB | producer=1.501 s, rho=1.000, rho=0.9996<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-zarr` | >=158.624 s | 66.79x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-zarr` | 877.4 ms | 0.65x | 207.5 MB | producer=621.1 ms, rho=1.000, rho=0.9999<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-zarr` | >=54.163 s | 39.82x | 213.5 MB | amp=1.00x | PASS |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 37.3 ms | 0.70x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 2.181 s | 41.16x | 18.1 MB | amp=1.00x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 22.7 ms | 0.73x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 1.705 s | 54.73x | 0.0 MB | amp=1.00x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 12.0 ms | 0.22x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 1.704 s | 31.95x | 0.0 MB | amp=1.00x | PASS |
-| `subset.random_4096` | `warm` | `cscm-zarr` | 32.8 ms | 0.73x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-zarr` | 2.285 s | 50.81x | 0.0 MB | amp=1.00x | PASS |
-| `subset.random_1000` | `warm` | `cscm-zarr` | 10.3 ms | 0.84x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-zarr` | 1.331 s | 108.95x | 0.0 MB | amp=1.00x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 4.330 s | 0.44x | 5264.2 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 265.0 ms | 0.16x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 546.3 ms | 0.33x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-h5ad` | 1.539 s | 0.65x | 0.0 MB | producer=1.538 s, rho=1.000, rho=0.9996<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-h5ad` | 8.810 s | 3.71x | 0.0 MB | rho=1.000, amp=0.97x, rho=0.9996<=1.05 | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-h5ad` | 894.0 ms | 0.66x | 248.7 MB | producer=640.6 ms, rho=1.000, rho=0.9999<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-h5ad` | 3.570 s | 2.62x | 246.4 MB | rho=1.000, amp=0.97x, rho=0.9999<=1.05 | PASS |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 27.2 ms | 0.51x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 492.6 ms | 9.30x | 25.7 MB | amp=0.58x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 17.0 ms | 0.54x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 327.6 ms | 10.52x | 0.0 MB | amp=0.29x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 9.33 ms | 0.18x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 316.3 ms | 5.93x | 0.0 MB | amp=0.29x | PASS |
+| `subset.random_4096` | `warm` | `sscm-h5ad` | 30.8 ms | 0.68x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-h5ad` | 465.5 ms | 10.35x | 0.0 MB | amp=0.54x | PASS |
+| `subset.random_1000` | `warm` | `sscm-h5ad` | 10.4 ms | 0.85x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-h5ad` | 220.4 ms | 18.03x | 0.0 MB | amp=0.21x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 7.192 s | 0.72x | 5268.4 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 219.1 ms | 0.13x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 513.6 ms | 0.31x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-zarr` | 1.507 s | 0.63x | 0.0 MB | producer=1.501 s, rho=1.000, rho=0.9996<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-zarr` | >=158.624 s | 66.79x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-zarr` | 877.4 ms | 0.65x | 207.5 MB | producer=621.1 ms, rho=1.000, rho=0.9999<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-zarr` | >=54.163 s | 39.82x | 213.5 MB | amp=1.00x | PASS |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 37.3 ms | 0.70x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 2.181 s | 41.16x | 18.1 MB | amp=1.00x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 22.7 ms | 0.73x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 1.705 s | 54.73x | 0.0 MB | amp=1.00x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 12.0 ms | 0.22x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 1.704 s | 31.95x | 0.0 MB | amp=1.00x | PASS |
+| `subset.random_4096` | `warm` | `sscm-zarr` | 32.8 ms | 0.73x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-zarr` | 2.285 s | 50.81x | 0.0 MB | amp=1.00x | PASS |
+| `subset.random_1000` | `warm` | `sscm-zarr` | 10.3 ms | 0.84x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-zarr` | 1.331 s | 108.95x | 0.0 MB | amp=1.00x | PASS |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 12.647 s | 1.27x | 5521.3 MB | — | PASS |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 1.609 s | 0.99x | 0.0 MB | — | PASS |
 | `batch.epoch_hvg_256` | `warm` | `csr-gather` | 642.3 ms | 0.27x | 0.0 MB | producer=614.6 ms, rho=1.000, rho=0.9996<=1.05 | PASS |
@@ -1618,26 +1618,26 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_loader.tokens_4096` | `csr-mem` | 55,097 | 2.81 ms | 0.00 | 48.0 MB | 33.57 MB | PASS |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 122,545 | 18.49 ms | 0.00 | 704.0 MB | 32.77 MB | PASS |
 | `gpu_train.token_transformer` | `csr-mem` | 161 | 795.17 ms | 0.00 | 16435.9 MB | 1.05 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 502,408 | 0.03 ms | 0.79 | 259.3 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 3,667,591 | 0.51 ms | 0.79 | 447.8 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 1,476,126 | 0.49 ms | 0.00 | 676.1 MB | 10.34 MB | PASS |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 557,559 | 6.80 ms | 0.79 | 6317.8 MB | 0.00 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 1,770,891 | 0.03 ms | 0.79 | 7146.3 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 2,215,758 | 0.03 ms | 0.79 | 7146.3 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 239,033 | 17.02 ms | 0.78 | 8360.8 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 498,106 | 0.03 ms | 0.79 | 7346.8 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 3,660,187 | 0.51 ms | 0.79 | 7535.3 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 1,442,529 | 0.50 ms | 0.00 | 7763.6 MB | 10.34 MB | PASS |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 556,559 | 6.81 ms | 0.79 | 13405.3 MB | 0.00 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 1,865,844 | 0.03 ms | 0.79 | 13405.3 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 2,207,794 | 0.03 ms | 0.79 | 13405.3 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 236,915 | 17.09 ms | 0.78 | 14923.8 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 502,408 | 0.03 ms | 0.79 | 259.3 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 3,667,591 | 0.51 ms | 0.79 | 447.8 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 1,476,126 | 0.49 ms | 0.00 | 676.1 MB | 10.34 MB | PASS |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 557,559 | 6.80 ms | 0.79 | 6317.8 MB | 0.00 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 1,770,891 | 0.03 ms | 0.79 | 7146.3 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 2,215,758 | 0.03 ms | 0.79 | 7146.3 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 239,033 | 17.02 ms | 0.78 | 8360.8 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 498,106 | 0.03 ms | 0.79 | 7346.8 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 3,660,187 | 0.51 ms | 0.79 | 7535.3 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 1,442,529 | 0.50 ms | 0.00 | 7763.6 MB | 10.34 MB | PASS |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 556,559 | 6.81 ms | 0.79 | 13405.3 MB | 0.00 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 1,865,844 | 0.03 ms | 0.79 | 13405.3 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 2,207,794 | 0.03 ms | 0.79 | 13405.3 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 236,915 | 17.09 ms | 0.78 | 14923.8 MB | 0.00 MB | PASS |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 6,986 | 0.29 ms | 0.00 | 13596.9 MB | 2.05 MB | PASS |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 8,043 | 2.81 ms | 0.00 | 13657.0 MB | 32.77 MB | PASS |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 4,460 | 80.53 ms | 0.00 | 15487.0 MB | 992.97 MB | PASS |
 | `gpu_train.count_vae_epoch` | `csr-h5ad` | 7,735 | 529.34 ms | 0.00 | 14957.3 MB | 32.77 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 164 | 779.39 ms | 0.78 | 16696.3 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-zarr` | 164 | 781.59 ms | 0.78 | 16696.3 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 164 | 779.39 ms | 0.78 | 16696.3 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-zarr` | 164 | 781.59 ms | 0.78 | 16696.3 MB | 0.00 MB | PASS |
 
 ### 2.4 Tier B — Tie-Breakers (`curation.*`, `stats.*`, `linalg.*`, `transforms.*`, `de.*`)
 
@@ -1662,48 +1662,48 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `transforms.zscore_spmm_64` | `warm` | `csr-mem` | >=10.000 s | 1.00x | 2612.0 MB | — | — |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-mem` | 429.1 ms | 1.00x | 0.0 MB | producer=404.4 ms, scale_hvg=763 MB | PASS |
 | `de.wilcoxon_cluster_vs_rest` | `warm` | `csr-mem` | 6.101 s | 1.00x | 1186.8 MB | — | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-h5ad` | 924.9 ms | 0.13x | 442.0 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-h5ad` | 2.590 s | 0.10x | 549.6 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-h5ad` | 838.5 ms | 0.09x | 245.0 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-h5ad` | 7.19 ms | 0.01x | 0.0 MB | prop=0.010 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-h5ad` | 7.61 ms | 1.14x | 0.0 MB | prop=0.036 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 17.2 ms | 0.25x | 0.5 MB | prop=0.081 | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-h5ad` | 399.0 ms | 0.04x | 0.0 MB | R/L=0.78, norm/raw=1.14x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-h5ad` | 510.0 ms | 0.05x | 0.0 MB | R/L=0.78 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-h5ad` | 7.62 ms | 0.33x | 0.0 MB | prop=0.015 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 20.9 ms | 0.05x | 0.0 MB | prop=0.041 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-h5ad` | 1.629 s | 0.54x | 170.0 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-h5ad` | 693.7 ms | 0.07x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-h5ad` | 1.225 s | 0.12x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-h5ad` | 1.529 s | 0.53x | 161.6 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-h5ad` | 704.8 ms | 0.07x | 151.7 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-h5ad` | 250.1 ms | 0.60x | 0.0 MB | producer=220.4 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-h5ad` | 2.567 s | 6.14x | 0.0 MB | amp=0.97x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-h5ad` | 711.3 ms | 0.07x | 122.1 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-h5ad` | 267.7 ms | 0.62x | 0.0 MB | producer=238.6 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-h5ad` | 2.516 s | 5.86x | 0.0 MB | amp=0.97x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 2.015 s | 0.33x | 1099.9 MB | — | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-zarr` | 1.108 s | 0.16x | 445.8 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-zarr` | 2.946 s | 0.12x | 606.6 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-zarr` | 1.166 s | 0.12x | 249.0 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-zarr` | 7.56 ms | 0.01x | 0.0 MB | prop=0.011 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-zarr` | 7.59 ms | 1.13x | 0.0 MB | prop=0.036 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 17.1 ms | 0.24x | 0.0 MB | prop=0.080 | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-zarr` | 372.3 ms | 0.04x | 0.0 MB | R/L=0.73, norm/raw=1.09x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-zarr` | 507.7 ms | 0.05x | 0.0 MB | R/L=0.73 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-zarr` | 7.55 ms | 0.32x | 0.0 MB | prop=0.015 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 20.6 ms | 0.05x | 0.0 MB | prop=0.041 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-zarr` | 1.548 s | 0.51x | 163.2 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-zarr` | 689.0 ms | 0.07x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-zarr` | 1.233 s | 0.12x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-zarr` | 1.546 s | 0.53x | 163.2 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-zarr` | 664.6 ms | 0.07x | 122.1 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-zarr` | 257.5 ms | 0.62x | 0.0 MB | producer=219.7 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-zarr` | >=26.938 s | 64.41x | 0.0 MB | amp=1.00x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-zarr` | 675.3 ms | 0.07x | 122.1 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-zarr` | 271.6 ms | 0.63x | 0.0 MB | producer=234.3 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-zarr` | >=27.246 s | 63.49x | 0.0 MB | amp=1.00x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 2.027 s | 0.33x | 1098.5 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-h5ad` | 924.9 ms | 0.13x | 442.0 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-h5ad` | 2.590 s | 0.10x | 549.6 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-h5ad` | 838.5 ms | 0.09x | 245.0 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-h5ad` | 7.19 ms | 0.01x | 0.0 MB | prop=0.010 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-h5ad` | 7.61 ms | 1.14x | 0.0 MB | prop=0.036 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 17.2 ms | 0.25x | 0.5 MB | prop=0.081 | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-h5ad` | 399.0 ms | 0.04x | 0.0 MB | R/L=0.78, norm/raw=1.14x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-h5ad` | 510.0 ms | 0.05x | 0.0 MB | R/L=0.78 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-h5ad` | 7.62 ms | 0.33x | 0.0 MB | prop=0.015 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 20.9 ms | 0.05x | 0.0 MB | prop=0.041 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-h5ad` | 1.629 s | 0.54x | 170.0 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-h5ad` | 693.7 ms | 0.07x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-h5ad` | 1.225 s | 0.12x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-h5ad` | 1.529 s | 0.53x | 161.6 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-h5ad` | 704.8 ms | 0.07x | 151.7 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-h5ad` | 250.1 ms | 0.60x | 0.0 MB | producer=220.4 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-h5ad` | 2.567 s | 6.14x | 0.0 MB | amp=0.97x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-h5ad` | 711.3 ms | 0.07x | 122.1 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-h5ad` | 267.7 ms | 0.62x | 0.0 MB | producer=238.6 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-h5ad` | 2.516 s | 5.86x | 0.0 MB | amp=0.97x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 2.015 s | 0.33x | 1099.9 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-zarr` | 1.108 s | 0.16x | 445.8 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-zarr` | 2.946 s | 0.12x | 606.6 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-zarr` | 1.166 s | 0.12x | 249.0 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-zarr` | 7.56 ms | 0.01x | 0.0 MB | prop=0.011 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-zarr` | 7.59 ms | 1.13x | 0.0 MB | prop=0.036 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 17.1 ms | 0.24x | 0.0 MB | prop=0.080 | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-zarr` | 372.3 ms | 0.04x | 0.0 MB | R/L=0.73, norm/raw=1.09x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-zarr` | 507.7 ms | 0.05x | 0.0 MB | R/L=0.73 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-zarr` | 7.55 ms | 0.32x | 0.0 MB | prop=0.015 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 20.6 ms | 0.05x | 0.0 MB | prop=0.041 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-zarr` | 1.548 s | 0.51x | 163.2 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-zarr` | 689.0 ms | 0.07x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-zarr` | 1.233 s | 0.12x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-zarr` | 1.546 s | 0.53x | 163.2 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-zarr` | 664.6 ms | 0.07x | 122.1 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-zarr` | 257.5 ms | 0.62x | 0.0 MB | producer=219.7 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-zarr` | >=26.938 s | 64.41x | 0.0 MB | amp=1.00x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-zarr` | 675.3 ms | 0.07x | 122.1 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-zarr` | 271.6 ms | 0.63x | 0.0 MB | producer=234.3 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-zarr` | >=27.246 s | 63.49x | 0.0 MB | amp=1.00x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 2.027 s | 0.33x | 1098.5 MB | — | PASS |
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-gather` | 151.4 ms | 0.36x | 0.0 MB | producer=126.1 ms | PASS |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-gather` | 162.5 ms | 0.38x | 0.0 MB | producer=136.4 ms, scale_hvg=763 MB | PASS |
 | `curation.shuffle_subset_80pct` | `warm` | `csr-h5ad` | 15.829 s | 2.28x | 3986.5 MB | — | PASS |
@@ -1911,44 +1911,44 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.single_low` | `warm` | `csr-mem` | 623.6 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_dense_norm` | `warm` | `csr-mem` | 648.7 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_sparse_raw` | `warm` | `csr-mem` | 675.9 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-h5ad` | 212.1 ms | 0.23x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-h5ad` | 762.6 ms | 0.83x | 182.2 MB | amp=1.00x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-h5ad` | 212.3 ms | 0.21x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 687.8 ms | 0.18x | 238.0 MB | — | PASS |
-| `stats.grouped_pseudobulk_sum` | `warm` | `cscm-h5ad` | 425.9 ms | 0.75x | 443.3 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-h5ad` | 87.9 ms | 0.13x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-h5ad` | 164.9 ms | 0.15x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-h5ad` | 350.3 ms | 0.04x | 0.0 MB | norm/raw=1.14x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-h5ad` | 48.4 ms | 0.08x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-h5ad` | 602.2 ms | 0.96x | 245.0 MB | amp=1.00x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-h5ad` | 48.2 ms | 0.08x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-h5ad` | 601.1 ms | 0.96x | 245.0 MB | amp=1.00x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-h5ad` | 48.2 ms | 0.08x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-h5ad` | 601.0 ms | 0.96x | 245.0 MB | amp=1.00x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-h5ad` | 76.9 ms | 0.12x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-h5ad` | 627.9 ms | 0.97x | 220.9 MB | amp=1.00x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-h5ad` | 109.8 ms | 0.16x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-h5ad` | 662.8 ms | 0.98x | 243.5 MB | amp=1.00x | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-zarr` | 221.2 ms | 0.24x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-zarr` | 735.1 ms | 0.80x | 183.3 MB | amp=1.00x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-zarr` | 212.6 ms | 0.21x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 687.1 ms | 0.18x | 240.0 MB | — | PASS |
-| `stats.grouped_pseudobulk_sum` | `warm` | `cscm-zarr` | 433.3 ms | 0.77x | 443.3 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-zarr` | 87.5 ms | 0.13x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-zarr` | 164.5 ms | 0.15x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-zarr` | 343.2 ms | 0.03x | 0.0 MB | norm/raw=1.09x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-zarr` | 48.3 ms | 0.08x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-zarr` | 577.6 ms | 0.92x | 246.1 MB | amp=1.01x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-zarr` | 48.1 ms | 0.08x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-zarr` | 573.5 ms | 0.92x | 261.3 MB | amp=1.01x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-zarr` | 48.7 ms | 0.08x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-zarr` | 572.9 ms | 0.92x | 245.3 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-zarr` | 79.7 ms | 0.12x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-zarr` | 597.7 ms | 0.92x | 221.0 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-zarr` | 110.3 ms | 0.16x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-zarr` | 628.9 ms | 0.93x | 253.8 MB | amp=1.01x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-h5ad` | 212.1 ms | 0.23x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-h5ad` | 762.6 ms | 0.83x | 182.2 MB | amp=1.00x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-h5ad` | 212.3 ms | 0.21x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 687.8 ms | 0.18x | 238.0 MB | — | PASS |
+| `stats.grouped_pseudobulk_sum` | `warm` | `sscm-h5ad` | 425.9 ms | 0.75x | 443.3 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-h5ad` | 87.9 ms | 0.13x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-h5ad` | 164.9 ms | 0.15x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-h5ad` | 350.3 ms | 0.04x | 0.0 MB | norm/raw=1.14x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-h5ad` | 48.4 ms | 0.08x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-h5ad` | 602.2 ms | 0.96x | 245.0 MB | amp=1.00x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-h5ad` | 48.2 ms | 0.08x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-h5ad` | 601.1 ms | 0.96x | 245.0 MB | amp=1.00x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-h5ad` | 48.2 ms | 0.08x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-h5ad` | 601.0 ms | 0.96x | 245.0 MB | amp=1.00x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-h5ad` | 76.9 ms | 0.12x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-h5ad` | 627.9 ms | 0.97x | 220.9 MB | amp=1.00x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-h5ad` | 109.8 ms | 0.16x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-h5ad` | 662.8 ms | 0.98x | 243.5 MB | amp=1.00x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-zarr` | 221.2 ms | 0.24x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-zarr` | 735.1 ms | 0.80x | 183.3 MB | amp=1.00x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-zarr` | 212.6 ms | 0.21x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 687.1 ms | 0.18x | 240.0 MB | — | PASS |
+| `stats.grouped_pseudobulk_sum` | `warm` | `sscm-zarr` | 433.3 ms | 0.77x | 443.3 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-zarr` | 87.5 ms | 0.13x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-zarr` | 164.5 ms | 0.15x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-zarr` | 343.2 ms | 0.03x | 0.0 MB | norm/raw=1.09x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-zarr` | 48.3 ms | 0.08x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-zarr` | 577.6 ms | 0.92x | 246.1 MB | amp=1.01x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-zarr` | 48.1 ms | 0.08x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-zarr` | 573.5 ms | 0.92x | 261.3 MB | amp=1.01x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-zarr` | 48.7 ms | 0.08x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-zarr` | 572.9 ms | 0.92x | 245.3 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-zarr` | 79.7 ms | 0.12x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-zarr` | 597.7 ms | 0.92x | 221.0 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-zarr` | 110.3 ms | 0.16x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-zarr` | 628.9 ms | 0.93x | 253.8 MB | amp=1.01x | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-gather` | 11.531 s | 0.82x | 5703.8 MB | eager_float32_copy | PASS |
 | `subset.all_obs_norm_hvg` | `warm` | `csr-gather` | 63.4 ms | 0.07x | 0.0 MB | — | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-h5ad` | 12.821 s | 0.91x | 5705.8 MB | eager_float32_copy | PASS |
@@ -2120,10 +2120,10 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.markers_64_dense_norm` | `cold` | `bpcells-feature-h5` | 417.2 ms | 0.64x | 122.1 MB | amp=0.07x | PASS |
 | `feature_read.markers_64_sparse_raw` | `warm` | `bpcells-feature-h5` | 69.7 ms | 0.10x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_sparse_raw` | `cold` | `bpcells-feature-h5` | 237.9 ms | 0.35x | 0.0 MB | amp=0.07x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-h5ad` | 701.2 ms | 0.10x | 21.8 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-h5ad` | 1.241 s | 0.17x | 243.0 MB | amp=1.00x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-zarr` | 696.0 ms | 0.10x | 9.7 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-zarr` | 1.213 s | 0.17x | 258.1 MB | amp=1.01x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-h5ad` | 701.2 ms | 0.10x | 21.8 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-h5ad` | 1.241 s | 0.17x | 243.0 MB | amp=1.00x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-zarr` | 696.0 ms | 0.10x | 9.7 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-zarr` | 1.213 s | 0.17x | 258.1 MB | amp=1.01x | PASS |
 | `stats.full_qc_raw` | `warm` | `bpcells-cell` | 1.092 s | 0.15x | 132.0 MB | — | PASS |
 | `stats.full_qc_raw` | `cold` | `bpcells-cell` | 1.424 s | 0.20x | 16.7 MB | amp=1.00x | PASS |
 | `stats.full_qc_raw` | `warm` | `bpcells-feature` | 1.122 s | 0.16x | 172.1 MB | — | PASS |
@@ -2145,12 +2145,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 |---|---:|---|---:|---:|---:|---|:---:|
 | `diagnostic.random_1pct_rows` | `warm` | `csr-mem` | 11.0 ms | 1.00x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-mem` | >=169.700 s | 1.00x | 176.1 MB | — | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-h5ad` | 9.75 ms | 0.89x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-h5ad` | >=135.295 s | 0.80x | 102.5 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-h5ad` | >=142.191 s | 0.84x | 302.6 MB | amp=1.00x | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-zarr` | 10.1 ms | 0.92x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-zarr` | >=135.670 s | 0.80x | 102.5 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-zarr` | >=142.336 s | 0.84x | 303.7 MB | amp=1.01x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-h5ad` | 9.75 ms | 0.89x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-h5ad` | >=135.295 s | 0.80x | 102.5 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-h5ad` | >=142.191 s | 0.84x | 302.6 MB | amp=1.00x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-zarr` | 10.1 ms | 0.92x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-zarr` | >=135.670 s | 0.80x | 102.5 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-zarr` | >=142.336 s | 0.84x | 303.7 MB | amp=1.01x | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-gather` | 2.19 ms | 0.20x | 0.0 MB | — | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-h5ad` | 95.7 ms | 8.70x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-h5ad` | >=535.618 s | 3.16x | 2574.4 MB | — | PASS |
@@ -2207,8 +2207,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 64.00 | 128.01 | 10.19x | 1603.5 MB | 625.9 ms | 4.120 s |
-| `cscm-h5ad` | 7.32 | 7.32 | 1.17x | 88.7 MB | 184.6 ms | 1.695 s |
-| `cscm-zarr` | 6.83 | 6.83 | 1.09x | 172.3 MB | 156.4 ms | 2.800 s |
+| `sscm-h5ad` | 7.32 | 7.32 | 1.17x | 88.7 MB | 184.6 ms | 1.695 s |
+| `sscm-zarr` | 6.83 | 6.83 | 1.09x | 172.3 MB | 156.4 ms | 2.800 s |
 | `csr-gather` | 64.00 | 128.01 | 10.19x | 1587.1 MB | 612.9 ms | 4.023 s |
 | `csr-h5ad` | 64.62 | 129.24 | 10.29x | 1591.1 MB | 1.018 s | 3.521 s |
 | `csr-zarr` | 64.01 | 128.03 | 10.19x | 1592.0 MB | 2.369 s | 4.773 s |
@@ -2240,40 +2240,40 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.cluster_norm_hvg` | `warm` | `csr-mem` | 20.5 ms | 1.00x | 30.1 MB | — | PASS |
 | `subset.random_4096` | `warm` | `csr-mem` | 104.9 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.random_1000` | `warm` | `csr-mem` | 26.5 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 1.695 s | 0.41x | 1999.9 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 184.6 ms | 0.29x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 267.5 ms | 0.43x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-h5ad` | 228.9 ms | 0.46x | 0.1 MB | producer=220.6 ms, rho=0.998, rho=0.9977<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-h5ad` | 1.587 s | 3.18x | 0.0 MB | rho=0.998, amp=0.92x, rho=0.9977<=1.05 | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-h5ad` | 264.0 ms | 0.69x | 793.2 MB | producer=211.3 ms, rho=1.000, rho=0.9998<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-h5ad` | 512.5 ms | 1.34x | 570.4 MB | rho=1.000, amp=0.92x, rho=0.9998<=1.05 | PASS |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 11.4 ms | 0.59x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 57.3 ms | 2.96x | 0.0 MB | amp=0.14x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 8.67 ms | 0.62x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 42.9 ms | 3.06x | 0.0 MB | amp=0.06x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 6.67 ms | 0.33x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 42.7 ms | 2.08x | 0.0 MB | amp=0.07x | PASS |
-| `subset.random_4096` | `warm` | `cscm-h5ad` | 73.9 ms | 0.70x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-h5ad` | 217.8 ms | 2.08x | 0.0 MB | amp=0.84x | PASS |
-| `subset.random_1000` | `warm` | `cscm-h5ad` | 19.9 ms | 0.75x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-h5ad` | 73.5 ms | 2.78x | 0.0 MB | amp=0.25x | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 2.800 s | 0.68x | 2001.2 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 156.4 ms | 0.25x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 247.3 ms | 0.40x | 0.0 MB | amp=1.01x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-zarr` | 231.2 ms | 0.46x | 0.0 MB | producer=216.7 ms, rho=0.998, rho=0.9977<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-zarr` | >=16.338 s | 32.77x | 0.0 MB | amp=1.00x | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-zarr` | 262.7 ms | 0.69x | 793.2 MB | producer=197.8 ms, rho=1.000, rho=0.9998<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-zarr` | 958.0 ms | 2.51x | 534.9 MB | rho=1.000, amp=1.00x, rho=0.9998<=1.05 | PASS |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 13.3 ms | 0.69x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 634.1 ms | 32.75x | 0.0 MB | amp=1.00x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 8.69 ms | 0.62x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 491.4 ms | 35.08x | 0.0 MB | amp=1.00x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 6.54 ms | 0.32x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 452.6 ms | 22.11x | 0.0 MB | amp=1.00x | PASS |
-| `subset.random_4096` | `warm` | `cscm-zarr` | 74.2 ms | 0.71x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-zarr` | 339.8 ms | 3.24x | 0.0 MB | amp=1.00x | PASS |
-| `subset.random_1000` | `warm` | `cscm-zarr` | 19.7 ms | 0.75x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-zarr` | 763.2 ms | 28.82x | 0.0 MB | amp=1.00x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 1.695 s | 0.41x | 1999.9 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 184.6 ms | 0.29x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 267.5 ms | 0.43x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-h5ad` | 228.9 ms | 0.46x | 0.1 MB | producer=220.6 ms, rho=0.998, rho=0.9977<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-h5ad` | 1.587 s | 3.18x | 0.0 MB | rho=0.998, amp=0.92x, rho=0.9977<=1.05 | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-h5ad` | 264.0 ms | 0.69x | 793.2 MB | producer=211.3 ms, rho=1.000, rho=0.9998<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-h5ad` | 512.5 ms | 1.34x | 570.4 MB | rho=1.000, amp=0.92x, rho=0.9998<=1.05 | PASS |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 11.4 ms | 0.59x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 57.3 ms | 2.96x | 0.0 MB | amp=0.14x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 8.67 ms | 0.62x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 42.9 ms | 3.06x | 0.0 MB | amp=0.06x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 6.67 ms | 0.33x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 42.7 ms | 2.08x | 0.0 MB | amp=0.07x | PASS |
+| `subset.random_4096` | `warm` | `sscm-h5ad` | 73.9 ms | 0.70x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-h5ad` | 217.8 ms | 2.08x | 0.0 MB | amp=0.84x | PASS |
+| `subset.random_1000` | `warm` | `sscm-h5ad` | 19.9 ms | 0.75x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-h5ad` | 73.5 ms | 2.78x | 0.0 MB | amp=0.25x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 2.800 s | 0.68x | 2001.2 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 156.4 ms | 0.25x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 247.3 ms | 0.40x | 0.0 MB | amp=1.01x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-zarr` | 231.2 ms | 0.46x | 0.0 MB | producer=216.7 ms, rho=0.998, rho=0.9977<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-zarr` | >=16.338 s | 32.77x | 0.0 MB | amp=1.00x | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-zarr` | 262.7 ms | 0.69x | 793.2 MB | producer=197.8 ms, rho=1.000, rho=0.9998<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-zarr` | 958.0 ms | 2.51x | 534.9 MB | rho=1.000, amp=1.00x, rho=0.9998<=1.05 | PASS |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 13.3 ms | 0.69x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 634.1 ms | 32.75x | 0.0 MB | amp=1.00x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 8.69 ms | 0.62x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 491.4 ms | 35.08x | 0.0 MB | amp=1.00x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 6.54 ms | 0.32x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 452.6 ms | 22.11x | 0.0 MB | amp=1.00x | PASS |
+| `subset.random_4096` | `warm` | `sscm-zarr` | 74.2 ms | 0.71x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-zarr` | 339.8 ms | 3.24x | 0.0 MB | amp=1.00x | PASS |
+| `subset.random_1000` | `warm` | `sscm-zarr` | 19.7 ms | 0.75x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-zarr` | 763.2 ms | 28.82x | 0.0 MB | amp=1.00x | PASS |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 4.023 s | 0.98x | 2317.4 MB | — | PASS |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 612.9 ms | 0.98x | 0.0 MB | — | PASS |
 | `batch.epoch_hvg_256` | `warm` | `csr-gather` | 93.7 ms | 0.19x | 0.0 MB | producer=86.2 ms, rho=0.998, rho=0.9977<=1.05 | PASS |
@@ -2439,20 +2439,20 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_loader.tokens_4096` | `csr-mem` | 16,627 | 3.13 ms | 0.00 | 48.0 MB | 33.57 MB | PASS |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 30,035 | 133.08 ms | 0.00 | 704.0 MB | 32.77 MB | PASS |
 | `gpu_train.token_transformer` | `csr-mem` | 162 | 787.78 ms | 0.00 | 16947.5 MB | 1.05 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 273,493 | 0.32 ms | 0.84 | 96.5 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 1,412,233 | 2.13 ms | 0.84 | 266.4 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 671,786 | 2.05 ms | 0.00 | 299.4 MB | 29.05 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 1,025,790 | 0.05 ms | 0.84 | 903.5 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 1,240,153 | 0.05 ms | 0.84 | 180.3 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 216,088 | 18.86 ms | 0.84 | 956.0 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 160 | 802.34 ms | 0.84 | 17036.9 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 291,886 | 0.32 ms | 0.84 | 96.5 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 1,415,265 | 2.12 ms | 0.84 | 266.4 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 677,243 | 2.10 ms | 0.00 | 299.4 MB | 29.05 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 1,024,042 | 0.04 ms | 0.84 | 903.5 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 1,247,334 | 0.04 ms | 0.84 | 180.3 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 214,477 | 19.01 ms | 0.84 | 956.0 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-zarr` | 157 | 816.58 ms | 0.84 | 17036.9 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 273,493 | 0.32 ms | 0.84 | 96.5 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 1,412,233 | 2.13 ms | 0.84 | 266.4 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 671,786 | 2.05 ms | 0.00 | 299.4 MB | 29.05 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 1,025,790 | 0.05 ms | 0.84 | 903.5 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 1,240,153 | 0.05 ms | 0.84 | 180.3 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 216,088 | 18.86 ms | 0.84 | 956.0 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 160 | 802.34 ms | 0.84 | 17036.9 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 291,886 | 0.32 ms | 0.84 | 96.5 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 1,415,265 | 2.12 ms | 0.84 | 266.4 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 677,243 | 2.10 ms | 0.00 | 299.4 MB | 29.05 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 1,024,042 | 0.04 ms | 0.84 | 903.5 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 1,247,334 | 0.04 ms | 0.84 | 180.3 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 214,477 | 19.01 ms | 0.84 | 956.0 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-zarr` | 157 | 816.58 ms | 0.84 | 17036.9 MB | 0.00 MB | PASS |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 5,279 | 0.35 ms | 0.00 | 3.9 MB | 2.05 MB | PASS |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 6,393 | 3.09 ms | 0.00 | 64.0 MB | 32.77 MB | PASS |
 | `gpu_train.count_vae_epoch` | `csr-h5ad` | 6,178 | 657.43 ms | 0.00 | 704.0 MB | 32.77 MB | PASS |
@@ -2476,48 +2476,48 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-mem` | 730.0 ms | 1.00x | 0.0 MB | producer=701.1 ms | PASS |
 | `transforms.zscore_spmm_64` | `warm` | `csr-mem` * | 7.864 s | 1.00x | 928.3 MB | — | PASS |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-mem` | 724.8 ms | 1.00x | 0.0 MB | producer=699.2 ms, scale_hvg=91 MB | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-h5ad` | 436.4 ms | 0.20x | 148.8 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-h5ad` | 1.544 s | 0.19x | 211.3 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-h5ad` | 362.8 ms | 0.12x | 82.1 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-h5ad` | 8.87 ms | 0.76x | 0.0 MB | prop=0.047 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-h5ad` | 8.78 ms | 0.97x | 0.0 MB | prop=0.110 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 20.5 ms | 0.57x | 0.0 MB | prop=0.257 | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-h5ad` | 162.9 ms | 0.02x | 0.0 MB | R/L=1.21, norm/raw=1.13x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-h5ad` | 134.3 ms | 0.02x | 0.0 MB | R/L=1.21 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-h5ad` | 11.8 ms | 0.52x | 0.0 MB | prop=0.088 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 18.3 ms | 0.07x | 0.0 MB | prop=0.136 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-h5ad` | 755.0 ms | 0.55x | 10.8 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-h5ad` | 205.6 ms | 0.05x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-h5ad` | 453.6 ms | 0.06x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-h5ad` | 669.9 ms | 0.60x | 0.0 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-h5ad` | 365.2 ms | 0.05x | 67.4 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-h5ad` | 322.8 ms | 0.44x | 0.0 MB | producer=289.0 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-h5ad` | 2.415 s | 3.31x | 0.0 MB | amp=0.87x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-h5ad` | 394.4 ms | 0.05x | 67.4 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-h5ad` | 404.2 ms | 0.56x | 0.0 MB | producer=383.2 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-h5ad` | 2.447 s | 3.38x | 0.0 MB | amp=0.87x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 698.9 ms | 0.31x | 385.5 MB | — | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-zarr` | 559.4 ms | 0.25x | 6.0 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-zarr` | 1.796 s | 0.22x | 117.6 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-zarr` | 588.5 ms | 0.19x | 86.6 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-zarr` | 8.39 ms | 0.71x | 0.0 MB | prop=0.045 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-zarr` | 8.97 ms | 0.99x | 0.0 MB | prop=0.113 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 20.4 ms | 0.56x | 0.0 MB | prop=0.256 | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-zarr` | 167.3 ms | 0.02x | 0.0 MB | R/L=1.30, norm/raw=1.17x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-zarr` | 129.1 ms | 0.02x | 0.0 MB | R/L=1.30 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-zarr` | 11.9 ms | 0.52x | 0.0 MB | prop=0.092 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 17.9 ms | 0.07x | 0.0 MB | prop=0.139 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-zarr` | 657.9 ms | 0.48x | 10.8 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-zarr` | 203.1 ms | 0.05x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-zarr` | 449.8 ms | 0.06x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-zarr` | 661.1 ms | 0.59x | 0.0 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-zarr` | 369.3 ms | 0.05x | 137.6 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-zarr` | 330.5 ms | 0.45x | 0.0 MB | producer=302.9 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-zarr` | >=22.915 s | 31.39x | 0.0 MB | amp=1.00x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-zarr` | 373.2 ms | 0.05x | 67.4 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-zarr` | 383.3 ms | 0.53x | 0.0 MB | producer=356.3 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-zarr` | >=24.124 s | 33.29x | 0.0 MB | amp=1.00x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 703.1 ms | 0.31x | 385.5 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-h5ad` | 436.4 ms | 0.20x | 148.8 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-h5ad` | 1.544 s | 0.19x | 211.3 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-h5ad` | 362.8 ms | 0.12x | 82.1 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-h5ad` | 8.87 ms | 0.76x | 0.0 MB | prop=0.047 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-h5ad` | 8.78 ms | 0.97x | 0.0 MB | prop=0.110 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 20.5 ms | 0.57x | 0.0 MB | prop=0.257 | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-h5ad` | 162.9 ms | 0.02x | 0.0 MB | R/L=1.21, norm/raw=1.13x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-h5ad` | 134.3 ms | 0.02x | 0.0 MB | R/L=1.21 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-h5ad` | 11.8 ms | 0.52x | 0.0 MB | prop=0.088 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 18.3 ms | 0.07x | 0.0 MB | prop=0.136 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-h5ad` | 755.0 ms | 0.55x | 10.8 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-h5ad` | 205.6 ms | 0.05x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-h5ad` | 453.6 ms | 0.06x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-h5ad` | 669.9 ms | 0.60x | 0.0 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-h5ad` | 365.2 ms | 0.05x | 67.4 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-h5ad` | 322.8 ms | 0.44x | 0.0 MB | producer=289.0 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-h5ad` | 2.415 s | 3.31x | 0.0 MB | amp=0.87x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-h5ad` | 394.4 ms | 0.05x | 67.4 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-h5ad` | 404.2 ms | 0.56x | 0.0 MB | producer=383.2 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-h5ad` | 2.447 s | 3.38x | 0.0 MB | amp=0.87x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 698.9 ms | 0.31x | 385.5 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-zarr` | 559.4 ms | 0.25x | 6.0 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-zarr` | 1.796 s | 0.22x | 117.6 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-zarr` | 588.5 ms | 0.19x | 86.6 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-zarr` | 8.39 ms | 0.71x | 0.0 MB | prop=0.045 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-zarr` | 8.97 ms | 0.99x | 0.0 MB | prop=0.113 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 20.4 ms | 0.56x | 0.0 MB | prop=0.256 | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-zarr` | 167.3 ms | 0.02x | 0.0 MB | R/L=1.30, norm/raw=1.17x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-zarr` | 129.1 ms | 0.02x | 0.0 MB | R/L=1.30 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-zarr` | 11.9 ms | 0.52x | 0.0 MB | prop=0.092 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 17.9 ms | 0.07x | 0.0 MB | prop=0.139 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-zarr` | 657.9 ms | 0.48x | 10.8 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-zarr` | 203.1 ms | 0.05x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-zarr` | 449.8 ms | 0.06x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-zarr` | 661.1 ms | 0.59x | 0.0 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-zarr` | 369.3 ms | 0.05x | 137.6 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-zarr` | 330.5 ms | 0.45x | 0.0 MB | producer=302.9 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-zarr` | >=22.915 s | 31.39x | 0.0 MB | amp=1.00x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-zarr` | 373.2 ms | 0.05x | 67.4 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-zarr` | 383.3 ms | 0.53x | 0.0 MB | producer=356.3 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-zarr` | >=24.124 s | 33.29x | 0.0 MB | amp=1.00x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 703.1 ms | 0.31x | 385.5 MB | — | PASS |
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-gather` | 172.5 ms | 0.24x | 0.0 MB | producer=145.3 ms | PASS |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-gather` | 182.1 ms | 0.25x | 0.0 MB | producer=157.0 ms, scale_hvg=91 MB | PASS |
 | `curation.shuffle_subset_80pct` | `warm` | `csr-h5ad` | 3.871 s | 1.75x | 1231.0 MB | — | PASS |
@@ -2725,46 +2725,46 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.single_low` | `warm` | `csr-mem` | 206.7 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_dense_norm` | `warm` | `csr-mem` | 210.0 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_sparse_raw` | `warm` | `csr-mem` | 209.7 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-h5ad` | 109.5 ms | 0.41x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-h5ad` | 406.2 ms | 1.50x | 80.5 MB | amp=1.00x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-h5ad` | 188.4 ms | 0.08x | 0.0 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-h5ad` | 487.1 ms | 0.21x | 79.5 MB | amp=1.00x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-h5ad` | 79.9 ms | 0.88x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 477.3 ms | 0.18x | 35.1 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-h5ad` | 66.9 ms | 0.31x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-h5ad` | 45.4 ms | 0.16x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-h5ad` | 144.5 ms | 0.01x | 0.0 MB | norm/raw=1.13x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-h5ad` | 6.70 ms | 0.03x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-h5ad` | 284.6 ms | 1.37x | 83.0 MB | amp=1.00x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-h5ad` | 7.01 ms | 0.03x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-h5ad` | 284.6 ms | 1.38x | 83.0 MB | amp=1.00x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-h5ad` | 6.47 ms | 0.03x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-h5ad` | 286.1 ms | 1.38x | 83.0 MB | amp=1.00x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-h5ad` | 13.5 ms | 0.06x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-h5ad` | 288.5 ms | 1.37x | 80.1 MB | amp=1.00x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-h5ad` | 20.6 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-h5ad` | 296.4 ms | 1.41x | 82.9 MB | amp=1.00x | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-zarr` | 109.7 ms | 0.41x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-zarr` | 326.7 ms | 1.21x | 80.1 MB | amp=1.01x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-zarr` | 187.1 ms | 0.08x | 0.0 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-zarr` | 481.0 ms | 0.21x | 79.5 MB | amp=1.01x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-zarr` | 79.6 ms | 0.88x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 479.3 ms | 0.19x | 34.3 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-zarr` | 68.3 ms | 0.31x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-zarr` | 45.3 ms | 0.16x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-zarr` | 143.2 ms | 0.01x | 0.0 MB | norm/raw=1.17x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-zarr` | 6.79 ms | 0.03x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-zarr` | 240.8 ms | 1.16x | 83.2 MB | amp=1.01x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-zarr` | 6.63 ms | 0.03x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-zarr` | 264.9 ms | 1.28x | 83.1 MB | amp=1.01x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-zarr` | 6.56 ms | 0.03x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-zarr` | 264.5 ms | 1.28x | 83.0 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-zarr` | 14.4 ms | 0.07x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-zarr` | 275.7 ms | 1.31x | 80.4 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-zarr` | 20.8 ms | 0.10x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-zarr` | 268.6 ms | 1.28x | 83.0 MB | amp=1.01x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-h5ad` | 109.5 ms | 0.41x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-h5ad` | 406.2 ms | 1.50x | 80.5 MB | amp=1.00x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-h5ad` | 188.4 ms | 0.08x | 0.0 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-h5ad` | 487.1 ms | 0.21x | 79.5 MB | amp=1.00x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-h5ad` | 79.9 ms | 0.88x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 477.3 ms | 0.18x | 35.1 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-h5ad` | 66.9 ms | 0.31x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-h5ad` | 45.4 ms | 0.16x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-h5ad` | 144.5 ms | 0.01x | 0.0 MB | norm/raw=1.13x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-h5ad` | 6.70 ms | 0.03x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-h5ad` | 284.6 ms | 1.37x | 83.0 MB | amp=1.00x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-h5ad` | 7.01 ms | 0.03x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-h5ad` | 284.6 ms | 1.38x | 83.0 MB | amp=1.00x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-h5ad` | 6.47 ms | 0.03x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-h5ad` | 286.1 ms | 1.38x | 83.0 MB | amp=1.00x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-h5ad` | 13.5 ms | 0.06x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-h5ad` | 288.5 ms | 1.37x | 80.1 MB | amp=1.00x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-h5ad` | 20.6 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-h5ad` | 296.4 ms | 1.41x | 82.9 MB | amp=1.00x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-zarr` | 109.7 ms | 0.41x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-zarr` | 326.7 ms | 1.21x | 80.1 MB | amp=1.01x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-zarr` | 187.1 ms | 0.08x | 0.0 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-zarr` | 481.0 ms | 0.21x | 79.5 MB | amp=1.01x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-zarr` | 79.6 ms | 0.88x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 479.3 ms | 0.19x | 34.3 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-zarr` | 68.3 ms | 0.31x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-zarr` | 45.3 ms | 0.16x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-zarr` | 143.2 ms | 0.01x | 0.0 MB | norm/raw=1.17x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-zarr` | 6.79 ms | 0.03x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-zarr` | 240.8 ms | 1.16x | 83.2 MB | amp=1.01x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-zarr` | 6.63 ms | 0.03x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-zarr` | 264.9 ms | 1.28x | 83.1 MB | amp=1.01x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-zarr` | 6.56 ms | 0.03x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-zarr` | 264.5 ms | 1.28x | 83.0 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-zarr` | 14.4 ms | 0.07x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-zarr` | 275.7 ms | 1.31x | 80.4 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-zarr` | 20.8 ms | 0.10x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-zarr` | 268.6 ms | 1.28x | 83.0 MB | amp=1.01x | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-gather` | 3.689 s | 0.98x | 2100.6 MB | eager_float32_copy | PASS |
 | `subset.all_obs_norm_hvg` | `warm` | `csr-gather` | 21.7 ms | 0.08x | 0.0 MB | — | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-h5ad` | 4.331 s | 1.15x | 2100.6 MB | eager_float32_copy | PASS |
@@ -2951,12 +2951,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 |---|---:|---|---:|---:|---:|---|:---:|
 | `diagnostic.random_1pct_rows` | `warm` | `csr-mem` | 4.94 ms | 1.00x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-mem` | >=118.536 s | 1.00x | 0.0 MB | — | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-h5ad` | 6.52 ms | 1.32x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-h5ad` | >=68.762 s | 0.58x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-h5ad` | >=70.001 s | 0.59x | 80.1 MB | amp=1.00x | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-zarr` | 6.52 ms | 1.32x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-zarr` | >=68.162 s | 0.58x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-zarr` | >=69.710 s | 0.59x | 80.3 MB | amp=1.01x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-h5ad` | 6.52 ms | 1.32x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-h5ad` | >=68.762 s | 0.58x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-h5ad` | >=70.001 s | 0.59x | 80.1 MB | amp=1.00x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-zarr` | 6.52 ms | 1.32x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-zarr` | >=68.162 s | 0.58x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-zarr` | >=69.710 s | 0.59x | 80.3 MB | amp=1.01x | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-gather` | 1.86 ms | 0.38x | 0.0 MB | — | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-h5ad` | 20.3 ms | 4.10x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-h5ad` | >=352.715 s | 2.98x | 790.6 MB | — | PASS |
@@ -3030,8 +3030,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 64.16 | 128.32 | 10.14x | 318.2 MB | 198.2 ms | 580.3 ms |
-| `cscm-h5ad` | 10.78 | 10.78 | 1.70x | 0.0 MB | 136.7 ms | 402.3 ms |
-| `cscm-zarr` | 8.54 | 8.54 | 1.35x | 25.1 MB | 126.2 ms | 822.1 ms |
+| `sscm-h5ad` | 10.78 | 10.78 | 1.70x | 0.0 MB | 136.7 ms | 402.3 ms |
+| `sscm-zarr` | 8.54 | 8.54 | 1.35x | 25.1 MB | 126.2 ms | 822.1 ms |
 | `csr-gather` | 64.16 | 128.32 | 10.14x | 230.4 MB | 192.3 ms | 733.5 ms |
 | `csr-h5ad` | 66.55 | 133.11 | 10.52x | 230.6 MB | 392.4 ms | 722.3 ms |
 | `csr-zarr` | 64.25 | 128.50 | 10.15x | 314.1 MB | 630.8 ms | 1.136 s |
@@ -3063,40 +3063,40 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.cluster_norm_hvg` | `warm` | `csr-mem` | 5.80 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.random_4096` | `warm` | `csr-mem` | 6.61 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.random_1000` | `warm` | `csr-mem` | 3.84 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 402.3 ms | 0.69x | 252.0 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 136.7 ms | 0.69x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 158.8 ms | 0.80x | 0.0 MB | amp=1.01x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-h5ad` | 1.172 s | 1.01x | 0.0 MB | producer=1.185 s, rho=1.000, rho=1.0000<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-h5ad` | 9.028 s | 7.81x | 0.0 MB | rho=1.000, amp=0.80x, rho=1.0000<=1.05 | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-h5ad` | 154.3 ms | 0.90x | 0.0 MB | producer=139.0 ms, rho=1.001, rho=1.0014<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-h5ad` | 679.1 ms | 3.96x | 0.0 MB | rho=1.001, amp=0.77x, rho=1.0014<=1.05 | PASS |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 6.18 ms | 0.99x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 49.1 ms | 7.88x | 0.0 MB | amp=0.77x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 4.07 ms | 0.97x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 46.2 ms | 11.06x | 0.0 MB | amp=0.80x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 4.68 ms | 0.81x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 46.9 ms | 8.08x | 0.0 MB | amp=0.80x | PASS |
-| `subset.random_4096` | `warm` | `cscm-h5ad` | 6.32 ms | 0.96x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-h5ad` | 48.9 ms | 7.40x | 0.0 MB | amp=0.77x | PASS |
-| `subset.random_1000` | `warm` | `cscm-h5ad` | 3.69 ms | 0.96x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-h5ad` | 36.2 ms | 9.42x | 0.0 MB | amp=0.65x | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 822.1 ms | 1.42x | 226.4 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 126.2 ms | 0.64x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 136.6 ms | 0.69x | 0.0 MB | amp=1.05x | PASS |
-| `batch.epoch_hvg_256` | `warm` | `cscm-zarr` | 1.105 s | 0.96x | 0.0 MB | producer=1.076 s, rho=1.000, rho=1.0000<=1.05 | PASS |
-| `batch.epoch_hvg_256` | `cold` | `cscm-zarr` | >=45.225 s | 39.13x | 0.0 MB | amp=1.01x | PASS |
-| `batch.epoch_all_4096` | `warm` | `cscm-zarr` | 154.9 ms | 0.90x | 0.0 MB | producer=139.1 ms, rho=1.001, rho=1.0014<=1.05 | PASS |
-| `batch.epoch_all_4096` | `cold` | `cscm-zarr` | 1.188 s | 6.93x | 5.6 MB | rho=1.001, amp=0.97x, rho=1.0014<=1.05 | PASS |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 6.01 ms | 0.96x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 51.3 ms | 8.23x | 0.0 MB | amp=0.97x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 4.12 ms | 0.99x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 46.4 ms | 11.10x | 0.0 MB | amp=0.97x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 4.67 ms | 0.80x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 45.0 ms | 7.75x | 0.0 MB | amp=1.01x | PASS |
-| `subset.random_4096` | `warm` | `cscm-zarr` | 6.27 ms | 0.95x | 0.0 MB | — | PASS |
-| `subset.random_4096` | `cold` | `cscm-zarr` | 51.0 ms | 7.73x | 0.0 MB | amp=0.97x | PASS |
-| `subset.random_1000` | `warm` | `cscm-zarr` | 3.80 ms | 0.99x | 0.0 MB | — | PASS |
-| `subset.random_1000` | `cold` | `cscm-zarr` | 86.4 ms | 22.51x | 0.0 MB | amp=0.97x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 402.3 ms | 0.69x | 252.0 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 136.7 ms | 0.69x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 158.8 ms | 0.80x | 0.0 MB | amp=1.01x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-h5ad` | 1.172 s | 1.01x | 0.0 MB | producer=1.185 s, rho=1.000, rho=1.0000<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-h5ad` | 9.028 s | 7.81x | 0.0 MB | rho=1.000, amp=0.80x, rho=1.0000<=1.05 | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-h5ad` | 154.3 ms | 0.90x | 0.0 MB | producer=139.0 ms, rho=1.001, rho=1.0014<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-h5ad` | 679.1 ms | 3.96x | 0.0 MB | rho=1.001, amp=0.77x, rho=1.0014<=1.05 | PASS |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 6.18 ms | 0.99x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 49.1 ms | 7.88x | 0.0 MB | amp=0.77x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 4.07 ms | 0.97x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 46.2 ms | 11.06x | 0.0 MB | amp=0.80x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 4.68 ms | 0.81x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 46.9 ms | 8.08x | 0.0 MB | amp=0.80x | PASS |
+| `subset.random_4096` | `warm` | `sscm-h5ad` | 6.32 ms | 0.96x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-h5ad` | 48.9 ms | 7.40x | 0.0 MB | amp=0.77x | PASS |
+| `subset.random_1000` | `warm` | `sscm-h5ad` | 3.69 ms | 0.96x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-h5ad` | 36.2 ms | 9.42x | 0.0 MB | amp=0.65x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 822.1 ms | 1.42x | 226.4 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 126.2 ms | 0.64x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 136.6 ms | 0.69x | 0.0 MB | amp=1.05x | PASS |
+| `batch.epoch_hvg_256` | `warm` | `sscm-zarr` | 1.105 s | 0.96x | 0.0 MB | producer=1.076 s, rho=1.000, rho=1.0000<=1.05 | PASS |
+| `batch.epoch_hvg_256` | `cold` | `sscm-zarr` | >=45.225 s | 39.13x | 0.0 MB | amp=1.01x | PASS |
+| `batch.epoch_all_4096` | `warm` | `sscm-zarr` | 154.9 ms | 0.90x | 0.0 MB | producer=139.1 ms, rho=1.001, rho=1.0014<=1.05 | PASS |
+| `batch.epoch_all_4096` | `cold` | `sscm-zarr` | 1.188 s | 6.93x | 5.6 MB | rho=1.001, amp=0.97x, rho=1.0014<=1.05 | PASS |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 6.01 ms | 0.96x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 51.3 ms | 8.23x | 0.0 MB | amp=0.97x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 4.12 ms | 0.99x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 46.4 ms | 11.10x | 0.0 MB | amp=0.97x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 4.67 ms | 0.80x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 45.0 ms | 7.75x | 0.0 MB | amp=1.01x | PASS |
+| `subset.random_4096` | `warm` | `sscm-zarr` | 6.27 ms | 0.95x | 0.0 MB | — | PASS |
+| `subset.random_4096` | `cold` | `sscm-zarr` | 51.0 ms | 7.73x | 0.0 MB | amp=0.97x | PASS |
+| `subset.random_1000` | `warm` | `sscm-zarr` | 3.80 ms | 0.99x | 0.0 MB | — | PASS |
+| `subset.random_1000` | `cold` | `sscm-zarr` | 86.4 ms | 22.51x | 0.0 MB | amp=0.97x | PASS |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 733.5 ms | 1.26x | 270.9 MB | — | PASS |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 192.3 ms | 0.97x | 0.0 MB | — | PASS |
 | `batch.epoch_hvg_256` | `warm` | `csr-gather` | 539.6 ms | 0.47x | 0.0 MB | producer=521.9 ms, rho=1.000, rho=1.0000<=1.05 | PASS |
@@ -3263,22 +3263,22 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_loader.tokens_4096` | `csr-mem` | 274,248 | 2.87 ms | 0.00 | 48.0 MB | 33.57 MB | PASS |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 146,062 | 19.56 ms | 0.00 | 704.0 MB | 32.77 MB | PASS |
 | `gpu_train.token_transformer` | `csr-mem` | 180 | 696.96 ms | 0.00 | 16180.3 MB | 0.93 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 496,660 | 0.03 ms | 1.04 | 32.6 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 6,069,148 | 0.06 ms | 1.04 | 208.4 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 2,462,655 | 0.06 ms | 0.00 | 191.0 MB | 0.85 MB | PASS |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 2,046,017 | 1.46 ms | 1.04 | 1806.8 MB | 0.00 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 3,961,843 | 0.03 ms | 1.04 | 71.7 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 5,317,113 | 0.03 ms | 1.04 | 116.8 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 242,105 | 16.79 ms | 1.01 | 888.2 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 166 | 770.72 ms | 1.01 | 16203.1 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 489,918 | 0.03 ms | 1.04 | 32.6 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 5,943,208 | 0.06 ms | 1.04 | 208.4 MB | 0.00 MB | PASS |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 2,443,316 | 0.06 ms | 0.00 | 191.0 MB | 0.85 MB | PASS |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 2,029,898 | 1.46 ms | 1.04 | 1806.8 MB | 0.00 MB | PASS |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 3,819,947 | 0.03 ms | 1.04 | 71.7 MB | 0.00 MB | PASS |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 5,328,584 | 0.03 ms | 1.04 | 116.8 MB | 0.00 MB | PASS |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 242,017 | 16.79 ms | 1.01 | 888.2 MB | 0.00 MB | PASS |
-| `gpu_train.token_transformer` | `cscm-zarr` | 165 | 772.97 ms | 1.01 | 16203.1 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 496,660 | 0.03 ms | 1.04 | 32.6 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 6,069,148 | 0.06 ms | 1.04 | 208.4 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 2,462,655 | 0.06 ms | 0.00 | 191.0 MB | 0.85 MB | PASS |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 2,046,017 | 1.46 ms | 1.04 | 1806.8 MB | 0.00 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 3,961,843 | 0.03 ms | 1.04 | 71.7 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 5,317,113 | 0.03 ms | 1.04 | 116.8 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 242,105 | 16.79 ms | 1.01 | 888.2 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 166 | 770.72 ms | 1.01 | 16203.1 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 489,918 | 0.03 ms | 1.04 | 32.6 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 5,943,208 | 0.06 ms | 1.04 | 208.4 MB | 0.00 MB | PASS |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 2,443,316 | 0.06 ms | 0.00 | 191.0 MB | 0.85 MB | PASS |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 2,029,898 | 1.46 ms | 1.04 | 1806.8 MB | 0.00 MB | PASS |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 3,819,947 | 0.03 ms | 1.04 | 71.7 MB | 0.00 MB | PASS |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 5,328,584 | 0.03 ms | 1.04 | 116.8 MB | 0.00 MB | PASS |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 242,017 | 16.79 ms | 1.01 | 888.2 MB | 0.00 MB | PASS |
+| `gpu_train.token_transformer` | `sscm-zarr` | 165 | 772.97 ms | 1.01 | 16203.1 MB | 0.00 MB | PASS |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 12,017 | 0.28 ms | 0.00 | 3.9 MB | 2.05 MB | PASS |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 17,886 | 2.79 ms | 0.00 | 64.0 MB | 32.77 MB | PASS |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 13,775 | 25.41 ms | 0.00 | 596.0 MB | 312.26 MB | PASS |
@@ -3303,48 +3303,48 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-mem` | 235.3 ms | 1.00x | 0.0 MB | producer=205.0 ms | PASS |
 | `transforms.zscore_spmm_64` | `warm` | `csr-mem` * | 968.6 ms | 1.00x | 153.6 MB | — | PASS |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-mem` | 244.6 ms | 1.00x | 0.0 MB | producer=214.5 ms, scale_hvg=763 MB | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-h5ad` | 180.7 ms | 0.43x | 0.0 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-h5ad` | 347.0 ms | 0.29x | 0.4 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-h5ad` | 179.0 ms | 0.28x | 0.1 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-h5ad` | 3.49 ms | 0.58x | 0.0 MB | prop=0.051 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-h5ad` | 3.50 ms | 0.77x | 0.0 MB | prop=0.221 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 6.71 ms | 0.40x | 1.5 MB | prop=0.423 | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-h5ad` | 34.7 ms | 0.03x | 0.0 MB | R/L=0.37, norm/raw=1.11x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-h5ad` | 94.5 ms | 0.10x | 2.7 MB | R/L=0.37 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-h5ad` | 4.12 ms | 1.30x | 0.0 MB | prop=0.044 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 9.82 ms | 0.19x | 0.0 MB | prop=0.104 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-h5ad` | 561.6 ms | 0.30x | 128.1 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-h5ad` | 119.0 ms | 0.03x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-h5ad` | 83.3 ms | 0.08x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-h5ad` | 538.0 ms | 0.30x | 69.7 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-h5ad` | 131.4 ms | 0.13x | 73.3 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-h5ad` | 217.5 ms | 0.92x | 0.0 MB | producer=196.0 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-h5ad` | 1.722 s | 7.32x | 0.0 MB | amp=0.80x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-h5ad` | 128.9 ms | 0.13x | 24.4 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-h5ad` | 226.9 ms | 0.93x | 0.0 MB | producer=204.7 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-h5ad` | 1.724 s | 7.05x | 0.0 MB | amp=0.80x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 165.6 ms | 0.26x | 234.9 MB | — | PASS |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-zarr` | 425.7 ms | 1.02x | 1.0 MB | — | PASS |
-| `curation.concat_8_shards_union` | `warm` | `cscm-zarr` | 701.3 ms | 0.58x | 1.3 MB | — | PASS |
-| `curation.sort_by_condition` | `warm` | `cscm-zarr` | 442.2 ms | 0.70x | 2.9 MB | — | PASS |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-zarr` | 3.41 ms | 0.56x | 0.0 MB | prop=0.050 | PASS |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-zarr` | 3.37 ms | 0.74x | 0.0 MB | prop=0.214 | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 6.61 ms | 0.40x | 0.0 MB | prop=0.420 | PASS |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-zarr` | 34.9 ms | 0.03x | 0.0 MB | R/L=0.36, norm/raw=1.07x | PASS |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-zarr` | 95.9 ms | 0.10x | 0.0 MB | R/L=0.36 | PASS |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-zarr` | 4.10 ms | 1.29x | 0.0 MB | prop=0.043 | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 9.54 ms | 0.19x | 0.0 MB | prop=0.099 | PASS |
-| `linalg.pca_hvg_50` | `warm` | `cscm-zarr` | 541.8 ms | 0.29x | 37.4 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `linalg.pathway_scores_512` | `warm` | `cscm-zarr` | 122.5 ms | 0.03x | 0.0 MB | — | PASS |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-zarr` | 82.2 ms | 0.08x | 0.0 MB | — | PASS |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-zarr` | 600.8 ms | 0.34x | 69.7 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-zarr` | 141.0 ms | 0.14x | 73.3 MB | — | PASS |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-zarr` | 218.8 ms | 0.93x | 0.0 MB | producer=198.1 ms | PASS |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-zarr` | 8.074 s | 34.31x | 0.0 MB | amp=1.01x | PASS |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-zarr` | 126.5 ms | 0.13x | 24.4 MB | — | PASS |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-zarr` | 229.4 ms | 0.94x | 0.0 MB | producer=195.6 ms | PASS |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-zarr` | 8.160 s | 33.36x | 0.0 MB | amp=1.01x | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 166.5 ms | 0.27x | 227.8 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-h5ad` | 180.7 ms | 0.43x | 0.0 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-h5ad` | 347.0 ms | 0.29x | 0.4 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-h5ad` | 179.0 ms | 0.28x | 0.1 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-h5ad` | 3.49 ms | 0.58x | 0.0 MB | prop=0.051 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-h5ad` | 3.50 ms | 0.77x | 0.0 MB | prop=0.221 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 6.71 ms | 0.40x | 1.5 MB | prop=0.423 | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-h5ad` | 34.7 ms | 0.03x | 0.0 MB | R/L=0.37, norm/raw=1.11x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-h5ad` | 94.5 ms | 0.10x | 2.7 MB | R/L=0.37 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-h5ad` | 4.12 ms | 1.30x | 0.0 MB | prop=0.044 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 9.82 ms | 0.19x | 0.0 MB | prop=0.104 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-h5ad` | 561.6 ms | 0.30x | 128.1 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-h5ad` | 119.0 ms | 0.03x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-h5ad` | 83.3 ms | 0.08x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-h5ad` | 538.0 ms | 0.30x | 69.7 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-h5ad` | 131.4 ms | 0.13x | 73.3 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-h5ad` | 217.5 ms | 0.92x | 0.0 MB | producer=196.0 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-h5ad` | 1.722 s | 7.32x | 0.0 MB | amp=0.80x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-h5ad` | 128.9 ms | 0.13x | 24.4 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-h5ad` | 226.9 ms | 0.93x | 0.0 MB | producer=204.7 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-h5ad` | 1.724 s | 7.05x | 0.0 MB | amp=0.80x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 165.6 ms | 0.26x | 234.9 MB | — | PASS |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-zarr` | 425.7 ms | 1.02x | 1.0 MB | — | PASS |
+| `curation.concat_8_shards_union` | `warm` | `sscm-zarr` | 701.3 ms | 0.58x | 1.3 MB | — | PASS |
+| `curation.sort_by_condition` | `warm` | `sscm-zarr` | 442.2 ms | 0.70x | 2.9 MB | — | PASS |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-zarr` | 3.41 ms | 0.56x | 0.0 MB | prop=0.050 | PASS |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-zarr` | 3.37 ms | 0.74x | 0.0 MB | prop=0.214 | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 6.61 ms | 0.40x | 0.0 MB | prop=0.420 | PASS |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-zarr` | 34.9 ms | 0.03x | 0.0 MB | R/L=0.36, norm/raw=1.07x | PASS |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-zarr` | 95.9 ms | 0.10x | 0.0 MB | R/L=0.36 | PASS |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-zarr` | 4.10 ms | 1.29x | 0.0 MB | prop=0.043 | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 9.54 ms | 0.19x | 0.0 MB | prop=0.099 | PASS |
+| `linalg.pca_hvg_50` | `warm` | `sscm-zarr` | 541.8 ms | 0.29x | 37.4 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `linalg.pathway_scores_512` | `warm` | `sscm-zarr` | 122.5 ms | 0.03x | 0.0 MB | — | PASS |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-zarr` | 82.2 ms | 0.08x | 0.0 MB | — | PASS |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-zarr` | 600.8 ms | 0.34x | 69.7 MB | cos=1.00000, cos=1.00000>=0.999 | PASS |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-zarr` | 141.0 ms | 0.14x | 73.3 MB | — | PASS |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-zarr` | 218.8 ms | 0.93x | 0.0 MB | producer=198.1 ms | PASS |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-zarr` | 8.074 s | 34.31x | 0.0 MB | amp=1.01x | PASS |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-zarr` | 126.5 ms | 0.13x | 24.4 MB | — | PASS |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-zarr` | 229.4 ms | 0.94x | 0.0 MB | producer=195.6 ms | PASS |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-zarr` | 8.160 s | 33.36x | 0.0 MB | amp=1.01x | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 166.5 ms | 0.27x | 227.8 MB | — | PASS |
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-gather` | 136.2 ms | 0.58x | 0.0 MB | producer=108.7 ms | PASS |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-gather` | 150.6 ms | 0.62x | 0.0 MB | producer=121.7 ms, scale_hvg=763 MB | PASS |
 | `curation.shuffle_subset_80pct` | `warm` | `csr-h5ad` | 4.202 s | 10.04x | 163.2 MB | — | PASS |
@@ -3552,46 +3552,46 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.single_low` | `warm` | `csr-mem` | 63.3 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_dense_norm` | `warm` | `csr-mem` | 74.1 ms | 1.00x | 0.0 MB | — | PASS |
 | `feature_read.markers_64_sparse_raw` | `warm` | `csr-mem` | 71.3 ms | 1.00x | 0.0 MB | — | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-h5ad` | 68.7 ms | 0.55x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-h5ad` | 235.9 ms | 1.89x | 0.0 MB | amp=1.01x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-h5ad` | 68.3 ms | 0.17x | 0.0 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-h5ad` | 238.6 ms | 0.59x | 16.3 MB | amp=1.01x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-h5ad` | 15.8 ms | 1.29x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 58.6 ms | 0.04x | 6.0 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-h5ad` | 53.6 ms | 0.55x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-h5ad` | 69.7 ms | 0.38x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-h5ad` | 31.1 ms | 0.02x | 0.0 MB | norm/raw=1.11x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-h5ad` | 29.9 ms | 0.44x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-h5ad` | 197.5 ms | 2.92x | 0.0 MB | amp=1.01x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-h5ad` | 30.2 ms | 0.47x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-h5ad` | 197.1 ms | 3.10x | 0.0 MB | amp=1.01x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-h5ad` | 29.8 ms | 0.47x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-h5ad` | 199.5 ms | 3.15x | 0.0 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-h5ad` | 49.2 ms | 0.66x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-h5ad` | 217.8 ms | 2.94x | 0.0 MB | amp=1.01x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-h5ad` | 67.0 ms | 0.94x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-h5ad` | 232.0 ms | 3.25x | 0.0 MB | amp=1.01x | PASS |
-| `storage.materialize_normalized` | `warm` | `cscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-zarr` | 64.7 ms | 0.52x | 0.0 MB | — | PASS |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-zarr` | 200.0 ms | 1.61x | 0.0 MB | amp=1.06x | PASS |
-| `stats.full_qc_raw` | `warm` | `cscm-zarr` | 68.6 ms | 0.17x | 0.0 MB | — | PASS |
-| `stats.full_qc_raw` | `cold` | `cscm-zarr` | 216.2 ms | 0.53x | 1.1 MB | amp=1.06x | PASS |
-| `stats.full_mean_var_norm` | `warm` | `cscm-zarr` | 15.8 ms | 1.29x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 55.0 ms | 0.04x | 0.0 MB | — | PASS |
-| `stats.grouped_markers_64` | `warm` | `cscm-zarr` | 57.1 ms | 0.58x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-zarr` | 70.5 ms | 0.38x | 0.0 MB | — | PASS |
-| `transforms.raw_spmm_64` | `warm` | `cscm-zarr` | 32.7 ms | 0.02x | 0.0 MB | norm/raw=1.07x | PASS |
-| `feature_read.single_high` | `warm` | `cscm-zarr` | 30.1 ms | 0.44x | 0.0 MB | — | PASS |
-| `feature_read.single_high` | `cold` | `cscm-zarr` | 171.4 ms | 2.53x | 3.5 MB | amp=1.06x | PASS |
-| `feature_read.single_med` | `warm` | `cscm-zarr` | 30.6 ms | 0.48x | 0.0 MB | — | PASS |
-| `feature_read.single_med` | `cold` | `cscm-zarr` | 167.8 ms | 2.64x | 1.7 MB | amp=1.06x | PASS |
-| `feature_read.single_low` | `warm` | `cscm-zarr` | 29.9 ms | 0.47x | 0.0 MB | — | PASS |
-| `feature_read.single_low` | `cold` | `cscm-zarr` | 170.4 ms | 2.69x | 0.0 MB | amp=1.06x | PASS |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-zarr` | 52.6 ms | 0.71x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-zarr` | 189.7 ms | 2.56x | 0.0 MB | amp=1.06x | PASS |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-zarr` | 68.7 ms | 0.96x | 0.0 MB | — | PASS |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-zarr` | 206.7 ms | 2.90x | 0.0 MB | amp=1.06x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-h5ad` | 68.7 ms | 0.55x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-h5ad` | 235.9 ms | 1.89x | 0.0 MB | amp=1.01x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-h5ad` | 68.3 ms | 0.17x | 0.0 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-h5ad` | 238.6 ms | 0.59x | 16.3 MB | amp=1.01x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-h5ad` | 15.8 ms | 1.29x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 58.6 ms | 0.04x | 6.0 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-h5ad` | 53.6 ms | 0.55x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-h5ad` | 69.7 ms | 0.38x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-h5ad` | 31.1 ms | 0.02x | 0.0 MB | norm/raw=1.11x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-h5ad` | 29.9 ms | 0.44x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-h5ad` | 197.5 ms | 2.92x | 0.0 MB | amp=1.01x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-h5ad` | 30.2 ms | 0.47x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-h5ad` | 197.1 ms | 3.10x | 0.0 MB | amp=1.01x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-h5ad` | 29.8 ms | 0.47x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-h5ad` | 199.5 ms | 3.15x | 0.0 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-h5ad` | 49.2 ms | 0.66x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-h5ad` | 217.8 ms | 2.94x | 0.0 MB | amp=1.01x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-h5ad` | 67.0 ms | 0.94x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-h5ad` | 232.0 ms | 3.25x | 0.0 MB | amp=1.01x | PASS |
+| `storage.materialize_normalized` | `warm` | `sscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | PASS |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-zarr` | 64.7 ms | 0.52x | 0.0 MB | — | PASS |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-zarr` | 200.0 ms | 1.61x | 0.0 MB | amp=1.06x | PASS |
+| `stats.full_qc_raw` | `warm` | `sscm-zarr` | 68.6 ms | 0.17x | 0.0 MB | — | PASS |
+| `stats.full_qc_raw` | `cold` | `sscm-zarr` | 216.2 ms | 0.53x | 1.1 MB | amp=1.06x | PASS |
+| `stats.full_mean_var_norm` | `warm` | `sscm-zarr` | 15.8 ms | 1.29x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 55.0 ms | 0.04x | 0.0 MB | — | PASS |
+| `stats.grouped_markers_64` | `warm` | `sscm-zarr` | 57.1 ms | 0.58x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-zarr` | 70.5 ms | 0.38x | 0.0 MB | — | PASS |
+| `transforms.raw_spmm_64` | `warm` | `sscm-zarr` | 32.7 ms | 0.02x | 0.0 MB | norm/raw=1.07x | PASS |
+| `feature_read.single_high` | `warm` | `sscm-zarr` | 30.1 ms | 0.44x | 0.0 MB | — | PASS |
+| `feature_read.single_high` | `cold` | `sscm-zarr` | 171.4 ms | 2.53x | 3.5 MB | amp=1.06x | PASS |
+| `feature_read.single_med` | `warm` | `sscm-zarr` | 30.6 ms | 0.48x | 0.0 MB | — | PASS |
+| `feature_read.single_med` | `cold` | `sscm-zarr` | 167.8 ms | 2.64x | 1.7 MB | amp=1.06x | PASS |
+| `feature_read.single_low` | `warm` | `sscm-zarr` | 29.9 ms | 0.47x | 0.0 MB | — | PASS |
+| `feature_read.single_low` | `cold` | `sscm-zarr` | 170.4 ms | 2.69x | 0.0 MB | amp=1.06x | PASS |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-zarr` | 52.6 ms | 0.71x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-zarr` | 189.7 ms | 2.56x | 0.0 MB | amp=1.06x | PASS |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-zarr` | 68.7 ms | 0.96x | 0.0 MB | — | PASS |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-zarr` | 206.7 ms | 2.90x | 0.0 MB | amp=1.06x | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-gather` | 736.9 ms | 0.99x | 455.9 MB | eager_float32_copy | PASS |
 | `subset.all_obs_norm_hvg` | `warm` | `csr-gather` | 7.41 ms | 0.06x | 0.0 MB | — | PASS |
 | `storage.materialize_normalized` | `warm` | `csr-h5ad` | 995.6 ms | 1.34x | 459.9 MB | eager_float32_copy | PASS |
@@ -3778,12 +3778,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 |---|---:|---|---:|---:|---:|---|:---:|
 | `diagnostic.random_1pct_rows` | `warm` | `csr-mem` | 3.73 ms | 1.00x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-mem` | 5.441 s | 1.00x | 0.0 MB | — | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-h5ad` | 3.64 ms | 0.97x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-h5ad` | 4.910 s | 0.90x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-h5ad` | 5.050 s | 0.93x | 0.0 MB | amp=1.01x | PASS |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-zarr` | 3.78 ms | 1.01x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-zarr` | 4.938 s | 0.91x | 0.0 MB | — | PASS |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-zarr` | 5.066 s | 0.93x | 0.0 MB | amp=1.06x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-h5ad` | 3.64 ms | 0.97x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-h5ad` | 4.910 s | 0.90x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-h5ad` | 5.050 s | 0.93x | 0.0 MB | amp=1.01x | PASS |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-zarr` | 3.78 ms | 1.01x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-zarr` | 4.938 s | 0.91x | 0.0 MB | — | PASS |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-zarr` | 5.066 s | 0.93x | 0.0 MB | amp=1.06x | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-gather` | 1.78 ms | 0.48x | 0.0 MB | — | PASS |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-h5ad` | 47.9 ms | 12.84x | 0.0 MB | — | PASS |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-h5ad` | >=11.293 s | 2.08x | 151.5 MB | — | PASS |
@@ -3857,8 +3857,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 64.01 | 128.02 | 17.84x | 4833.1 MB | 1.527 s | 8.643 s |
-| `cscm-h5ad` | 4.62 | 4.62 | 1.29x | 168.1 MB | 192.6 ms | 2.548 s |
-| `cscm-zarr` | 4.50 | 4.50 | 1.26x | 261.8 MB | 171.8 ms | 2.906 s |
+| `sscm-h5ad` | 4.62 | 4.62 | 1.29x | 168.1 MB | 192.6 ms | 2.548 s |
+| `sscm-zarr` | 4.50 | 4.50 | 1.26x | 261.8 MB | 171.8 ms | 2.906 s |
 | `csr-gather` | 64.01 | 128.02 | 17.84x | 4822.3 MB | 1.494 s | 8.663 s |
 | `csr-h5ad` | 64.18 | 128.36 | 17.89x | 4823.4 MB | 2.252 s | 9.400 s |
 | `csr-zarr` | 64.02 | 128.04 | 17.84x | 5077.2 MB | 5.368 s | 10.374 s |
@@ -3883,36 +3883,36 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.perturbation_raw` | `warm` | `csr-mem` | 3.60 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.perturbation_norm_hvg` | `warm` | `csr-mem` | 5.64 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.all_perturbations_sweep` | `warm` | `csr-mem` * | >=27.938 s | 1.00x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 2.548 s | 0.29x | 4811.9 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 192.6 ms | 0.13x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 387.7 ms | 0.25x | 0.0 MB | amp=1.00x | PASS |
-| `batch.perturbation_sets` | `warm` | `cscm-h5ad` | 2.737 s | 0.50x | 1.3 MB | producer=2.642 s | PASS |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 11.6 ms | 0.56x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 271.8 ms | 13.01x | 0.0 MB | amp=0.47x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 20.1 ms | 0.58x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 333.7 ms | 9.57x | 0.0 MB | amp=0.54x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 22.8 ms | 0.25x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 342.6 ms | 3.83x | 0.0 MB | amp=0.54x | PASS |
-| `subset.perturbation_raw` | `warm` | `cscm-h5ad` | 4.09 ms | 1.14x | 0.0 MB | — | PASS |
-| `subset.perturbation_raw` | `cold` | `cscm-h5ad` | 12.9 ms | 3.60x | 0.0 MB | amp=0.01x | PASS |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-h5ad` | 4.87 ms | 0.86x | 0.0 MB | — | PASS |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-h5ad` | 15.5 ms | 2.75x | 0.0 MB | amp=0.01x | PASS |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-h5ad` | >=31.681 s | 1.13x | 0.0 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 2.906 s | 0.34x | 4814.1 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 171.8 ms | 0.11x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 369.8 ms | 0.24x | 0.0 MB | amp=1.01x | PASS |
-| `batch.perturbation_sets` | `warm` | `cscm-zarr` | 2.723 s | 0.49x | 4.2 MB | producer=2.595 s | PASS |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 14.6 ms | 0.70x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 1.482 s | 70.94x | 0.0 MB | amp=0.99x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 20.1 ms | 0.58x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 1.519 s | 43.56x | 0.0 MB | amp=0.99x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 23.1 ms | 0.26x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 1.484 s | 16.59x | 0.0 MB | amp=1.00x | PASS |
-| `subset.perturbation_raw` | `warm` | `cscm-zarr` | 3.97 ms | 1.10x | 0.0 MB | — | PASS |
-| `subset.perturbation_raw` | `cold` | `cscm-zarr` | 31.6 ms | 8.79x | 0.0 MB | amp=0.05x | PASS |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-zarr` | 4.72 ms | 0.84x | 0.0 MB | — | PASS |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-zarr` | 31.0 ms | 5.50x | 0.0 MB | amp=0.06x | PASS |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-zarr` | >=31.660 s | 1.13x | 0.0 MB | — | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 2.548 s | 0.29x | 4811.9 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 192.6 ms | 0.13x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 387.7 ms | 0.25x | 0.0 MB | amp=1.00x | PASS |
+| `batch.perturbation_sets` | `warm` | `sscm-h5ad` | 2.737 s | 0.50x | 1.3 MB | producer=2.642 s | PASS |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 11.6 ms | 0.56x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 271.8 ms | 13.01x | 0.0 MB | amp=0.47x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 20.1 ms | 0.58x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 333.7 ms | 9.57x | 0.0 MB | amp=0.54x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 22.8 ms | 0.25x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 342.6 ms | 3.83x | 0.0 MB | amp=0.54x | PASS |
+| `subset.perturbation_raw` | `warm` | `sscm-h5ad` | 4.09 ms | 1.14x | 0.0 MB | — | PASS |
+| `subset.perturbation_raw` | `cold` | `sscm-h5ad` | 12.9 ms | 3.60x | 0.0 MB | amp=0.01x | PASS |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-h5ad` | 4.87 ms | 0.86x | 0.0 MB | — | PASS |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-h5ad` | 15.5 ms | 2.75x | 0.0 MB | amp=0.01x | PASS |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-h5ad` | >=31.681 s | 1.13x | 0.0 MB | — | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 2.906 s | 0.34x | 4814.1 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 171.8 ms | 0.11x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 369.8 ms | 0.24x | 0.0 MB | amp=1.01x | PASS |
+| `batch.perturbation_sets` | `warm` | `sscm-zarr` | 2.723 s | 0.49x | 4.2 MB | producer=2.595 s | PASS |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 14.6 ms | 0.70x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 1.482 s | 70.94x | 0.0 MB | amp=0.99x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 20.1 ms | 0.58x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 1.519 s | 43.56x | 0.0 MB | amp=0.99x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 23.1 ms | 0.26x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 1.484 s | 16.59x | 0.0 MB | amp=1.00x | PASS |
+| `subset.perturbation_raw` | `warm` | `sscm-zarr` | 3.97 ms | 1.10x | 0.0 MB | — | PASS |
+| `subset.perturbation_raw` | `cold` | `sscm-zarr` | 31.6 ms | 8.79x | 0.0 MB | amp=0.05x | PASS |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-zarr` | 4.72 ms | 0.84x | 0.0 MB | — | PASS |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-zarr` | 31.0 ms | 5.50x | 0.0 MB | amp=0.06x | PASS |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-zarr` | >=31.660 s | 1.13x | 0.0 MB | — | PASS |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 8.663 s | 1.00x | 5063.2 MB | — | PASS |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 1.494 s | 0.98x | 0.0 MB | — | PASS |
 | `batch.perturbation_sets` | `warm` | `csr-gather` | 1.244 s | 0.23x | 4.5 MB | producer=881.3 ms | PASS |
@@ -4063,20 +4063,20 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `de.wilcoxon_cluster_vs_rest` | `warm` | `csr-mem` | 3.438 s | 1.00x | 1038.5 MB | — | PASS |
 | `de.wilcoxon_pert_vs_control` | `warm` | `csr-mem` | 26.274 s | 1.00x | 4312.0 MB | — | PASS |
 | `de.wilcoxon_pert_vs_rest` | `warm` | `csr-mem` | 26.074 s | 1.00x | 6071.1 MB | — | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 9.40 ms | 0.01x | 2.6 MB | — | PASS |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-h5ad` | 2.762 s | 0.46x | 1862.7 MB | — | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 11.6 ms | 0.04x | 0.0 MB | — | PASS |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-h5ad` | >=10.000 s | 1.00x | 8435.4 MB | — | — |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 1.735 s | 0.50x | 1094.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-h5ad` | 2.041 s | 0.08x | 1098.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-h5ad` | 1.807 s | 0.07x | 1061.6 MB | — | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 9.44 ms | 0.01x | 0.0 MB | — | PASS |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-zarr` | 2.761 s | 0.46x | 1861.9 MB | — | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 12.0 ms | 0.04x | 0.0 MB | — | PASS |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-zarr` | >=10.000 s | 1.00x | 8434.1 MB | — | — |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 1.753 s | 0.51x | 1094.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-zarr` | 2.040 s | 0.08x | 1098.6 MB | — | PASS |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-zarr` | 1.833 s | 0.07x | 1058.6 MB | — | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 9.40 ms | 0.01x | 2.6 MB | — | PASS |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-h5ad` | 2.762 s | 0.46x | 1862.7 MB | — | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 11.6 ms | 0.04x | 0.0 MB | — | PASS |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-h5ad` | >=10.000 s | 1.00x | 8435.4 MB | — | — |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 1.735 s | 0.50x | 1094.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-h5ad` | 2.041 s | 0.08x | 1098.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-h5ad` | 1.807 s | 0.07x | 1061.6 MB | — | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 9.44 ms | 0.01x | 0.0 MB | — | PASS |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-zarr` | 2.761 s | 0.46x | 1861.9 MB | — | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 12.0 ms | 0.04x | 0.0 MB | — | PASS |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-zarr` | >=10.000 s | 1.00x | 8434.1 MB | — | — |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 1.753 s | 0.51x | 1094.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-zarr` | 2.040 s | 0.08x | 1098.6 MB | — | PASS |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-zarr` | 1.833 s | 0.07x | 1058.6 MB | — | PASS |
 | `stats.subset_cluster_norm` | `warm` | `csr-h5ad` | 58.4 ms | 0.04x | 122.6 MB | — | PASS |
 | `stats.grouped_all_perturbations` | `warm` | `csr-h5ad` | 4.981 s | 0.83x | 3076.9 MB | — | PASS |
 | `linalg.spmm_left_subset_cluster` | `warm` | `csr-h5ad` | 284.0 ms | 0.99x | 82.3 MB | — | PASS |
@@ -4146,8 +4146,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | Operation | Mode | System | Median Time | vs `csr-mem` | Peak Working RAM | Key Diagnostic / Guardrail | Verified |
 |---|---:|---|---:|---:|---:|---|:---:|
 | `stats.grouped_clusters` | `warm` | `csr-mem` | 2.101 s | 1.00x | 3003.4 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 174.3 ms | 0.08x | 0.0 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 174.9 ms | 0.08x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 174.3 ms | 0.08x | 0.0 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 174.9 ms | 0.08x | 0.0 MB | — | PASS |
 | `stats.grouped_clusters` | `warm` | `csr-h5ad` | 2.100 s | 1.00x | 3001.5 MB | — | PASS |
 | `stats.grouped_clusters` | `warm` | `csr-zarr` | 2.118 s | 1.01x | 3000.5 MB | — | PASS |
 | `stats.grouped_clusters` | `warm` | `csc-mem` | 2.080 s | 0.99x | 3000.5 MB | — | PASS |
@@ -4190,8 +4190,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 64.01 | 128.02 | 12.97x | 5034.2 MB | 1.620 s | 9.195 s |
-| `cscm-h5ad` | 6.50 | 6.50 | 1.32x | 245.9 MB | 219.6 ms | 3.532 s |
-| `cscm-zarr` | 6.37 | 6.37 | 1.29x | 353.7 MB | 220.2 ms | 6.364 s |
+| `sscm-h5ad` | 6.50 | 6.50 | 1.32x | 245.9 MB | 219.6 ms | 3.532 s |
+| `sscm-zarr` | 6.37 | 6.37 | 1.29x | 353.7 MB | 220.2 ms | 6.364 s |
 | `csr-gather` | 64.01 | 128.02 | 12.97x | 5022.6 MB | 1.628 s | 11.784 s |
 | `csr-h5ad` | 64.23 | 128.46 | 13.01x | 5022.3 MB | 2.466 s | 9.685 s |
 | `csr-zarr` | 64.01 | 128.03 | 12.97x | 5847.6 MB | 5.466 s | 13.425 s |
@@ -4212,24 +4212,24 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.sample_block` | `warm` | `csr-mem` | 40.0 ms | 1.00x | 0.1 MB | — | PASS |
 | `subset.cluster_raw` | `warm` | `csr-mem` | 24.9 ms | 1.00x | 0.0 MB | — | PASS |
 | `subset.cluster_norm_hvg` | `warm` | `csr-mem` | 42.1 ms | 1.00x | 105.7 MB | — | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 3.532 s | 0.38x | 5013.9 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 219.6 ms | 0.14x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 550.2 ms | 0.34x | 0.0 MB | amp=1.00x | PASS |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 22.0 ms | 0.55x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 69.0 ms | 1.72x | 0.0 MB | amp=0.06x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 18.2 ms | 0.73x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 59.4 ms | 2.38x | 0.0 MB | amp=0.04x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 10.2 ms | 0.24x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 45.6 ms | 1.08x | 0.0 MB | amp=0.05x | PASS |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 6.364 s | 0.69x | 5014.7 MB | — | PASS |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 220.2 ms | 0.14x | 0.0 MB | — | PASS |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 516.7 ms | 0.32x | 0.0 MB | amp=1.00x | PASS |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 25.0 ms | 0.63x | 0.0 MB | — | PASS |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 79.2 ms | 1.98x | 0.0 MB | amp=0.05x | PASS |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 18.1 ms | 0.73x | 0.0 MB | — | PASS |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 97.3 ms | 3.91x | 0.0 MB | amp=0.13x | PASS |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 10.1 ms | 0.24x | 0.0 MB | — | PASS |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 82.3 ms | 1.95x | 0.0 MB | amp=0.14x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 3.532 s | 0.38x | 5013.9 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 219.6 ms | 0.14x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 550.2 ms | 0.34x | 0.0 MB | amp=1.00x | PASS |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 22.0 ms | 0.55x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 69.0 ms | 1.72x | 0.0 MB | amp=0.06x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 18.2 ms | 0.73x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 59.4 ms | 2.38x | 0.0 MB | amp=0.04x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 10.2 ms | 0.24x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 45.6 ms | 1.08x | 0.0 MB | amp=0.05x | PASS |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 6.364 s | 0.69x | 5014.7 MB | — | PASS |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 220.2 ms | 0.14x | 0.0 MB | — | PASS |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 516.7 ms | 0.32x | 0.0 MB | amp=1.00x | PASS |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 25.0 ms | 0.63x | 0.0 MB | — | PASS |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 79.2 ms | 1.98x | 0.0 MB | amp=0.05x | PASS |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 18.1 ms | 0.73x | 0.0 MB | — | PASS |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 97.3 ms | 3.91x | 0.0 MB | amp=0.13x | PASS |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 10.1 ms | 0.24x | 0.0 MB | — | PASS |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 82.3 ms | 1.95x | 0.0 MB | amp=0.14x | PASS |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 11.784 s | 1.28x | 5253.3 MB | — | PASS |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 1.628 s | 1.00x | 0.0 MB | — | PASS |
 | `subset.sample_block` | `warm` | `csr-gather` | 239.6 ms | 5.99x | 0.1 MB | — | PASS |
@@ -4318,12 +4318,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | Operation | Mode | System | Median Time | vs `csr-mem` | Peak Working RAM | Key Diagnostic / Guardrail | Verified |
 |---|---:|---|---:|---:|---:|---|:---:|
 | `linalg.spmm_left_subset_cluster` | `warm` | `csr-mem` | 267.0 ms | 1.00x | 68.8 MB | — | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 16.8 ms | 0.37x | 1.4 MB | — | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 14.7 ms | 0.06x | 0.0 MB | — | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 1.915 s | 0.28x | 1102.6 MB | — | PASS |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 16.2 ms | 0.36x | 0.0 MB | — | PASS |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 15.9 ms | 0.06x | 0.0 MB | — | PASS |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 1.932 s | 0.28x | 1098.5 MB | — | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 16.8 ms | 0.37x | 1.4 MB | — | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 14.7 ms | 0.06x | 0.0 MB | — | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 1.915 s | 0.28x | 1102.6 MB | — | PASS |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 16.2 ms | 0.36x | 0.0 MB | — | PASS |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 15.9 ms | 0.06x | 0.0 MB | — | PASS |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 1.932 s | 0.28x | 1098.5 MB | — | PASS |
 | `linalg.spmm_left_subset_cluster` | `warm` | `csr-h5ad` | 276.5 ms | 1.04x | 68.9 MB | — | PASS |
 | `linalg.spmm_left_subset_cluster` | `warm` | `csr-zarr` | 267.2 ms | 1.00x | 68.7 MB | — | PASS |
 | `linalg.spmm_left_subset_cluster` | `warm` | `csc-mem` | 736.4 ms | 2.76x | 68.1 MB | — | PASS |
@@ -4358,10 +4358,10 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 
 | Operation | Mode | System | Median Time | vs `csr-mem` | Peak Working RAM | Key Diagnostic / Guardrail | Verified |
 |---|---:|---|---:|---:|---:|---|:---:|
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 692.2 ms | 0.18x | 240.0 MB | — | PASS |
-| `stats.grouped_pseudobulk_sum` | `warm` | `cscm-h5ad` | 430.3 ms | 0.73x | 443.3 MB | — | PASS |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 691.3 ms | 0.18x | 240.0 MB | — | PASS |
-| `stats.grouped_pseudobulk_sum` | `warm` | `cscm-zarr` | 429.5 ms | 0.73x | 444.7 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 692.2 ms | 0.18x | 240.0 MB | — | PASS |
+| `stats.grouped_pseudobulk_sum` | `warm` | `sscm-h5ad` | 430.3 ms | 0.73x | 443.3 MB | — | PASS |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 691.3 ms | 0.18x | 240.0 MB | — | PASS |
+| `stats.grouped_pseudobulk_sum` | `warm` | `sscm-zarr` | 429.5 ms | 0.73x | 444.7 MB | — | PASS |
 | `stats.grouped_clusters` | `warm` | `bpcells-cell` | >=10.000 s | 2.55x | 472.3 MB | — | — |
 | `stats.grouped_pseudobulk_sum` | `warm` | `bpcells-cell` | 1.817 s | 3.08x | 1827.5 MB | — | PASS |
 | `stats.grouped_clusters` | `warm` | `bpcells-feature` | >=10.000 s | 2.55x | 370.6 MB | — | — |
@@ -4401,8 +4401,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 96.02 | 192.04 | 26.76x | 36291.9 MB | 47.208 s | 138.669 s |
-| `cscm-h5ad` | 4.60 | 4.60 | 1.28x | 1753.0 MB | 1.346 s | 45.125 s |
-| `cscm-zarr` | 4.48 | 4.48 | 1.25x | 1793.8 MB | 1.301 s | 59.597 s |
+| `sscm-h5ad` | 4.60 | 4.60 | 1.28x | 1753.0 MB | 1.346 s | 45.125 s |
+| `sscm-zarr` | 4.48 | 4.48 | 1.25x | 1793.8 MB | 1.301 s | 59.597 s |
 | `csr-gather` | 96.02 | 192.04 | 26.76x | 36169.2 MB | 55.870 s | 153.793 s |
 | `csr-h5ad` | 96.17 | 192.34 | 26.80x | 36227.9 MB | 56.709 s | 155.948 s |
 | `csr-zarr` | 96.04 | 192.07 | 26.77x | 36801.5 MB | 57.695 s | 156.648 s |
@@ -4438,52 +4438,52 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.random_4096` | `warm` | `csr-mem` | 15.328 s | 1.00x | 36379.2 MB | — | — |
 | `subset.random_1000` | `warm` | `csr-mem` | 15.174 s | 1.00x | 36262.6 MB | — | — |
 | `subset.all_perturbations_sweep` | `warm` | `csr-mem` * | >=56.690 s | 1.00x | 0.0 MB | — | — |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 45.125 s | 0.33x | 48471.4 MB | — | — |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 1.346 s | 0.03x | 0.0 MB | — | — |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 3.652 s | 0.08x | 0.0 MB | amp=1.00x | — |
-| `batch.epoch_hvg_256` | `warm` | `cscm-h5ad` | >=20.364 s | 0.51x | 0.0 MB | — | — |
-| `batch.epoch_hvg_256` | `cold` | `cscm-h5ad` | >=298.039 s | 7.45x | 0.0 MB | amp=0.22x | — |
-| `batch.epoch_all_4096` | `warm` | `cscm-h5ad` | 8.081 s | 0.00x | 192.8 MB | producer=5.727 s | — |
-| `batch.epoch_all_4096` | `cold` | `cscm-h5ad` | >=73.785 s | 0.01x | 197.0 MB | amp=0.79x | — |
-| `batch.perturbation_sets` | `warm` | `cscm-h5ad` | 5.133 s | 0.24x | 0.0 MB | producer=4.762 s | — |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 76.2 ms | 0.00x | 0.0 MB | — | — |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 1.034 s | 0.05x | 276.8 MB | amp=0.22x | — |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 62.0 ms | 0.00x | 0.0 MB | — | — |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 757.9 ms | 0.05x | 0.0 MB | amp=0.14x | — |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 69.9 ms | 0.13x | 0.0 MB | — | — |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 792.3 ms | 1.47x | 0.0 MB | amp=0.14x | — |
-| `subset.perturbation_raw` | `warm` | `cscm-h5ad` | 4.97 ms | 0.00x | 0.0 MB | — | — |
-| `subset.perturbation_raw` | `cold` | `cscm-h5ad` | 80.3 ms | 0.01x | 0.0 MB | amp=0.01x | — |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-h5ad` | 5.64 ms | 0.51x | 0.0 MB | — | — |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-h5ad` | 84.2 ms | 7.64x | 0.0 MB | amp=0.01x | — |
-| `subset.random_4096` | `warm` | `cscm-h5ad` | 26.5 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_4096` | `cold` | `cscm-h5ad` | 260.7 ms | 0.02x | 0.0 MB | amp=0.03x | — |
-| `subset.random_1000` | `warm` | `cscm-h5ad` | 10.1 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_1000` | `cold` | `cscm-h5ad` | 115.9 ms | 0.01x | 0.0 MB | amp=0.01x | — |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-h5ad` | >=50.220 s | 0.89x | 0.0 MB | — | — |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 59.597 s | 0.43x | 48473.3 MB | — | — |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 1.301 s | 0.03x | 0.0 MB | — | — |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 3.345 s | 0.07x | 0.0 MB | amp=1.01x | — |
-| `batch.epoch_hvg_256` | `warm` | `cscm-zarr` | >=21.201 s | 0.53x | 0.0 MB | — | — |
-| `batch.epoch_hvg_256` | `cold` | `cscm-zarr` | >=1956.426 s | 48.92x | 34.9 MB | amp=1.00x | — |
-| `batch.epoch_all_4096` | `warm` | `cscm-zarr` | 8.170 s | 0.00x | 92.1 MB | producer=5.873 s | — |
-| `batch.epoch_all_4096` | `cold` | `cscm-zarr` | >=1365.875 s | 0.18x | 196.7 MB | amp=0.99x | — |
-| `batch.perturbation_sets` | `warm` | `cscm-zarr` | 5.185 s | 0.24x | 0.0 MB | producer=4.633 s | — |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 80.2 ms | 0.00x | 0.0 MB | — | — |
-| `subset.sample_block` | `cold` | `cscm-zarr` | 15.036 s | 0.75x | 286.7 MB | amp=0.99x | — |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 82.3 ms | 0.01x | 0.0 MB | — | — |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 13.389 s | 0.84x | 0.0 MB | amp=0.99x | — |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 92.5 ms | 0.17x | 0.0 MB | — | — |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 13.426 s | 24.84x | 0.0 MB | amp=1.00x | — |
-| `subset.perturbation_raw` | `warm` | `cscm-zarr` | 5.07 ms | 0.00x | 0.0 MB | — | — |
-| `subset.perturbation_raw` | `cold` | `cscm-zarr` | 1.082 s | 0.07x | 0.0 MB | amp=0.42x | — |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-zarr` | 5.67 ms | 0.51x | 0.0 MB | — | — |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-zarr` | 1.088 s | 98.75x | 0.0 MB | amp=0.43x | — |
-| `subset.random_4096` | `warm` | `cscm-zarr` | 26.9 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_4096` | `cold` | `cscm-zarr` | 6.415 s | 0.42x | 0.0 MB | amp=0.99x | — |
-| `subset.random_1000` | `warm` | `cscm-zarr` | 9.44 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_1000` | `cold` | `cscm-zarr` | 2.477 s | 0.16x | 0.0 MB | amp=0.91x | — |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-zarr` | >=50.093 s | 0.88x | 0.0 MB | — | — |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 45.125 s | 0.33x | 48471.4 MB | — | — |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 1.346 s | 0.03x | 0.0 MB | — | — |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 3.652 s | 0.08x | 0.0 MB | amp=1.00x | — |
+| `batch.epoch_hvg_256` | `warm` | `sscm-h5ad` | >=20.364 s | 0.51x | 0.0 MB | — | — |
+| `batch.epoch_hvg_256` | `cold` | `sscm-h5ad` | >=298.039 s | 7.45x | 0.0 MB | amp=0.22x | — |
+| `batch.epoch_all_4096` | `warm` | `sscm-h5ad` | 8.081 s | 0.00x | 192.8 MB | producer=5.727 s | — |
+| `batch.epoch_all_4096` | `cold` | `sscm-h5ad` | >=73.785 s | 0.01x | 197.0 MB | amp=0.79x | — |
+| `batch.perturbation_sets` | `warm` | `sscm-h5ad` | 5.133 s | 0.24x | 0.0 MB | producer=4.762 s | — |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 76.2 ms | 0.00x | 0.0 MB | — | — |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 1.034 s | 0.05x | 276.8 MB | amp=0.22x | — |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 62.0 ms | 0.00x | 0.0 MB | — | — |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 757.9 ms | 0.05x | 0.0 MB | amp=0.14x | — |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 69.9 ms | 0.13x | 0.0 MB | — | — |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 792.3 ms | 1.47x | 0.0 MB | amp=0.14x | — |
+| `subset.perturbation_raw` | `warm` | `sscm-h5ad` | 4.97 ms | 0.00x | 0.0 MB | — | — |
+| `subset.perturbation_raw` | `cold` | `sscm-h5ad` | 80.3 ms | 0.01x | 0.0 MB | amp=0.01x | — |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-h5ad` | 5.64 ms | 0.51x | 0.0 MB | — | — |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-h5ad` | 84.2 ms | 7.64x | 0.0 MB | amp=0.01x | — |
+| `subset.random_4096` | `warm` | `sscm-h5ad` | 26.5 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_4096` | `cold` | `sscm-h5ad` | 260.7 ms | 0.02x | 0.0 MB | amp=0.03x | — |
+| `subset.random_1000` | `warm` | `sscm-h5ad` | 10.1 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_1000` | `cold` | `sscm-h5ad` | 115.9 ms | 0.01x | 0.0 MB | amp=0.01x | — |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-h5ad` | >=50.220 s | 0.89x | 0.0 MB | — | — |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 59.597 s | 0.43x | 48473.3 MB | — | — |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 1.301 s | 0.03x | 0.0 MB | — | — |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 3.345 s | 0.07x | 0.0 MB | amp=1.01x | — |
+| `batch.epoch_hvg_256` | `warm` | `sscm-zarr` | >=21.201 s | 0.53x | 0.0 MB | — | — |
+| `batch.epoch_hvg_256` | `cold` | `sscm-zarr` | >=1956.426 s | 48.92x | 34.9 MB | amp=1.00x | — |
+| `batch.epoch_all_4096` | `warm` | `sscm-zarr` | 8.170 s | 0.00x | 92.1 MB | producer=5.873 s | — |
+| `batch.epoch_all_4096` | `cold` | `sscm-zarr` | >=1365.875 s | 0.18x | 196.7 MB | amp=0.99x | — |
+| `batch.perturbation_sets` | `warm` | `sscm-zarr` | 5.185 s | 0.24x | 0.0 MB | producer=4.633 s | — |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 80.2 ms | 0.00x | 0.0 MB | — | — |
+| `subset.sample_block` | `cold` | `sscm-zarr` | 15.036 s | 0.75x | 286.7 MB | amp=0.99x | — |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 82.3 ms | 0.01x | 0.0 MB | — | — |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 13.389 s | 0.84x | 0.0 MB | amp=0.99x | — |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 92.5 ms | 0.17x | 0.0 MB | — | — |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 13.426 s | 24.84x | 0.0 MB | amp=1.00x | — |
+| `subset.perturbation_raw` | `warm` | `sscm-zarr` | 5.07 ms | 0.00x | 0.0 MB | — | — |
+| `subset.perturbation_raw` | `cold` | `sscm-zarr` | 1.082 s | 0.07x | 0.0 MB | amp=0.42x | — |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-zarr` | 5.67 ms | 0.51x | 0.0 MB | — | — |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-zarr` | 1.088 s | 98.75x | 0.0 MB | amp=0.43x | — |
+| `subset.random_4096` | `warm` | `sscm-zarr` | 26.9 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_4096` | `cold` | `sscm-zarr` | 6.415 s | 0.42x | 0.0 MB | amp=0.99x | — |
+| `subset.random_1000` | `warm` | `sscm-zarr` | 9.44 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_1000` | `cold` | `sscm-zarr` | 2.477 s | 0.16x | 0.0 MB | amp=0.91x | — |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-zarr` | >=50.093 s | 0.88x | 0.0 MB | — | — |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 153.793 s | 1.11x | 60653.6 MB | — | — |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 55.870 s | 1.18x | 0.0 MB | — | — |
 | `batch.epoch_hvg_256` | `warm` | `csr-gather` | 9.184 s | 0.23x | 0.0 MB | producer=7.105 s | — |
@@ -4707,24 +4707,24 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_loader.tokens_4096` | `csr-mem` | 21,763 | 2.83 ms | 0.00 | 48.0 MB | 33.57 MB | — |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 28,122 | 55.28 ms | 0.00 | 704.0 MB | 32.77 MB | — |
 | `gpu_train.token_transformer` | `csr-mem` | 160 | 800.20 ms | 0.00 | 16113.6 MB | 1.05 MB | — |
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 497,628 | 0.03 ms | 0.56 | 1697.3 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 2,732,777 | 0.94 ms | 0.56 | 1873.1 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 1,547,902 | 0.78 ms | 0.00 | 215.8 MB | 7.20 MB | — |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 1,882,593 | 1.63 ms | 0.56 | 2451.2 MB | 0.00 MB | — |
-| `gpu_loader.perturbation_sets` | `cscm-h5ad` | 845,971 | 1.19 ms | 0.56 | 1702.9 MB | 0.00 MB | — |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 2,146,494 | 0.03 ms | 0.56 | 2381.9 MB | 0.00 MB | — |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 2,603,250 | 0.03 ms | 0.56 | 1781.6 MB | 0.00 MB | — |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 235,091 | 17.41 ms | 0.56 | 2528.3 MB | 0.00 MB | — |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 159 | 801.53 ms | 0.56 | 17882.1 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 491,243 | 0.03 ms | 0.56 | 1697.3 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 2,653,005 | 0.97 ms | 0.56 | 1873.1 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 1,538,759 | 0.79 ms | 0.00 | 215.8 MB | 7.20 MB | — |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 1,866,871 | 1.67 ms | 0.56 | 2451.2 MB | 0.00 MB | — |
-| `gpu_loader.perturbation_sets` | `cscm-zarr` | 856,219 | 1.21 ms | 0.56 | 1702.9 MB | 0.00 MB | — |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 2,101,506 | 0.03 ms | 0.56 | 2381.9 MB | 0.00 MB | — |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 2,549,432 | 0.03 ms | 0.56 | 1781.6 MB | 0.00 MB | — |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 232,915 | 17.58 ms | 0.56 | 2528.3 MB | 0.00 MB | — |
-| `gpu_train.token_transformer` | `cscm-zarr` | 152 | 841.84 ms | 0.56 | 17882.1 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 497,628 | 0.03 ms | 0.56 | 1697.3 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 2,732,777 | 0.94 ms | 0.56 | 1873.1 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 1,547,902 | 0.78 ms | 0.00 | 215.8 MB | 7.20 MB | — |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 1,882,593 | 1.63 ms | 0.56 | 2451.2 MB | 0.00 MB | — |
+| `gpu_loader.perturbation_sets` | `sscm-h5ad` | 845,971 | 1.19 ms | 0.56 | 1702.9 MB | 0.00 MB | — |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 2,146,494 | 0.03 ms | 0.56 | 2381.9 MB | 0.00 MB | — |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 2,603,250 | 0.03 ms | 0.56 | 1781.6 MB | 0.00 MB | — |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 235,091 | 17.41 ms | 0.56 | 2528.3 MB | 0.00 MB | — |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 159 | 801.53 ms | 0.56 | 17882.1 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 491,243 | 0.03 ms | 0.56 | 1697.3 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 2,653,005 | 0.97 ms | 0.56 | 1873.1 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 1,538,759 | 0.79 ms | 0.00 | 215.8 MB | 7.20 MB | — |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 1,866,871 | 1.67 ms | 0.56 | 2451.2 MB | 0.00 MB | — |
+| `gpu_loader.perturbation_sets` | `sscm-zarr` | 856,219 | 1.21 ms | 0.56 | 1702.9 MB | 0.00 MB | — |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 2,101,506 | 0.03 ms | 0.56 | 2381.9 MB | 0.00 MB | — |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 2,549,432 | 0.03 ms | 0.56 | 1781.6 MB | 0.00 MB | — |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 232,915 | 17.58 ms | 0.56 | 2528.3 MB | 0.00 MB | — |
+| `gpu_train.token_transformer` | `sscm-zarr` | 152 | 841.84 ms | 0.56 | 17882.1 MB | 0.00 MB | — |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 3,973 | 0.29 ms | 0.00 | 3.9 MB | 2.05 MB | — |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 4,092 | 2.77 ms | 0.00 | 64.0 MB | 32.77 MB | — |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 4,055 | 11.06 ms | 0.00 | 257.8 MB | 135.14 MB | — |
@@ -4750,56 +4750,56 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-mem` | 736.1 ms | 1.00x | 0.0 MB | producer=699.0 ms | — |
 | `transforms.zscore_spmm_64` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 24601.1 MB | — | — |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-mem` | 732.1 ms | 1.00x | 0.0 MB | producer=702.5 ms, scale_hvg=7629 MB | — |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-h5ad` | 6.135 s | 0.03x | 3023.1 MB | ram=3023.1MB<=2048MB | — |
-| `curation.concat_8_shards_union` | `warm` | `cscm-h5ad` | 16.603 s | 0.09x | 4804.0 MB | ram=4804.0MB<=2048MB | — |
-| `curation.sort_by_condition` | `warm` | `cscm-h5ad` | 7.297 s | 0.04x | 1669.9 MB | ram=1669.9MB<=2048MB | — |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-h5ad` | 7.72 ms | 0.18x | 2.5 MB | prop=0.002 | — |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-h5ad` | 7.71 ms | 0.22x | 0.0 MB | prop=0.006 | — |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 91.3 ms | 0.07x | 0.0 MB | prop=0.074 | — |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-h5ad` | 5.054 s | 0.25x | 1860.9 MB | — | — |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-h5ad` | 3.040 s | 0.15x | 0.1 MB | R/L=0.93, norm/raw=1.09x | — |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-h5ad` | 3.257 s | 0.16x | 0.0 MB | R/L=0.93 | — |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-h5ad` | 8.77 ms | 0.06x | 0.0 MB | prop=0.003 | — |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 44.3 ms | 0.03x | 0.0 MB | prop=0.014 | — |
-| `linalg.pca_hvg_50` | `warm` | `cscm-h5ad` | 14.380 s | 0.72x | 393.5 MB | — | — |
-| `linalg.pathway_scores_512` | `warm` | `cscm-h5ad` | >=20.000 s | 1.00x | 3434.3 MB | — | — |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-h5ad` | 10.854 s | 0.54x | 0.0 MB | — | — |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-h5ad` | >=20.000 s | 1.00x | 377.8 MB | — | — |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-h5ad` | 7.208 s | 0.36x | 2477.4 MB | — | — |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-h5ad` | 5.558 s | 0.28x | 1220.9 MB | — | — |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-h5ad` | 288.0 ms | 0.39x | 0.0 MB | producer=258.7 ms | — |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-h5ad` | 4.961 s | 6.74x | 0.0 MB | amp=0.06x | — |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-h5ad` | 5.586 s | 0.28x | 1220.7 MB | — | — |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-h5ad` | 310.4 ms | 0.42x | 0.0 MB | producer=284.2 ms | — |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-h5ad` | 4.999 s | 6.83x | 0.0 MB | amp=0.06x | — |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 32.424 s | 0.84x | 1117.7 MB | ram=1117.7MB<=2048MB | — |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-h5ad` | 33.874 s | 0.44x | 1098.6 MB | ram=1098.6MB<=2048MB | — |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-h5ad` | 32.097 s | 0.38x | 1056.7 MB | ram=1056.7MB<=2048MB | — |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-zarr` | 6.322 s | 0.04x | 3067.6 MB | ram=3067.6MB<=2048MB | — |
-| `curation.concat_8_shards_union` | `warm` | `cscm-zarr` | 16.786 s | 0.09x | 4796.7 MB | ram=4796.7MB<=2048MB | — |
-| `curation.sort_by_condition` | `warm` | `cscm-zarr` | 6.815 s | 0.04x | 1673.7 MB | ram=1673.7MB<=2048MB | — |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-zarr` | 7.41 ms | 0.17x | 0.0 MB | prop=0.002 | — |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-zarr` | 7.69 ms | 0.22x | 0.0 MB | prop=0.006 | — |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 90.7 ms | 0.07x | 0.0 MB | prop=0.074 | — |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-zarr` | 5.076 s | 0.25x | 1862.1 MB | — | — |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-zarr` | 3.045 s | 0.15x | 0.0 MB | R/L=0.94, norm/raw=1.09x | — |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-zarr` | 3.243 s | 0.16x | 0.0 MB | R/L=0.94 | — |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-zarr` | 8.46 ms | 0.06x | 0.0 MB | prop=0.003 | — |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 44.0 ms | 0.03x | 0.0 MB | prop=0.014 | — |
-| `linalg.pca_hvg_50` | `warm` | `cscm-zarr` | 14.476 s | 0.72x | 378.3 MB | — | — |
-| `linalg.pathway_scores_512` | `warm` | `cscm-zarr` | >=20.000 s | 1.00x | 3744.5 MB | — | — |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-zarr` | 10.837 s | 0.54x | 0.0 MB | — | — |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-zarr` | 18.999 s | 0.95x | 380.7 MB | — | — |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-zarr` | 7.167 s | 0.36x | 2480.5 MB | — | — |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-zarr` | 5.648 s | 0.28x | 1222.6 MB | — | — |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-zarr` | 277.2 ms | 0.38x | 0.0 MB | producer=256.2 ms | — |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-zarr` | >=32.522 s | 44.18x | 0.8 MB | amp=1.00x | — |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-zarr` | 5.646 s | 0.28x | 1220.7 MB | — | — |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-zarr` | 309.9 ms | 0.42x | 0.0 MB | producer=287.7 ms | — |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-zarr` | >=33.740 s | 46.09x | 0.0 MB | amp=1.00x | — |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 32.650 s | 0.84x | 1108.0 MB | ram=1108.0MB<=2048MB | — |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-zarr` | 33.947 s | 0.44x | 1098.6 MB | ram=1098.6MB<=2048MB | — |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-zarr` | 32.195 s | 0.38x | 1058.1 MB | ram=1058.1MB<=2048MB | — |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-h5ad` | 6.135 s | 0.03x | 3023.1 MB | ram=3023.1MB<=2048MB | — |
+| `curation.concat_8_shards_union` | `warm` | `sscm-h5ad` | 16.603 s | 0.09x | 4804.0 MB | ram=4804.0MB<=2048MB | — |
+| `curation.sort_by_condition` | `warm` | `sscm-h5ad` | 7.297 s | 0.04x | 1669.9 MB | ram=1669.9MB<=2048MB | — |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-h5ad` | 7.72 ms | 0.18x | 2.5 MB | prop=0.002 | — |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-h5ad` | 7.71 ms | 0.22x | 0.0 MB | prop=0.006 | — |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 91.3 ms | 0.07x | 0.0 MB | prop=0.074 | — |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-h5ad` | 5.054 s | 0.25x | 1860.9 MB | — | — |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-h5ad` | 3.040 s | 0.15x | 0.1 MB | R/L=0.93, norm/raw=1.09x | — |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-h5ad` | 3.257 s | 0.16x | 0.0 MB | R/L=0.93 | — |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-h5ad` | 8.77 ms | 0.06x | 0.0 MB | prop=0.003 | — |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 44.3 ms | 0.03x | 0.0 MB | prop=0.014 | — |
+| `linalg.pca_hvg_50` | `warm` | `sscm-h5ad` | 14.380 s | 0.72x | 393.5 MB | — | — |
+| `linalg.pathway_scores_512` | `warm` | `sscm-h5ad` | >=20.000 s | 1.00x | 3434.3 MB | — | — |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-h5ad` | 10.854 s | 0.54x | 0.0 MB | — | — |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-h5ad` | >=20.000 s | 1.00x | 377.8 MB | — | — |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-h5ad` | 7.208 s | 0.36x | 2477.4 MB | — | — |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-h5ad` | 5.558 s | 0.28x | 1220.9 MB | — | — |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-h5ad` | 288.0 ms | 0.39x | 0.0 MB | producer=258.7 ms | — |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-h5ad` | 4.961 s | 6.74x | 0.0 MB | amp=0.06x | — |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-h5ad` | 5.586 s | 0.28x | 1220.7 MB | — | — |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-h5ad` | 310.4 ms | 0.42x | 0.0 MB | producer=284.2 ms | — |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-h5ad` | 4.999 s | 6.83x | 0.0 MB | amp=0.06x | — |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 32.424 s | 0.84x | 1117.7 MB | ram=1117.7MB<=2048MB | — |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-h5ad` | 33.874 s | 0.44x | 1098.6 MB | ram=1098.6MB<=2048MB | — |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-h5ad` | 32.097 s | 0.38x | 1056.7 MB | ram=1056.7MB<=2048MB | — |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-zarr` | 6.322 s | 0.04x | 3067.6 MB | ram=3067.6MB<=2048MB | — |
+| `curation.concat_8_shards_union` | `warm` | `sscm-zarr` | 16.786 s | 0.09x | 4796.7 MB | ram=4796.7MB<=2048MB | — |
+| `curation.sort_by_condition` | `warm` | `sscm-zarr` | 6.815 s | 0.04x | 1673.7 MB | ram=1673.7MB<=2048MB | — |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-zarr` | 7.41 ms | 0.17x | 0.0 MB | prop=0.002 | — |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-zarr` | 7.69 ms | 0.22x | 0.0 MB | prop=0.006 | — |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 90.7 ms | 0.07x | 0.0 MB | prop=0.074 | — |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-zarr` | 5.076 s | 0.25x | 1862.1 MB | — | — |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-zarr` | 3.045 s | 0.15x | 0.0 MB | R/L=0.94, norm/raw=1.09x | — |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-zarr` | 3.243 s | 0.16x | 0.0 MB | R/L=0.94 | — |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-zarr` | 8.46 ms | 0.06x | 0.0 MB | prop=0.003 | — |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 44.0 ms | 0.03x | 0.0 MB | prop=0.014 | — |
+| `linalg.pca_hvg_50` | `warm` | `sscm-zarr` | 14.476 s | 0.72x | 378.3 MB | — | — |
+| `linalg.pathway_scores_512` | `warm` | `sscm-zarr` | >=20.000 s | 1.00x | 3744.5 MB | — | — |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-zarr` | 10.837 s | 0.54x | 0.0 MB | — | — |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-zarr` | 18.999 s | 0.95x | 380.7 MB | — | — |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-zarr` | 7.167 s | 0.36x | 2480.5 MB | — | — |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-zarr` | 5.648 s | 0.28x | 1222.6 MB | — | — |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-zarr` | 277.2 ms | 0.38x | 0.0 MB | producer=256.2 ms | — |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-zarr` | >=32.522 s | 44.18x | 0.8 MB | amp=1.00x | — |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-zarr` | 5.646 s | 0.28x | 1220.7 MB | — | — |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-zarr` | 309.9 ms | 0.42x | 0.0 MB | producer=287.7 ms | — |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-zarr` | >=33.740 s | 46.09x | 0.0 MB | amp=1.00x | — |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 32.650 s | 0.84x | 1108.0 MB | ram=1108.0MB<=2048MB | — |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-zarr` | 33.947 s | 0.44x | 1098.6 MB | ram=1098.6MB<=2048MB | — |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-zarr` | 32.195 s | 0.38x | 1058.1 MB | ram=1058.1MB<=2048MB | — |
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-gather` | 173.7 ms | 0.24x | 0.0 MB | producer=148.3 ms | — |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-gather` | 185.3 ms | 0.25x | 0.0 MB | producer=159.4 ms, scale_hvg=7629 MB | — |
 | `curation.shuffle_subset_80pct` | `warm` | `csr-h5ad` | 270.561 s | 1.50x | 48284.7 MB | ram=48284.7MB<=2048MB | — |
@@ -5048,46 +5048,46 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.single_low` | `warm` | `csr-mem` | 7.871 s | 1.00x | 0.0 MB | warm=7.871s<=0.250s | — |
 | `feature_read.markers_64_dense_norm` | `warm` | `csr-mem` | 9.663 s | 1.00x | 197.1 MB | warm=9.663s<=1.000s | — |
 | `feature_read.markers_64_sparse_raw` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 36139.3 MB | warm=20.000s<=1.000s | — |
-| `storage.materialize_normalized` | `warm` | `cscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-h5ad` | 4.619 s | 0.23x | 0.0 MB | — | — |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-h5ad` | 8.301 s | 0.42x | 1710.5 MB | amp=1.00x | — |
-| `stats.full_qc_raw` | `warm` | `cscm-h5ad` | 3.788 s | 0.19x | 0.0 MB | — | — |
-| `stats.full_qc_raw` | `cold` | `cscm-h5ad` | 7.421 s | 0.37x | 1693.4 MB | amp=1.00x | — |
-| `stats.full_mean_var_norm` | `warm` | `cscm-h5ad` | 1.229 s | 0.47x | 0.0 MB | — | — |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 1.635 s | 0.08x | 0.0 MB | — | — |
-| `stats.grouped_markers_64` | `warm` | `cscm-h5ad` | 1.544 s | 0.13x | 0.0 MB | — | — |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-h5ad` | 3.342 s | 0.17x | 0.0 MB | — | — |
-| `transforms.raw_spmm_64` | `warm` | `cscm-h5ad` | 2.778 s | 0.14x | 0.0 MB | norm/raw=1.09x | — |
-| `feature_read.single_high` | `warm` | `cscm-h5ad` | 621.4 ms | 0.08x | 0.0 MB | warm=0.621s<=0.250s | — |
-| `feature_read.single_high` | `cold` | `cscm-h5ad` | 4.292 s | 0.54x | 1710.2 MB | amp=1.00x, cold=4.292s<=1.000s | — |
-| `feature_read.single_med` | `warm` | `cscm-h5ad` | 624.8 ms | 0.08x | 0.0 MB | warm=0.625s<=0.250s | — |
-| `feature_read.single_med` | `cold` | `cscm-h5ad` | 4.293 s | 0.54x | 1709.0 MB | amp=1.00x, cold=4.293s<=1.000s | — |
-| `feature_read.single_low` | `warm` | `cscm-h5ad` | 627.9 ms | 0.08x | 0.0 MB | warm=0.628s<=0.250s | — |
-| `feature_read.single_low` | `cold` | `cscm-h5ad` | 4.311 s | 0.55x | 1708.2 MB | amp=1.00x, cold=4.311s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-h5ad` | 1.201 s | 0.12x | 0.0 MB | warm=1.201s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-h5ad` | 4.877 s | 0.50x | 1711.0 MB | amp=1.00x, cold=4.877s<=2.500s | — |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-h5ad` | 1.580 s | 0.08x | 0.0 MB | warm=1.580s<=1.000s | — |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-h5ad` | 5.257 s | 0.26x | 1708.1 MB | amp=1.00x, cold=5.257s<=2.500s | — |
-| `storage.materialize_normalized` | `warm` | `cscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-zarr` | 4.620 s | 0.23x | 0.0 MB | — | — |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-zarr` | 7.951 s | 0.40x | 1658.9 MB | amp=1.00x | — |
-| `stats.full_qc_raw` | `warm` | `cscm-zarr` | 3.696 s | 0.18x | 0.0 MB | — | — |
-| `stats.full_qc_raw` | `cold` | `cscm-zarr` | 7.016 s | 0.35x | 1664.4 MB | amp=1.00x | — |
-| `stats.full_mean_var_norm` | `warm` | `cscm-zarr` | 1.233 s | 0.47x | 0.0 MB | — | — |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 1.631 s | 0.08x | 0.0 MB | — | — |
-| `stats.grouped_markers_64` | `warm` | `cscm-zarr` | 1.509 s | 0.13x | 0.0 MB | — | — |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-zarr` | 3.296 s | 0.16x | 0.0 MB | — | — |
-| `transforms.raw_spmm_64` | `warm` | `cscm-zarr` | 2.789 s | 0.14x | 0.0 MB | norm/raw=1.09x | — |
-| `feature_read.single_high` | `warm` | `cscm-zarr` | 598.3 ms | 0.08x | 0.0 MB | warm=0.598s<=0.250s | — |
-| `feature_read.single_high` | `cold` | `cscm-zarr` | 3.903 s | 0.49x | 1683.5 MB | amp=1.00x, cold=3.903s<=1.000s | — |
-| `feature_read.single_med` | `warm` | `cscm-zarr` | 606.4 ms | 0.08x | 0.0 MB | warm=0.606s<=0.250s | — |
-| `feature_read.single_med` | `cold` | `cscm-zarr` | 3.925 s | 0.50x | 1666.7 MB | amp=1.00x, cold=3.925s<=1.000s | — |
-| `feature_read.single_low` | `warm` | `cscm-zarr` | 607.3 ms | 0.08x | 0.0 MB | warm=0.607s<=0.250s | — |
-| `feature_read.single_low` | `cold` | `cscm-zarr` | 3.906 s | 0.50x | 1666.7 MB | amp=1.00x, cold=3.906s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-zarr` | 1.183 s | 0.12x | 0.0 MB | warm=1.183s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-zarr` | 4.469 s | 0.46x | 1670.3 MB | amp=1.00x, cold=4.469s<=2.500s | — |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-zarr` | 1.569 s | 0.08x | 0.0 MB | warm=1.569s<=1.000s | — |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-zarr` | 4.870 s | 0.24x | 1686.6 MB | amp=1.00x, cold=4.870s<=2.500s | — |
+| `storage.materialize_normalized` | `warm` | `sscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-h5ad` | 4.619 s | 0.23x | 0.0 MB | — | — |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-h5ad` | 8.301 s | 0.42x | 1710.5 MB | amp=1.00x | — |
+| `stats.full_qc_raw` | `warm` | `sscm-h5ad` | 3.788 s | 0.19x | 0.0 MB | — | — |
+| `stats.full_qc_raw` | `cold` | `sscm-h5ad` | 7.421 s | 0.37x | 1693.4 MB | amp=1.00x | — |
+| `stats.full_mean_var_norm` | `warm` | `sscm-h5ad` | 1.229 s | 0.47x | 0.0 MB | — | — |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 1.635 s | 0.08x | 0.0 MB | — | — |
+| `stats.grouped_markers_64` | `warm` | `sscm-h5ad` | 1.544 s | 0.13x | 0.0 MB | — | — |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-h5ad` | 3.342 s | 0.17x | 0.0 MB | — | — |
+| `transforms.raw_spmm_64` | `warm` | `sscm-h5ad` | 2.778 s | 0.14x | 0.0 MB | norm/raw=1.09x | — |
+| `feature_read.single_high` | `warm` | `sscm-h5ad` | 621.4 ms | 0.08x | 0.0 MB | warm=0.621s<=0.250s | — |
+| `feature_read.single_high` | `cold` | `sscm-h5ad` | 4.292 s | 0.54x | 1710.2 MB | amp=1.00x, cold=4.292s<=1.000s | — |
+| `feature_read.single_med` | `warm` | `sscm-h5ad` | 624.8 ms | 0.08x | 0.0 MB | warm=0.625s<=0.250s | — |
+| `feature_read.single_med` | `cold` | `sscm-h5ad` | 4.293 s | 0.54x | 1709.0 MB | amp=1.00x, cold=4.293s<=1.000s | — |
+| `feature_read.single_low` | `warm` | `sscm-h5ad` | 627.9 ms | 0.08x | 0.0 MB | warm=0.628s<=0.250s | — |
+| `feature_read.single_low` | `cold` | `sscm-h5ad` | 4.311 s | 0.55x | 1708.2 MB | amp=1.00x, cold=4.311s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-h5ad` | 1.201 s | 0.12x | 0.0 MB | warm=1.201s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-h5ad` | 4.877 s | 0.50x | 1711.0 MB | amp=1.00x, cold=4.877s<=2.500s | — |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-h5ad` | 1.580 s | 0.08x | 0.0 MB | warm=1.580s<=1.000s | — |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-h5ad` | 5.257 s | 0.26x | 1708.1 MB | amp=1.00x, cold=5.257s<=2.500s | — |
+| `storage.materialize_normalized` | `warm` | `sscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-zarr` | 4.620 s | 0.23x | 0.0 MB | — | — |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-zarr` | 7.951 s | 0.40x | 1658.9 MB | amp=1.00x | — |
+| `stats.full_qc_raw` | `warm` | `sscm-zarr` | 3.696 s | 0.18x | 0.0 MB | — | — |
+| `stats.full_qc_raw` | `cold` | `sscm-zarr` | 7.016 s | 0.35x | 1664.4 MB | amp=1.00x | — |
+| `stats.full_mean_var_norm` | `warm` | `sscm-zarr` | 1.233 s | 0.47x | 0.0 MB | — | — |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 1.631 s | 0.08x | 0.0 MB | — | — |
+| `stats.grouped_markers_64` | `warm` | `sscm-zarr` | 1.509 s | 0.13x | 0.0 MB | — | — |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-zarr` | 3.296 s | 0.16x | 0.0 MB | — | — |
+| `transforms.raw_spmm_64` | `warm` | `sscm-zarr` | 2.789 s | 0.14x | 0.0 MB | norm/raw=1.09x | — |
+| `feature_read.single_high` | `warm` | `sscm-zarr` | 598.3 ms | 0.08x | 0.0 MB | warm=0.598s<=0.250s | — |
+| `feature_read.single_high` | `cold` | `sscm-zarr` | 3.903 s | 0.49x | 1683.5 MB | amp=1.00x, cold=3.903s<=1.000s | — |
+| `feature_read.single_med` | `warm` | `sscm-zarr` | 606.4 ms | 0.08x | 0.0 MB | warm=0.606s<=0.250s | — |
+| `feature_read.single_med` | `cold` | `sscm-zarr` | 3.925 s | 0.50x | 1666.7 MB | amp=1.00x, cold=3.925s<=1.000s | — |
+| `feature_read.single_low` | `warm` | `sscm-zarr` | 607.3 ms | 0.08x | 0.0 MB | warm=0.607s<=0.250s | — |
+| `feature_read.single_low` | `cold` | `sscm-zarr` | 3.906 s | 0.50x | 1666.7 MB | amp=1.00x, cold=3.906s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-zarr` | 1.183 s | 0.12x | 0.0 MB | warm=1.183s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-zarr` | 4.469 s | 0.46x | 1670.3 MB | amp=1.00x, cold=4.469s<=2.500s | — |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-zarr` | 1.569 s | 0.08x | 0.0 MB | warm=1.569s<=1.000s | — |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-zarr` | 4.870 s | 0.24x | 1686.6 MB | amp=1.00x, cold=4.870s<=2.500s | — |
 | `storage.materialize_normalized` | `warm` | `csr-gather` | 160.226 s | 0.82x | 72334.1 MB | eager_float32_copy | — |
 | `subset.all_obs_norm_hvg` | `warm` | `csr-gather` | 1.192 s | 0.06x | 0.0 MB | — | — |
 | `storage.materialize_normalized` | `warm` | `csr-h5ad` | 188.459 s | 0.97x | 72405.7 MB | eager_float32_copy | — |
@@ -5272,12 +5272,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 |---|---:|---|---:|---:|---:|---|:---:|
 | `diagnostic.random_1pct_rows` | `warm` | `csr-mem` | 15.601 s | 1.00x | 36416.6 MB | — | — |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-mem` | >=322.755 s | 1.00x | 2275.1 MB | — | — |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-h5ad` | 61.9 ms | 0.00x | 0.0 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-h5ad` | >=135.561 s | 0.42x | 1550.6 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-h5ad` | >=159.391 s | 0.49x | 3258.5 MB | amp=1.00x | — |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-zarr` | 61.7 ms | 0.00x | 0.0 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-zarr` | >=135.104 s | 0.42x | 1550.6 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-zarr` | >=156.475 s | 0.48x | 3235.6 MB | amp=1.00x | — |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-h5ad` | 61.9 ms | 0.00x | 0.0 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-h5ad` | >=135.561 s | 0.42x | 1550.6 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-h5ad` | >=159.391 s | 0.49x | 3258.5 MB | amp=1.00x | — |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-zarr` | 61.7 ms | 0.00x | 0.0 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-zarr` | >=135.104 s | 0.42x | 1550.6 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-zarr` | >=156.475 s | 0.48x | 3235.6 MB | amp=1.00x | — |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-gather` | >=20.000 s | 1.28x | 36146.2 MB | — | — |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-h5ad` | 1.684 s | 0.11x | 238.7 MB | — | — |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-h5ad` | >=2165.186 s | 6.71x | 37017.0 MB | — | — |
@@ -5346,8 +5346,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 96.02 | 192.04 | 26.76x | 36293.4 MB | 56.056 s | 119.844 s |
-| `cscm-h5ad` | 4.60 | 4.60 | 1.28x | 1741.9 MB | 1.390 s | 47.575 s |
-| `cscm-zarr` | 4.48 | 4.48 | 1.25x | 1790.0 MB | 1.388 s | 47.425 s |
+| `sscm-h5ad` | 4.60 | 4.60 | 1.28x | 1741.9 MB | 1.390 s | 47.575 s |
+| `sscm-zarr` | 4.48 | 4.48 | 1.25x | 1790.0 MB | 1.388 s | 47.425 s |
 | `csr-gather` | 96.02 | 192.04 | 26.76x | 36193.8 MB | 55.998 s | 141.512 s |
 | `csr-h5ad` | 96.17 | 192.34 | 26.80x | 36226.2 MB | 56.717 s | 122.601 s |
 | `csr-zarr` | 96.03 | 192.06 | 26.77x | 36946.2 MB | 57.906 s | 143.725 s |
@@ -5369,24 +5369,24 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.perturbation_raw` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 24112.0 MB | — | — |
 | `subset.perturbation_norm_hvg` | `warm` | `csr-mem` | 7.97 ms | 1.00x | 0.0 MB | — | — |
 | `subset.all_perturbations_sweep` | `warm` | `csr-mem` * | >=59.595 s | 1.00x | 27.4 MB | — | — |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 47.575 s | 0.40x | 48233.6 MB | — | — |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 1.390 s | 0.02x | 0.0 MB | — | — |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 3.733 s | 0.07x | 0.0 MB | amp=1.00x | — |
-| `batch.perturbation_sets` | `warm` | `cscm-h5ad` | 5.356 s | 0.25x | 0.0 MB | producer=4.789 s | — |
-| `subset.perturbation_raw` | `warm` | `cscm-h5ad` | 4.31 ms | 0.00x | 0.0 MB | — | — |
-| `subset.perturbation_raw` | `cold` | `cscm-h5ad` | 61.3 ms | 0.00x | 0.0 MB | amp=0.00x | — |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-h5ad` | 5.23 ms | 0.66x | 0.0 MB | — | — |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-h5ad` | 67.0 ms | 8.41x | 0.0 MB | amp=0.01x | — |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-h5ad` | >=51.317 s | 0.86x | 0.0 MB | — | — |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 47.425 s | 0.40x | 48231.3 MB | — | — |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 1.388 s | 0.02x | 0.0 MB | — | — |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 3.350 s | 0.06x | 0.0 MB | amp=1.00x | — |
-| `batch.perturbation_sets` | `warm` | `cscm-zarr` | 5.202 s | 0.24x | 0.0 MB | producer=4.748 s | — |
-| `subset.perturbation_raw` | `warm` | `cscm-zarr` | 4.19 ms | 0.00x | 0.0 MB | — | — |
-| `subset.perturbation_raw` | `cold` | `cscm-zarr` | 82.3 ms | 0.00x | 0.0 MB | amp=0.01x | — |
-| `subset.perturbation_norm_hvg` | `warm` | `cscm-zarr` | 5.30 ms | 0.66x | 0.0 MB | — | — |
-| `subset.perturbation_norm_hvg` | `cold` | `cscm-zarr` | 88.1 ms | 11.05x | 2.9 MB | amp=0.01x | — |
-| `subset.all_perturbations_sweep` | `warm` | `cscm-zarr` | >=52.086 s | 0.87x | 0.0 MB | — | — |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 47.575 s | 0.40x | 48233.6 MB | — | — |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 1.390 s | 0.02x | 0.0 MB | — | — |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 3.733 s | 0.07x | 0.0 MB | amp=1.00x | — |
+| `batch.perturbation_sets` | `warm` | `sscm-h5ad` | 5.356 s | 0.25x | 0.0 MB | producer=4.789 s | — |
+| `subset.perturbation_raw` | `warm` | `sscm-h5ad` | 4.31 ms | 0.00x | 0.0 MB | — | — |
+| `subset.perturbation_raw` | `cold` | `sscm-h5ad` | 61.3 ms | 0.00x | 0.0 MB | amp=0.00x | — |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-h5ad` | 5.23 ms | 0.66x | 0.0 MB | — | — |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-h5ad` | 67.0 ms | 8.41x | 0.0 MB | amp=0.01x | — |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-h5ad` | >=51.317 s | 0.86x | 0.0 MB | — | — |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 47.425 s | 0.40x | 48231.3 MB | — | — |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 1.388 s | 0.02x | 0.0 MB | — | — |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 3.350 s | 0.06x | 0.0 MB | amp=1.00x | — |
+| `batch.perturbation_sets` | `warm` | `sscm-zarr` | 5.202 s | 0.24x | 0.0 MB | producer=4.748 s | — |
+| `subset.perturbation_raw` | `warm` | `sscm-zarr` | 4.19 ms | 0.00x | 0.0 MB | — | — |
+| `subset.perturbation_raw` | `cold` | `sscm-zarr` | 82.3 ms | 0.00x | 0.0 MB | amp=0.01x | — |
+| `subset.perturbation_norm_hvg` | `warm` | `sscm-zarr` | 5.30 ms | 0.66x | 0.0 MB | — | — |
+| `subset.perturbation_norm_hvg` | `cold` | `sscm-zarr` | 88.1 ms | 11.05x | 2.9 MB | amp=0.01x | — |
+| `subset.all_perturbations_sweep` | `warm` | `sscm-zarr` | >=52.086 s | 0.87x | 0.0 MB | — | — |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 141.512 s | 1.18x | 60550.5 MB | — | — |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 55.998 s | 1.00x | 0.0 MB | — | — |
 | `batch.perturbation_sets` | `warm` | `csr-gather` | 2.294 s | 0.11x | 0.0 MB | producer=1.401 s | — |
@@ -5480,14 +5480,14 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `transforms.control_subtract_pert_means` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 12082.8 MB | — | — |
 | `de.wilcoxon_pert_vs_control` | `warm` | `csr-mem` | 77.893 s | 1.00x | 4366.1 MB | ram=4366.1MB<=2048MB | — |
 | `de.wilcoxon_pert_vs_rest` | `warm` | `csr-mem` | 89.054 s | 1.00x | 48792.7 MB | ram=48792.7MB<=2048MB | — |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-h5ad` | 5.050 s | 0.25x | 1861.4 MB | — | — |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-h5ad` | >=20.000 s | 1.00x | 12079.6 MB | — | — |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-h5ad` | 34.969 s | 0.45x | 1158.3 MB | ram=1158.3MB<=2048MB | — |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-h5ad` | 32.937 s | 0.37x | 1071.9 MB | ram=1071.9MB<=2048MB | — |
-| `stats.grouped_all_perturbations` | `warm` | `cscm-zarr` | 4.988 s | 0.25x | 1862.3 MB | — | — |
-| `transforms.control_subtract_pert_means` | `warm` | `cscm-zarr` | >=20.000 s | 1.00x | 12082.3 MB | — | — |
-| `de.wilcoxon_pert_vs_control` | `warm` | `cscm-zarr` | 34.350 s | 0.44x | 1100.2 MB | ram=1100.2MB<=2048MB | — |
-| `de.wilcoxon_pert_vs_rest` | `warm` | `cscm-zarr` | 32.485 s | 0.36x | 1070.1 MB | ram=1070.1MB<=2048MB | — |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-h5ad` | 5.050 s | 0.25x | 1861.4 MB | — | — |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-h5ad` | >=20.000 s | 1.00x | 12079.6 MB | — | — |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-h5ad` | 34.969 s | 0.45x | 1158.3 MB | ram=1158.3MB<=2048MB | — |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-h5ad` | 32.937 s | 0.37x | 1071.9 MB | ram=1071.9MB<=2048MB | — |
+| `stats.grouped_all_perturbations` | `warm` | `sscm-zarr` | 4.988 s | 0.25x | 1862.3 MB | — | — |
+| `transforms.control_subtract_pert_means` | `warm` | `sscm-zarr` | >=20.000 s | 1.00x | 12082.3 MB | — | — |
+| `de.wilcoxon_pert_vs_control` | `warm` | `sscm-zarr` | 34.350 s | 0.44x | 1100.2 MB | ram=1100.2MB<=2048MB | — |
+| `de.wilcoxon_pert_vs_rest` | `warm` | `sscm-zarr` | 32.485 s | 0.36x | 1070.1 MB | ram=1070.1MB<=2048MB | — |
 | `stats.grouped_all_perturbations` | `warm` | `csr-h5ad` | >=20.000 s | 1.00x | 27157.6 MB | — | — |
 | `transforms.control_subtract_pert_means` | `warm` | `csr-h5ad` | >=20.000 s | 1.00x | 12082.2 MB | — | — |
 | `de.wilcoxon_pert_vs_control` | `warm` | `csr-h5ad` | 76.087 s | 0.98x | 4092.9 MB | ram=4092.9MB<=2048MB | — |
@@ -5553,8 +5553,8 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | System / Container | Raw `bits/nnz` | Both States `bits/nnz` | Ratio vs `level_2` Floor | Open RAM Growth | Open Latency (Warm) | Ingest Time (`storage.ingest_chunks`) |
 |---|---:|---:|---:|---:|---:|---:|
 | `csr-mem` | 96.02 | 192.04 | 19.45x | 38680.7 MB | 59.746 s | 143.205 s |
-| `cscm-h5ad` | 6.42 | 6.42 | 1.30x | 2558.7 MB | 1.574 s | 43.827 s |
-| `cscm-zarr` | 6.30 | 6.30 | 1.28x | 2653.2 MB | 1.721 s | 69.980 s |
+| `sscm-h5ad` | 6.42 | 6.42 | 1.30x | 2558.7 MB | 1.574 s | 43.827 s |
+| `sscm-zarr` | 6.30 | 6.30 | 1.28x | 2653.2 MB | 1.721 s | 69.980 s |
 | `csr-gather` | 96.02 | 192.04 | 19.45x | 38594.8 MB | 59.828 s | 163.718 s |
 | `csr-h5ad` | 96.17 | 192.34 | 19.48x | 38606.5 MB | 60.573 s | 139.050 s |
 | `csr-zarr` | 96.03 | 192.06 | 19.45x | 39776.4 MB | 61.471 s | 166.086 s |
@@ -5586,40 +5586,40 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `subset.cluster_norm_hvg` | `warm` | `csr-mem` | 301.8 ms | 1.00x | 505.4 MB | — | — |
 | `subset.random_4096` | `warm` | `csr-mem` | 16.351 s | 1.00x | 38754.6 MB | — | — |
 | `subset.random_1000` | `warm` | `csr-mem` | 16.289 s | 1.00x | 38705.5 MB | — | — |
-| `storage.ingest_chunks` | `warm` | `cscm-h5ad` | 43.827 s | 0.31x | 51607.4 MB | — | — |
-| `storage.footprint_and_open` | `warm` | `cscm-h5ad` | 1.574 s | 0.03x | 0.0 MB | — | — |
-| `storage.footprint_and_open` | `cold` | `cscm-h5ad` | 5.055 s | 0.08x | 0.0 MB | amp=1.00x | — |
-| `batch.epoch_hvg_256` | `warm` | `cscm-h5ad` | 18.773 s | 0.63x | 0.0 MB | producer=18.641 s | — |
-| `batch.epoch_hvg_256` | `cold` | `cscm-h5ad` | >=361.897 s | 12.13x | 0.0 MB | amp=0.14x | — |
-| `batch.epoch_all_4096` | `warm` | `cscm-h5ad` | 9.555 s | 0.00x | 210.1 MB | producer=6.914 s | — |
-| `batch.epoch_all_4096` | `cold` | `cscm-h5ad` | >=85.399 s | 0.01x | 205.8 MB | amp=0.60x | — |
-| `subset.sample_block` | `warm` | `cscm-h5ad` | 137.3 ms | 0.01x | 0.0 MB | — | — |
-| `subset.sample_block` | `cold` | `cscm-h5ad` | 1.293 s | 0.07x | 286.3 MB | amp=0.15x | — |
-| `subset.cluster_raw` | `warm` | `cscm-h5ad` | 74.6 ms | 0.00x | 0.0 MB | — | — |
-| `subset.cluster_raw` | `cold` | `cscm-h5ad` | 682.1 ms | 0.04x | 0.0 MB | amp=0.06x | — |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-h5ad` | 26.0 ms | 0.09x | 0.0 MB | — | — |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-h5ad` | 627.9 ms | 2.08x | 0.0 MB | amp=0.06x | — |
-| `subset.random_4096` | `warm` | `cscm-h5ad` | 24.5 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_4096` | `cold` | `cscm-h5ad` | 272.1 ms | 0.02x | 0.0 MB | amp=0.02x | — |
-| `subset.random_1000` | `warm` | `cscm-h5ad` | 9.00 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_1000` | `cold` | `cscm-h5ad` | 127.6 ms | 0.01x | 0.0 MB | amp=0.01x | — |
-| `storage.ingest_chunks` | `warm` | `cscm-zarr` | 69.980 s | 0.49x | 51535.7 MB | — | — |
-| `storage.footprint_and_open` | `warm` | `cscm-zarr` | 1.721 s | 0.03x | 0.0 MB | — | — |
-| `storage.footprint_and_open` | `cold` | `cscm-zarr` | 4.729 s | 0.08x | 0.0 MB | amp=1.00x | — |
-| `batch.epoch_hvg_256` | `warm` | `cscm-zarr` | 18.259 s | 0.61x | 0.0 MB | producer=18.122 s | — |
-| `batch.epoch_hvg_256` | `cold` | `cscm-zarr` | >=2277.107 s | 76.33x | 38.2 MB | amp=1.00x | — |
-| `batch.epoch_all_4096` | `warm` | `cscm-zarr` | 9.058 s | 0.00x | 46.9 MB | producer=6.494 s | — |
-| `batch.epoch_all_4096` | `cold` | `cscm-zarr` | >=1561.893 s | 0.18x | 153.8 MB | amp=1.00x | — |
-| `subset.sample_block` | `warm` | `cscm-zarr` | 135.4 ms | 0.01x | 0.0 MB | — | — |
-| `subset.sample_block` | `cold` | `cscm-zarr` | >=20.000 s | 1.15x | 276.7 MB | — | — |
-| `subset.cluster_raw` | `warm` | `cscm-zarr` | 76.7 ms | 0.00x | 0.0 MB | — | — |
-| `subset.cluster_raw` | `cold` | `cscm-zarr` | 14.592 s | 0.88x | 0.0 MB | amp=1.00x | — |
-| `subset.cluster_norm_hvg` | `warm` | `cscm-zarr` | 35.2 ms | 0.12x | 0.0 MB | — | — |
-| `subset.cluster_norm_hvg` | `cold` | `cscm-zarr` | 14.542 s | 48.18x | 0.0 MB | amp=1.00x | — |
-| `subset.random_4096` | `warm` | `cscm-zarr` | 31.4 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_4096` | `cold` | `cscm-zarr` | 7.132 s | 0.44x | 0.0 MB | amp=1.00x | — |
-| `subset.random_1000` | `warm` | `cscm-zarr` | 10.5 ms | 0.00x | 0.0 MB | — | — |
-| `subset.random_1000` | `cold` | `cscm-zarr` | 3.059 s | 0.19x | 0.0 MB | amp=0.81x | — |
+| `storage.ingest_chunks` | `warm` | `sscm-h5ad` | 43.827 s | 0.31x | 51607.4 MB | — | — |
+| `storage.footprint_and_open` | `warm` | `sscm-h5ad` | 1.574 s | 0.03x | 0.0 MB | — | — |
+| `storage.footprint_and_open` | `cold` | `sscm-h5ad` | 5.055 s | 0.08x | 0.0 MB | amp=1.00x | — |
+| `batch.epoch_hvg_256` | `warm` | `sscm-h5ad` | 18.773 s | 0.63x | 0.0 MB | producer=18.641 s | — |
+| `batch.epoch_hvg_256` | `cold` | `sscm-h5ad` | >=361.897 s | 12.13x | 0.0 MB | amp=0.14x | — |
+| `batch.epoch_all_4096` | `warm` | `sscm-h5ad` | 9.555 s | 0.00x | 210.1 MB | producer=6.914 s | — |
+| `batch.epoch_all_4096` | `cold` | `sscm-h5ad` | >=85.399 s | 0.01x | 205.8 MB | amp=0.60x | — |
+| `subset.sample_block` | `warm` | `sscm-h5ad` | 137.3 ms | 0.01x | 0.0 MB | — | — |
+| `subset.sample_block` | `cold` | `sscm-h5ad` | 1.293 s | 0.07x | 286.3 MB | amp=0.15x | — |
+| `subset.cluster_raw` | `warm` | `sscm-h5ad` | 74.6 ms | 0.00x | 0.0 MB | — | — |
+| `subset.cluster_raw` | `cold` | `sscm-h5ad` | 682.1 ms | 0.04x | 0.0 MB | amp=0.06x | — |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-h5ad` | 26.0 ms | 0.09x | 0.0 MB | — | — |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-h5ad` | 627.9 ms | 2.08x | 0.0 MB | amp=0.06x | — |
+| `subset.random_4096` | `warm` | `sscm-h5ad` | 24.5 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_4096` | `cold` | `sscm-h5ad` | 272.1 ms | 0.02x | 0.0 MB | amp=0.02x | — |
+| `subset.random_1000` | `warm` | `sscm-h5ad` | 9.00 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_1000` | `cold` | `sscm-h5ad` | 127.6 ms | 0.01x | 0.0 MB | amp=0.01x | — |
+| `storage.ingest_chunks` | `warm` | `sscm-zarr` | 69.980 s | 0.49x | 51535.7 MB | — | — |
+| `storage.footprint_and_open` | `warm` | `sscm-zarr` | 1.721 s | 0.03x | 0.0 MB | — | — |
+| `storage.footprint_and_open` | `cold` | `sscm-zarr` | 4.729 s | 0.08x | 0.0 MB | amp=1.00x | — |
+| `batch.epoch_hvg_256` | `warm` | `sscm-zarr` | 18.259 s | 0.61x | 0.0 MB | producer=18.122 s | — |
+| `batch.epoch_hvg_256` | `cold` | `sscm-zarr` | >=2277.107 s | 76.33x | 38.2 MB | amp=1.00x | — |
+| `batch.epoch_all_4096` | `warm` | `sscm-zarr` | 9.058 s | 0.00x | 46.9 MB | producer=6.494 s | — |
+| `batch.epoch_all_4096` | `cold` | `sscm-zarr` | >=1561.893 s | 0.18x | 153.8 MB | amp=1.00x | — |
+| `subset.sample_block` | `warm` | `sscm-zarr` | 135.4 ms | 0.01x | 0.0 MB | — | — |
+| `subset.sample_block` | `cold` | `sscm-zarr` | >=20.000 s | 1.15x | 276.7 MB | — | — |
+| `subset.cluster_raw` | `warm` | `sscm-zarr` | 76.7 ms | 0.00x | 0.0 MB | — | — |
+| `subset.cluster_raw` | `cold` | `sscm-zarr` | 14.592 s | 0.88x | 0.0 MB | amp=1.00x | — |
+| `subset.cluster_norm_hvg` | `warm` | `sscm-zarr` | 35.2 ms | 0.12x | 0.0 MB | — | — |
+| `subset.cluster_norm_hvg` | `cold` | `sscm-zarr` | 14.542 s | 48.18x | 0.0 MB | amp=1.00x | — |
+| `subset.random_4096` | `warm` | `sscm-zarr` | 31.4 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_4096` | `cold` | `sscm-zarr` | 7.132 s | 0.44x | 0.0 MB | amp=1.00x | — |
+| `subset.random_1000` | `warm` | `sscm-zarr` | 10.5 ms | 0.00x | 0.0 MB | — | — |
+| `subset.random_1000` | `cold` | `sscm-zarr` | 3.059 s | 0.19x | 0.0 MB | amp=0.81x | — |
 | `storage.ingest_chunks` | `warm` | `csr-gather` | 163.718 s | 1.14x | 64582.9 MB | — | — |
 | `storage.footprint_and_open` | `warm` | `csr-gather` | 59.828 s | 1.00x | 0.0 MB | — | — |
 | `batch.epoch_hvg_256` | `warm` | `csr-gather` | 8.393 s | 0.28x | 0.0 MB | producer=7.714 s | — |
@@ -5786,22 +5786,22 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `gpu_loader.tokens_4096` | `csr-mem` | 962 | 8.74 ms | 0.00 | 48.0 MB | 33.57 MB | — |
 | `gpu_train.count_vae_epoch` | `csr-mem` | 27,008 | 35.27 ms | 0.00 | 704.0 MB | 32.77 MB | — |
 | `gpu_train.token_transformer` | `csr-mem` | 157 | 818.17 ms | 0.00 | 16435.9 MB | 1.05 MB | — |
-| `gpu_loader.dense_hvg_256` | `cscm-h5ad` | 484,632 | 0.03 ms | 0.78 | 2541.3 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096` | `cscm-h5ad` | 3,607,952 | 0.53 ms | 0.78 | 2717.1 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-h5ad` | 1,386,522 | 0.48 ms | 0.00 | 228.5 MB | 10.55 MB | — |
-| `gpu_loader.dense_all_4096` | `cscm-h5ad` | 556,224 | 6.79 ms | 0.78 | 8203.4 MB | 0.00 MB | — |
-| `gpu_loader.sparse_csr_4096` | `cscm-h5ad` | 1,774,791 | 0.03 ms | 0.78 | 3463.5 MB | 0.00 MB | — |
-| `gpu_loader.tokens_4096` | `cscm-h5ad` | 2,136,449 | 0.03 ms | 0.78 | 2625.4 MB | 0.00 MB | — |
-| `gpu_train.count_vae_epoch` | `cscm-h5ad` | 241,415 | 16.96 ms | 0.78 | 3413.0 MB | 0.00 MB | — |
-| `gpu_train.token_transformer` | `cscm-h5ad` | 158 | 811.63 ms | 0.00 | 16439.8 MB | 0.36 MB | — |
-| `gpu_loader.dense_hvg_256` | `cscm-zarr` | 475,903 | 0.03 ms | 0.78 | 2541.3 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096` | `cscm-zarr` | 3,649,069 | 0.52 ms | 0.78 | 2717.1 MB | 0.00 MB | — |
-| `gpu_loader.dense_hvg_4096_stream` | `cscm-zarr` | 1,404,655 | 0.48 ms | 0.00 | 228.5 MB | 10.55 MB | — |
-| `gpu_loader.dense_all_4096` | `cscm-zarr` | 556,891 | 6.79 ms | 0.78 | 8203.4 MB | 0.00 MB | — |
-| `gpu_loader.sparse_csr_4096` | `cscm-zarr` | 1,807,299 | 0.03 ms | 0.78 | 3463.5 MB | 0.00 MB | — |
-| `gpu_loader.tokens_4096` | `cscm-zarr` | 2,146,782 | 0.03 ms | 0.78 | 2625.4 MB | 0.00 MB | — |
-| `gpu_train.count_vae_epoch` | `cscm-zarr` | 241,733 | 16.92 ms | 0.78 | 3413.0 MB | 0.00 MB | — |
-| `gpu_train.token_transformer` | `cscm-zarr` | 158 | 808.85 ms | 0.00 | 16439.8 MB | 0.36 MB | — |
+| `gpu_loader.dense_hvg_256` | `sscm-h5ad` | 484,632 | 0.03 ms | 0.78 | 2541.3 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096` | `sscm-h5ad` | 3,607,952 | 0.53 ms | 0.78 | 2717.1 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-h5ad` | 1,386,522 | 0.48 ms | 0.00 | 228.5 MB | 10.55 MB | — |
+| `gpu_loader.dense_all_4096` | `sscm-h5ad` | 556,224 | 6.79 ms | 0.78 | 8203.4 MB | 0.00 MB | — |
+| `gpu_loader.sparse_csr_4096` | `sscm-h5ad` | 1,774,791 | 0.03 ms | 0.78 | 3463.5 MB | 0.00 MB | — |
+| `gpu_loader.tokens_4096` | `sscm-h5ad` | 2,136,449 | 0.03 ms | 0.78 | 2625.4 MB | 0.00 MB | — |
+| `gpu_train.count_vae_epoch` | `sscm-h5ad` | 241,415 | 16.96 ms | 0.78 | 3413.0 MB | 0.00 MB | — |
+| `gpu_train.token_transformer` | `sscm-h5ad` | 158 | 811.63 ms | 0.00 | 16439.8 MB | 0.36 MB | — |
+| `gpu_loader.dense_hvg_256` | `sscm-zarr` | 475,903 | 0.03 ms | 0.78 | 2541.3 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096` | `sscm-zarr` | 3,649,069 | 0.52 ms | 0.78 | 2717.1 MB | 0.00 MB | — |
+| `gpu_loader.dense_hvg_4096_stream` | `sscm-zarr` | 1,404,655 | 0.48 ms | 0.00 | 228.5 MB | 10.55 MB | — |
+| `gpu_loader.dense_all_4096` | `sscm-zarr` | 556,891 | 6.79 ms | 0.78 | 8203.4 MB | 0.00 MB | — |
+| `gpu_loader.sparse_csr_4096` | `sscm-zarr` | 1,807,299 | 0.03 ms | 0.78 | 3463.5 MB | 0.00 MB | — |
+| `gpu_loader.tokens_4096` | `sscm-zarr` | 2,146,782 | 0.03 ms | 0.78 | 2625.4 MB | 0.00 MB | — |
+| `gpu_train.count_vae_epoch` | `sscm-zarr` | 241,733 | 16.92 ms | 0.78 | 3413.0 MB | 0.00 MB | — |
+| `gpu_train.token_transformer` | `sscm-zarr` | 158 | 808.85 ms | 0.00 | 16439.8 MB | 0.36 MB | — |
 | `gpu_loader.dense_hvg_256` | `csr-h5ad` | 4,108 | 0.36 ms | 0.00 | 3.9 MB | 2.05 MB | — |
 | `gpu_loader.dense_hvg_4096` | `csr-h5ad` | 3,999 | 2.77 ms | 0.00 | 64.0 MB | 32.77 MB | — |
 | `gpu_loader.dense_all_4096` | `csr-h5ad` | 2,769 | 80.61 ms | 0.00 | 1893.9 MB | 992.97 MB | — |
@@ -5830,48 +5830,48 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `transforms.zscore_spmm_64` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 26259.1 MB | — | — |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-mem` | 536.4 ms | 1.00x | 0.0 MB | producer=505.4 ms, scale_hvg=7826 MB | — |
 | `de.wilcoxon_cluster_vs_rest` | `warm` | `csr-mem` | 48.823 s | 1.00x | 11561.5 MB | ram=11561.5MB<=2048MB | — |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-h5ad` | 8.547 s | 0.05x | 4544.5 MB | ram=4544.5MB<=2048MB | — |
-| `curation.concat_8_shards_union` | `warm` | `cscm-h5ad` | >=180.000 s | 1.00x | 0.0 MB | ram=0.0MB<=2048MB | — |
-| `curation.sort_by_condition` | `warm` | `cscm-h5ad` | 9.716 s | 0.05x | 2512.0 MB | ram=2512.0MB<=2048MB | — |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-h5ad` | 14.1 ms | 0.22x | 1.4 MB | prop=0.002 | — |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-h5ad` | 14.2 ms | 0.33x | 0.0 MB | prop=0.008 | — |
-| `stats.subset_cluster_norm` | `warm` | `cscm-h5ad` | 44.0 ms | 0.07x | 0.0 MB | prop=0.024 | — |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-h5ad` | 3.856 s | 0.19x | 0.1 MB | R/L=0.75, norm/raw=1.08x | — |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-h5ad` | 5.168 s | 0.26x | 0.0 MB | R/L=0.75 | — |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-h5ad` | 12.5 ms | 0.07x | 0.0 MB | prop=0.002 | — |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-h5ad` | 65.8 ms | 0.04x | 0.0 MB | prop=0.013 | — |
-| `linalg.pca_hvg_50` | `warm` | `cscm-h5ad` | 12.048 s | 0.60x | 403.8 MB | — | — |
-| `linalg.pathway_scores_512` | `warm` | `cscm-h5ad` | 6.730 s | 0.34x | 0.0 MB | — | — |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-h5ad` | 12.265 s | 0.61x | 0.0 MB | — | — |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-h5ad` | 12.033 s | 0.60x | 389.9 MB | — | — |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-h5ad` | 6.507 s | 0.33x | 1252.3 MB | — | — |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-h5ad` | 243.6 ms | 0.46x | 0.0 MB | producer=214.2 ms | — |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-h5ad` | 5.970 s | 11.30x | 0.0 MB | amp=0.05x | — |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-h5ad` | 6.511 s | 0.33x | 1252.1 MB | — | — |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-h5ad` | 272.5 ms | 0.51x | 0.0 MB | producer=250.8 ms | — |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-h5ad` | 5.965 s | 11.12x | 0.0 MB | amp=0.05x | — |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-h5ad` | 34.043 s | 0.70x | 1018.6 MB | ram=1018.6MB<=2048MB | — |
-| `curation.shuffle_subset_80pct` | `warm` | `cscm-zarr` | 8.697 s | 0.05x | 4575.4 MB | ram=4575.4MB<=2048MB | — |
-| `curation.concat_8_shards_union` | `warm` | `cscm-zarr` | >=180.000 s | 1.00x | 0.0 MB | ram=0.0MB<=2048MB | — |
-| `curation.sort_by_condition` | `warm` | `cscm-zarr` | 8.948 s | 0.05x | 2522.4 MB | ram=2522.4MB<=2048MB | — |
-| `stats.subset_0p1pct_raw` | `warm` | `cscm-zarr` | 14.5 ms | 0.23x | 0.0 MB | prop=0.002 | — |
-| `stats.subset_0p1pct_norm` | `warm` | `cscm-zarr` | 15.9 ms | 0.37x | 0.0 MB | prop=0.008 | — |
-| `stats.subset_cluster_norm` | `warm` | `cscm-zarr` | 52.5 ms | 0.09x | 0.0 MB | prop=0.028 | — |
-| `linalg.spmm_right_all_64` | `warm` | `cscm-zarr` | 3.853 s | 0.19x | 0.0 MB | R/L=0.73, norm/raw=1.07x | — |
-| `linalg.spmm_left_all_64` | `warm` | `cscm-zarr` | 5.276 s | 0.26x | 0.0 MB | R/L=0.73 | — |
-| `linalg.spmm_left_subset_0p1pct` | `warm` | `cscm-zarr` | 12.8 ms | 0.08x | 0.0 MB | prop=0.002 | — |
-| `linalg.spmm_left_subset_cluster` | `warm` | `cscm-zarr` | 69.9 ms | 0.04x | 0.0 MB | prop=0.013 | — |
-| `linalg.pca_hvg_50` | `warm` | `cscm-zarr` | 11.980 s | 0.60x | 390.5 MB | — | — |
-| `linalg.pathway_scores_512` | `warm` | `cscm-zarr` | 6.734 s | 0.34x | 0.0 MB | — | — |
-| `transforms.tfidf_spmm_64` | `warm` | `cscm-zarr` | 12.271 s | 0.61x | 0.0 MB | — | — |
-| `transforms.tfidf_pca_50` | `warm` | `cscm-zarr` | 12.046 s | 0.60x | 390.5 MB | — | — |
-| `transforms.control_subtract_spmm_64` | `warm` | `cscm-zarr` | 6.498 s | 0.32x | 1252.1 MB | — | — |
-| `transforms.control_subtract_batch_hvg` | `warm` | `cscm-zarr` | 257.9 ms | 0.49x | 0.0 MB | producer=224.0 ms | — |
-| `transforms.control_subtract_batch_hvg` | `cold` | `cscm-zarr` | >=35.929 s | 67.99x | 10.3 MB | amp=1.00x | — |
-| `transforms.zscore_spmm_64` | `warm` | `cscm-zarr` | 6.544 s | 0.33x | 1252.1 MB | — | — |
-| `transforms.zscore_batch_hvg` | `warm` | `cscm-zarr` | 265.0 ms | 0.49x | 0.0 MB | producer=240.1 ms | — |
-| `transforms.zscore_batch_hvg` | `cold` | `cscm-zarr` | >=36.150 s | 67.39x | 6.2 MB | amp=1.00x | — |
-| `de.wilcoxon_cluster_vs_rest` | `warm` | `cscm-zarr` | 33.986 s | 0.70x | 1018.6 MB | ram=1018.6MB<=2048MB | — |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-h5ad` | 8.547 s | 0.05x | 4544.5 MB | ram=4544.5MB<=2048MB | — |
+| `curation.concat_8_shards_union` | `warm` | `sscm-h5ad` | >=180.000 s | 1.00x | 0.0 MB | ram=0.0MB<=2048MB | — |
+| `curation.sort_by_condition` | `warm` | `sscm-h5ad` | 9.716 s | 0.05x | 2512.0 MB | ram=2512.0MB<=2048MB | — |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-h5ad` | 14.1 ms | 0.22x | 1.4 MB | prop=0.002 | — |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-h5ad` | 14.2 ms | 0.33x | 0.0 MB | prop=0.008 | — |
+| `stats.subset_cluster_norm` | `warm` | `sscm-h5ad` | 44.0 ms | 0.07x | 0.0 MB | prop=0.024 | — |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-h5ad` | 3.856 s | 0.19x | 0.1 MB | R/L=0.75, norm/raw=1.08x | — |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-h5ad` | 5.168 s | 0.26x | 0.0 MB | R/L=0.75 | — |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-h5ad` | 12.5 ms | 0.07x | 0.0 MB | prop=0.002 | — |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-h5ad` | 65.8 ms | 0.04x | 0.0 MB | prop=0.013 | — |
+| `linalg.pca_hvg_50` | `warm` | `sscm-h5ad` | 12.048 s | 0.60x | 403.8 MB | — | — |
+| `linalg.pathway_scores_512` | `warm` | `sscm-h5ad` | 6.730 s | 0.34x | 0.0 MB | — | — |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-h5ad` | 12.265 s | 0.61x | 0.0 MB | — | — |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-h5ad` | 12.033 s | 0.60x | 389.9 MB | — | — |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-h5ad` | 6.507 s | 0.33x | 1252.3 MB | — | — |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-h5ad` | 243.6 ms | 0.46x | 0.0 MB | producer=214.2 ms | — |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-h5ad` | 5.970 s | 11.30x | 0.0 MB | amp=0.05x | — |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-h5ad` | 6.511 s | 0.33x | 1252.1 MB | — | — |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-h5ad` | 272.5 ms | 0.51x | 0.0 MB | producer=250.8 ms | — |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-h5ad` | 5.965 s | 11.12x | 0.0 MB | amp=0.05x | — |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-h5ad` | 34.043 s | 0.70x | 1018.6 MB | ram=1018.6MB<=2048MB | — |
+| `curation.shuffle_subset_80pct` | `warm` | `sscm-zarr` | 8.697 s | 0.05x | 4575.4 MB | ram=4575.4MB<=2048MB | — |
+| `curation.concat_8_shards_union` | `warm` | `sscm-zarr` | >=180.000 s | 1.00x | 0.0 MB | ram=0.0MB<=2048MB | — |
+| `curation.sort_by_condition` | `warm` | `sscm-zarr` | 8.948 s | 0.05x | 2522.4 MB | ram=2522.4MB<=2048MB | — |
+| `stats.subset_0p1pct_raw` | `warm` | `sscm-zarr` | 14.5 ms | 0.23x | 0.0 MB | prop=0.002 | — |
+| `stats.subset_0p1pct_norm` | `warm` | `sscm-zarr` | 15.9 ms | 0.37x | 0.0 MB | prop=0.008 | — |
+| `stats.subset_cluster_norm` | `warm` | `sscm-zarr` | 52.5 ms | 0.09x | 0.0 MB | prop=0.028 | — |
+| `linalg.spmm_right_all_64` | `warm` | `sscm-zarr` | 3.853 s | 0.19x | 0.0 MB | R/L=0.73, norm/raw=1.07x | — |
+| `linalg.spmm_left_all_64` | `warm` | `sscm-zarr` | 5.276 s | 0.26x | 0.0 MB | R/L=0.73 | — |
+| `linalg.spmm_left_subset_0p1pct` | `warm` | `sscm-zarr` | 12.8 ms | 0.08x | 0.0 MB | prop=0.002 | — |
+| `linalg.spmm_left_subset_cluster` | `warm` | `sscm-zarr` | 69.9 ms | 0.04x | 0.0 MB | prop=0.013 | — |
+| `linalg.pca_hvg_50` | `warm` | `sscm-zarr` | 11.980 s | 0.60x | 390.5 MB | — | — |
+| `linalg.pathway_scores_512` | `warm` | `sscm-zarr` | 6.734 s | 0.34x | 0.0 MB | — | — |
+| `transforms.tfidf_spmm_64` | `warm` | `sscm-zarr` | 12.271 s | 0.61x | 0.0 MB | — | — |
+| `transforms.tfidf_pca_50` | `warm` | `sscm-zarr` | 12.046 s | 0.60x | 390.5 MB | — | — |
+| `transforms.control_subtract_spmm_64` | `warm` | `sscm-zarr` | 6.498 s | 0.32x | 1252.1 MB | — | — |
+| `transforms.control_subtract_batch_hvg` | `warm` | `sscm-zarr` | 257.9 ms | 0.49x | 0.0 MB | producer=224.0 ms | — |
+| `transforms.control_subtract_batch_hvg` | `cold` | `sscm-zarr` | >=35.929 s | 67.99x | 10.3 MB | amp=1.00x | — |
+| `transforms.zscore_spmm_64` | `warm` | `sscm-zarr` | 6.544 s | 0.33x | 1252.1 MB | — | — |
+| `transforms.zscore_batch_hvg` | `warm` | `sscm-zarr` | 265.0 ms | 0.49x | 0.0 MB | producer=240.1 ms | — |
+| `transforms.zscore_batch_hvg` | `cold` | `sscm-zarr` | >=36.150 s | 67.39x | 6.2 MB | amp=1.00x | — |
+| `de.wilcoxon_cluster_vs_rest` | `warm` | `sscm-zarr` | 33.986 s | 0.70x | 1018.6 MB | ram=1018.6MB<=2048MB | — |
 | `transforms.control_subtract_batch_hvg` | `warm` | `csr-gather` | 158.7 ms | 0.30x | 0.0 MB | producer=139.5 ms | — |
 | `transforms.zscore_batch_hvg` | `warm` | `csr-gather` | 168.2 ms | 0.31x | 0.0 MB | producer=146.3 ms, scale_hvg=7826 MB | — |
 | `curation.shuffle_subset_80pct` | `warm` | `csr-h5ad` | >=180.000 s | 0.98x | 45971.6 MB | ram=45971.6MB<=2048MB | — |
@@ -6080,48 +6080,48 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 | `feature_read.single_low` | `warm` | `csr-mem` | 9.609 s | 1.00x | 0.0 MB | warm=9.609s<=0.250s | — |
 | `feature_read.markers_64_dense_norm` | `warm` | `csr-mem` | 9.892 s | 1.00x | 22.6 MB | warm=9.892s<=1.000s | — |
 | `feature_read.markers_64_sparse_raw` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 25726.6 MB | warm=20.000s<=1.000s | — |
-| `storage.materialize_normalized` | `warm` | `cscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-h5ad` | 2.153 s | 0.16x | 0.0 MB | — | — |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-h5ad` | 7.252 s | 0.55x | 2531.4 MB | amp=1.00x | — |
-| `stats.full_qc_raw` | `warm` | `cscm-h5ad` | 6.107 s | 0.31x | 0.0 MB | — | — |
-| `stats.full_qc_raw` | `cold` | `cscm-h5ad` | 11.230 s | 0.56x | 2514.7 MB | amp=1.00x | — |
-| `stats.full_mean_var_norm` | `warm` | `cscm-h5ad` | 1.864 s | 0.57x | 0.0 MB | — | — |
-| `stats.grouped_clusters` | `warm` | `cscm-h5ad` | 3.948 s | 0.20x | 160.0 MB | — | — |
-| `stats.grouped_pseudobulk_sum` | `warm` | `cscm-h5ad` | 2.147 s | 0.47x | 444.8 MB | — | — |
-| `stats.grouped_markers_64` | `warm` | `cscm-h5ad` | 1.001 s | 0.08x | 0.0 MB | — | — |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-h5ad` | 1.803 s | 0.12x | 0.0 MB | — | — |
-| `transforms.raw_spmm_64` | `warm` | `cscm-h5ad` | 3.583 s | 0.18x | 0.0 MB | norm/raw=1.08x | — |
-| `feature_read.single_high` | `warm` | `cscm-h5ad` | 521.5 ms | 0.05x | 0.0 MB | warm=0.522s<=0.250s | — |
-| `feature_read.single_high` | `cold` | `cscm-h5ad` | 5.595 s | 0.58x | 2534.0 MB | amp=1.00x, cold=5.595s<=1.000s | — |
-| `feature_read.single_med` | `warm` | `cscm-h5ad` | 526.5 ms | 0.05x | 0.0 MB | warm=0.526s<=0.250s | — |
-| `feature_read.single_med` | `cold` | `cscm-h5ad` | 5.572 s | 0.58x | 2532.1 MB | amp=1.00x, cold=5.572s<=1.000s | — |
-| `feature_read.single_low` | `warm` | `cscm-h5ad` | 521.3 ms | 0.05x | 0.0 MB | warm=0.521s<=0.250s | — |
-| `feature_read.single_low` | `cold` | `cscm-h5ad` | 5.576 s | 0.58x | 2530.2 MB | amp=1.00x, cold=5.576s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-h5ad` | 790.6 ms | 0.08x | 0.0 MB | warm=0.791s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-h5ad` | 5.859 s | 0.59x | 2535.1 MB | amp=1.00x, cold=5.859s<=2.500s | — |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-h5ad` | 1.049 s | 0.05x | 0.0 MB | warm=1.049s<=1.000s | — |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-h5ad` | 6.167 s | 0.31x | 2514.0 MB | amp=1.00x, cold=6.167s<=2.500s | — |
-| `storage.materialize_normalized` | `warm` | `cscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
-| `subset.all_obs_norm_hvg` | `warm` | `cscm-zarr` | 2.133 s | 0.16x | 0.0 MB | — | — |
-| `subset.all_obs_norm_hvg` | `cold` | `cscm-zarr` | 6.788 s | 0.51x | 2435.1 MB | amp=1.00x | — |
-| `stats.full_qc_raw` | `warm` | `cscm-zarr` | 6.088 s | 0.30x | 0.0 MB | — | — |
-| `stats.full_qc_raw` | `cold` | `cscm-zarr` | 10.797 s | 0.54x | 2506.6 MB | amp=1.00x | — |
-| `stats.full_mean_var_norm` | `warm` | `cscm-zarr` | 1.876 s | 0.57x | 0.0 MB | — | — |
-| `stats.grouped_clusters` | `warm` | `cscm-zarr` | 3.913 s | 0.20x | 159.9 MB | — | — |
-| `stats.grouped_pseudobulk_sum` | `warm` | `cscm-zarr` | 2.140 s | 0.47x | 440.5 MB | — | — |
-| `stats.grouped_markers_64` | `warm` | `cscm-zarr` | 975.5 ms | 0.08x | 0.0 MB | — | — |
-| `linalg.spmm_left_hvg_64` | `warm` | `cscm-zarr` | 1.812 s | 0.12x | 0.0 MB | — | — |
-| `transforms.raw_spmm_64` | `warm` | `cscm-zarr` | 3.585 s | 0.18x | 0.0 MB | norm/raw=1.07x | — |
-| `feature_read.single_high` | `warm` | `cscm-zarr` | 537.6 ms | 0.06x | 0.0 MB | warm=0.538s<=0.250s | — |
-| `feature_read.single_high` | `cold` | `cscm-zarr` | 5.235 s | 0.54x | 2519.9 MB | amp=1.00x, cold=5.235s<=1.000s | — |
-| `feature_read.single_med` | `warm` | `cscm-zarr` | 525.2 ms | 0.05x | 0.0 MB | warm=0.525s<=0.250s | — |
-| `feature_read.single_med` | `cold` | `cscm-zarr` | 5.230 s | 0.54x | 2516.9 MB | amp=1.00x, cold=5.230s<=1.000s | — |
-| `feature_read.single_low` | `warm` | `cscm-zarr` | 532.3 ms | 0.06x | 0.0 MB | warm=0.532s<=0.250s | — |
-| `feature_read.single_low` | `cold` | `cscm-zarr` | 5.206 s | 0.54x | 2509.6 MB | amp=1.00x, cold=5.206s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `warm` | `cscm-zarr` | 801.5 ms | 0.08x | 0.0 MB | warm=0.802s<=1.000s | — |
-| `feature_read.markers_64_dense_norm` | `cold` | `cscm-zarr` | 5.501 s | 0.56x | 2523.8 MB | amp=1.00x, cold=5.501s<=2.500s | — |
-| `feature_read.markers_64_sparse_raw` | `warm` | `cscm-zarr` | 1.067 s | 0.05x | 0.0 MB | warm=1.067s<=1.000s | — |
-| `feature_read.markers_64_sparse_raw` | `cold` | `cscm-zarr` | 5.702 s | 0.29x | 2504.7 MB | amp=1.00x, cold=5.702s<=2.500s | — |
+| `storage.materialize_normalized` | `warm` | `sscm-h5ad` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-h5ad` | 2.153 s | 0.16x | 0.0 MB | — | — |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-h5ad` | 7.252 s | 0.55x | 2531.4 MB | amp=1.00x | — |
+| `stats.full_qc_raw` | `warm` | `sscm-h5ad` | 6.107 s | 0.31x | 0.0 MB | — | — |
+| `stats.full_qc_raw` | `cold` | `sscm-h5ad` | 11.230 s | 0.56x | 2514.7 MB | amp=1.00x | — |
+| `stats.full_mean_var_norm` | `warm` | `sscm-h5ad` | 1.864 s | 0.57x | 0.0 MB | — | — |
+| `stats.grouped_clusters` | `warm` | `sscm-h5ad` | 3.948 s | 0.20x | 160.0 MB | — | — |
+| `stats.grouped_pseudobulk_sum` | `warm` | `sscm-h5ad` | 2.147 s | 0.47x | 444.8 MB | — | — |
+| `stats.grouped_markers_64` | `warm` | `sscm-h5ad` | 1.001 s | 0.08x | 0.0 MB | — | — |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-h5ad` | 1.803 s | 0.12x | 0.0 MB | — | — |
+| `transforms.raw_spmm_64` | `warm` | `sscm-h5ad` | 3.583 s | 0.18x | 0.0 MB | norm/raw=1.08x | — |
+| `feature_read.single_high` | `warm` | `sscm-h5ad` | 521.5 ms | 0.05x | 0.0 MB | warm=0.522s<=0.250s | — |
+| `feature_read.single_high` | `cold` | `sscm-h5ad` | 5.595 s | 0.58x | 2534.0 MB | amp=1.00x, cold=5.595s<=1.000s | — |
+| `feature_read.single_med` | `warm` | `sscm-h5ad` | 526.5 ms | 0.05x | 0.0 MB | warm=0.526s<=0.250s | — |
+| `feature_read.single_med` | `cold` | `sscm-h5ad` | 5.572 s | 0.58x | 2532.1 MB | amp=1.00x, cold=5.572s<=1.000s | — |
+| `feature_read.single_low` | `warm` | `sscm-h5ad` | 521.3 ms | 0.05x | 0.0 MB | warm=0.521s<=0.250s | — |
+| `feature_read.single_low` | `cold` | `sscm-h5ad` | 5.576 s | 0.58x | 2530.2 MB | amp=1.00x, cold=5.576s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-h5ad` | 790.6 ms | 0.08x | 0.0 MB | warm=0.791s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-h5ad` | 5.859 s | 0.59x | 2535.1 MB | amp=1.00x, cold=5.859s<=2.500s | — |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-h5ad` | 1.049 s | 0.05x | 0.0 MB | warm=1.049s<=1.000s | — |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-h5ad` | 6.167 s | 0.31x | 2514.0 MB | amp=1.00x, cold=6.167s<=2.500s | — |
+| `storage.materialize_normalized` | `warm` | `sscm-zarr` | 0.00 ms | 0.00x | 0.0 MB | lazy_on_the_fly | — |
+| `subset.all_obs_norm_hvg` | `warm` | `sscm-zarr` | 2.133 s | 0.16x | 0.0 MB | — | — |
+| `subset.all_obs_norm_hvg` | `cold` | `sscm-zarr` | 6.788 s | 0.51x | 2435.1 MB | amp=1.00x | — |
+| `stats.full_qc_raw` | `warm` | `sscm-zarr` | 6.088 s | 0.30x | 0.0 MB | — | — |
+| `stats.full_qc_raw` | `cold` | `sscm-zarr` | 10.797 s | 0.54x | 2506.6 MB | amp=1.00x | — |
+| `stats.full_mean_var_norm` | `warm` | `sscm-zarr` | 1.876 s | 0.57x | 0.0 MB | — | — |
+| `stats.grouped_clusters` | `warm` | `sscm-zarr` | 3.913 s | 0.20x | 159.9 MB | — | — |
+| `stats.grouped_pseudobulk_sum` | `warm` | `sscm-zarr` | 2.140 s | 0.47x | 440.5 MB | — | — |
+| `stats.grouped_markers_64` | `warm` | `sscm-zarr` | 975.5 ms | 0.08x | 0.0 MB | — | — |
+| `linalg.spmm_left_hvg_64` | `warm` | `sscm-zarr` | 1.812 s | 0.12x | 0.0 MB | — | — |
+| `transforms.raw_spmm_64` | `warm` | `sscm-zarr` | 3.585 s | 0.18x | 0.0 MB | norm/raw=1.07x | — |
+| `feature_read.single_high` | `warm` | `sscm-zarr` | 537.6 ms | 0.06x | 0.0 MB | warm=0.538s<=0.250s | — |
+| `feature_read.single_high` | `cold` | `sscm-zarr` | 5.235 s | 0.54x | 2519.9 MB | amp=1.00x, cold=5.235s<=1.000s | — |
+| `feature_read.single_med` | `warm` | `sscm-zarr` | 525.2 ms | 0.05x | 0.0 MB | warm=0.525s<=0.250s | — |
+| `feature_read.single_med` | `cold` | `sscm-zarr` | 5.230 s | 0.54x | 2516.9 MB | amp=1.00x, cold=5.230s<=1.000s | — |
+| `feature_read.single_low` | `warm` | `sscm-zarr` | 532.3 ms | 0.06x | 0.0 MB | warm=0.532s<=0.250s | — |
+| `feature_read.single_low` | `cold` | `sscm-zarr` | 5.206 s | 0.54x | 2509.6 MB | amp=1.00x, cold=5.206s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `warm` | `sscm-zarr` | 801.5 ms | 0.08x | 0.0 MB | warm=0.802s<=1.000s | — |
+| `feature_read.markers_64_dense_norm` | `cold` | `sscm-zarr` | 5.501 s | 0.56x | 2523.8 MB | amp=1.00x, cold=5.501s<=2.500s | — |
+| `feature_read.markers_64_sparse_raw` | `warm` | `sscm-zarr` | 1.067 s | 0.05x | 0.0 MB | warm=1.067s<=1.000s | — |
+| `feature_read.markers_64_sparse_raw` | `cold` | `sscm-zarr` | 5.702 s | 0.29x | 2504.7 MB | amp=1.00x, cold=5.702s<=2.500s | — |
 | `storage.materialize_normalized` | `warm` | `csr-gather` | 201.299 s | 0.76x | 77320.3 MB | eager_float32_copy | — |
 | `subset.all_obs_norm_hvg` | `warm` | `csr-gather` | 759.4 ms | 0.06x | 0.0 MB | — | — |
 | `storage.materialize_normalized` | `warm` | `csr-h5ad` | 436.962 s | 1.65x | 77332.9 MB | eager_float32_copy | — |
@@ -6313,12 +6313,12 @@ Bitwise output fingerprint parity across `portable` (scalar C11), `v3` (`AVX2 + 
 |---|---:|---|---:|---:|---:|---|:---:|
 | `diagnostic.random_1pct_rows` | `warm` | `csr-mem` | >=20.000 s | 1.00x | 25729.5 MB | — | — |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-mem` | >=2569.968 s | 1.00x | 934.7 MB | — | — |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-h5ad` | 54.9 ms | 0.00x | 0.0 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-h5ad` | >=1320.319 s | 0.51x | 932.6 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-h5ad` | >=1617.445 s | 0.63x | 3465.7 MB | amp=1.00x | — |
-| `diagnostic.random_1pct_rows` | `warm` | `cscm-zarr` | 75.2 ms | 0.00x | 0.0 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `warm` | `cscm-zarr` | >=1323.994 s | 0.52x | 932.6 MB | — | — |
-| `diagnostic.all_features_blocks_256` | `cold` | `cscm-zarr` | >=1665.301 s | 0.65x | 3455.0 MB | amp=1.00x | — |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-h5ad` | 54.9 ms | 0.00x | 0.0 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-h5ad` | >=1320.319 s | 0.51x | 932.6 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-h5ad` | >=1617.445 s | 0.63x | 3465.7 MB | amp=1.00x | — |
+| `diagnostic.random_1pct_rows` | `warm` | `sscm-zarr` | 75.2 ms | 0.00x | 0.0 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `warm` | `sscm-zarr` | >=1323.994 s | 0.52x | 932.6 MB | — | — |
+| `diagnostic.all_features_blocks_256` | `cold` | `sscm-zarr` | >=1665.301 s | 0.65x | 3455.0 MB | amp=1.00x | — |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-gather` | >=20.000 s | 1.00x | 25726.6 MB | — | — |
 | `diagnostic.random_1pct_rows` | `warm` | `csr-h5ad` | 1.856 s | 0.09x | 250.5 MB | — | — |
 | `diagnostic.all_features_blocks_256` | `warm` | `csr-h5ad` | >=16669.317 s | 6.49x | 39023.4 MB | — | — |

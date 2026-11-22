@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """GPU kernel memory/race/init/sync sanitizer target (`compute-sanitizer`).
 
-Exercises every CUDA kernel in `cscm/src/cscm/cuda/kernels.cu` across `4w` and `8w` CTAs,
+Exercises every CUDA kernel in `sscm/src/sscm/cuda/kernels.cu` across `4w` and `8w` CTAs,
 `f32` and `f64`, `RAW` / `LUT16` / `INLINE` pipelines, full and subset columns, all 4
 position codecs (`CRice-64`, `EF-64`, `Bitmap-64`, `Absent-EF-64`), VRAM-resident
-`DeviceStore`, and `rg_base == nullptr` packed streaming batches (`CSCMDataLoader`),
+`DeviceStore`, and `rg_base == nullptr` packed streaming batches (`SSCMDataLoader`),
 plus intentional out-of-bounds row index traps (`err_out`).
 """
 from __future__ import annotations
@@ -13,12 +13,12 @@ import argparse
 import numpy as np
 import scipy.sparse as sp
 
-import cscm
-from cscm.cuda import DeviceCSCMMatrix, DeviceStore
-from cscm.torch import CSCMDataLoader
+import sscm
+from sscm.cuda import DeviceSSCMMatrix, DeviceStore
+from sscm.torch import SSCMDataLoader
 
 
-def build_all_codec_matrix(n_rows: int = 320, seed: int = 7) -> tuple[sp.csr_matrix, cscm.CSCMMatrix]:
+def build_all_codec_matrix(n_rows: int = 320, seed: int = 7) -> tuple[sp.csr_matrix, sscm.SSCMMatrix]:
     rng = np.random.default_rng(seed)
     n_cols = 384
     dense = np.zeros((n_rows, n_cols), dtype=np.uint32)
@@ -34,7 +34,7 @@ def build_all_codec_matrix(n_rows: int = 320, seed: int = 7) -> tuple[sp.csr_mat
     dense[:, 192:] = np.where(m2, vals2, 0)
     dense[5, :] = 0  # explicit empty row
     csr = sp.csr_matrix(dense)
-    X = cscm.CSCMMatrix(csr)
+    X = sscm.SSCMMatrix(csr)
     return csr, X
 
 
@@ -65,7 +65,7 @@ def main() -> None:
     hvg_cols = np.sort(rng.choice(n_cols, size=64, replace=False)).astype(np.int64)
 
     for mat in (X_raw, X_lut, X_inl):
-        gmat = DeviceCSCMMatrix(mat, _dev_store=dstore, backend=dstore.backend)
+        gmat = DeviceSSCMMatrix(mat, _dev_store=dstore, backend=dstore.backend)
         for dt in (np.float32, np.float64):
             gdt = gmat.astype(dt)
             d_full = to_np(gdt.read_dense(rows))
@@ -91,7 +91,7 @@ def main() -> None:
             ).toarray()
             np.testing.assert_allclose(got_sub, ref_sub, rtol=1e-5, atol=1e-5)
 
-        # Tokens (also test multi-CTA cscm_max_tok with B > 512 on GPU via repeated rows)
+        # Tokens (also test multi-CTA sscm_max_tok with B > 512 on GPU via repeated rows)
         big_rows = np.resize(rows, 600 if args.backend == "cupy" else 32).astype(np.int64)
         gids, tvals, lens = gmat.read_tokens(big_rows)
         assert gids.shape[0] == len(big_rows) and tvals.shape == gids.shape and lens.shape == (len(big_rows),)
@@ -115,20 +115,20 @@ def main() -> None:
         np.testing.assert_allclose(to_np(gm), cm, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(to_np(gv), cv, rtol=1e-5, atol=1e-5)
 
-    # 2. Group offset kernel (`cscm_add_group_offset_{f32,f64}`)
+    # 2. Group offset kernel (`sscm_add_group_offset_{f32,f64}`)
     gcodes = np.arange(n_rows, dtype=np.int32) % 3
     gtable = rng.standard_normal((3, n_cols))
     for dt in (np.float32, np.float64):
-        goff = DeviceCSCMMatrix(X_lut, _dev_store=dstore, backend=dstore.backend).add_group_offset(
+        goff = DeviceSSCMMatrix(X_lut, _dev_store=dstore, backend=dstore.backend).add_group_offset(
             gcodes, gtable, dtype=dt
         )
         got_off = to_np(goff.read_dense(rows, cols=hvg_cols))
         ref_off = X_lut.add_group_offset(gcodes, gtable).astype(dt)[rows][:, hvg_cols].toarray()
         np.testing.assert_allclose(got_off, ref_off, rtol=1e-5, atol=1e-5)
 
-    # 3. Packed streaming batch (`rg_base == nullptr` path via `CSCMDataLoader(residence="stream")`)
+    # 3. Packed streaming batch (`rg_base == nullptr` path via `SSCMDataLoader(residence="stream")`)
     for mode in ("dense", "csr", "tokens"):
-        loader = CSCMDataLoader(
+        loader = SSCMDataLoader(
             X_lut.astype(np.float32),
             batch_size=80,
             shuffle=False,
@@ -142,17 +142,17 @@ def main() -> None:
         assert len(batches) >= 1 and loader.last_epoch_stats.h2d_payload_bytes > 0
 
     # 4. Out-of-bounds row ID guard (`err_out` inside kernel when called directly with unvalidated device rows)
-    gmat_raw = DeviceCSCMMatrix(X_raw, _dev_store=dstore, backend=dstore.backend)
+    gmat_raw = DeviceSSCMMatrix(X_raw, _dev_store=dstore, backend=dstore.backend)
     bad_rows = np.array([0, n_rows + 5], dtype=np.int64)
     try:
         _ = gmat_raw.read_dense(bad_rows)
-    except (IndexError, cscm.CorruptFormatError):
+    except (IndexError, sscm.CorruptFormatError):
         pass
     else:
         raise AssertionError("Expected IndexError/CorruptFormatError on out-of-bounds GPU row index")
 
     dstore.backend.sync()
-    print(f"PASS: All cscm GPU kernels ({args.backend}) passed numerical & bounds checks.")
+    print(f"PASS: All sscm GPU kernels ({args.backend}) passed numerical & bounds checks.")
 
 
 if __name__ == "__main__":

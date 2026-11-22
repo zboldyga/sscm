@@ -14,9 +14,9 @@ import pytest
 import scipy.sparse as sp
 import zarr
 
-import cscm
-import cscm._io as _io_mod
-import cscm._writer as _writer_mod
+import sscm
+import sscm._io as _io_mod
+import sscm._writer as _writer_mod
 
 
 def _dir_size(path: Path) -> int:
@@ -40,7 +40,7 @@ def test_zero_ulp_scale_log1p_mod64_high_cache_and_f32_lut() -> None:
     counts[mask] = np.where(use_hi[mask], hi_vals[mask], umi_vals[mask])
 
     csr_u32 = sp.csr_matrix(counts)
-    X = cscm.CSCMMatrix(csr_u32, dtype=np.float32)
+    X = sscm.SSCMMatrix(csr_u32, dtype=np.float32)
 
     lib = np.maximum(np.asarray(csr_u32.sum(axis=1)).ravel(), 1.0)
     sf = (1.0 / lib)[:, None]  # float64 [N, 1]
@@ -103,7 +103,7 @@ def test_packed64_csr_radix_passes_and_all_ones_dtypes(g_cols: int) -> None:
             data[r * nnz_per_row : (r + 1) * nnz_per_row] = rng.integers(1, 9, size=nnz_per_row, dtype=np.uint32)
 
     csr = sp.csr_matrix((data, indices, indptr), shape=(n_rows, g_cols))
-    X = cscm.CSCMMatrix(csr)
+    X = sscm.SSCMMatrix(csr)
 
     for dt in [np.float32, np.float64, np.int32, np.uint32, np.int64, np.uint64, np.bool_]:
         got = X.astype(dt).tocsr()
@@ -139,16 +139,16 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
     )
     sf = rng.uniform(0.5, 2.0, size=(N, 1))
     mu = rng.normal(0.0, 0.2, size=(1, G))
-    X = (np.log1p(cscm.CSCMMatrix(csr, dtype=np.float64) * sf) - mu).astype(np.float32)
+    X = (np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * sf) - mu).astype(np.float32)
     dense_ref = X.toarray()
 
     target = tmp_path / f"contig.{fmt}"
     if fmt == "h5ad":
         with h5py.File(target, "w") as f:
-            cscm.write_elem(f, "X", X)
+            sscm.write_elem(f, "X", X)
     else:
         root = zarr.open_group(str(target), mode="w")
-        cscm.write_elem(root, "X", X)
+        sscm.write_elem(root, "X", X)
         # Confirm `data` actually has multiple Zarr chunks so slices straddle chunk boundaries!
         assert int(root["X/data"].shape[0]) > 512 * 3
 
@@ -173,26 +173,26 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
         slice(0, N),           # full matrix fast return
         slice(None, None, 1),  # explicit step=1 full matrix
     ]:
-        sub = cscm.read_rows(target, sl, elem_path="X")
+        sub = sscm.read_rows(target, sl, elem_path="X")
         np.testing.assert_allclose(sub.toarray(), dense_ref[sl], rtol=1e-6, atol=1e-6)
 
     assert unique_calls == 0, f"Expected 0 np.unique calls on step-1 slices, got {unique_calls}"
 
     # Step=2 slice cleanly falls back to general coalesced reader
-    sub_step2 = cscm.read_rows(target, slice(5, 85, 2), elem_path="X")
+    sub_step2 = sscm.read_rows(target, slice(5, 85, 2), elem_path="X")
     np.testing.assert_allclose(sub_step2.toarray(), dense_ref[5:85:2], rtol=1e-6, atol=1e-6)
     assert unique_calls >= 1
 
     # Also test `has_row_order=True` (`stored_of_row is not None`): must return exact logical rows!
     perm = rng.permutation(N)
-    st_ro = cscm.encode_csr(csr, row_order=perm, validate=True)
+    st_ro = sscm.encode_csr(csr, row_order=perm, validate=True)
     assert st_ro.has_row_order
-    # Write raw `st_ro` without `write_elem` compacting `has_row_order` away so on-disk `CSCMAUX` has `has_row_order=True`!
+    # Write raw `st_ro` without `write_elem` compacting `has_row_order` away so on-disk `SSCMAUX` has `has_row_order=True`!
     target_ro = tmp_path / f"row_order.{fmt}"
     if fmt == "h5ad":
         with h5py.File(target_ro, "w") as f:
             g = f.create_group("X")
-            g.attrs["encoding-type"] = "cscm_matrix"
+            g.attrs["encoding-type"] = "sscm_matrix"
             g.attrs["encoding-version"] = "1.0.0"
             g.attrs["shape"] = [N, G]
             g.attrs["dtype"] = "int32"
@@ -202,7 +202,7 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
     else:
         root_ro = zarr.open_group(str(target_ro), mode="w")
         g = root_ro.create_group("X")
-        g.attrs["encoding-type"] = "cscm_matrix"
+        g.attrs["encoding-type"] = "sscm_matrix"
         g.attrs["encoding-version"] = "1.0.0"
         g.attrs["shape"] = [N, G]
         g.attrs["dtype"] = "int32"
@@ -210,7 +210,7 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
         _io_mod._zarr_create_u8_1d(g, "data", st_ro.framed_data_view(), chunk_len=512)
         _io_mod._zarr_create_u8_1d(g, "aux", st_ro.framed_aux_view(), chunk_len=512)
 
-    got_ro_slice = cscm.read_rows(target_ro, slice(13, 79), elem_path="X")
+    got_ro_slice = sscm.read_rows(target_ro, slice(13, 79), elem_path="X")
     np.testing.assert_array_equal(got_ro_slice.toarray(), csr.toarray()[13:79])
 
 
@@ -219,14 +219,14 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
 ) -> None:
     """Verify `adata[perm].copy()` and `adata[mask, hvg].copy()` compact once and keep 1x RAM & 1x .h5ad/.zarr disk."""
     ad = pytest.importorskip("anndata")
-    cscm.scverse.register_all()
+    sscm.scverse.register_all()
 
     rng = np.random.default_rng(909)
     N, G = 400, 240
     csr = sp.csr_matrix(
         np.where(rng.random((N, G)) < 0.20, rng.geometric(p=0.35, size=(N, G)).astype(np.int32), 0)
     )
-    X_raw = cscm.CSCMMatrix(csr, dtype=np.int32)
+    X_raw = sscm.SSCMMatrix(csr, dtype=np.int32)
     sf = (1e4 / np.maximum(np.asarray(csr.sum(axis=1)).ravel(), 1.0))[:, None]
     X_norm = np.log1p(X_raw.astype(np.float32) * sf).astype(np.float32)
     assert X_norm.store is X_raw.store
@@ -288,7 +288,7 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
         assert rt_h5.X.store is rt_h5.layers["counts"].store
         assert rt_zr.X.store is rt_zr.layers["counts"].store
         np.testing.assert_array_equal(rt_zr.layers["counts"].toarray(), obj.layers["counts"].toarray())
-        sub_rr = cscm.read_rows(zr_both, slice(5, 35), elem_path="layers/counts")
+        sub_rr = sscm.read_rows(zr_both, slice(5, 35), elem_path="layers/counts")
         np.testing.assert_array_equal(sub_rr.toarray(), obj.layers["counts"].toarray()[5:35])
 
     # Verify weakref cleanup: deleting `adata_sub` evicts `_LAST_COMPACT_CACHE` without leaking index arrays
@@ -307,7 +307,7 @@ def test_algebraic_group_reduce_with_offsets() -> None:
         np.where(rng.random((N, G)) < 0.25, rng.integers(1, 10, size=(N, G), dtype=np.int32), 0)
     )
     sf = (1e4 / np.maximum(np.asarray(csr.sum(axis=1)).ravel(), 1.0))[:, None]
-    X_norm = np.log1p(cscm.CSCMMatrix(csr, dtype=np.float32) * sf).astype(np.float32)
+    X_norm = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float32) * sf).astype(np.float32)
     dense_norm = X_norm.toarray().astype(np.float64)
 
     labels = rng.integers(-1, K, size=N, dtype=np.int32)  # includes -1 ignored rows and empty groups
@@ -338,7 +338,7 @@ def test_algebraic_group_reduce_with_offsets() -> None:
     X_ctrl = X_norm - mu_ctrl
     ref_sum, ref_ssq, ref_cnt, ref_mean, ref_var = _ref_group_stats(dense_norm - mu_ctrl.astype(np.float64))
 
-    with cscm.decode_limit(4096):  # N * G * 4 = 122,880 B >> 4,096 B -> proves zero densification!
+    with sscm.decode_limit(4096):  # N * G * 4 = 122,880 B >> 4,096 B -> proves zero densification!
         res = X_ctrl.group_reduce(labels, K, sum=True, sumsq=True, nnz=False)
         gm, gv, gcnt = X_ctrl.group_mean_var(labels, K, correction=1)
 
@@ -352,7 +352,7 @@ def test_algebraic_group_reduce_with_offsets() -> None:
     std_g = rng.uniform(0.5, 2.5, size=(1, G)).astype(np.float32)
     X_z = (X_norm - mu_ctrl) / std_g
     _, _, _, ref_zm, ref_zv = _ref_group_stats((dense_norm - mu_ctrl.astype(np.float64)) / std_g.astype(np.float64))
-    with cscm.decode_limit(4096):
+    with sscm.decode_limit(4096):
         zm, zv, _ = X_z.group_mean_var(labels, K, correction=1)
     np.testing.assert_allclose(zm, ref_zm, rtol=1e-5, atol=1e-5, equal_nan=True)
     np.testing.assert_allclose(zv, ref_zv, rtol=1e-5, atol=1e-5, equal_nan=True)
@@ -362,11 +362,11 @@ def test_algebraic_group_reduce_with_offsets() -> None:
     V2 = rng.standard_normal((G, 2)).astype(np.float32)
     batch_codes = rng.integers(0, 4, size=N, dtype=np.int32)
     B_means = rng.normal(0.0, 0.2, size=(4, G)).astype(np.float32)
-    X_comp = X_norm + cscm.GroupOffset(batch_codes, -B_means) + cscm.LowRankOffset(U2, V2)
+    X_comp = X_norm + sscm.GroupOffset(batch_codes, -B_means) + sscm.LowRankOffset(U2, V2)
     ref_comp_sum, _, _, _, _ = _ref_group_stats(
         dense_norm - B_means.astype(np.float64)[batch_codes] + U2.astype(np.float64) @ V2.astype(np.float64).T
     )
-    with cscm.decode_limit(4096):
+    with sscm.decode_limit(4096):
         res_comp = X_comp.group_reduce(labels, K, sum=True, sumsq=False, nnz=False)
     np.testing.assert_allclose(res_comp["sum"], ref_comp_sum, rtol=1e-5, atol=1e-5)
 

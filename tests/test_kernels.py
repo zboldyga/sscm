@@ -2,7 +2,7 @@
 
 Tests every C11 kernel against exact NumPy / SciPy / Scanpy references across:
 - `EVAL_RAW`, `EVAL_LUT16`, and `EVAL_INLINE`
-- All 16 zero-preserving `CSCM_OP_*` opcodes + `r_post` + `c_post` + `VT_*` rounding
+- All 16 zero-preserving `SSCM_OP_*` opcodes + `r_post` + `c_post` + `VT_*` rounding
 - Full, row-sliced, column-sliced, permuted, and duplicate-column `CoreView` instances
 - Single-threaded (`nthreads=1`) and multi-threaded (`nthreads=4`) execution.
 """
@@ -17,7 +17,7 @@ import pytest
 import scipy.sparse as sp
 from scipy import stats as sp_stats
 
-from cscm._lib import M
+from sscm._lib import M
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_codec_roundtrip import _encode_and_verify  # noqa: E402
@@ -463,10 +463,10 @@ def test_wilcoxon_vs_rest_and_single_pass_vs_reference(ref_group, tie_correct):
 
 @pytest.mark.parametrize("dt,rtol", [(np.float64, 1e-11), (np.float32, 1e-5)])
 def test_matmul_sparse_all_paths(dt, rtol):
-    import cscm
+    import sscm
 
     _, dense, rng = _build_fixture(seed=91, N=90, G=120, density=0.22)
-    X = cscm.CSCMMatrix(sp.csr_matrix(dense))
+    X = sscm.SSCMMatrix(sp.csr_matrix(dense))
     sf = rng.uniform(0.5, 2.0, size=90).astype(dt)
     Xn = X.astype(dt).multiply(sf[:, None]).log1p()
 
@@ -487,8 +487,8 @@ def test_matmul_sparse_all_paths(dt, rtol):
 
 
 def test_keyword_reduce_and_layout_object_marshaling():
-    import cscm
-    from cscm._plan import plan_bands
+    import sscm
+    from sscm._plan import plan_bands
 
     store, dense, rng = _build_fixture(seed=104, N=50, G=64, density=0.25)
     v_raw = M.CoreView(store, 50, 64)
@@ -511,8 +511,8 @@ def test_keyword_reduce_and_layout_object_marshaling():
     np.testing.assert_allclose(cs_f64, ref_log.sum(axis=0), rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(rn_i64, (ref_log != 0.0).sum(axis=1))
 
-    # 3. `CSCMMatrix.reduce` fused method + `CSCMUfuncMixin` direct methods
-    X = cscm.CSCMMatrix(sp.csr_matrix(dense), dtype=np.float64)
+    # 3. `SSCMMatrix.reduce` fused method + `SSCMUfuncMixin` direct methods
+    X = sscm.SSCMMatrix(sp.csr_matrix(dense), dtype=np.float64)
     X_scaled = X * rng.uniform(-1.7, 2.3, size=(1, 64))
     red = X_scaled.reduce(row_sum=True, col_sumsq=True, row_min=True, col_max=True)
     ref_sc = X_scaled.toarray()
@@ -528,7 +528,7 @@ def test_keyword_reduce_and_layout_object_marshaling():
     np.testing.assert_allclose(X_scaled.rint().toarray(), np.rint(ref_sc), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(X_scaled.trunc().toarray(), np.trunc(ref_sc), rtol=1e-12, atol=1e-12)
 
-    # 4. `cscm_parse_layout` produces bit-for-bit identical bytes from `Layout` object vs legacy 12-tuple
+    # 4. `sscm_parse_layout` produces bit-for-bit identical bytes from `Layout` object vs legacy 12-tuple
     csr = sp.csr_array(dense)
     gnnz = np.asarray((dense > 0).sum(axis=0), dtype=np.int64)
     gsum = np.asarray(dense.sum(axis=0), dtype=np.float64)

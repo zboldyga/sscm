@@ -1,14 +1,14 @@
-# `cscm_bench` — Reproducible Sparse Count Matrix Benchmark Suite
+# `sscm_bench` — Reproducible Sparse Count Matrix Benchmark Suite
 
-`cscm_bench` is the modular, self-verifying benchmark suite for evaluating **`cscm`** (`Compressed Sparse Count Matrix`) against uncompressed **`CSR`**, **`CSC`**, and **`BPCells`** (cell-major and feature-major across native directory and HDF5 storage), alongside information-theoretic **Shannon / Negative-Binomial compression-floor bounds** and compressed archival containers (`gzip-4`, `lzf`, `blosc-zstd`).
+`sscm_bench` is the modular, self-verifying benchmark suite for evaluating **`sscm`** (`Succinct Sparse Count Matrix`) against uncompressed **`CSR`**, **`CSC`**, and **`BPCells`** (cell-major and feature-major across native directory and HDF5 storage), alongside information-theoretic **Shannon / Negative-Binomial compression-floor bounds** and compressed archival containers (`gzip-4`, `lzf`, `blosc-zstd`).
 
-Every Python operation executes through **`anndata.AnnData`**, **`scanpy`**, and **`fast-array-utils`** (`cscm.scverse.register_all()`) so container framing, `obs`/`var` indexing, and view construction are identical across `cscm`, `CSR`, and `CSC`. For full fairness and methodological disclosures, see [`FAIRNESS.md`](./FAIRNESS.md).
+Every Python operation executes through **`anndata.AnnData`**, **`scanpy`**, and **`fast-array-utils`** (`sscm.scverse.register_all()`) so container framing, `obs`/`var` indexing, and view construction are identical across `sscm`, `CSR`, and `CSC`. For full fairness and methodological disclosures, see [`FAIRNESS.md`](./FAIRNESS.md).
 
 ---
 
 ## 1. Quickstart (Zero Extra Installation Needed)
 
-Run directly via [`benchmarks/run_benchmark.py`](./run_benchmark.py) (or `PYTHONPATH=src:benchmarks python -m cscm_bench`):
+Run directly via [`benchmarks/run_benchmark.py`](./run_benchmark.py) (or `PYTHONPATH=src:benchmarks python -m sscm_bench`):
 
 ```bash
 # 1. Inspect all 52 canonical <family>.<operation> workloads and detected host adapters
@@ -26,7 +26,7 @@ python benchmarks/run_benchmark.py entropy /tmp/mini_screen
 # 4. Run selected operations with float64 numerical oracle verification (--verify is ON by default)
 python benchmarks/run_benchmark.py run \
   --datasets /tmp/mini_screen \
-  --systems "cscm-h5ad,cscm-zarr,csr-mem,csr-gather,csr-h5ad,csc-h5ad" \
+  --systems "sscm-h5ad,sscm-zarr,csr-mem,csr-gather,csr-h5ad,csc-h5ad" \
   --ops "storage.*,batch.*,linalg.pca_hvg_50,de.wilcoxon_cluster_vs_rest" \
   --warm-warmup 0 --warm-reps 1 \
   --out /tmp/mini_results.json
@@ -55,8 +55,8 @@ Filter at runtime using `--tiers` (`A`, `B`, `C`, `diagnostic`) and/or comma-sep
 
 | System Name | Storage & Orientation | Execution Path |
 |---|---|---|
-| `cscm-h5ad` | `.h5ad` (`IOSpec("cscm_matrix", "1.0.0")`, `1x` deduplicated `Store`) | `AnnData` + `Scanpy` + `fast-array-utils` + `cscm` (`cscm.read_rows` for cold partial reads) |
-| `cscm-zarr` | `.zarr` (`IOSpec("cscm_matrix", "1.0.0")`, `1x` deduplicated `Store`) | `AnnData` + `Scanpy` + `fast-array-utils` + `cscm` (`cscm.read_rows` for cold partial reads) |
+| `sscm-h5ad` | `.h5ad` (`IOSpec("sscm_matrix", "1.0.0")`, `1x` deduplicated `Store`) | `AnnData` + `Scanpy` + `fast-array-utils` + `sscm` (`sscm.read_rows` for cold partial reads) |
+| `sscm-zarr` | `.zarr` (`IOSpec("sscm_matrix", "1.0.0")`, `1x` deduplicated `Store`) | `AnnData` + `Scanpy` + `fast-array-utils` + `sscm` (`sscm.read_rows` for cold partial reads) |
 | `csr-mem` | In-memory `sp.csr_matrix` (yardstick) | `AnnData` + `Scanpy` + `fast-array-utils` + `illico` + `dask` |
 | `csr-gather` | In-memory `sp.csr_matrix` (`batch.*` & `subset.*` companion) | Compiled multi-threaded C11 `pthread` CSR row gather (`_csr_gather.c`) |
 | `csr-h5ad` | Uncompressed `.h5ad` CSR | `ad.read_h5ad` (analysis) + `ad.read_h5ad(..., backed="r")` (partial reads) |
@@ -96,6 +96,6 @@ python benchmarks/run_benchmark.py prepare-data \
 ## 5. Checkpointing, Resuming, Cold I/O, & CLI Reference
 
 - **Crash-Safe `--resume`:** Every completed `(dataset, system, operation, mode)` measurement is flushed immediately to `<out>.checkpoint.jsonl`. Re-running with `--resume` skips already-measured entries and continues seamlessly.
-- **Cold-Cache & Physical Disk I/O (`--modes warm,cold`):** On Linux hosts with writable `/proc/sys/vm/drop_caches` (or `CSCM_BENCH_DROP_CACHE_CMD="sudo /usr/local/bin/drop-caches"`), cold mode flushes OS page cache before each timed call and records exact physical bytes read (`/proc/<pid>/io` / `/proc/diskstats`) and `read_amplification`.
-- **Matched PCA Precision (`--pca-gram-dtype float32|float64|auto`):** Controls covariance Gram accumulation precision across both `cscm.pca` and `scanpy.pp.pca`, while the `float64` SVD oracle verifies principal subspace agreement (`cos >= 0.999`).
+- **Cold-Cache & Physical Disk I/O (`--modes warm,cold`):** On Linux hosts with writable `/proc/sys/vm/drop_caches` (or `SSCM_BENCH_DROP_CACHE_CMD="sudo /usr/local/bin/drop-caches"`), cold mode flushes OS page cache before each timed call and records exact physical bytes read (`/proc/<pid>/io` / `/proc/diskstats`) and `read_amplification`.
+- **Matched PCA Precision (`--pca-gram-dtype float32|float64|auto`):** Controls covariance Gram accumulation precision across both `sscm.pca` and `scanpy.pp.pca`, while the `float64` SVD oracle verifies principal subspace agreement (`cos >= 0.999`).
 - **Per-Call Cap (`--call-timeout-s 60`):** Bounds pathological single-operation stalls (e.g. row reads on CSC or column reads on backed CSR) and extrapolates partial stream throughput when `batch.*` or `subset.all_perturbations_sweep` hits the cap.
