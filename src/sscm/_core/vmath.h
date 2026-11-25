@@ -1164,6 +1164,50 @@ VMATH_INLINE vmath_vf64 vmath_vec_pow_pos_a_f64(
    4. Public Contiguous Array Primitives (`f64` & `f32`)
    ========================================================================= */
 
+#if defined(VMATH_ISA_AVX512)
+#define VMATH_HYBRID_MAX_HI 16u
+#elif defined(VMATH_ISA_AVX2)
+#define VMATH_HYBRID_MAX_HI 24u
+#elif defined(VMATH_ISA_NEON)
+#define VMATH_HYBRID_MAX_HI 32u
+#else
+#define VMATH_HYBRID_MAX_HI 64u
+#endif
+
+/* Compute `e`-bit mask (`e <= 64`) where bit `j` is 1 iff `src[j] >= 64u`.
+   Note: `mask == 0ULL` is mathematically identical to `bitwise_or(src[0..e)) < 64u`. */
+VMATH_INLINE uint64_t vmath_ge64_mask_u32(const uint32_t *src, unsigned e) {
+    unsigned i = 0u;
+    uint64_t mask = 0ULL;
+#if defined(VMATH_ISA_AVX512)
+    const __m512i v64 = _mm512_set1_epi32(64);
+    for (; i + 16u <= e; i += 16u) {
+        __mmask16 m = _mm512_cmpge_epu32_mask(_mm512_loadu_si512((const void *)(src + i)), v64);
+        mask |= ((uint64_t)(uint16_t)m << i);
+    }
+#elif defined(VMATH_ISA_AVX2)
+    const __m256i v_not63 = _mm256_set1_epi32((int)0xFFFFFFC0u);
+    const __m256i v0 = _mm256_setzero_si256();
+    for (; i + 8u <= e; i += 8u) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        __m256i eq0 = _mm256_cmpeq_epi32(_mm256_and_si256(v, v_not63), v0);
+        uint32_t m8 = ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) ^ 0xFFu) & 0xFFu;
+        mask |= ((uint64_t)m8 << i);
+    }
+#elif defined(VMATH_ISA_NEON)
+    const uint32x4_t v64 = vdupq_n_u32(64u);
+    const uint32x4_t bit4 = {1u, 2u, 4u, 8u};
+    for (; i + 4u <= e; i += 4u) {
+        uint32x4_t m = vandq_u32(vcgeq_u32(vld1q_u32(src + i), v64), bit4);
+        mask |= ((uint64_t)vaddvq_u32(m) << i);
+    }
+#endif
+    for (; i < e; i++) {
+        mask |= ((uint64_t)(src[i] >= 64u) << i);
+    }
+    return mask;
+}
+
 VMATH_INLINE uint32_t vmath_or_u32(const uint32_t *src, size_t n) {
     size_t i = 0u;
     uint32_t acc = 0u;

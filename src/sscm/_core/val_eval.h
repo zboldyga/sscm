@@ -393,13 +393,14 @@ static inline void sscm_lut_fill_mask(sscm_row_lut *L, const sscm_view *V, uint6
     L->valid_mask |= miss;
 }
 
-/* Chunk-level `SSCM_EVAL_LUT16` evaluator (`e <= 64`, `v_or = bitwise_or(vals[0..e))`):
-   - `v_or < 64`: batch-fills cold LUT misses in SIMD once, then gathers `lut[vals[j]]` with zero branches.
-   - `v_or >= 64`: evaluates the entire chunk uniformly via SIMD `vmath` with zero `< 64` branches! */
-SSCM_INLINE void sscm_eval_lut_chunk_or_f64(
-    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, double *out, unsigned e, uint32_t v_or
+/* Chunk-level `SSCM_EVAL_LUT16` evaluator (`e <= 64`):
+   - `hi_mask == 0` (all `< 64`): batch-fills cold LUT misses in SIMD once, then gathers `lut[vals[j]]` branchlessly.
+   - `0 < popcnt(hi_mask) <= VMATH_HYBRID_MAX_HI` (sparse `>= 64` outliers): gathers `< 64` from `lut` + SIMD-evaluates ONLY the `nhi` outliers!
+   - `popcnt(hi_mask) > VMATH_HYBRID_MAX_HI` (dense high-count e.g. Smart-seq2/Bulk): evaluates contiguous chunk via SIMD `vmath`. */
+SSCM_INLINE void sscm_eval_lut_chunk_mask_f64(
+    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, double *out, unsigned e, uint64_t hi_mask
 ) {
-    if (v_or < 64u) {
+    if (hi_mask == 0ULL) {
         uint64_t need = 0ULL;
         for (unsigned j = 0u; j < e; j++) need |= (1ULL << vals[j]);
         uint64_t miss = need & ~L->valid_mask;
@@ -408,13 +409,41 @@ SSCM_INLINE void sscm_eval_lut_chunk_or_f64(
         for (unsigned j = 0u; j < e; j++) out[j] = tbl[vals[j]];
         return;
     }
+    unsigned nhi = (unsigned)popcount64(hi_mask);
+    if (nhi <= VMATH_HYBRID_MAX_HI && nhi < e) {
+        uint64_t need = 0ULL;
+        for (unsigned j = 0u; j < e; j++) {
+            uint32_t x = vals[j];
+            need |= (1ULL << ((x < 64u) ? x : 0u));
+        }
+        uint64_t miss = need & ~L->valid_mask;
+        if (miss) sscm_lut_fill_mask(L, V, miss);
+        const double *SSCM_RESTRICT tbl = L->lut;
+        for (unsigned j = 0u; j < e; j++) {
+            uint32_t x = vals[j];
+            out[j] = tbl[(x < 64u) ? x : 0u];
+        }
+        uint32_t hi_x[64];
+        uint8_t hi_p[64];
+        double hi_v[64];
+        unsigned k = 0u;
+        for (uint64_t w = hi_mask; w; w &= w - 1ULL) {
+            unsigned u = (unsigned)ctz64(w);
+            hi_p[k] = (uint8_t)u;
+            hi_x[k] = vals[u];
+            k++;
+        }
+        sscm_eval_lut_vec_u32_f64(L, V, hi_x, hi_v, k);
+        for (unsigned i = 0u; i < k; i++) out[hi_p[i]] = hi_v[i];
+        return;
+    }
     sscm_eval_lut_vec_u32_f64(L, V, vals, out, e);
 }
 
-SSCM_INLINE void sscm_eval_lut_chunk_or_f32(
-    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, float *out, unsigned e, uint32_t v_or
+SSCM_INLINE void sscm_eval_lut_chunk_mask_f32(
+    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, float *out, unsigned e, uint64_t hi_mask
 ) {
-    if (v_or < 64u) {
+    if (hi_mask == 0ULL) {
         uint64_t need = 0ULL;
         for (unsigned j = 0u; j < e; j++) need |= (1ULL << vals[j]);
         uint64_t miss = need & ~L->valid_mask;
@@ -423,19 +452,47 @@ SSCM_INLINE void sscm_eval_lut_chunk_or_f32(
         for (unsigned j = 0u; j < e; j++) out[j] = tbl[vals[j]];
         return;
     }
+    unsigned nhi = (unsigned)popcount64(hi_mask);
+    if (nhi <= VMATH_HYBRID_MAX_HI && nhi < e) {
+        uint64_t need = 0ULL;
+        for (unsigned j = 0u; j < e; j++) {
+            uint32_t x = vals[j];
+            need |= (1ULL << ((x < 64u) ? x : 0u));
+        }
+        uint64_t miss = need & ~L->valid_mask;
+        if (miss) sscm_lut_fill_mask(L, V, miss);
+        const float *SSCM_RESTRICT tbl = L->lut_f32;
+        for (unsigned j = 0u; j < e; j++) {
+            uint32_t x = vals[j];
+            out[j] = tbl[(x < 64u) ? x : 0u];
+        }
+        uint32_t hi_x[64];
+        uint8_t hi_p[64];
+        float hi_v[64];
+        unsigned k = 0u;
+        for (uint64_t w = hi_mask; w; w &= w - 1ULL) {
+            unsigned u = (unsigned)ctz64(w);
+            hi_p[k] = (uint8_t)u;
+            hi_x[k] = vals[u];
+            k++;
+        }
+        sscm_eval_lut_vec_u32_f32(L, V, hi_x, hi_v, k);
+        for (unsigned i = 0u; i < k; i++) out[hi_p[i]] = hi_v[i];
+        return;
+    }
     sscm_eval_lut_vec_u32_f32(L, V, vals, out, e);
 }
 
 SSCM_INLINE void sscm_eval_lut_chunk_f64(
     sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, double *out, unsigned e
 ) {
-    sscm_eval_lut_chunk_or_f64(L, V, vals, out, e, vmath_or_u32(vals, e));
+    sscm_eval_lut_chunk_mask_f64(L, V, vals, out, e, vmath_ge64_mask_u32(vals, e));
 }
 
 SSCM_INLINE void sscm_eval_lut_chunk_f32(
     sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, float *out, unsigned e
 ) {
-    sscm_eval_lut_chunk_or_f32(L, V, vals, out, e, vmath_or_u32(vals, e));
+    sscm_eval_lut_chunk_mask_f32(L, V, vals, out, e, vmath_ge64_mask_u32(vals, e));
 }
 
 /* Evaluate sparse `gt1` bitmask (`count >= 2` entries of a 64-element chunk) into compact `(pos_out, wv_out)`. */
@@ -460,22 +517,46 @@ SSCM_INLINE unsigned sscm_eval_gt1_f64(
     }
     uint32_t xc[64];
     unsigned ng = 0u;
-    uint32_t v_or = 0u;
+    uint64_t hi_mask = 0ULL;
     uint64_t need = 0ULL;
     for (uint64_t w = gt1; w; w &= w - 1ULL) {
         unsigned u = (unsigned)ctz64(w);
         uint32_t x = vv[u];
         pos_out[ng] = (uint8_t)u;
         xc[ng] = x;
-        v_or |= x;
-        need |= (1ULL << (x & 63u));
+        uint64_t is_hi = (uint64_t)(x >= 64u);
+        hi_mask |= (is_hi << ng);
+        need |= (1ULL << (is_hi ? 0u : x));
         ng++;
     }
-    if (v_or < 64u) {
+    if (hi_mask == 0ULL) {
         uint64_t miss = need & ~L->valid_mask;
         if (miss) sscm_lut_fill_mask(L, V, miss);
         const double *SSCM_RESTRICT tbl = L->lut;
         for (unsigned j = 0u; j < ng; j++) wv_out[j] = tbl[xc[j]];
+        return ng;
+    }
+    unsigned nhi = (unsigned)popcount64(hi_mask);
+    if (nhi <= VMATH_HYBRID_MAX_HI && nhi < ng) {
+        uint64_t miss = need & ~L->valid_mask;
+        if (miss) sscm_lut_fill_mask(L, V, miss);
+        const double *SSCM_RESTRICT tbl = L->lut;
+        for (unsigned j = 0u; j < ng; j++) {
+            uint32_t x = xc[j];
+            wv_out[j] = tbl[(x < 64u) ? x : 0u];
+        }
+        uint32_t hi_x[64];
+        uint8_t hi_p[64];
+        double hi_v[64];
+        unsigned k = 0u;
+        for (uint64_t w = hi_mask; w; w &= w - 1ULL) {
+            unsigned u = (unsigned)ctz64(w);
+            hi_p[k] = (uint8_t)u;
+            hi_x[k] = xc[u];
+            k++;
+        }
+        sscm_eval_lut_vec_u32_f64(L, V, hi_x, hi_v, k);
+        for (unsigned i = 0u; i < k; i++) wv_out[hi_p[i]] = hi_v[i];
         return ng;
     }
     sscm_eval_lut_vec_u32_f64(L, V, xc, wv_out, ng);
@@ -504,22 +585,46 @@ SSCM_INLINE unsigned sscm_eval_gt1_f32(
         }
         uint32_t xc[64];
         unsigned ng = 0u;
-        uint32_t v_or = 0u;
+        uint64_t hi_mask = 0ULL;
         uint64_t need = 0ULL;
         for (uint64_t w = gt1; w; w &= w - 1ULL) {
             unsigned u = (unsigned)ctz64(w);
             uint32_t x = vv[u];
             pos_out[ng] = (uint8_t)u;
             xc[ng] = x;
-            v_or |= x;
-            need |= (1ULL << (x & 63u));
+            uint64_t is_hi = (uint64_t)(x >= 64u);
+            hi_mask |= (is_hi << ng);
+            need |= (1ULL << (is_hi ? 0u : x));
             ng++;
         }
-        if (v_or < 64u) {
+        if (hi_mask == 0ULL) {
             uint64_t miss = need & ~L->valid_mask;
             if (miss) sscm_lut_fill_mask(L, V, miss);
             const float *SSCM_RESTRICT tbl = L->lut_f32;
             for (unsigned j = 0u; j < ng; j++) wv_out[j] = tbl[xc[j]];
+            return ng;
+        }
+        unsigned nhi = (unsigned)popcount64(hi_mask);
+        if (nhi <= VMATH_HYBRID_MAX_HI && nhi < ng) {
+            uint64_t miss = need & ~L->valid_mask;
+            if (miss) sscm_lut_fill_mask(L, V, miss);
+            const float *SSCM_RESTRICT tbl = L->lut_f32;
+            for (unsigned j = 0u; j < ng; j++) {
+                uint32_t x = xc[j];
+                wv_out[j] = tbl[(x < 64u) ? x : 0u];
+            }
+            uint32_t hi_x[64];
+            uint8_t hi_p[64];
+            float hi_v[64];
+            unsigned k = 0u;
+            for (uint64_t w = hi_mask; w; w &= w - 1ULL) {
+                unsigned u = (unsigned)ctz64(w);
+                hi_p[k] = (uint8_t)u;
+                hi_x[k] = xc[u];
+                k++;
+            }
+            sscm_eval_lut_vec_u32_f32(L, V, hi_x, hi_v, k);
+            for (unsigned i = 0u; i < k; i++) wv_out[hi_p[i]] = hi_v[i];
             return ng;
         }
         sscm_eval_lut_vec_u32_f32(L, V, xc, wv_out, ng);

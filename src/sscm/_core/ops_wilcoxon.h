@@ -60,7 +60,7 @@ typedef struct {
     int64_t total_ranked_rows;/* N_out in vs_rest */
     const int64_t *grp_n;    /* [K] cells per group */
     int by_sid;              /* 1 = window over stored cols [c_lo, c_lo + M_win), 0 = output cols */
-    int pos_mono;            /* 1 = sscm_is_pos_monotone_chain(V) */
+    const sscm_mono_info *mono;
     int32_t c_lo;
     int32_t M_win;
     uint64_t win_want_mask;
@@ -104,7 +104,7 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
         if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
 
         /* Fast position-only pass 0 when strictly positive monotone chain holds on row `ro`! */
-        if (ctx->by_sid && ctx->pass == 0 && ctx->pos_mono && sscm_row_is_strictly_nonzero(V, &lut, ro)) {
+        if (ctx->by_sid && ctx->pass == 0 && sscm_row_is_strictly_nonzero_ex(V, ctx->mono, &lut, ro)) {
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
                 uint32_t glo = (uint32_t)St->L.seg_lo[s];
@@ -119,6 +119,82 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
                     for (uint32_t j = 0; j < m; j++) {
                         int32_t sid = (int32_t)(glo + sc->ids[j]);
                         if (sid >= c_lo && sid < c_hi && V->col_of_stored[sid] >= 0) cnt[sid - c_lo]++;
+                    }
+                }
+            }
+            if (sscm_job_stop_often(sc)) return;
+            continue;
+        }
+
+        if (ctx->by_sid && !V->has_dup_cols) {
+            int32_t sel_sid[64];
+            uint32_t sel_v[64];
+            double vchunk_d[64];
+            for (; mk; mk &= mk - 1ULL) {
+                int s = ctz64(mk);
+                uint32_t glo = (uint32_t)St->L.seg_lo[s];
+                uint32_t U = sscm_seg_u(St, s);
+                size_t vpos = 0u;
+                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                if (!m) continue;
+                sscm_vh H;
+                sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                if (H.all_ones && row_const_one) {
+                    double y1 = (V->eval_mode == SSCM_EVAL_RAW) ? sscm_finish_vt(V, 1.0) : lut.w1;
+                    if (y1 == 0.0) continue;
+                    uint64_t key1 = (ctx->pass == 1) ? sscm_f64_order_key(y1) : 0ULL;
+                    for (uint32_t j = 0; j < m; j++) {
+                        int32_t sid = (int32_t)(glo + sc->ids[j]);
+                        if (sid < c_lo || sid >= c_hi) continue;
+                        if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+                        if (ctx->pass == 0) cnt[sid - c_lo]++;
+                        else {
+                            int64_t pos = cur[sid - c_lo]++;
+                            ctx->entries[pos].key = key1;
+                            ctx->entries[pos].grp = g;
+                            ctx->entries[pos].pad = 0;
+                        }
+                    }
+                    continue;
+                }
+                if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
+                unsigned ns = 0u;
+                for (uint32_t j = 0; j < m; j++) {
+                    int32_t sid = (int32_t)(glo + sc->ids[j]);
+                    if (sid < c_lo || sid >= c_hi) continue;
+                    if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+                    sel_sid[ns] = sid;
+                    if (!H.all_ones) sel_v[ns] = sc->vals[j];
+                    if (++ns == 64u) {
+                        sscm_eval_sids_chunk_f64(V, &lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, 1, vchunk_d);
+                        for (unsigned u = 0; u < 64u; u++) {
+                            double y = vchunk_d[u];
+                            if (y == 0.0) continue;
+                            int32_t widx = sel_sid[u] - c_lo;
+                            if (ctx->pass == 0) cnt[widx]++;
+                            else {
+                                int64_t pos = cur[widx]++;
+                                ctx->entries[pos].key = sscm_f64_order_key(y);
+                                ctx->entries[pos].grp = g;
+                                ctx->entries[pos].pad = 0;
+                            }
+                        }
+                        ns = 0u;
+                    }
+                }
+                if (ns > 0u) {
+                    sscm_eval_sids_chunk_f64(V, &lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, 1, vchunk_d);
+                    for (unsigned u = 0; u < ns; u++) {
+                        double y = vchunk_d[u];
+                        if (y == 0.0) continue;
+                        int32_t widx = sel_sid[u] - c_lo;
+                        if (ctx->pass == 0) cnt[widx]++;
+                        else {
+                            int64_t pos = cur[widx]++;
+                            ctx->entries[pos].key = sscm_f64_order_key(y);
+                            ctx->entries[pos].grp = g;
+                            ctx->entries[pos].pad = 0;
+                        }
                     }
                 }
             }
@@ -479,7 +555,8 @@ static int sscm_wilcoxon(
     sscm_wcx_ent *entries = NULL;
     size_t ent_cap = 0u;
     const uint64_t MAX_WIN_NNZ = 72000000ULL; /* <= 1.15 GiB `entries` buffer (< 2 GB cap) even at 1M+ cells */
-    const int pos_mono = sscm_is_pos_monotone_chain(V);
+    sscm_mono_info mono;
+    sscm_build_mono_info(St, V, &mono);
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
     int rc = SSCM_OK;
 
@@ -539,7 +616,7 @@ static int sscm_wilcoxon(
         memset(blk_cnt, 0, (size_t)n_blocks * (size_t)M_win * sizeof(uint32_t));
         sscm_wcx_ctx ctx = {
             St, V, group_id, K, ref_group, tie_correct, N_out, grp_n,
-            by_sid, pos_mono, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
+            by_sid, &mono, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
             blk_cnt, col_off, blk_cur, NULL, 0, out_z, 0
         };
 

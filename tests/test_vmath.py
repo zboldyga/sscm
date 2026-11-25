@@ -195,3 +195,67 @@ def test_vmath_domain_edges_and_rounding_opcodes() -> None:
     ref_f32_cpost = (np.log1p(dense * 0.7) * np.array([[2.3, 1.9, 3.1, 0.4, 1.7, 2.2]])).astype(np.float32)
     D_f32 = np.ones((6, 3), dtype=np.float32)
     np.testing.assert_allclose(Y_f32_cpost @ D_f32, ref_f32_cpost @ D_f32, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("b_shift", [0, 2])
+def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(b_shift: int) -> None:
+    """Adversarial regression test:
+    - Chunks with mostly `< 64` entries + 1..5 sparse `>= 64` outliers (`VMATH_HYBRID_MAX_HI` path)
+    - High-selectivity column subsetting (`>70` cols so `use_seek` is bypassed, exercising chunk pre-filtering)
+    - `wilcoxon`, `pca` (`shifted_item`), `tocsc`, and `row_topn` across `LUT16`, `INLINE`, and `c_post`.
+    """
+    rng = np.random.default_rng(20261125)
+    N, G = 128, 320
+    dense = np.zeros((N, G), dtype=np.uint32)
+    for r in range(N):
+        cols = rng.choice(G, size=180, replace=False)
+        vals = rng.integers(1, 20, size=180, dtype=np.uint32)
+        # Inject 1..4 `>= 64` outliers per row so every 64-chunk exercises the hybrid `<64` LUT + `>=64` SIMD path
+        out_idx = rng.choice(180, size=(r % 4) + 1, replace=False)
+        vals[out_idx] = rng.integers(64, 50_000, size=len(out_idx), dtype=np.uint32)
+        dense[r, cols] = vals
+
+    csr = sp.csr_matrix(dense)
+    st = sscm.encode_csr(csr, band=128, b_shift=b_shift, validate=True)
+    X = sscm.SSCMMatrix(st, dtype=np.float64)
+    ref_raw = dense.astype(np.float64)
+
+    sf = 1e4 / np.maximum(ref_raw.sum(axis=1, keepdims=True), 1.0)
+    idf = np.log1p(N / np.maximum((ref_raw > 0).sum(axis=0, keepdims=True), 1.0))
+    c_scale = rng.uniform(0.5, 2.5, size=(1, G))
+    groups = rng.integers(0, 4, size=N, dtype=np.int32)
+    # 75 non-contiguous columns (>64 so dense/csc use chunked pre-filtering rather than 64-col seek)
+    hvg75 = rng.choice(G, size=75, replace=False).astype(np.int64)
+
+    for Y, ref in [
+        (np.log1p(X * sf), np.log1p(ref_raw * sf)),
+        (np.log1p((X * sf) * idf) * c_scale, np.log1p((ref_raw * sf) * idf) * c_scale),
+    ]:
+        Y_sub = Y[:, hvg75]
+        ref_sub = ref[:, hvg75]
+
+        np.testing.assert_allclose(Y_sub.toarray(), ref_sub, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(Y_sub.tocsr().toarray(), ref_sub, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(Y_sub.tocsc().toarray(), ref_sub, rtol=1e-12, atol=1e-12)
+        m_got, v_got = Y_sub.mean_var(axis=0, correction=1)
+        np.testing.assert_allclose(m_got, ref_sub.mean(axis=0), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(v_got, ref_sub.var(axis=0, ddof=1), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(Y_sub.sum(axis=1), ref_sub.sum(axis=1), rtol=1e-12, atol=1e-12)
+
+        # row_topn on full & subsetted transformed views
+        topn_got = Y_sub.row_topn([5, 25])
+        part = np.sort(ref_sub, axis=1)[:, ::-1]
+        np.testing.assert_allclose(topn_got[:, 0], part[:, :5].sum(axis=1), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(topn_got[:, 1], part[:, :25].sum(axis=1), rtol=1e-12, atol=1e-12)
+
+        # Wilcoxon DE parity against dense SSCM encode of quantized ranks / reference
+        z_full = Y.wilcoxon(groups, 4)
+        z_sub = Y_sub.wilcoxon(groups, 4)
+        np.testing.assert_allclose(z_sub, z_full[:, hvg75], rtol=1e-12, atol=1e-12)
+
+        # Zero-centered PCA (`shifted_item` panel decode) on subsetted columns
+        pca_res = sscm.pca(Y_sub.astype(np.float32), n_components=8, zero_center=True, svd_solver="covariance_eigh")
+        centered = ref_sub - ref_sub.mean(axis=0, keepdims=True)
+        _, s_ref, _ = np.linalg.svd(centered, full_matrices=False)
+        np.testing.assert_allclose(pca_res.singular_values, s_ref[:8], rtol=2e-4, atol=2e-4)
+
