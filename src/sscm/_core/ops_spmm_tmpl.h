@@ -8,7 +8,14 @@
 
 #ifndef SSCM_VEC_LOOP
 #if defined(__clang__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || defined(__SANITIZE_ADDRESS__)
+#define SSCM_VEC_LOOP
+#endif
+#endif
+#ifndef SSCM_VEC_LOOP
 #define SSCM_VEC_LOOP _Pragma("clang loop vectorize(enable)")
+#endif
 #elif defined(__GNUC__)
 #define SSCM_VEC_LOOP _Pragma("GCC ivdep")
 #else

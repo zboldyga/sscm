@@ -197,15 +197,16 @@ def test_vmath_domain_edges_and_rounding_opcodes() -> None:
     np.testing.assert_allclose(Y_f32_cpost @ D_f32, ref_f32_cpost @ D_f32, rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 4])
+@pytest.mark.parametrize("tile_rows", [1, 4, 16])
 def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> None:
     """Adversarial regression test:
     - Chunks with mostly `< 64` entries + 1..5 sparse `>= 64` outliers (`VMATH_HYBRID_MAX_HI` path)
     - High-selectivity column subsetting (`>70` cols so `use_seek` is bypassed, exercising chunk pre-filtering)
-    - `wilcoxon`, `pca` (`shifted_item`), `tocsc`, and `row_topn` across `LUT16`, `INLINE`, and `c_post`.
+    - Direct Tile-Row SIMD chunk evaluation (`tile_rows in {1, 4, 16}` with unaligned tail rows `N = 131`)
+    - `SpMM`, `rSpMM`, `toarray`, `mean_var`, `wilcoxon`, `pca`, `tocsc`, and `row_topn` across `LUT16`, `INLINE`, and `c_post`.
     """
     rng = np.random.default_rng(20261125)
-    N, G = 128, 320
+    N, G = 131, 320
     dense = np.zeros((N, G), dtype=np.uint32)
     for r in range(N):
         cols = rng.choice(G, size=180, replace=False)
@@ -224,16 +225,33 @@ def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> Non
     idf = np.log1p(N / np.maximum((ref_raw > 0).sum(axis=0, keepdims=True), 1.0))
     c_scale = rng.uniform(0.5, 2.5, size=(1, G))
     groups = rng.integers(0, 4, size=N, dtype=np.int32)
+    W_full = np.ascontiguousarray(rng.standard_normal((G, 16)))
+    U_full = np.ascontiguousarray(rng.standard_normal((N, 16)))
     # 75 non-contiguous columns (>64 so dense/csc use chunked pre-filtering rather than 64-col seek)
     hvg75 = rng.choice(G, size=75, replace=False).astype(np.int64)
+    W_sub = np.ascontiguousarray(W_full[hvg75])
 
     for Y, ref in [
         (np.log1p(X * sf), np.log1p(ref_raw * sf)),
         (np.log1p((X * sf) * idf) * c_scale, np.log1p((ref_raw * sf) * idf) * c_scale),
     ]:
+        # Full-matrix & subsetted direct Tile-Row SIMD chunk parity (`SpMM`, `rSpMM`, `toarray`, `mean_var`)
+        np.testing.assert_allclose(Y @ W_full, ref @ W_full, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(Y.T @ U_full, ref.T @ U_full, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(Y.astype(np.float32) @ W_full.astype(np.float32),
+                                   ref.astype(np.float32) @ W_full.astype(np.float32), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(Y.astype(np.float32).T @ U_full.astype(np.float32),
+                                   ref.astype(np.float32).T @ U_full.astype(np.float32), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(Y.toarray(), ref, rtol=1e-12, atol=1e-12)
+        m_full, v_full = Y.mean_var(axis=0, correction=1)
+        np.testing.assert_allclose(m_full, ref.mean(axis=0), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(v_full, ref.var(axis=0, ddof=1), rtol=1e-11, atol=1e-11)
+
         Y_sub = Y[:, hvg75]
         ref_sub = ref[:, hvg75]
 
+        np.testing.assert_allclose(Y_sub @ W_sub, ref_sub @ W_sub, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(Y_sub.T @ U_full, ref_sub.T @ U_full, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(Y_sub.toarray(), ref_sub, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(Y_sub.tocsr().toarray(), ref_sub, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(Y_sub.tocsc().toarray(), ref_sub, rtol=1e-12, atol=1e-12)

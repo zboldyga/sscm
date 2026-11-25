@@ -751,6 +751,114 @@ SSCM_INLINE void sscm_eval_sids_chunk_f32(
     vmath_f64_to_f32(tmp, out, e);
 }
 
+/* Multi-row Tile chunk evaluator (`e <= 64`, `!V->has_dup_cols`) for direct Tile-Row streaming (`tile_rows > 1`)
+   on `SSCM_EVAL_INLINE` (e.g. `TF-IDF`, `CLR(axis=0)`, `log2(TPM+1)`) and `c_post` views.
+   Each lane `j in [0, e)` belongs to logical row `ro_base + lrs[j]` (`lrs[j] < 64`) and stored column `sids[j]`.
+   Marked `SSCM_NOINLINE` so outer Tile-Row SpMM / reduce / dense loops suffer zero L1I bloat or register spills. */
+SSCM_NOINLINE void sscm_eval_tile_inline_chunk_f64(
+    const sscm_view *V, int64_t ro_base,
+    const uint8_t *lrs, const int32_t *sids, const uint32_t *vals,
+    unsigned e, int apply_c_post, double *out
+) {
+    if (vals) {
+        vmath_u32_to_f64(vals, out, e);
+    } else {
+        for (unsigned j = 0u; j < e; j++) out[j] = 1.0;
+    }
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t code = V->op_codes[i];
+        double a = V->op_args[i];
+        switch (code) {
+        case SSCM_OP_ROWMUL: {
+            const double *SSCM_RESTRICT rv = V->op_vecs[i] + ro_base;
+            for (unsigned j = 0u; j < e; j++) out[j] *= rv[lrs[j]];
+            break;
+        }
+        case SSCM_OP_COLMUL: {
+            const double *SSCM_RESTRICT cv = V->op_vecs[i];
+            for (unsigned j = 0u; j < e; j++) out[j] *= cv[sids[j]];
+            break;
+        }
+        case SSCM_OP_MUL:
+            vmath_scale_f64(out, a, e);
+            break;
+        case SSCM_OP_LOG1P:
+            vmath_log1p_f64(out, out, e);
+            if (a == 2.0) vmath_scale_f64(out, SSCM_INV_LN2, e);
+            else if (a == 10.0) vmath_scale_f64(out, SSCM_INV_LN10, e);
+            break;
+        case SSCM_OP_EXPM1:
+            if (a == 2.0) vmath_scale_f64(out, SSCM_LN2, e);
+            else if (a == 10.0) vmath_scale_f64(out, SSCM_LN10, e);
+            vmath_expm1_f64(out, out, e);
+            break;
+        case SSCM_OP_SQRT:
+            vmath_sqrt_f64(out, out, e);
+            break;
+        case SSCM_OP_ASINH:
+            vmath_asinh_f64(out, out, e);
+            break;
+        case SSCM_OP_POW:
+            vmath_pow_f64(out, out, a, e);
+            break;
+        case SSCM_OP_CLIP:
+            vmath_clip_f64(out, out, a, V->op_args2[i], e);
+            break;
+        case SSCM_OP_GT:
+            if (V->op_vecs[i]) {
+                const double *SSCM_RESTRICT tv = V->op_vecs[i] + ro_base;
+                for (unsigned j = 0u; j < e; j++) out[j] = (out[j] > tv[lrs[j]]) ? 1.0 : 0.0;
+            } else {
+                vmath_gt_f64(out, out, a, e);
+            }
+            break;
+        case SSCM_OP_ABS:
+            vmath_abs_f64(out, out, e);
+            break;
+        case SSCM_OP_SIGN:
+            vmath_sign_f64(out, out, e);
+            break;
+        case SSCM_OP_FLOOR:
+            vmath_floor_f64(out, out, e);
+            break;
+        case SSCM_OP_CEIL:
+            vmath_ceil_f64(out, out, e);
+            break;
+        case SSCM_OP_RINT:
+            vmath_rint_f64(out, out, e);
+            break;
+        case SSCM_OP_TRUNC:
+            vmath_trunc_f64(out, out, e);
+            break;
+        default:
+            break;
+        }
+    }
+    if (V->r_post) {
+        const double *SSCM_RESTRICT rp = V->r_post + ro_base;
+        for (unsigned j = 0u; j < e; j++) out[j] *= rp[lrs[j]];
+    }
+    if (V->c_post) {
+        if (apply_c_post) {
+            const double *SSCM_RESTRICT cp = V->c_post_st;
+            for (unsigned j = 0u; j < e; j++) out[j] *= cp[sids[j]];
+            vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+        }
+    } else {
+        vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+    }
+}
+
+SSCM_NOINLINE void sscm_eval_tile_inline_chunk_f32(
+    const sscm_view *V, int64_t ro_base,
+    const uint8_t *lrs, const int32_t *sids, const uint32_t *vals,
+    unsigned e, int apply_c_post, float *out
+) {
+    double tmp[64];
+    sscm_eval_tile_inline_chunk_f64(V, ro_base, lrs, sids, vals, e, apply_c_post, tmp);
+    vmath_f64_to_f32(tmp, out, e);
+}
+
 /* Single-entry evaluators (3-instruction inline LUT hit, `SSCM_NOINLINE` cold miss). */
 SSCM_NOINLINE double sscm_lut_eval_row_cold(sscm_row_lut *L, const sscm_view *V, uint32_t x) {
     double v = sscm_lut_compute_miss(L, V, x);
