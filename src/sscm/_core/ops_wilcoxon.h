@@ -495,12 +495,12 @@ static void sscm_wcx_score_col(sscm_wcx_ctx *ctx, int32_t w, sscm_scratch *sc) {
     (void)sc;
 }
 
-static void sscm_wcx_row_pass_sr(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc);
+static void sscm_wcx_row_pass_tr(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc);
 
 static void sscm_wcx_item(void *vctx, int64_t item, sscm_scratch *sc) {
     sscm_wcx_ctx *ctx = (sscm_wcx_ctx *)vctx;
     if (ctx->pass < 2) {
-        if (ctx->St->L.b_shift) sscm_wcx_row_pass_sr(ctx, item, sc);
+        if (ctx->St->L.tile_row_shift) sscm_wcx_row_pass_tr(ctx, item, sc);
         else sscm_wcx_row_pass(ctx, item, sc);
     } else {
         sscm_wcx_score_col(ctx, (int32_t)item, sc);

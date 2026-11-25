@@ -234,7 +234,7 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
             p += wl;
         }
         uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]);
-        if (ms == 0u || ms > Us || ms > St->max_phys_nnz) {
+        if (ms == 0u || ms > Us || ms > St->max_tile_row_nnz) {
             R->seg_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
@@ -2013,11 +2013,11 @@ static inline uint32_t sscm_seg(const uint8_t *buf, sscm_rec *R, int s, uint32_t
     return m;
 }
 
-/* ---------------------------------------------------------------- Super-Row (`L.b_shift > 0`) Zone-0 & L1 Bucket Cache */
+/* ---------------------------------------------------------------- Tile Row (`L.tile_row_shift > 0`) Zone-0 & L1 Bucket Cache */
 
-/* Open physical Super-Row `ps` (`0 <= ps < St->n_phys_rows`) where segment `s` has physical universe
-   `Us = (seg_lo[s + 1] - seg_lo[s]) << L->b_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
-SSCM_INLINE const uint8_t *sscm_rec_open_sr(const sscm_store *St, int64_t ps, uint64_t want_mask, sscm_rec *R) {
+/* Open physical Tile Row `ps` (`0 <= ps < St->n_tile_rows`) where segment `s` has physical universe
+   `Us = (seg_lo[s + 1] - seg_lo[s]) << L->tile_row_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
+SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, uint64_t want_mask, sscm_rec *R) {
     uint64_t b0 = St->row_byte_off[ps], b1 = St->row_byte_off[ps + 1];
     const uint8_t *buf = St->data + b0;
     R->corrupt = 0;
@@ -2027,7 +2027,7 @@ SSCM_INLINE const uint8_t *sscm_rec_open_sr(const sscm_store *St, int64_t ps, ui
         return buf;
     }
     const sscm_layout *L = &St->L;
-    const unsigned b_shift = L->b_shift;
+    const unsigned tr_shift = L->tile_row_shift;
     const int S = L->S, nd = L->ndense;
     const size_t rec_bits = (size_t)(b1 - b0) * 8u;
     if ((size_t)S > rec_bits) {
@@ -2085,8 +2085,8 @@ SSCM_INLINE const uint8_t *sscm_rec_open_sr(const sscm_store *St, int64_t ps, ui
             Ls = (uint32_t)sscm_get_bits(buf, p, wl);
             p += wl;
         }
-        uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]) << b_shift;
-        if (ms == 0u || ms > Us || ms > St->max_phys_nnz) {
+        uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]) << tr_shift;
+        if (ms == 0u || ms > Us || ms > St->max_tile_row_nnz) {
             R->seg_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
@@ -2134,14 +2134,14 @@ typedef struct {
     uint32_t *tmp_val;
     uint8_t *tmp_lr;
     uint32_t cap;
-} sscm_sr_cache;
+} sscm_tr_cache;
 
-static inline void sscm_sr_cache_init(sscm_sr_cache *C) {
+static inline void sscm_tr_cache_init(sscm_tr_cache *C) {
     memset(C, 0, sizeof(*C));
     C->ps = -1;
 }
 
-static inline void sscm_sr_cache_free(sscm_sr_cache *C) {
+static inline void sscm_tr_cache_free(sscm_tr_cache *C) {
     free(C->sids);
     free(C->vals);
     free(C->tmp_sid);
@@ -2151,7 +2151,7 @@ static inline void sscm_sr_cache_free(sscm_sr_cache *C) {
     C->ps = -1;
 }
 
-static inline int sscm_sr_cache_reserve(sscm_sr_cache *C, uint32_t need) {
+static inline int sscm_tr_cache_reserve(sscm_tr_cache *C, uint32_t need) {
     if (need <= C->cap) return SSCM_OK;
     size_t nc = (size_t)need + ((size_t)need >> 1) + 256u;
     int32_t *ns = (int32_t *)realloc(C->sids, sizeof(int32_t) * nc);
@@ -2173,11 +2173,11 @@ static inline int sscm_sr_cache_reserve(sscm_sr_cache *C, uint32_t need) {
 }
 
 /* Retrieve strictly ascending `(sids[0..m), vals[0..m))` for stored row `sr` (`0 <= sr < St->n_rows`)
-   inside a Super-Row store (`St->L.b_shift > 0`). When `share_next != 0`, buckets all `B` rows of `ps`
+   inside a Tile Row store (`St->L.tile_row_shift > 0`). When `share_next != 0`, buckets all `B` rows of `ps`
    into L1 cache so subsequent rows in `ps` return in 3 instructions; when `share_next == 0`, extracts
    only `lr = sr & (B - 1)` directly using `sscm_value_at_vh` without decoding unused segment value blocks! */
-static inline int sscm_sr_get_row(
-    sscm_sr_cache *C,
+static inline int sscm_tr_get_row(
+    sscm_tr_cache *C,
     const sscm_store *St,
     int64_t sr,
     uint64_t want_mask,
@@ -2188,11 +2188,11 @@ static inline int sscm_sr_get_row(
     const uint32_t **out_vals,
     uint32_t *out_m
 ) {
-    const unsigned b_shift = St->L.b_shift;
-    const uint32_t B = 1u << b_shift;
-    const uint32_t b_mask = B - 1u;
-    const int64_t ps = sr >> b_shift;
-    const uint32_t lr = (uint32_t)sr & b_mask;
+    const unsigned tr_shift = St->L.tile_row_shift;
+    const uint32_t B = 1u << tr_shift;
+    const uint32_t tr_mask = B - 1u;
+    const int64_t ps = sr >> tr_shift;
+    const uint32_t lr = (uint32_t)sr & tr_mask;
 
     if (C->ps == ps && C->mask == want_mask && (!need_vals || C->has_vals)) {
         uint32_t i0 = C->off[lr], i1 = C->off[lr + 1u];
@@ -2203,7 +2203,7 @@ static inline int sscm_sr_get_row(
     }
 
     sscm_rec R;
-    const uint8_t *buf = sscm_rec_open_sr(St, ps, want_mask, &R);
+    const uint8_t *buf = sscm_rec_open_tr(St, ps, want_mask, &R);
     C->corrupt |= R.corrupt;
     uint64_t mk = R.seg_mask & want_mask;
 
@@ -2222,7 +2222,7 @@ static inline int sscm_sr_get_row(
             *out_m = 0u;
             return SSCM_OK;
         }
-        if (sscm_sr_cache_reserve(C, (uint32_t)(ub64 > 0ULL ? ub64 : 1ULL)) != SSCM_OK) {
+        if (sscm_tr_cache_reserve(C, (uint32_t)(ub64 > 0ULL ? ub64 : 1ULL)) != SSCM_OK) {
             *out_m = 0u;
             return SSCM_ENOMEM;
         }
@@ -2230,7 +2230,7 @@ static inline int sscm_sr_get_row(
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
             uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U_phys = sscm_seg_u(St, s) << b_shift;
+            uint32_t U_phys = sscm_seg_u(St, s) << tr_shift;
             size_t vpos = 0u;
             uint32_t ms = sscm_seg(buf, &R, s, U_phys, sc->ids, NULL, sc, &vpos);
             C->corrupt |= R.corrupt;
@@ -2238,8 +2238,8 @@ static inline int sscm_sr_get_row(
             uint32_t seg_hits = 0u;
             for (uint32_t j = 0; j < ms; j++) {
                 uint32_t pid = sc->ids[j];
-                if ((pid & b_mask) == lr) {
-                    C->sids[m_out + seg_hits] = (int32_t)(glo + (pid >> b_shift));
+                if ((pid & tr_mask) == lr) {
+                    C->sids[m_out + seg_hits] = (int32_t)(glo + (pid >> tr_shift));
                     sc->aux[seg_hits] = j;
                     seg_hits++;
                 }
@@ -2286,7 +2286,7 @@ static inline int sscm_sr_get_row(
         *out_m = 0u;
         return SSCM_OK;
     }
-    if (sscm_sr_cache_reserve(C, (uint32_t)(ub64 > 0ULL ? ub64 : 1ULL)) != SSCM_OK) {
+    if (sscm_tr_cache_reserve(C, (uint32_t)(ub64 > 0ULL ? ub64 : 1ULL)) != SSCM_OK) {
         *out_m = 0u;
         return SSCM_ENOMEM;
     }
@@ -2296,14 +2296,14 @@ static inline int sscm_sr_get_row(
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
         uint32_t glo = (uint32_t)St->L.seg_lo[s];
-        uint32_t U_phys = sscm_seg_u(St, s) << b_shift;
+        uint32_t U_phys = sscm_seg_u(St, s) << tr_shift;
         uint32_t ms = sscm_seg(buf, &R, s, U_phys, sc->ids, need_vals ? sc->vals : NULL, sc, NULL);
         C->corrupt |= R.corrupt;
         if (need_vals) {
             for (uint32_t j = 0; j < ms; j++) {
                 uint32_t pid = sc->ids[j];
-                uint8_t l = (uint8_t)(pid & b_mask);
-                C->tmp_sid[tot] = (int32_t)(glo + (pid >> b_shift));
+                uint8_t l = (uint8_t)(pid & tr_mask);
+                C->tmp_sid[tot] = (int32_t)(glo + (pid >> tr_shift));
                 C->tmp_lr[tot] = l;
                 C->tmp_val[tot] = sc->vals[j];
                 cnt[l]++;
@@ -2312,8 +2312,8 @@ static inline int sscm_sr_get_row(
         } else {
             for (uint32_t j = 0; j < ms; j++) {
                 uint32_t pid = sc->ids[j];
-                uint8_t l = (uint8_t)(pid & b_mask);
-                C->tmp_sid[tot] = (int32_t)(glo + (pid >> b_shift));
+                uint8_t l = (uint8_t)(pid & tr_mask);
+                C->tmp_sid[tot] = (int32_t)(glo + (pid >> tr_shift));
                 C->tmp_lr[tot] = l;
                 cnt[l]++;
                 tot++;

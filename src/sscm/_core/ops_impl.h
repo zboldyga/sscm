@@ -211,25 +211,25 @@ static inline int sscm_row_is_strictly_nonzero(const sscm_view *V, sscm_row_lut 
     return sscm_lut_eval_row(lut, V, 1u) != 0.0;
 }
 
-/* Forward declarations for Power-of-2 Super-Row (`L.b_shift > 0`) worker kernels in `ops_superrow.h` */
-static void sscm_scan_raw_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_reduce_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_reduce_u64_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_topn_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_group_reduce_item_sr(void *vctx, int64_t item, sscm_scratch *sc);
-static void sscm_matmul_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_matmul_sparse_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_rmatmul_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_shifted_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_csr_cnt_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_csr_fill_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_csc_win_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_dense_item_sr(void *vctx, int64_t blk, sscm_scratch *sc);
+/* Forward declarations for Power-of-2 Tile Row (`L.tile_row_shift > 0`) worker kernels in `ops_row_tiles.h` */
+static void sscm_scan_raw_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_reduce_u64_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_topn_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc);
+static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_matmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_shifted_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_csr_cnt_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_csr_fill_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_csc_win_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 
 #include "ops_reduce.h"
 #include "ops_spmm.h"
 #include "ops_convert.h"
 #include "ops_wilcoxon.h"
-#include "ops_superrow.h"
+#include "ops_row_tiles.h"
 
 #endif /* SSCM_OPS_IMPL_H */

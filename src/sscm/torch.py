@@ -320,24 +320,14 @@ class SSCMDataLoader:
                 f"residence={eff_res!r} requires a CUDA GPU (or `backend='emu'`), but device={dev_str!r}."
             )
 
-        # In `stream` mode, compact row-sliced, multi-formula, or Super-Row views once on CPU so `pack_batch_records`
-        # slices directly from a single canonical B=1 `Store`!
+        # In `stream` mode, compact row/col-sliced or multi-formula views once on CPU; multi-row Tile stores
+        # (`tile_rows > 1`) stay compact in host RAM and transcode only the active minibatch on the fly!
         if eff_res == "stream" and (
             cpu_mat._row_idx is not None
             or cpu_mat._col_idx is not None
             or cpu_mat._multi is not None
-            or cpu_mat._store.b_shift > 0
         ):
-            from ._writer import compact_store_subset
-
             cpu_mat = cpu_mat.copy()
-            if cpu_mat._store.b_shift > 0:
-                cpu_mat = SSCMMatrix._from_parts(
-                    compact_store_subset(cpu_mat._store, b_shift=0),
-                    cpu_mat._pipe,
-                    transposed=cpu_mat._T,
-                    multi=cpu_mat._multi,
-                )
 
         self.residence = eff_res
         self.cpu_matrix = cpu_mat
@@ -359,11 +349,46 @@ class SSCMDataLoader:
         if eff_res == "stream":
             assert self._backend is not None
             st = cpu_mat.store
-            seg_lo_h = np.array(st.seg_lo, dtype=np.int32)
+            seg_lo_h = np.array(st.tile_col_cuts, dtype=np.int32)
             sos_h = np.ascontiguousarray(st.src_of_stored, dtype=np.int32)
+            if st.tile_rows > 1:
+                from ._plan import Layout, compute_widths
+
+                wm_b1, wl_b1 = compute_widths(
+                    seg_lo_h,
+                    st.ndense,
+                    max_row_nnz=min(st.n_cols, int(st._info["max_tile_row_nnz"])),
+                    max_value=max(1, st.max_value),
+                    tile_rows=1,
+                )
+                lay_b1: Any = Layout(
+                    n_rows=max(1, self.batch_size),
+                    G=st.n_cols,
+                    seg_lo=seg_lo_h,
+                    src_of_stored=sos_h,
+                    stored_of_src=np.ascontiguousarray(st.stored_of_src, dtype=np.int32),
+                    RG=st.RG,
+                    band=st.band,
+                    max_value=st.max_value,
+                    ndense=st.ndense,
+                    wm=wm_b1,
+                    wl=wl_b1,
+                    pos_mode=st.pos_mode,
+                    gene_nnz_exact=False,
+                    has_row_order=False,
+                    tile_rows=1,
+                )
+                id_col: np.ndarray | None = np.arange(st.n_cols, dtype=np.int32)
+                want_all = ((1 << st.S) - 1) if st.S < 64 else ((1 << 64) - 1)
+            else:
+                wm_b1 = np.array(st.wm, dtype=np.uint8)
+                wl_b1 = np.array(st.wl, dtype=np.uint8)
+                lay_b1 = None
+                id_col = None
+                want_all = 0
             self._stream_meta = {
-                "wm_arr": self._backend.asarray(np.array(st.wm, dtype=np.uint8)),
-                "wl_arr": self._backend.asarray(np.array(st.wl, dtype=np.uint8)),
+                "wm_arr": self._backend.asarray(wm_b1),
+                "wl_arr": self._backend.asarray(wl_b1),
                 "seg_lo": self._backend.asarray(seg_lo_h),
                 "src_of_stored": self._backend.asarray(sos_h),
                 "seg_lo_h": seg_lo_h,
@@ -371,6 +396,9 @@ class SSCMDataLoader:
                 "G": st.n_cols,
                 "S": st.S,
                 "ndense": st.ndense,
+                "lay_b1": lay_b1,
+                "id_col": id_col,
+                "want_all": want_all,
             }
 
         self.obs_tensors = dict(obs_tensors) if obs_tensors is not None else None
@@ -551,6 +579,47 @@ class SSCMDataLoader:
 
         avg_row_bytes = max(64, int(st.payload_bytes / max(st.n_rows, 1)))
         init_cap = max(65536, int(self.batch_size * avg_row_bytes * 2) + 1024)
+        lay_b1 = meta["lay_b1"]
+        rlen_tmp = np.empty(max(self.batch_size, 1), dtype=np.uint32) if lay_b1 is not None else None
+        ctot_tmp = np.empty(max(self.batch_size, 1), dtype=np.uint64) if lay_b1 is not None else None
+
+        def _pack_batch(rows_arr: np.ndarray, dst_u8: np.ndarray, rbo_out: np.ndarray, cnnz_out: np.ndarray) -> int:
+            if lay_b1 is None:
+                return int(M.pack_batch_records(st.core, rows_arr, dst_u8, rbo_out, cnnz_out, nt))
+            from ._lib import HEADER_BYTES
+
+            nb = len(rows_arr)
+            st_rows = np.ascontiguousarray(st.stored_of_row[rows_arr], dtype=np.int64) if st.stored_of_row is not None else rows_arr
+            assert rlen_tmp is not None and ctot_tmp is not None
+            rl_b = rlen_tmp[:nb]
+            ct_b = ctot_tmp[:nb]
+            framed = M.transcode_rows(
+                st.core,
+                lay_b1,
+                lay_b1.src_of_stored,
+                lay_b1.stored_of_src,
+                st_rows,
+                nb,
+                meta["id_col"],
+                None,
+                None,
+                meta["want_all"],
+                nt,
+                rl_b,
+                cnnz_out,
+                ct_b,
+            )
+            rbo_out[0] = 0
+            if nb > 0:
+                np.cumsum(rl_b, out=rbo_out[1:])
+            cur = int(rbo_out[nb])
+            padded = ((cur + 7) & ~7) + 256
+            if len(dst_u8) < padded:
+                return -padded
+            if cur > 0:
+                dst_u8[:cur] = np.frombuffer(memoryview(framed)[HEADER_BYTES : HEADER_BYTES + cur], dtype=np.uint8)
+            dst_u8[cur:padded] = 0
+            return padded
 
         use_gpu_pinned = self._backend.is_gpu and self.as_torch and self.device_str.startswith("cuda")
 
@@ -561,10 +630,10 @@ class SSCMDataLoader:
                 B = len(rows)
                 rbo_h = np.empty(B + 1, dtype=np.uint64)
                 cnnz_h = np.empty(max(B, 1), dtype=np.uint32)
-                nbytes = int(M.pack_batch_records(st.core, rows, host_buf, rbo_h, cnnz_h[:B], nt))
+                nbytes = _pack_batch(rows, host_buf, rbo_h, cnnz_h[:B])
                 if nbytes < 0:
                     host_buf = np.empty(-nbytes + 4096, dtype=np.uint8)
-                    nbytes = int(M.pack_batch_records(st.core, rows, host_buf, rbo_h, cnnz_h[:B], nt))
+                    nbytes = _pack_batch(rows, host_buf, rbo_h, cnnz_h[:B])
                 stats.h2d_payload_bytes += nbytes + rbo_h.nbytes + (B * 4)
                 stats.batches += 1
                 stats.cells += B
@@ -622,12 +691,12 @@ class SSCMDataLoader:
             rbo_h = pin_rbo[slot][: B + 1]
             cnnz_h = pin_cnnz[slot][:B]
             p_buf = pin_pay[slot]
-            nbytes = int(M.pack_batch_records(st.core, rows, p_buf.numpy(), rbo_h, cnnz_h, nt))
+            nbytes = _pack_batch(rows, p_buf.numpy(), rbo_h, cnnz_h)
             if nbytes < 0:
                 need = -nbytes + 65536
                 pin_pay[slot] = p_buf = torch.empty(need, dtype=torch.uint8, pin_memory=True)
                 gpu_pay[slot] = torch.empty(need, dtype=torch.uint8, device=tdev)
-                nbytes = int(M.pack_batch_records(st.core, rows, p_buf.numpy(), rbo_h, cnnz_h, nt))
+                nbytes = _pack_batch(rows, p_buf.numpy(), rbo_h, cnnz_h)
 
             stats.h2d_payload_bytes += nbytes + rbo_h.nbytes + cnnz_h.nbytes
             stm = prefetch_stream if async_mode else None

@@ -39,11 +39,12 @@
 #define SSCM_AUX_TABLE_BYTES  480
 #define SSCM_AUX_SEC_OFFSET   544
 #define SSCM_PAD              64
-#define SSCM_MAX_SEG          64
+#define SSCM_MAX_TILE_COLS    64
+#define SSCM_MAX_SEG          SSCM_MAX_TILE_COLS
 #define SSCM_MAX_K            22
 #define SSCM_MAX_OPS          32
 
-/* In-memory segment container tags (active segments gated by `R->seg_mask`) */
+/* In-memory tile position container tags (active tile columns gated by `R->seg_mask`) */
 #define SSCM_TAG_BITMAP64     0
 #define SSCM_TAG_SEF64        1  /* Present Strict-EF-64 (`2 * m <= U`, 0 bits when `m == U`) */
 #define SSCM_TAG_ABSEF64      2  /* Absent Strict-EF-64 (`2 * m > U`, 0 bits when `m == U`) */
@@ -52,17 +53,18 @@
 #define SSCM_ABSEF_GUARD_NUM  5
 #define SSCM_ABSEF_GUARD_DEN  4
 
-/* Stream header flags (`spec/FORMAT.md` §1.1, §1.2, & §1.3 Super-Row v1.1) */
+/* Stream header flags (`spec/FORMAT.md` §1.1, §1.2, & §5 Multi-Row Tiles v1.1) */
 #define SSCM_FLAG_POS_MODE        0x01u
 #define SSCM_FLAG_GENE_NNZ_EXACT  0x02u
 #define SSCM_FLAG_HAS_ROW_ORDER   0x04u
 #define SSCM_FLAG_ROW_ORDER_U64   0x08u
 #define SSCM_FLAG_CELL_EXC_U64    0x10u
 #define SSCM_FLAG_GENE_NNZ_U64    0x20u
-#define SSCM_FLAG_SUPERROW        0x40u
+#define SSCM_FLAG_ROW_TILES       0x40u
 #define SSCM_DATA_FLAG_MASK       0x41u
 #define SSCM_AUX_FLAG_MASK        0x7Fu
-#define SSCM_MAX_B_SHIFT          6u
+#define SSCM_MAX_TILE_ROW_SHIFT   6u
+#define SSCM_MAX_TILE_ROWS        (1u << SSCM_MAX_TILE_ROW_SHIFT)
 
 /* Output element kinds (`to_csr`, `to_csc`, `to_dense`) */
 #define SSCM_OK_F64  0
@@ -84,7 +86,7 @@ static const uint8_t SSCM_MAGIC_AUX[8]  = {'S', 'S', 'C', 'M', 'A', 'U', 'X', 0x
 
 typedef struct {
     int32_t G;
-    int32_t S;
+    int32_t S;                    /* n_tile_cols (<= SSCM_MAX_TILE_COLS) */
     int32_t ndense;
     int32_t RG;
     int32_t band;
@@ -92,7 +94,7 @@ typedef struct {
     uint8_t pos_mode;
     uint8_t gene_nnz_exact;
     uint8_t has_row_order;
-    uint8_t b_shift;              /* 0 = B=1 (v1.0), 1..6 = Super-Row B = 1 << b_shift (v1.1) */
+    uint8_t tile_row_shift;       /* log2(tile_rows) in 0..6 (0 -> tile_rows=1, 1..6 -> tile_rows = 1 << tile_row_shift) */
     int32_t seg_lo[SSCM_MAX_SEG + 1];
     uint8_t wm[SSCM_MAX_SEG];
     uint8_t wl[SSCM_MAX_SEG];
@@ -103,17 +105,17 @@ typedef struct {
 typedef struct {
     sscm_layout L;
     int64_t n_rows;               /* N logical rows */
-    int64_t n_phys_rows;          /* ceil(N / B) physical records (== N when L.b_shift == 0) */
+    int64_t n_tile_rows;          /* ceil(N / tile_rows) Tile Row records (== N when L.tile_row_shift == 0) */
     int64_t n_cols;               /* G */
     uint64_t total_nnz;
     uint64_t payload_bytes;
-    int64_t ng;                   /* ceil(n_phys_rows / RG) */
-    uint32_t max_seg_u;           /* max_{0 <= s < S} ((seg_lo[s+1] - seg_lo[s]) << L.b_shift) */
-    uint32_t max_phys_nnz;        /* max_{0 <= ps < n_phys_rows} cell_nnz[ps] */
+    int64_t ng;                   /* ceil(n_tile_rows / RG) */
+    uint32_t max_seg_u;           /* max_{0 <= s < S} ((seg_lo[s+1] - seg_lo[s]) << L.tile_row_shift) */
+    uint32_t max_tile_row_nnz;    /* max_{0 <= tr < n_tile_rows} cell_nnz[tr] */
     const uint8_t *data;          /* points to record payload (64B after SSCMDAT header), followed by >= 64 zero bytes */
-    const uint64_t *row_byte_off; /* [n_phys_rows + 1] */
-    const uint32_t *cell_nnz;     /* [n_phys_rows] per physical record (stored row when b_shift == 0, else super-row) */
-    const uint64_t *cell_total;   /* [n_phys_rows] per physical record */
+    const uint64_t *row_byte_off; /* [n_tile_rows + 1] */
+    const uint32_t *cell_nnz;     /* [n_tile_rows] per Tile Row record */
+    const uint64_t *cell_total;   /* [n_tile_rows] per Tile Row record */
     const uint64_t *gene_nnz_st;  /* [G] per stored column */
     const int64_t *row_of_stored; /* [N] stored row -> logical row, or NULL when identity */
     const int64_t *stored_of_row; /* [N] logical row -> stored row, or NULL when identity */
@@ -174,7 +176,7 @@ typedef struct {
 
 /* Per-worker-thread scratch carved in O(1) from the persistent 64 MiB `sscm_arena` in `pool.h` */
 typedef struct {
-    uint32_t seg_buf;    /* >= min(max_phys_nnz, max_seg_u) + 128 (0 if unused) */
+    uint32_t seg_buf;    /* >= min(max_tile_row_nnz, max_seg_u) + 128 (0 if unused) */
     size_t extra_bytes;  /* additional 64-byte-aligned bytes carved into `s->extra` */
 } sscm_scratch_spec;
 
@@ -200,15 +202,15 @@ static inline uint32_t sscm_seg_u(const sscm_store *S, int s) {
 }
 
 static inline uint32_t sscm_seg_buf_len(const sscm_store *S) {
-    uint32_t bound = (S->max_phys_nnz < S->max_seg_u) ? S->max_phys_nnz : S->max_seg_u;
+    uint32_t bound = (S->max_tile_row_nnz < S->max_seg_u) ? S->max_tile_row_nnz : S->max_seg_u;
     uint64_t u64 = (uint64_t)bound + 128ULL;
     if (u64 < 256ULL) u64 = 256ULL;
     if (u64 > 0x7FFFFFFFULL) u64 = 0x7FFFFFFFULL;
     return (uint32_t)u64;
 }
 
-static inline int64_t sscm_calc_n_phys(int64_t n_rows, unsigned b_shift) {
-    return (n_rows > 0) ? (((n_rows - 1) >> b_shift) + 1) : 0;
+static inline int64_t sscm_calc_n_tile_rows(int64_t n_rows, unsigned tile_row_shift) {
+    return (n_rows > 0) ? (((n_rows - 1) >> tile_row_shift) + 1) : 0;
 }
 
 static inline int64_t sscm_view_stored_row(const sscm_store *S, const sscm_view *V, int64_t ro) {

@@ -89,8 +89,12 @@ class Store:
         return self._data_logical_len + self._aux_len
 
     @property
+    def n_tile_cols(self) -> int:
+        return int(self._info["n_tile_cols"])
+
+    @property
     def S(self) -> int:
-        return int(self._info["S"])
+        return self.n_tile_cols
 
     @property
     def ndense(self) -> int:
@@ -125,20 +129,25 @@ class Store:
         return bool(self._info["has_row_order"])
 
     @property
-    def b_shift(self) -> int:
-        return int(self._info.get("b_shift", 0))
+    def tile_rows(self) -> int:
+        return int(self._info.get("tile_rows", 1))
 
     @property
-    def superrow_size(self) -> int:
-        return 1 << self.b_shift
+    def n_tile_rows(self) -> int:
+        return int(self._info.get("n_tile_rows", self.n_rows))
 
     @property
-    def n_phys_rows(self) -> int:
-        return int(self._info.get("n_phys_rows", self.n_rows))
+    def tile_col_cuts(self) -> tuple[int, ...]:
+        return tuple(self._info["tile_col_cuts"])
+
+    @property
+    def tile_cols(self) -> tuple[int, ...]:
+        cuts = self._info["tile_col_cuts"]
+        return tuple(int(cuts[i + 1] - cuts[i]) for i in range(len(cuts) - 1))
 
     @property
     def seg_lo(self) -> tuple[int, ...]:
-        return tuple(self._info["seg_lo"])
+        return self.tile_col_cuts
 
     @property
     def wm(self) -> tuple[int, ...]:
@@ -197,7 +206,7 @@ class Store:
         return Layout(
             n_rows=self.n_rows,
             G=self.n_cols,
-            seg_lo=np.array(self.seg_lo, dtype=np.int32),
+            seg_lo=np.array(self.tile_col_cuts, dtype=np.int32),
             src_of_stored=self.src_of_stored,
             stored_of_src=self.stored_of_src,
             RG=self.RG,
@@ -209,36 +218,36 @@ class Store:
             pos_mode=self.pos_mode,
             gene_nnz_exact=self.gene_nnz_exact,
             has_row_order=self.has_row_order,
-            b_shift=self.b_shift,
+            tile_rows=self.tile_rows,
         )
 
     @cached_property
-    def phys_row_byte_off(self) -> np.ndarray:
-        out = np.empty(self.n_phys_rows + 1, dtype=np.uint64)
+    def tile_row_byte_off(self) -> np.ndarray:
+        out = np.empty(self.n_tile_rows + 1, dtype=np.uint64)
         self._core.fill_metadata(out, None, None, None, None, None, None, None)
         out.setflags(write=False)
         return out
 
     @property
     def row_byte_off(self) -> np.ndarray:
-        return self.phys_row_byte_off
+        return self.tile_row_byte_off
 
     @cached_property
-    def phys_nnz(self) -> np.ndarray:
-        if self.b_shift == 0:
+    def tile_row_nnz(self) -> np.ndarray:
+        if self.tile_rows == 1:
             return self.row_nnz_stored
-        out = np.empty(self.n_phys_rows, dtype=np.uint32)
-        if self.n_phys_rows > 0:
+        out = np.empty(self.n_tile_rows, dtype=np.uint32)
+        if self.n_tile_rows > 0:
             self._core.fill_metadata(None, out, None, None, None, None, None, None)
         out.setflags(write=False)
         return out
 
     @cached_property
-    def phys_total(self) -> np.ndarray:
-        if self.b_shift == 0:
+    def tile_row_total(self) -> np.ndarray:
+        if self.tile_rows == 1:
             return self.row_sum_stored
-        out = np.empty(self.n_phys_rows, dtype=np.uint64)
-        if self.n_phys_rows > 0:
+        out = np.empty(self.n_tile_rows, dtype=np.uint64)
+        if self.n_tile_rows > 0:
             self._core.fill_metadata(None, None, out, None, None, None, None, None)
         out.setflags(write=False)
         return out

@@ -300,9 +300,9 @@ static uint64_t splitmix64(uint64_t *state) {
     return z ^ (z >> 31);
 }
 
-static void build_csr_seed(
+static void build_csr_seed_ex(
     int64_t N, int32_t G, int32_t S, int32_t ndense, uint8_t pos_mode,
-    int with_row_order, int dense_heavy, int huge_vals,
+    int with_row_order, int dense_heavy, int huge_vals, uint8_t tr_shift,
     seed_pair *out
 ) {
     memset(out, 0, sizeof(*out));
@@ -361,6 +361,7 @@ static void build_csr_seed(
     L.max_value = max_val;
     L.pos_mode = pos_mode;
     L.gene_nnz_exact = 1u;
+    L.tile_row_shift = (nnz == 0) ? 0u : tr_shift;
 
     int32_t *src_of_stored = (int32_t *)malloc(sizeof(int32_t) * (size_t)(G > 0 ? G : 1));
     int32_t *stored_of_src = (int32_t *)malloc(sizeof(int32_t) * (size_t)(G > 0 ? G : 1));
@@ -378,9 +379,9 @@ static void build_csr_seed(
             gene_nnz_st[g] = gene_nnz_src[g];
         }
         for (int s = 0; s < L.S; s++) {
-            uint32_t u = (uint32_t)(L.seg_lo[s + 1] - L.seg_lo[s]);
+            uint32_t u = (uint32_t)(L.seg_lo[s + 1] - L.seg_lo[s]) << L.tile_row_shift;
             L.wm[s] = (uint8_t)sscm_bw32(u);
-            L.wl[s] = 24u;
+            L.wl[s] = 28u;
         }
     } else {
         for (int32_t g = 0; g < G; g++) {
@@ -391,9 +392,11 @@ static void build_csr_seed(
     L.src_of_stored = src_of_stored;
     L.stored_of_src = stored_of_src;
 
-    uint32_t *row_len = (uint32_t *)calloc((size_t)(N > 0 ? N : 1), sizeof(uint32_t));
-    uint32_t *cell_nnz = (uint32_t *)calloc((size_t)(N > 0 ? N : 1), sizeof(uint32_t));
-    uint64_t *cell_tot = (uint64_t *)calloc((size_t)(N > 0 ? N : 1), sizeof(uint64_t));
+    int64_t n_tr = sscm_calc_n_tile_rows(N, L.tile_row_shift);
+    size_t n_meta = (size_t)(n_tr > 0 ? n_tr : 1);
+    uint32_t *row_len = (uint32_t *)calloc(n_meta, sizeof(uint32_t));
+    uint32_t *cell_nnz = (uint32_t *)calloc(n_meta, sizeof(uint32_t));
+    uint64_t *cell_tot = (uint64_t *)calloc(n_meta, sizeof(uint64_t));
     assert(row_len && cell_nnz && cell_tot);
 
     uint8_t *payload = NULL;
@@ -438,11 +441,12 @@ static void build_csr_seed(
     /* Also exercise transcode_rows & shuffle_copy on non-empty stores */
     if (N >= 8 && G >= 8 && L.S > 0) {
         int64_t n_sub = N / 2;
+        int64_t n_sub_tr = sscm_calc_n_tile_rows(n_sub, St.L.tile_row_shift);
         int64_t *st_rows = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_sub);
         int32_t *new_st = (int32_t *)malloc(sizeof(int32_t) * (size_t)G);
-        uint32_t *tr_len = (uint32_t *)calloc((size_t)n_sub, sizeof(uint32_t));
-        uint32_t *tr_nnz = (uint32_t *)calloc((size_t)n_sub, sizeof(uint32_t));
-        uint64_t *tr_tot = (uint64_t *)calloc((size_t)n_sub, sizeof(uint64_t));
+        uint32_t *tr_len = (uint32_t *)calloc((size_t)n_sub_tr, sizeof(uint32_t));
+        uint32_t *tr_nnz = (uint32_t *)calloc((size_t)n_sub_tr, sizeof(uint32_t));
+        uint64_t *tr_tot = (uint64_t *)calloc((size_t)n_sub_tr, sizeof(uint64_t));
         assert(st_rows && new_st && tr_len && tr_nnz && tr_tot);
         for (int64_t r = 0; r < n_sub; r++) st_rows[r] = r * 2;
         for (int32_t g = 0; g < G; g++) new_st[g] = (g % 3 == 0) ? -1 : g;
@@ -463,6 +467,14 @@ static void build_csr_seed(
     free(src_of_stored); free(stored_of_src); free(gene_nnz_st);
     free(gene_nnz_src);
     free(indptr); free(indices); free(vals);
+}
+
+static void build_csr_seed(
+    int64_t N, int32_t G, int32_t S, int32_t ndense, uint8_t pos_mode,
+    int with_row_order, int dense_heavy, int huge_vals,
+    seed_pair *out
+) {
+    build_csr_seed_ex(N, G, S, ndense, pos_mode, with_row_order, dense_heavy, huge_vals, 0u, out);
 }
 
 /* ---------------------------------------------------------------- 8-Thread TSan / ASan Contention Suite */
@@ -549,7 +561,7 @@ int main(int argc, char **argv) {
     }
 
     printf("[1/3] Building & validating pure-C11 seed corpus across all codecs...\n");
-    enum { N_SEEDS = 6 };
+    enum { N_SEEDS = 8 };
     seed_pair seeds[N_SEEDS];
     build_csr_seed(0, 0, 0, 0, 0, 0, 0, 0, &seeds[0]);
     build_csr_seed(24, 48, 0, 0, 0, 0, 0, 0, &seeds[1]); /* zero-nnz non-empty shape */
@@ -557,18 +569,21 @@ int main(int argc, char **argv) {
     build_csr_seed(80, 320, 4, 2, 1, 0, 1, 1, &seeds[3]); /* Bitmap-64 + Absent-EF-64 + >2^31 overflow */
     build_csr_seed(48, 768, 3, 0, 0, 1, 1, 0, &seeds[4]); /* Wide U=256 Absent-EF-64 + CRice-64 */
     build_csr_seed(64, 96, 6, 2, 0, 0, 0, 1, &seeds[5]);  /* Multi-segment mixed planes */
+    build_csr_seed_ex(99, 192, 4, 1, 0, 0, 0, 1, 4u, &seeds[6]); /* tile_rows=16 unaligned N=99 */
+    build_csr_seed_ex(70, 256, 3, 1, 0, 1, 1, 0, 2u, &seeds[7]); /* tile_rows=4 + row_order */
 
     printf("[2/3] Running 8-thread concurrent caller + SSCM_POOL contention stress test...\n");
-    {
+    for (int st_idx = 0; st_idx < 2; st_idx++) {
+        int s_pick = (st_idx == 0) ? 3 : 6;
         sscm_store St;
         sscm_store_owned ow;
         int rc = sscm_open_and_validate_store(
-            seeds[3].data, seeds[3].data_len + SSCM_PAD,
-            seeds[3].aux, seeds[3].aux_len, 1, &St, &ow
+            seeds[s_pick].data, seeds[s_pick].data_len + SSCM_PAD,
+            seeds[s_pick].aux, seeds[s_pick].aux_len, 1, &St, &ow
         );
         assert(rc == SSCM_OK);
         double expected = 0.0;
-        for (int64_t r = 0; r < St.n_rows; r++) expected += (double)St.cell_total[r];
+        for (int64_t r = 0; r < St.n_tile_rows; r++) expected += (double)St.cell_total[r];
 
         enum { N_CALLERS = 8 };
         pthread_t th[N_CALLERS];
@@ -577,7 +592,7 @@ int main(int argc, char **argv) {
             args[t].St = &St;
             args[t].expected_total = expected;
             args[t].tid = t;
-            args[t].iters = 100;
+            args[t].iters = 60;
             int prc = pthread_create(&th[t], NULL, thread_stress_worker, &args[t]);
             assert(prc == 0);
         }

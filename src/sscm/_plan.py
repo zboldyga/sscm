@@ -24,9 +24,11 @@ import numpy as np
 
 from ._lib import M as _sscm
 
-MAX_SEG: int = _sscm.MAX_SEG
+MAX_TILE_COLS: int = getattr(_sscm, "MAX_TILE_COLS", _sscm.MAX_SEG)
+MAX_SEG: int = MAX_TILE_COLS
 MAX_K: int = _sscm.MAX_K
-MAX_B_SHIFT: int = getattr(_sscm, "MAX_B_SHIFT", 6)
+MAX_TILE_ROW_SHIFT: int = getattr(_sscm, "MAX_TILE_ROW_SHIFT", 6)
+MAX_TILE_ROWS: int = getattr(_sscm, "MAX_TILE_ROWS", 1 << MAX_TILE_ROW_SHIFT)
 SSCM_MAX_K: int = MAX_K
 ABSEF_GUARD_NUM: int = _sscm.ABSEF_GUARD_NUM
 ABSEF_GUARD_DEN: int = _sscm.ABSEF_GUARD_DEN
@@ -39,50 +41,56 @@ def _bw(x: int) -> int:
     return int(x).bit_length()
 
 
-def choose_b_shift(
+def _tile_row_shift_of(tile_rows: int) -> int:
+    tr = int(tile_rows)
+    if tr < 1 or tr > MAX_TILE_ROWS or (tr & (tr - 1)) != 0:
+        valid = ", ".join(str(1 << k) for k in range(MAX_TILE_ROW_SHIFT + 1))
+        raise ValueError(f"tile_rows must be a power of 2 in {{{valid}}}, got {tile_rows!r}")
+    return (tr - 1).bit_length()
+
+
+def choose_tile_rows(
     n_rows: int,
     n_cols: int,
     total_nnz: int,
     *,
     nnz_weighted_row_nnz: float | None = None,
 ) -> int:
-    """Select power-of-2 Super-Row shift `b_shift in 0..6` (`B = 1 << b_shift`) for ultra-sparse count matrices."""
+    """Select uniform Tile Row height `tile_rows in {1, 2, 4, 8, 16, 32, 64}` from matrix sparsity."""
     if n_rows < 2048 or n_cols <= 0 or total_nnz <= 0:
-        return 0
+        return 1
     mean_nnz = float(total_nnz) / float(n_rows)
     if mean_nnz >= 75.0:
-        return 0
+        return 1
     # Bimodal dilution guard: if a typical nonzero already lives in a >= 90-nnz row (e.g., unsorted unfiltered
     # droplet barcodes mixing ~10k real ~2,000-nnz cells with ~1M empty/ambient droplets), coalescing adjacent
-    # rows dilutes real cells across empty sub-rows (+log2(B) bits/nnz). Keep B=1 unless explicitly overridden.
+    # rows dilutes real cells across empty sub-rows (+log2(tile_rows) bits/nnz). Keep tile_rows=1 unless overridden.
     if nnz_weighted_row_nnz is not None and nnz_weighted_row_nnz >= 90.0:
-        return 0
-    target_b = max(2.0, 180.0 / max(mean_nnz, 1e-6))
-    b_shift = min(MAX_B_SHIFT, max(1, int(round(math.log2(target_b)))))
-    while b_shift > 0 and ((int(n_cols) << b_shift) > 0x7FFFFFFF or (1 << b_shift) > n_rows):
-        b_shift -= 1
-    return b_shift
+        return 1
+    target_tr = max(2.0, 180.0 / max(mean_nnz, 1e-6))
+    tr_shift = min(MAX_TILE_ROW_SHIFT, max(1, int(round(math.log2(target_tr)))))
+    while tr_shift > 0 and ((int(n_cols) << tr_shift) > 0x7FFFFFFF or (1 << tr_shift) > n_rows):
+        tr_shift -= 1
+    return 1 << tr_shift
 
 
-def resolve_b_shift(
+def resolve_tile_rows(
     n_rows: int,
     n_cols: int,
     total_nnz: int,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     *,
     nnz_weighted_row_nnz: float | None = None,
 ) -> int:
-    """Validate an explicit `b_shift` (`0..6`) or automatically select one when `b_shift is None`."""
-    if b_shift is None:
-        return choose_b_shift(n_rows, n_cols, total_nnz, nnz_weighted_row_nnz=nnz_weighted_row_nnz)
-    b = int(b_shift)
-    if b < 0 or b > MAX_B_SHIFT:
-        raise ValueError(f"b_shift must be in 0..{MAX_B_SHIFT}, got {b}")
-    if b == 0 or n_rows <= 0 or n_cols <= 0 or total_nnz <= 0:
-        return 0
-    if (int(n_cols) << b) > 0x7FFFFFFF:
-        raise ValueError(f"(n_cols << b_shift) = ({n_cols} << {b}) exceeds int32 maximum")
-    return b
+    """Validate an explicit `tile_rows` (`1, 2, 4, 8, 16, 32, 64`) or auto-select when `tile_rows is None`."""
+    if tile_rows is None:
+        return choose_tile_rows(n_rows, n_cols, total_nnz, nnz_weighted_row_nnz=nnz_weighted_row_nnz)
+    tr_shift = _tile_row_shift_of(tile_rows)
+    if tr_shift == 0 or n_rows <= 0 or n_cols <= 0 or total_nnz <= 0:
+        return 1
+    if (int(n_cols) << tr_shift) > 0x7FFFFFFF:
+        raise ValueError(f"(n_cols * tile_rows) = ({n_cols} * {1 << tr_shift}) exceeds int32 maximum")
+    return 1 << tr_shift
 
 
 def compute_widths(
@@ -92,9 +100,9 @@ def compute_widths(
     max_value: int | None = None,
     max_cell_excess: int | None = None,
     *,
-    b_shift: int = 0,
+    tile_rows: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute provably safe, tight store-wide `(wm[S], wl[S])` bit widths for `2codec-lean` cell headers."""
+    """Compute provably safe, tight store-wide `(wm[S], wl[S])` bit widths for Tile Row headers."""
     seg_lo_arr = np.asarray(seg_lo, dtype=np.int64)
     S = max(0, len(seg_lo_arr) - 1)
     if S == 0:
@@ -105,12 +113,12 @@ def compute_widths(
     m_row = max(1, int(max_row_nnz)) if max_row_nnz is not None else (1 << 30)
     vmax = max(1, int(max_value)) if max_value is not None else (1 << 30)
     emax = max(0, int(max_cell_excess)) if max_cell_excess is not None else (m_row * max(vmax - 1, 0))
-    b_sh = max(0, int(b_shift))
+    tr_sh = _tile_row_shift_of(tile_rows)
 
     base_cap = 1 << SSCM_MAX_K  # 4,194,304 at k=22, np_u=0
 
     for s in range(S):
-        U = max(1, int(seg_lo_arr[s + 1] - seg_lo_arr[s]) << b_sh)
+        U = max(1, int(seg_lo_arr[s + 1] - seg_lo_arr[s]) << tr_sh)
         M = min(U, m_row)
         wm[s] = 0 if U <= 1 else _bw(U - 1)
 
@@ -170,11 +178,11 @@ def _enforce_intrasegment_ascending(order: np.ndarray, seg_lo: np.ndarray, G: in
 
 @dataclass
 class Layout:
-    """In-memory segment and column permutation descriptor matching `sscm_layout` in C."""
+    """In-memory Tile grid and column permutation descriptor matching `sscm_layout` in C."""
 
     n_rows: int
     G: int
-    seg_lo: np.ndarray  # int32 [S + 1]
+    seg_lo: np.ndarray  # int32 [n_tile_cols + 1]
     src_of_stored: np.ndarray  # int32 [G]
     stored_of_src: np.ndarray  # int32 [G]
     RG: int = 2048
@@ -186,19 +194,20 @@ class Layout:
     pos_mode: int = 0
     gene_nnz_exact: bool = True
     has_row_order: bool = False
-    b_shift: int = 0
+    tile_rows: int = 1
 
     def __post_init__(self) -> None:
         self.RG = max(1, int(self.RG))
         self.band = max(1, int(self.band))
         self.max_value = max(0, int(self.max_value))
-        self.b_shift = max(0, int(self.b_shift))
+        _ = _tile_row_shift_of(self.tile_rows)
+        self.tile_rows = int(self.tile_rows)
         self.seg_lo = np.ascontiguousarray(self.seg_lo, dtype=np.int32)
         self.src_of_stored = np.ascontiguousarray(self.src_of_stored, dtype=np.int32)
         self.stored_of_src = np.ascontiguousarray(self.stored_of_src, dtype=np.int32)
         if self.wm is None or self.wl is None:
             wm, wl = compute_widths(
-                self.seg_lo, self.ndense, max_value=max(1, self.max_value), b_shift=self.b_shift
+                self.seg_lo, self.ndense, max_value=max(1, self.max_value), tile_rows=self.tile_rows
             )
             if self.wm is None:
                 self.wm = wm
@@ -208,12 +217,28 @@ class Layout:
         self.wl = np.ascontiguousarray(self.wl, dtype=np.uint8)
 
     @property
-    def n_phys_rows(self) -> int:
-        return 0 if self.n_rows <= 0 else (((int(self.n_rows) - 1) >> int(self.b_shift)) + 1)
+    def tile_row_shift(self) -> int:
+        return (int(self.tile_rows) - 1).bit_length()
+
+    @property
+    def n_tile_rows(self) -> int:
+        return 0 if self.n_rows <= 0 else (((int(self.n_rows) - 1) >> self.tile_row_shift) + 1)
+
+    @property
+    def tile_col_cuts(self) -> np.ndarray:
+        return self.seg_lo
+
+    @property
+    def tile_cols(self) -> tuple[int, ...]:
+        return tuple(int(self.seg_lo[i + 1] - self.seg_lo[i]) for i in range(self.n_tile_cols))
+
+    @property
+    def n_tile_cols(self) -> int:
+        return max(0, len(self.seg_lo) - 1)
 
     @property
     def S(self) -> int:
-        return max(0, len(self.seg_lo) - 1)
+        return self.n_tile_cols
 
     @property
     def D(self) -> int:
@@ -224,7 +249,7 @@ class Layout:
         return bool(self.gene_nnz_exact)
 
     def c_tuple(self) -> tuple:
-        """Return the 12-tuple (or 13-tuple when `b_shift > 0`) accepted by `sscm_parse_layout` in `module.c`."""
+        """Return the 12-tuple (or 13-tuple when `tile_rows > 1`) accepted by `sscm_parse_layout` in `module.c`."""
         base = (
             int(self.G),
             int(self.S),
@@ -239,7 +264,8 @@ class Layout:
             tuple(int(x) for x in self.wm),
             tuple(int(x) for x in self.wl),
         )
-        return (*base, int(self.b_shift)) if self.b_shift > 0 else base
+        tr_sh = self.tile_row_shift
+        return (*base, int(tr_sh)) if tr_sh > 0 else base
 
 
 def _gene_octaves(mu: np.ndarray, col_std: np.ndarray | None = None) -> np.ndarray:
@@ -388,13 +414,13 @@ def _dense_bands_cost(
     vmax: int,
     std_prefix: np.ndarray | None = None,
     *,
-    b_shift: int = 0,
+    tr_shift: int = 0,
 ) -> tuple[int, float]:
-    """Expected bits per non-empty row across dense bitmap bands covering `[0, D)`."""
+    """Expected bits per non-empty Tile Row across dense bitmap bands covering `[0, D)`."""
     if D <= 0:
         return 0, 0.0
-    b_sh = max(0, int(b_shift))
-    band_log = max(1, band >> b_sh) if b_sh > 0 else band
+    tr_sh = max(0, int(tr_shift))
+    band_log = max(1, band >> tr_sh) if tr_sh > 0 else band
     nb = max(1, -(-D // band_log))
     if D > 1:
         ord_d = np.lexsort((np.arange(D, dtype=np.int64), -p_prefix[:D], -mu_prefix[:D]))
@@ -410,7 +436,7 @@ def _dense_bands_cost(
 
     bounds = np.array([int(round(D * i / nb)) for i in range(nb + 1)], dtype=np.int64)
     diffs = np.diff(bounds)
-    U_arr = (np.maximum(1, diffs) << b_sh).astype(np.float64) if b_sh > 0 else np.maximum(1, diffs).astype(np.float64)
+    U_arr = (np.maximum(1, diffs) << tr_sh).astype(np.float64) if tr_sh > 0 else np.maximum(1, diffs).astype(np.float64)
     band_id = np.repeat(np.arange(nb, dtype=np.int64), diffs)
     s_oct = np.bincount(oct_d * nb + band_id, weights=p_d, minlength=n_oct_d * nb).reshape(n_oct_d, nb)
     mb_arr = s_oct.sum(axis=0)
@@ -444,20 +470,20 @@ def _sparse_cost_matrix(
     *,
     max_mu: float = 1.0,
     d_start_mask: np.ndarray | None = None,
-    b_shift: int = 0,
+    tr_shift: int = 0,
 ) -> np.ndarray:
-    """Vectorized upper-triangular expected bit cost `C[a, b]` for sparse segment `[pts[a], pts[b])`."""
+    """Vectorized upper-triangular expected bit cost `C[a, b]` for sparse Tile Column `[pts[a], pts[b])`."""
     _ = pos_mode
     INF = np.inf
     K_pts = len(pts)
     U = pts[None, :] - pts[:, None]
-    b_sh = max(0, int(b_shift))
+    tr_sh = max(0, int(tr_shift))
 
-    # Segment proliferation & micro-segment guard:
-    # Enforce U_phys >= 64 on sparse segments (allowing U_phys >= 24 at `a == 0` when `max_mu > 16` so extreme
+    # Tile Column proliferation & micro-column guard:
+    # Enforce U_tile >= 64 on sparse Tile Columns (allowing U_tile >= 24 at `a == 0` when `max_mu > 16` so extreme
     # housekeeping genes don't pollute `k`, and allowing `[D, Gnz]` when `0 < Gnz - D < min_u`).
-    base_min_u = max(1, 64 >> b_sh) if b_sh > 0 else 64
-    base_min_u_a0 = max(1, 24 >> b_sh) if b_sh > 0 else 24
+    base_min_u = max(1, 64 >> tr_sh) if tr_sh > 0 else 64
+    base_min_u_a0 = max(1, 24 >> tr_sh) if tr_sh > 0 else 24
     min_u = min(base_min_u, max(1, max_span // 3))
     min_u_a0 = min(base_min_u_a0, min_u) if max_mu > 16.0 else min_u
     a_idx = np.arange(K_pts)[:, None]
@@ -469,8 +495,8 @@ def _sparse_cost_matrix(
         small_rem = (a_idx == 0) & (b_idx == (K_pts - 1)) & (U > 0)
     valid = ((U >= u_req) | small_rem) & (U <= max_span)
 
-    if b_sh > 0:
-        Ui = np.where(valid, U.astype(np.int64) << b_sh, 1)
+    if tr_sh > 0:
+        Ui = np.where(valid, U.astype(np.int64) << tr_sh, 1)
         Uf = Ui.astype(np.float64)
     else:
         Uf = np.where(valid, U, 1).astype(np.float64)
@@ -656,25 +682,28 @@ def plan_segments(
     RG: int = 2048,
     cuts: str = "dp",
     *,
+    max_tile_cols: int | None = None,
     gene_sum: np.ndarray | None = None,
     col_sum: np.ndarray | None = None,
     col_sumsq: np.ndarray | None = None,
     band: int = 256,
     dense_p: float = 0.28,
     n_nonempty_rows: int | None = None,
-    n_nonempty_superrows: int | None = None,
+    n_nonempty_tile_rows: int | None = None,
     max_row_nnz: int | None = None,
-    max_phys_nnz: int | None = None,
+    max_tile_row_nnz: int | None = None,
     max_value: int | None = None,
     max_cell_excess: int | None = None,
-    max_phys_excess: int | None = None,
+    max_tile_row_excess: int | None = None,
     max_seg_span: int | None = None,
     pos_mode: int = 0,
     gene_nnz_exact: bool = True,
     has_row_order: bool = False,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
 ) -> Layout:
-    """Choose dense cutoff `D >= 0` and sparse segment boundaries `[D .. Gnz]` via scale-aware backward DP."""
+    """Choose dense cutoff `D >= 0` and adaptive Tile Column boundaries `[D .. Gnz]` via scale-aware backward DP."""
+    if S is None and max_tile_cols is not None:
+        S = int(max_tile_cols)
     if gene_sum is None and col_sum is not None:
         gene_sum = col_sum
     gene_nnz = np.asarray(gene_nnz, dtype=np.int64)
@@ -683,8 +712,9 @@ def plan_segments(
     band = max(1, int(band))
     mv_out = max(0, int(max_value)) if max_value is not None else 0
     total_nnz_in = int(gene_nnz.sum()) if G > 0 else 0
-    eff_b = resolve_b_shift(int(n_rows), G, total_nnz_in, b_shift)
-    B = 1 << eff_b
+    eff_tr = resolve_tile_rows(int(n_rows), G, total_nnz_in, tile_rows)
+    eff_b = _tile_row_shift_of(eff_tr)
+    B = eff_tr
 
     if G == 0:
         return Layout(
@@ -702,18 +732,18 @@ def plan_segments(
             pos_mode=pos_mode,
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
-            b_shift=0,
+            tile_rows=1,
         )
 
     n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
     if eff_b > 0:
-        n_phys = ((int(n_rows) - 1) >> eff_b) + 1
-        if n_nonempty_superrows is not None:
-            n_ne_rec = max(1, min(n_phys, int(n_nonempty_superrows)))
+        n_tr = ((int(n_rows) - 1) >> eff_b) + 1
+        if n_nonempty_tile_rows is not None:
+            n_ne_rec = max(1, min(n_tr, int(n_nonempty_tile_rows)))
         else:
             q_ne = min(1.0, max(0.0, float(n_ne) / max(1, int(n_rows))))
-            p_ne_sr = 1.0 - ((1.0 - q_ne) ** B)
-            n_ne_rec = max(1, min(n_phys, int(round(n_phys * max(p_ne_sr, 1e-12)))))
+            p_ne_tr = 1.0 - ((1.0 - q_ne) ** B)
+            n_ne_rec = max(1, min(n_tr, int(round(n_tr * max(p_ne_tr, 1e-12)))))
         n_ne_slots = n_ne_rec * B
     else:
         n_ne_rec = n_ne
@@ -743,17 +773,17 @@ def plan_segments(
             pos_mode=pos_mode,
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
-            b_shift=0,
+            tile_rows=1,
         )
 
     eff_max_m = (
-        int(max_phys_nnz)
-        if max_phys_nnz is not None
+        int(max_tile_row_nnz)
+        if max_tile_row_nnz is not None
         else ((int(max_row_nnz) << eff_b) if max_row_nnz is not None else None)
     )
     eff_max_exc = (
-        int(max_phys_excess)
-        if max_phys_excess is not None
+        int(max_tile_row_excess)
+        if max_tile_row_excess is not None
         else ((int(max_cell_excess) << eff_b) if max_cell_excess is not None else None)
     )
 
@@ -772,7 +802,7 @@ def plan_segments(
         seg_lo = np.array([0, Gnz], dtype=np.int32)
         order_s, inv_s = _enforce_intrasegment_ascending(order, seg_lo, G)
         wm, wl = compute_widths(
-            seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, b_shift=eff_b
+            seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, tile_rows=eff_tr
         )
         return Layout(
             n_rows=int(n_rows),
@@ -789,7 +819,7 @@ def plan_segments(
             pos_mode=pos_mode,
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
-            b_shift=eff_b,
+            tile_rows=eff_tr,
         )
 
     band_log = max(1, band >> eff_b) if eff_b > 0 else band
@@ -801,7 +831,7 @@ def plan_segments(
             seg_lo = np.array([0, Gnz], dtype=np.int32)
             order_s, inv_s = _enforce_intrasegment_ascending(order, seg_lo, G)
             wm, wl = compute_widths(
-                seg_lo, 1, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, b_shift=eff_b
+                seg_lo, 1, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, tile_rows=eff_tr
             )
             return Layout(
                 n_rows=int(n_rows),
@@ -818,7 +848,7 @@ def plan_segments(
                 pos_mode=pos_mode,
                 gene_nnz_exact=gene_nnz_exact,
                 has_row_order=has_row_order,
-                b_shift=eff_b,
+                tile_rows=eff_tr,
             )
         Ds = [d for d in range(d0, min(d1, Gnz) + 1, max(1, D_step))] or [min(d0, Gnz)]
     else:
@@ -853,7 +883,7 @@ def plan_segments(
             nd = 1 if D > 0 else 0
         order_s, inv_s = _enforce_intrasegment_ascending(order, seg_lo, G)
         wm, wl = compute_widths(
-            seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, b_shift=eff_b
+            seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, tile_rows=eff_tr
         )
         return Layout(
             n_rows=int(n_rows),
@@ -870,7 +900,7 @@ def plan_segments(
             pos_mode=pos_mode,
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
-            b_shift=eff_b,
+            tile_rows=eff_tr,
         )
 
     max_nb = max((max(1, -(-d // band_log)) if d > 0 else 0) for d in Ds)
@@ -889,7 +919,7 @@ def plan_segments(
             else:
                 span_cap = max(8192, math.ceil(Gnz / min_s_rem))
     else:
-        # SEF-64 supports U_phys up to 2^31 - 1; let backward DP freely choose S >= 1 without an artificial span cap!
+        # SEF-64 supports U_tile up to 2^31 - 1; let backward DP freely choose S >= 1 without an artificial span cap!
         min_span_dp = math.ceil(Gnz / max(1, min_s_rem // 2))
         max_u_allowed = max(1, (0x7FFFFFFF >> eff_b))
         if max_seg_span is not None:
@@ -953,7 +983,7 @@ def plan_segments(
         pos_mode,
         max_mu=max_mu,
         d_start_mask=d_start_mask,
-        b_shift=eff_b,
+        tr_shift=eff_b,
     )
 
     # Single-sink backward DP to `K_pts - 1` (`Gnz`): solves all `D in Ds` in one O(max_s_rem * K^2) pass!
@@ -982,7 +1012,7 @@ def plan_segments(
 
     best: tuple[float, int, list[int]] | None = None
     for D in Ds:
-        nb, d_cost = _dense_bands_cost(D, p, mu_ord, band, m_row, vmax, std_prefix=std_ord, b_shift=eff_b)
+        nb, d_cost = _dense_bands_cost(D, p, mu_ord, band, m_row, vmax, std_prefix=std_ord, tr_shift=eff_b)
         if D == Gnz:
             if nb <= MAX_SEG:
                 total = d_cost
@@ -1020,7 +1050,7 @@ def plan_segments(
         nd = 0
     order_s, inv_s = _enforce_intrasegment_ascending(order, seg_lo, G)
     wm, wl = compute_widths(
-        seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, b_shift=eff_b
+        seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, tile_rows=eff_tr
     )
     return Layout(
         n_rows=int(n_rows),
@@ -1037,7 +1067,7 @@ def plan_segments(
         pos_mode=pos_mode,
         gene_nnz_exact=gene_nnz_exact,
         has_row_order=has_row_order,
-        b_shift=eff_b,
+        tile_rows=eff_tr,
     )
 
 
@@ -1049,20 +1079,20 @@ def plan_layout(
     *,
     col_sumsq: np.ndarray | None = None,
     n_nonempty_rows: int | None = None,
-    n_nonempty_superrows: int | None = None,
+    n_nonempty_tile_rows: int | None = None,
     dense_p: float = 0.28,
     max_row_nnz: int | None = None,
-    max_phys_nnz: int | None = None,
+    max_tile_row_nnz: int | None = None,
     max_value: int | None = None,
     max_cell_excess: int | None = None,
-    max_phys_excess: int | None = None,
+    max_tile_row_excess: int | None = None,
     pos_mode: int = 0,
     gene_nnz_exact: bool = True,
     has_row_order: bool = False,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     **kw,
 ) -> Layout:
-    """Plan `2codec-lean` segments; if `D > 0`, sort `[0, D)` by conditional mean count descending and split into bands."""
+    """Plan Tile Columns; if `D > 0`, sort `[0, D)` by conditional mean count descending and split into bands."""
     band = max(1, int(band))
     lay = plan_segments(
         gene_nnz,
@@ -1072,23 +1102,24 @@ def plan_layout(
         band=band,
         dense_p=dense_p,
         n_nonempty_rows=n_nonempty_rows,
-        n_nonempty_superrows=n_nonempty_superrows,
+        n_nonempty_tile_rows=n_nonempty_tile_rows,
         max_row_nnz=max_row_nnz,
-        max_phys_nnz=max_phys_nnz,
+        max_tile_row_nnz=max_tile_row_nnz,
         max_value=max_value,
         max_cell_excess=max_cell_excess,
-        max_phys_excess=max_phys_excess,
+        max_tile_row_excess=max_tile_row_excess,
         pos_mode=pos_mode,
         gene_nnz_exact=gene_nnz_exact,
         has_row_order=has_row_order,
-        b_shift=b_shift,
+        tile_rows=tile_rows,
         **kw,
     )
     G = lay.G
     if lay.S == 0 or lay.ndense == 0:
         return lay
 
-    eff_b = lay.b_shift
+    eff_tr = lay.tile_rows
+    eff_b = lay.tile_row_shift
     band_log = max(1, band >> eff_b) if eff_b > 0 else band
     gene_nnz_arr = np.asarray(gene_nnz, dtype=np.int64)
     vmax = max(1, int(max_value)) if max_value is not None else 256
@@ -1118,21 +1149,21 @@ def plan_layout(
     nd = nb
 
     if len(seg_lo) - 1 > MAX_SEG:
-        raise ValueError(f"Planned {len(seg_lo) - 1} segments, exceeding MAX_SEG={MAX_SEG}")
+        raise ValueError(f"Planned {len(seg_lo) - 1} Tile Columns, exceeding MAX_TILE_COLS={MAX_TILE_COLS}")
 
     mv_out = max(0, int(max_value)) if max_value is not None else 0
     eff_max_m = (
-        int(max_phys_nnz)
-        if max_phys_nnz is not None
+        int(max_tile_row_nnz)
+        if max_tile_row_nnz is not None
         else ((int(max_row_nnz) << eff_b) if max_row_nnz is not None else None)
     )
     eff_max_exc = (
-        int(max_phys_excess)
-        if max_phys_excess is not None
+        int(max_tile_row_excess)
+        if max_tile_row_excess is not None
         else ((int(max_cell_excess) << eff_b) if max_cell_excess is not None else None)
     )
     wm, wl = compute_widths(
-        seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, b_shift=eff_b
+        seg_lo, nd, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, tile_rows=eff_tr
     )
     return Layout(
         n_rows=lay.n_rows,
@@ -1149,8 +1180,9 @@ def plan_layout(
         pos_mode=pos_mode,
         gene_nnz_exact=gene_nnz_exact,
         has_row_order=has_row_order,
-        b_shift=eff_b,
+        tile_rows=eff_tr,
     )
 
 
+plan_tiles = plan_layout
 plan_bands = plan_layout

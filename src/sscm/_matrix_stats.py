@@ -124,7 +124,7 @@ class SSCMStatsMixin:
                 and base._pipe.c_post is None
                 and base._col_idx is None
             ):
-                if base_ax == 1 and (base._store.b_shift == 0 or "row_nnz_stored" in base._store.__dict__):
+                if base_ax == 1 and (base._store.tile_rows == 1 or "row_nnz_stored" in base._store.__dict__):
                     cn = base._store.cell_nnz if base._row_idx is None else base._store.cell_nnz[base._row_idx]
                     return cn.astype(np.int64)
                 if base._row_idx is None and base._store.gene_nnz_exact:
@@ -365,7 +365,7 @@ class SSCMStatsMixin:
                     acc += s_b
             return self._wrap_axis_result(acc, ax, (R, C), keepdims, out)
 
-        # Fast O(n_phys / N) metadata shortcut for untransformed counts without column subsetting
+        # Fast O(n_tile_rows / N) metadata shortcut for untransformed counts without column subsetting
         if (
             base.is_identity
             and base._col_idx is None
@@ -373,12 +373,12 @@ class SSCMStatsMixin:
         ):
             if ax is None and base._row_idx is None:
                 tot = (
-                    int(base._store.phys_total.sum(dtype=np.uint64))
-                    if (base._store.b_shift > 0 and "row_sum_stored" not in base._store.__dict__)
+                    int(base._store.tile_row_total.sum(dtype=np.uint64))
+                    if (base._store.tile_rows > 1 and "row_sum_stored" not in base._store.__dict__)
                     else int(base._store.cell_total.sum(dtype=np.uint64))
                 )
                 return self._wrap_axis_result(tgt_dt.type(tot), None, (R, C), keepdims, out)
-            if base._store.b_shift == 0 or "row_sum_stored" in base._store.__dict__:
+            if base._store.tile_rows == 1 or "row_sum_stored" in base._store.__dict__:
                 ct = base._store.cell_total if base._row_idx is None else base._store.cell_total[base._row_idx]
                 if ax is None:
                     tot = int(ct.sum(dtype=np.uint64))

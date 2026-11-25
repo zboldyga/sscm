@@ -543,11 +543,11 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     row_order_u64 = bool((flags & 0x08) != 0)
     cell_exc_u64 = bool((flags & 0x10) != 0)
     gene_nnz_u64 = bool((flags & 0x20) != 0)
-    is_sr = bool((flags & 0x40) != 0)
-    b_shift = int(rsv0) if is_sr else 0
-    if is_sr and (b_shift < 1 or b_shift > 6):
-        raise CorruptFormatError(f"Invalid Super-Row b_shift={b_shift} in read_rows")
-    Np = 0 if N == 0 else (((N - 1) >> b_shift) + 1)
+    has_row_tiles = bool((flags & 0x40) != 0)
+    tr_shift = int(rsv0) if has_row_tiles else 0
+    if has_row_tiles and (tr_shift < 1 or tr_shift > 6):
+        raise CorruptFormatError(f"Invalid Tile Row shift={tr_shift} in read_rows")
+    Np = 0 if N == 0 else (((N - 1) >> tr_shift) + 1)
 
     sec_mv = []
     off = 544
@@ -606,7 +606,7 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     return {
         "N": N,
         "Np": Np,
-        "b_shift": b_shift,
+        "tile_row_shift": tr_shift,
         "G": G,
         "S": int(S),
         "ndense": int(ndense),
@@ -674,12 +674,12 @@ def read_rows(
 
     N = meta["N"]
     G = meta["G"]
-    b_shift = meta["b_shift"]
+    tr_shift = meta["tile_row_shift"]
     sor = meta["stored_of_row"]
     rbo = meta["rbo"]
 
-    if b_shift > 0:
-        B = 1 << b_shift
+    if tr_shift > 0:
+        B = 1 << tr_shift
         if isinstance(rows, slice) and (rows.step is None or int(rows.step) == 1) and sor is None:
             s_start, s_stop, _ = rows.indices(N)
             a = int(s_start)
@@ -687,8 +687,8 @@ def read_rows(
             if a == 0 and b == N:
                 return read_elem(grp)
             M_out = b - a
-            row_sel_obj_sr: slice | np.ndarray = slice(a, b)
-            r_norm_sr: np.ndarray | None = None
+            row_sel_obj_tr: slice | np.ndarray = slice(a, b)
+            r_norm_tr: np.ndarray | None = None
             if M_out == 0:
                 empty_lay = Layout(
                     n_rows=0,
@@ -705,7 +705,7 @@ def read_rows(
                     pos_mode=meta["pos_mode"],
                     gene_nnz_exact=True,
                     has_row_order=False,
-                    b_shift=0,
+                    tile_rows=1,
                 )
                 lt0 = empty_lay.c_tuple()
                 z32 = np.zeros(0, dtype=np.uint32)
@@ -716,8 +716,8 @@ def read_rows(
                 )
                 sub_store = Store(fd0, ax0, verify_checksum=False)
             else:
-                ps_a = a >> b_shift
-                ps_b = ((b - 1) >> b_shift) + 1
+                ps_a = a >> tr_shift
+                ps_b = ((b - 1) >> tr_shift) + 1
                 b_lo = int(rbo[ps_a])
                 b_hi = int(rbo[ps_b])
                 out_payload_bytes = b_hi - b_lo
@@ -740,7 +740,7 @@ def read_rows(
                         pass
                     else:
                         payload[:] = ds_data[start_off:end_off]
-                N_win = min(N - (ps_a << b_shift), (ps_b - ps_a) * B)
+                N_win = min(N - (ps_a << tr_shift), (ps_b - ps_a) * B)
                 if sub_nnz == 0:
                     w_lay = Layout(
                         n_rows=N_win,
@@ -757,7 +757,7 @@ def read_rows(
                         pos_mode=meta["pos_mode"],
                         gene_nnz_exact=True,
                         has_row_order=False,
-                        b_shift=0,
+                        tile_rows=1,
                     )
                     w_rlen = np.zeros(N_win, dtype=np.uint32)
                     w_cnnz = np.zeros(N_win, dtype=np.uint32)
@@ -780,7 +780,7 @@ def read_rows(
                         pos_mode=meta["pos_mode"],
                         gene_nnz_exact=False,
                         has_row_order=False,
-                        b_shift=b_shift,
+                        tile_rows=B,
                     )
                     w_rlen = sub_rlen
                     w_cnnz = sub_cnnz
@@ -793,17 +793,17 @@ def read_rows(
                     wlt, w_lay.src_of_stored, w_lay.stored_of_src, N_win, sub_nnz, w_rlen, w_cnnz, w_ctot, w_gnnz, None
                 )
                 win_store = Store(w_fd, w_ax, verify_checksum=False)
-                off_a = a - (ps_a << b_shift)
+                off_a = a - (ps_a << tr_shift)
                 if off_a == 0 and N_win == M_out:
                     sub_store = win_store
                 else:
                     sub_store = compact_store_subset(win_store, np.arange(off_a, off_a + M_out, dtype=np.int64))
         else:
-            r_norm_sr = _normalize_1d_indexer(rows, N)
-            if r_norm_sr is None:
+            r_norm_tr = _normalize_1d_indexer(rows, N)
+            if r_norm_tr is None:
                 return read_elem(grp)
-            M_out = len(r_norm_sr)
-            row_sel_obj_sr = r_norm_sr
+            M_out = len(r_norm_tr)
+            row_sel_obj_tr = r_norm_tr
             if M_out == 0:
                 empty_lay = Layout(
                     n_rows=0,
@@ -820,7 +820,7 @@ def read_rows(
                     pos_mode=meta["pos_mode"],
                     gene_nnz_exact=True,
                     has_row_order=False,
-                    b_shift=0,
+                    tile_rows=1,
                 )
                 lt0 = empty_lay.c_tuple()
                 z32 = np.zeros(0, dtype=np.uint32)
@@ -831,8 +831,8 @@ def read_rows(
                 )
                 sub_store = Store(fd0, ax0, verify_checksum=False)
             else:
-                st_idx = sor[r_norm_sr] if sor is not None else r_norm_sr
-                ps_idx = st_idx >> b_shift
+                st_idx = sor[r_norm_tr] if sor is not None else r_norm_tr
+                ps_idx = st_idx >> tr_shift
                 u_ps, inv_ps = np.unique(ps_idx, return_inverse=True)
                 u_rlen = np.ascontiguousarray(meta["rlen"][u_ps], dtype=np.uint32)
                 u_cnnz = np.ascontiguousarray(meta["cnnz"][u_ps], dtype=np.uint32)
@@ -853,7 +853,7 @@ def read_rows(
                     ne_ps = u_ps[ne_pos]
                     u_s = rbo[ne_ps]
                     u_e = rbo[ne_ps + 1]
-                    spans_sr: list[tuple[int, int, int, int]] = []
+                    spans_tr: list[tuple[int, int, int, int]] = []
                     cur_lo = int(u_s[0])
                     cur_hi = int(u_e[0])
                     u_lo = 0
@@ -863,14 +863,14 @@ def read_rows(
                         if s_i - cur_hi <= max_gap_bytes and (e_i - cur_lo) <= _PREAD_PIECE_BYTES:
                             cur_hi = e_i
                         else:
-                            spans_sr.append((cur_lo, cur_hi, u_lo, ui))
+                            spans_tr.append((cur_lo, cur_hi, u_lo, ui))
                             cur_lo, cur_hi, u_lo = s_i, e_i, ui
-                    spans_sr.append((cur_lo, cur_hi, u_lo, len(ne_ps)))
+                    spans_tr.append((cur_lo, cur_hi, u_lo, len(ne_ps)))
                     h5_bufs = (
                         None
                         if is_zarr
                         else read_h5_coalesced_spans(
-                            ds_data, [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans_sr]
+                            ds_data, [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans_tr]
                         )
                     )
                     if h5_bufs is not None:
@@ -878,10 +878,10 @@ def read_rows(
                     else:
                         s_bufs = [
                             np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
-                            for blo, bhi, _, _ in spans_sr
+                            for blo, bhi, _, _ in spans_tr
                         ]
                     pmv = memoryview(payload)
-                    for si, (blo, _, ulo, uhi) in enumerate(spans_sr):
+                    for si, (blo, _, ulo, uhi) in enumerate(spans_tr):
                         bmv = memoryview(s_bufs[si])
                         for ui in range(ulo, uhi):
                             out_p = int(ne_pos[ui])
@@ -889,7 +889,7 @@ def read_rows(
                             d1 = int(dst_off[out_p + 1])
                             pmv[d0:d1] = bmv[int(u_s[ui]) - blo : int(u_e[ui]) - blo]
 
-                tail_b = (N - ((meta["Np"] - 1) << b_shift)) if (int(u_ps[-1]) == meta["Np"] - 1) else B
+                tail_b = (N - ((meta["Np"] - 1) << tr_shift)) if (int(u_ps[-1]) == meta["Np"] - 1) else B
                 N_win = (len(u_ps) - 1) * B + tail_b
                 if sub_nnz == 0:
                     w_lay = Layout(
@@ -907,7 +907,7 @@ def read_rows(
                         pos_mode=meta["pos_mode"],
                         gene_nnz_exact=True,
                         has_row_order=False,
-                        b_shift=0,
+                        tile_rows=1,
                     )
                     wlt = w_lay.c_tuple()
                     z_r = np.zeros(M_out, dtype=np.uint32)
@@ -933,7 +933,7 @@ def read_rows(
                         pos_mode=meta["pos_mode"],
                         gene_nnz_exact=False,
                         has_row_order=False,
-                        b_shift=b_shift,
+                        tile_rows=B,
                     )
                     wlt = w_lay.c_tuple()
                     w_gnnz = np.minimum(meta["gnnz_st"], np.uint64(N_win)) if G > 0 else np.zeros(0, dtype=np.uint64)
@@ -944,10 +944,10 @@ def read_rows(
                         wlt, w_lay.src_of_stored, w_lay.stored_of_src, N_win, sub_nnz, u_rlen, u_cnnz, u_ctot, w_gnnz, None
                     )
                     win_store = Store(w_fd, w_ax, verify_checksum=False)
-                    local_rows = np.ascontiguousarray((inv_ps << b_shift) | (st_idx & (B - 1)), dtype=np.int64)
+                    local_rows = np.ascontiguousarray((inv_ps << tr_shift) | (st_idx & (B - 1)), dtype=np.int64)
                     sub_store = compact_store_subset(win_store, local_rows)
-        row_sel_obj = row_sel_obj_sr
-        r_norm = r_norm_sr
+        row_sel_obj = row_sel_obj_tr
+        r_norm = r_norm_tr
     # Contiguous step-1 `slice(a, b)` fast path when `stored_of_row is None`:
     # reads `ds_data[HEADER_BYTES + rbo[a] : HEADER_BYTES + rbo[b]]` straight into `payload`
     # with zero `np.arange`, zero `np.unique`, and zero per-row Python scatter loops!
@@ -1111,7 +1111,7 @@ def read_rows(
             exact = False
         row_sel_obj = r_norm
 
-    if b_shift == 0:
+    if tr_shift == 0:
         if total_nnz == 0:
             lay = Layout(
                 n_rows=M_out,

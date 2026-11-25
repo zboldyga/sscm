@@ -37,15 +37,15 @@ def _make_high_and_mixed_csr(n_rows: int = 96, n_cols: int = 260, seed: int = 20
     return sp.csr_matrix(dense)
 
 
-@pytest.mark.parametrize("b_shift", [0, 3])
+@pytest.mark.parametrize("tile_rows", [1, 8])
 @pytest.mark.parametrize("out_dtype", [np.float64, np.float32])
-def test_lut16_and_inline_chunk_ops_parity(b_shift: int, out_dtype: np.dtype) -> None:
+def test_lut16_and_inline_chunk_ops_parity(tile_rows: int, out_dtype: np.dtype) -> None:
     """Verify LUT16 (`< 64` & `>= 64`) and INLINE (`TF-IDF`, `TPM`, `c_post`) across all C kernels."""
     csr = _make_high_and_mixed_csr()
     N, G = csr.shape
     rng = np.random.default_rng(99)
 
-    st = sscm.encode_csr(csr, band=128, b_shift=b_shift, validate=True)
+    st = sscm.encode_csr(csr, band=128, tile_rows=tile_rows, validate=True)
     X_base = sscm.SSCMMatrix(st, dtype=np.float64)
     dense_f64 = csr.toarray().astype(np.float64)
 
@@ -197,8 +197,8 @@ def test_vmath_domain_edges_and_rounding_opcodes() -> None:
     np.testing.assert_allclose(Y_f32_cpost @ D_f32, ref_f32_cpost @ D_f32, rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.parametrize("b_shift", [0, 2])
-def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(b_shift: int) -> None:
+@pytest.mark.parametrize("tile_rows", [1, 4])
+def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> None:
     """Adversarial regression test:
     - Chunks with mostly `< 64` entries + 1..5 sparse `>= 64` outliers (`VMATH_HYBRID_MAX_HI` path)
     - High-selectivity column subsetting (`>70` cols so `use_seek` is bypassed, exercising chunk pre-filtering)
@@ -216,7 +216,7 @@ def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(b_shift: int) -> None:
         dense[r, cols] = vals
 
     csr = sp.csr_matrix(dense)
-    st = sscm.encode_csr(csr, band=128, b_shift=b_shift, validate=True)
+    st = sscm.encode_csr(csr, band=128, tile_rows=tile_rows, validate=True)
     X = sscm.SSCMMatrix(st, dtype=np.float64)
     ref_raw = dense.astype(np.float64)
 

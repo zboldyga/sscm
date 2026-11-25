@@ -29,7 +29,7 @@ import scipy.sparse as sp
 
 from . import _memory
 from ._lib import HEADER_BYTES, PAD_BYTES, M
-from ._plan import Layout, compute_widths, plan_bands, plan_layout, resolve_b_shift
+from ._plan import Layout, _tile_row_shift_of, compute_widths, plan_bands, plan_layout, resolve_tile_rows
 from ._store import Store
 from ._threads import get_num_threads
 
@@ -127,24 +127,24 @@ def _validate_row_order(row_order: np.ndarray | Sequence[int] | None, N: int) ->
     return ro
 
 
-def _superrow_stats_from_row_arrays(
-    rnnz: np.ndarray, ctot: np.ndarray, eff_b: int, ro: np.ndarray | None = None
+def _tile_row_stats_from_row_arrays(
+    rnnz: np.ndarray, ctot: np.ndarray, tile_rows: int, ro: np.ndarray | None = None
 ) -> tuple[int | None, int | None, int | None]:
-    if eff_b <= 0 or len(rnnz) == 0:
+    if tile_rows <= 1 or len(rnnz) == 0:
         return None, None, None
     N = int(len(rnnz))
-    B = 1 << eff_b
-    n_phys = ((N - 1) >> eff_b) + 1
+    tr_shift = (tile_rows - 1).bit_length()
+    n_tr = ((N - 1) >> tr_shift) + 1
     rnnz_ord = rnnz[ro] if ro is not None else rnnz
     ctot_ord = ctot[ro] if ro is not None else ctot
-    pad_n = n_phys * B - N
+    pad_n = n_tr * tile_rows - N
     if pad_n > 0:
-        rnnz_sr = np.pad(rnnz_ord.astype(np.uint64), (0, pad_n)).reshape(n_phys, B).sum(axis=1)
-        ctot_sr = np.pad(ctot_ord, (0, pad_n)).reshape(n_phys, B).sum(axis=1)
+        rnnz_tr = np.pad(rnnz_ord.astype(np.uint64), (0, pad_n)).reshape(n_tr, tile_rows).sum(axis=1)
+        ctot_tr = np.pad(ctot_ord, (0, pad_n)).reshape(n_tr, tile_rows).sum(axis=1)
     else:
-        rnnz_sr = rnnz_ord.astype(np.uint64).reshape(n_phys, B).sum(axis=1)
-        ctot_sr = ctot_ord.reshape(n_phys, B).sum(axis=1)
-    return int(np.count_nonzero(rnnz_sr)), int(rnnz_sr.max(initial=0)), int((ctot_sr - rnnz_sr).max(initial=0))
+        rnnz_tr = rnnz_ord.astype(np.uint64).reshape(n_tr, tile_rows).sum(axis=1)
+        ctot_tr = ctot_ord.reshape(n_tr, tile_rows).sum(axis=1)
+    return int(np.count_nonzero(rnnz_tr)), int(rnnz_tr.max(initial=0)), int((ctot_tr - rnnz_tr).max(initial=0))
 
 
 def encode_csr(
@@ -154,9 +154,10 @@ def encode_csr(
     band: int = 256,
     dense_p: float = 0.28,
     S: int | None = None,
+    max_tile_cols: int | None = None,
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     validate: bool = False,
 ) -> Store:
     """Encode a SciPy CSR count matrix (`csr_matrix` or `csr_array`) into an in-memory `Store`."""
@@ -192,8 +193,8 @@ def encode_csr(
         if (raw_nnz_sum > 0 and ro is None)
         else None
     )
-    eff_b = resolve_b_shift(N, G, raw_nnz_sum, b_shift, nnz_weighted_row_nnz=w_rnnz)
-    n_ne_sr, max_phys_nnz, max_phys_exc = _superrow_stats_from_row_arrays(rnnz, ctot, eff_b, ro)
+    eff_tr = resolve_tile_rows(N, G, raw_nnz_sum, tile_rows, nnz_weighted_row_nnz=w_rnnz)
+    n_ne_tr, max_tr_nnz, max_tr_exc = _tile_row_stats_from_row_arrays(rnnz, ctot, eff_tr, ro)
 
     lay = plan_layout(
         gnnz.astype(np.int64),
@@ -204,20 +205,21 @@ def encode_csr(
         col_sumsq=gsumsq,
         dense_p=dense_p,
         S=S,
+        max_tile_cols=max_tile_cols,
         n_nonempty_rows=n_ne,
-        n_nonempty_superrows=n_ne_sr,
+        n_nonempty_tile_rows=n_ne_tr,
         max_row_nnz=max_row_nnz,
-        max_phys_nnz=max_phys_nnz,
+        max_tile_row_nnz=max_tr_nnz,
         max_value=max_val,
         max_cell_excess=max_cell_exc,
-        max_phys_excess=max_phys_exc,
+        max_tile_row_excess=max_tr_exc,
         pos_mode=pos_mode,
         gene_nnz_exact=True,
         has_row_order=ro is not None,
-        b_shift=eff_b,
+        tile_rows=eff_tr,
     )
 
-    Np = lay.n_phys_rows
+    Np = lay.n_tile_rows
     rlen = np.zeros(Np, dtype=np.uint32)
     cnnz_st = np.zeros(Np, dtype=np.uint32)
     ctot_st = np.zeros(Np, dtype=np.uint64)
@@ -272,7 +274,7 @@ def encode_csr(
             pos_mode=lay.pos_mode,
             gene_nnz_exact=False,
             has_row_order=ro is not None,
-            b_shift=lay.b_shift,
+            tile_rows=lay.tile_rows,
         )
         framed_tmp = M.frame_data_chunks(
             lay_tmp, lay.src_of_stored, lay.stored_of_src, N, total_nnz, (memoryview(framed_data)[HEADER_BYTES:],)
@@ -304,8 +306,9 @@ def encode_csr_chunks(
     band: int = 256,
     dense_p: float = 0.28,
     S: int | None = None,
+    max_tile_cols: int | None = None,
     pos_mode: int = 0,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     validate: bool = False,
 ) -> Store:
     """Encode a sequence of CSR row chunks into a single `Store` without concatenating them in CSR first."""
@@ -319,8 +322,9 @@ def encode_csr_chunks(
             band=band,
             dense_p=dense_p,
             S=S,
+            max_tile_cols=max_tile_cols,
             pos_mode=pos_mode,
-            b_shift=b_shift,
+            tile_rows=tile_rows,
             validate=validate,
         )
     G = int(chunk_list[0].shape[1]) if n_cols is None else int(n_cols)
@@ -334,8 +338,9 @@ def encode_csr_chunks(
             band=band,
             dense_p=dense_p,
             S=S,
+            max_tile_cols=max_tile_cols,
             pos_mode=pos_mode,
-            b_shift=b_shift,
+            tile_rows=tile_rows,
             validate=validate,
         )
 
@@ -394,8 +399,8 @@ def encode_csr_chunks(
         if raw_nnz_sum > 0
         else None
     )
-    eff_b = resolve_b_shift(N_tot, G, raw_nnz_sum, b_shift, nnz_weighted_row_nnz=w_rnnz)
-    n_ne_sr, max_phys_nnz, max_phys_exc = _superrow_stats_from_row_arrays(rnnz_all, ctot_all, eff_b, None)
+    eff_tr = resolve_tile_rows(N_tot, G, raw_nnz_sum, tile_rows, nnz_weighted_row_nnz=w_rnnz)
+    n_ne_tr, max_tr_nnz, max_tr_exc = _tile_row_stats_from_row_arrays(rnnz_all, ctot_all, eff_tr, None)
 
     lay = plan_layout(
         gnnz.astype(np.int64),
@@ -406,21 +411,22 @@ def encode_csr_chunks(
         col_sumsq=gsumsq,
         dense_p=dense_p,
         S=S,
+        max_tile_cols=max_tile_cols,
         n_nonempty_rows=n_ne,
-        n_nonempty_superrows=n_ne_sr,
+        n_nonempty_tile_rows=n_ne_tr,
         max_row_nnz=max_row_nnz,
-        max_phys_nnz=max_phys_nnz,
+        max_tile_row_nnz=max_tr_nnz,
         max_value=max_val,
         max_cell_excess=max_cell_exc,
-        max_phys_excess=max_phys_exc,
+        max_tile_row_excess=max_tr_exc,
         pos_mode=pos_mode,
         gene_nnz_exact=True,
         has_row_order=False,
-        b_shift=eff_b,
+        tile_rows=eff_tr,
     )
 
-    if lay.b_shift > 0:
-        B = 1 << lay.b_shift
+    if lay.tile_rows > 1:
+        B = lay.tile_rows
         if any((nr % B) != 0 for nr, *_ in prepped[:-1]):
             aligned_prepped = []
             carry: sp.spmatrix | sp.sparray | None = None
@@ -439,7 +445,7 @@ def encode_csr_chunks(
             prepped = aligned_prepped
     del csr_chunks
 
-    Np = lay.n_phys_rows
+    Np = lay.n_tile_rows
     rlen_all = np.zeros(Np, dtype=np.uint32)
     cnnz_all = np.zeros(Np, dtype=np.uint32)
     ctot_st = np.zeros(Np, dtype=np.uint64)
@@ -448,7 +454,7 @@ def encode_csr_chunks(
     for nr, ip, ip_i64, idx, idx_i64, dat, dkind in prepped:
         if nr == 0:
             continue
-        nr_phys = ((nr - 1) >> lay.b_shift) + 1
+        nr_tr = ((nr - 1) >> lay.tile_row_shift) + 1
         pay = M.encode_csr_payload(
             lay,
             lay.src_of_stored,
@@ -462,13 +468,13 @@ def encode_csr_chunks(
             dkind,
             None,
             nt,
-            rlen_all[cur_phys : cur_phys + nr_phys],
-            cnnz_all[cur_phys : cur_phys + nr_phys],
-            ctot_st[cur_phys : cur_phys + nr_phys],
+            rlen_all[cur_phys : cur_phys + nr_tr],
+            cnnz_all[cur_phys : cur_phys + nr_tr],
+            ctot_st[cur_phys : cur_phys + nr_tr],
             False,
         )
         payloads.append(pay)
-        cur_phys += nr_phys
+        cur_phys += nr_tr
 
     total_nnz = int(cnnz_all.sum(dtype=np.uint64))
     had_dups = total_nnz != raw_nnz_sum
@@ -494,9 +500,10 @@ def encode_dense(
     band: int = 256,
     dense_p: float = 0.28,
     S: int | None = None,
+    max_tile_cols: int | None = None,
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     validate: bool = False,
 ) -> Store:
     """Encode a 2D dense NumPy array into a `Store` using bounded row-panel CSR chunks."""
@@ -512,9 +519,10 @@ def encode_dense(
             band=band,
             dense_p=dense_p,
             S=S,
+            max_tile_cols=max_tile_cols,
             row_order=row_order,
             pos_mode=pos_mode,
-            b_shift=b_shift,
+            tile_rows=tile_rows,
             validate=validate,
         )
 
@@ -571,8 +579,8 @@ def encode_dense(
         if raw_nnz_sum > 0
         else None
     )
-    eff_b = resolve_b_shift(N, G, raw_nnz_sum, b_shift, nnz_weighted_row_nnz=w_rnnz)
-    n_ne_sr, max_phys_nnz, max_phys_exc = _superrow_stats_from_row_arrays(rnnz_all, ctot_all, eff_b, None)
+    eff_tr = resolve_tile_rows(N, G, raw_nnz_sum, tile_rows, nnz_weighted_row_nnz=w_rnnz)
+    n_ne_tr, max_tr_nnz, max_tr_exc = _tile_row_stats_from_row_arrays(rnnz_all, ctot_all, eff_tr, None)
 
     lay = plan_layout(
         gnnz.astype(np.int64),
@@ -583,19 +591,20 @@ def encode_dense(
         col_sumsq=gsumsq,
         dense_p=dense_p,
         S=S,
+        max_tile_cols=max_tile_cols,
         n_nonempty_rows=n_ne,
-        n_nonempty_superrows=n_ne_sr,
+        n_nonempty_tile_rows=n_ne_tr,
         max_row_nnz=max_row_nnz,
-        max_phys_nnz=max_phys_nnz,
+        max_tile_row_nnz=max_tr_nnz,
         max_value=max_val,
         max_cell_excess=max_cell_exc,
-        max_phys_excess=max_phys_exc,
+        max_tile_row_excess=max_tr_exc,
         pos_mode=pos_mode,
         gene_nnz_exact=True,
         has_row_order=False,
-        b_shift=eff_b,
+        tile_rows=eff_tr,
     )
-    Np = lay.n_phys_rows
+    Np = lay.n_tile_rows
     rlen_all = np.zeros(Np, dtype=np.uint32)
     cnnz_all = np.zeros(Np, dtype=np.uint32)
     ctot_st = np.zeros(Np, dtype=np.uint64)
@@ -604,8 +613,8 @@ def encode_dense(
         r1 = min(r0 + step, N)
         csr_c = sp.csr_array(a[r0:r1])
         nr, _, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
-        ps0 = r0 >> lay.b_shift
-        ps1 = ps0 + (((nr - 1) >> lay.b_shift) + 1)
+        ps0 = r0 >> lay.tile_row_shift
+        ps1 = ps0 + (((nr - 1) >> lay.tile_row_shift) + 1)
         pay = M.encode_csr_payload(
             lay,
             lay.src_of_stored,
@@ -643,15 +652,16 @@ def encode_any(
     band: int = 256,
     dense_p: float = 0.28,
     S: int | None = None,
+    max_tile_cols: int | None = None,
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     validate: bool = False,
 ) -> Store:
     """Encode any CSR/CSC/COO sparse matrix or 2D dense array into a `Store`."""
     if isinstance(x, Store):
-        if b_shift is not None and x.b_shift != b_shift:
-            return compact_store_subset(x, b_shift=b_shift, validate=validate)
+        if tile_rows is not None and x.tile_rows != (1 << _tile_row_shift_of(tile_rows)):
+            return compact_store_subset(x, tile_rows=tile_rows, validate=validate)
         return x
     if sp.issparse(x):
         if x.ndim != 2:
@@ -664,9 +674,10 @@ def encode_any(
             band=band,
             dense_p=dense_p,
             S=S,
+            max_tile_cols=max_tile_cols,
             row_order=row_order,
             pos_mode=pos_mode,
-            b_shift=b_shift,
+            tile_rows=tile_rows,
             validate=validate,
         )
     arr = np.asarray(x)
@@ -676,9 +687,10 @@ def encode_any(
         band=band,
         dense_p=dense_p,
         S=S,
+        max_tile_cols=max_tile_cols,
         row_order=row_order,
         pos_mode=pos_mode,
-        b_shift=b_shift,
+        tile_rows=tile_rows,
         validate=validate,
     )
 
@@ -703,7 +715,7 @@ def slice_store_rows(
     if M_out == N and not store.has_row_order and np.array_equal(ridx, np.arange(N, dtype=np.int64)):
         return store
 
-    if store.b_shift > 0:
+    if store.tile_rows > 1:
         return compact_store_subset(store, ridx, validate=validate)
 
     sor = store.stored_of_row
@@ -808,12 +820,12 @@ def _compact_store_subset_uncached(
     rg: int,
     bd: int,
     dense_p: float,
-    b_shift: int | None,
+    tile_rows: int | None,
     validate: bool,
 ) -> Store:
     N, OldG = store.n_rows, store.n_cols
 
-    if cidx is None and store.b_shift == 0 and (b_shift is None or b_shift == 0):
+    if cidx is None and store.tile_rows == 1 and (tile_rows is None or tile_rows == 1):
         if ridx is None:
             if not store.has_row_order:
                 return store
@@ -844,7 +856,7 @@ def _compact_store_subset_uncached(
             dense_p=dense_p,
             max_value=0,
             pos_mode=store.pos_mode,
-            b_shift=0,
+            tile_rows=1,
         )
         rlen = np.zeros(M_out, dtype=np.uint32)
         cnnz = np.zeros(M_out, dtype=np.uint32)
@@ -878,10 +890,11 @@ def _compact_store_subset_uncached(
     # Safe upper bounds on per-row nnz and excess in the subsetted/duplicated view without N-length allocations
     counts_per_old = np.bincount(old_st_for_out, minlength=OldG)
     max_dup = int(counts_per_old.max(initial=1))
-    if store.b_shift > 0 and "row_nnz_stored" not in store.__dict__:
-        p_idx = slice(None) if st_rows is None else (st_rows >> store.b_shift)
-        src_pnnz = store.phys_nnz[p_idx]
-        src_ptot = store.phys_total[p_idx]
+    if store.tile_rows > 1 and "row_nnz_stored" not in store.__dict__:
+        tr_sh = (store.tile_rows - 1).bit_length()
+        p_idx = slice(None) if st_rows is None else (st_rows >> tr_sh)
+        src_pnnz = store.tile_row_nnz[p_idx]
+        src_ptot = store.tile_row_total[p_idx]
         max_row_nnz = min(NewG, int(src_pnnz.max(initial=0)) * max_dup)
         max_cell_exc = int((src_ptot - src_pnnz.astype(np.uint64)).max(initial=0)) * max_dup
     else:
@@ -903,7 +916,7 @@ def _compact_store_subset_uncached(
         pos_mode=store.pos_mode,
         gene_nnz_exact=True,
         has_row_order=False,
-        b_shift=b_shift,
+        tile_rows=tile_rows,
     )
 
     # Build `new_st_of_old` (`int32[OldG]`) and optional duplicate-column tables
@@ -922,7 +935,7 @@ def _compact_store_subset_uncached(
         order_by_old = np.argsort(old_st_for_out, kind="mergesort")
         dup_new_st = np.ascontiguousarray(new_st_for_out[order_by_old], dtype=np.int32)
 
-    Np_dst = dst_lay.n_phys_rows
+    Np_dst = dst_lay.n_tile_rows
     rlen = np.zeros(Np_dst, dtype=np.uint32)
     cnnz = np.zeros(Np_dst, dtype=np.uint32)
     ctot = np.zeros(Np_dst, dtype=np.uint64)
@@ -968,12 +981,12 @@ def compact_store_subset(
     RG: int | None = None,
     band: int | None = None,
     dense_p: float = 0.28,
-    b_shift: int | None = None,
+    tile_rows: int | None = None,
     validate: bool = False,
 ) -> Store:
     """Compact a `(row_idx, col_idx)` view into a fresh self-owned `Store` without CSR materialization.
 
-    Memoizes the single most recent `(weakref(store), row_idx, col_idx, rg, bd, dense_p, b_shift)` compaction
+    Memoizes the single most recent `(weakref(store), row_idx, col_idx, rg, bd, dense_p, tile_rows)` compaction
     (verified with exact `np.array_equal`, never just a hash) so `adata[rows, cols].copy()` across an
     `AnnData` whose `X` and `layers[...]` share `store` compacts once (`1x` RAM and `1x` `.h5ad`/`.zarr` disk).
     """
@@ -982,7 +995,7 @@ def compact_store_subset(
     rg = store.RG if RG is None else max(1, int(RG))
     bd = store.band if band is None else max(1, int(band))
     dp = float(dense_p)
-    b_req = None if b_shift is None else int(b_shift)
+    tr_req = None if tile_rows is None else (1 << _tile_row_shift_of(tile_rows))
 
     ridx: np.ndarray | None = None
     if row_idx is not None:
@@ -1004,14 +1017,14 @@ def compact_store_subset(
         if len(cidx) == OldG and np.array_equal(cidx, np.arange(OldG, dtype=np.int64)):
             cidx = None
 
-    if ridx is None and cidx is None and not store.has_row_order and (b_req is None or b_req == store.b_shift):
+    if ridx is None and cidx is None and not store.has_row_order and (tr_req is None or tr_req == store.tile_rows):
         return store
 
     with _COMPACT_CACHE_LOCK:
         entry = _LAST_COMPACT_CACHE
     if entry is not None:
         src_ref, c_ridx, c_cidx, c_rg, c_bd, c_dp, c_bsh, c_val, out_ref = entry
-        if src_ref() is store and c_rg == rg and c_bd == bd and c_dp == dp and c_bsh == b_req:
+        if src_ref() is store and c_rg == rg and c_bd == bd and c_dp == dp and c_bsh == tr_req:
             out_st = out_ref()
             if out_st is not None:
                 r_eq = (ridx is None and c_ridx is None) or (
@@ -1027,7 +1040,7 @@ def compact_store_subset(
                         return out_st
 
     new_st = _compact_store_subset_uncached(
-        store, ridx, cidx, rg=rg, bd=bd, dense_p=dp, b_shift=b_req, validate=validate
+        store, ridx, cidx, rg=rg, bd=bd, dense_p=dp, tile_rows=tr_req, validate=validate
     )
     if new_st is not store:
         r_copy = None if ridx is None else ridx.copy()
@@ -1040,7 +1053,7 @@ def compact_store_subset(
             s_ref = weakref.ref(store, _clear_compact_cache)
             o_ref = weakref.ref(new_st, _clear_compact_cache)
             with _COMPACT_CACHE_LOCK:
-                _LAST_COMPACT_CACHE = (s_ref, r_copy, c_copy, rg, bd, dp, b_req, bool(validate), o_ref)
+                _LAST_COMPACT_CACHE = (s_ref, r_copy, c_copy, rg, bd, dp, tr_req, bool(validate), o_ref)
         except TypeError:
             pass
     return new_st
@@ -1049,7 +1062,7 @@ def compact_store_subset(
 def _layouts_compatible_for_raw_concat(a: Store, b: Store) -> bool:
     return (
         a.n_cols == b.n_cols
-        and a.b_shift == b.b_shift
+        and a.tile_rows == b.tile_rows
         and a.S == b.S
         and a.ndense == b.ndense
         and a.pos_mode == b.pos_mode
@@ -1099,9 +1112,9 @@ def concat_stores(
                 )
         # Zero-decode fast path when all shards share an identical segment/header layout!
         nonempty_sh = [sh for sh in stores if sh.n_rows > 0]
-        b0 = stores[0].b_shift
-        aligned_sr = b0 == 0 or all((sh.n_rows % (1 << b0)) == 0 for sh in nonempty_sh[:-1])
-        if aligned_sr and all(_layouts_compatible_for_raw_concat(stores[0], sh) for sh in stores[1:]):
+        tr0 = stores[0].tile_rows
+        aligned_tr = tr0 == 1 or all((sh.n_rows % tr0) == 0 for sh in nonempty_sh[:-1])
+        if aligned_tr and all(_layouts_compatible_for_raw_concat(stores[0], sh) for sh in stores[1:]):
             s0 = stores[0]
             N_u = sum(sh.n_rows for sh in stores)
             rlen_parts = []
@@ -1115,10 +1128,10 @@ def concat_stores(
                 if sh.has_row_order:
                     sh = slice_store_rows(sh, np.arange(sh.n_rows, dtype=np.int64), validate=False)
                 kept_refs.append(sh)
-                rbo = sh.phys_row_byte_off
+                rbo = sh.tile_row_byte_off
                 rlen_parts.append((rbo[1:] - rbo[:-1]).astype(np.uint32))
-                cnnz_parts.append(sh.phys_nnz)
-                ctot_parts.append(sh.phys_total)
+                cnnz_parts.append(sh.tile_row_nnz)
+                ctot_parts.append(sh.tile_row_total)
                 payload_views.append(sh.framed_data_view()[HEADER_BYTES:])
 
             rlen_u = np.concatenate(rlen_parts) if rlen_parts else np.zeros(0, dtype=np.uint32)
@@ -1147,7 +1160,7 @@ def concat_stores(
                 pos_mode=s0.pos_mode,
                 gene_nnz_exact=exact_all,
                 has_row_order=False,
-                b_shift=s0.b_shift,
+                tile_rows=s0.tile_rows,
             )
             framed_data = M.frame_data_chunks(
                 dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, total_nnz, payload_views
@@ -1199,10 +1212,10 @@ def concat_stores(
     for sh, map_k in zip(stores, s2u, strict=True):
         if sh.n_rows == 0 or sh.nnz == 0:
             continue
-        if sh.b_shift > 0 and "row_nnz_stored" not in sh.__dict__:
-            pnnz = sh.phys_nnz
-            ptot = sh.phys_total
-            n_ne_u += min(sh.n_rows, int(np.count_nonzero(pnnz)) * (1 << sh.b_shift))
+        if sh.tile_rows > 1 and "row_nnz_stored" not in sh.__dict__:
+            pnnz = sh.tile_row_nnz
+            ptot = sh.tile_row_total
+            n_ne_u += min(sh.n_rows, int(np.count_nonzero(pnnz)) * sh.tile_rows)
             max_row_nnz = max(max_row_nnz, min(G_u, int(pnnz.max(initial=0))))
             max_cell_exc = max(max_cell_exc, int((ptot - pnnz.astype(np.uint64)).max(initial=0)))
         else:
@@ -1244,11 +1257,11 @@ def concat_stores(
         has_row_order=False,
     )
     nonempty_sh_all = [sh for sh in stores if sh.n_rows > 0]
-    need_final_sr_repack = dst_lay.b_shift > 0 and any(
-        (sh.n_rows % (1 << dst_lay.b_shift)) != 0 for sh in nonempty_sh_all[:-1]
+    need_final_tr_repack = dst_lay.tile_rows > 1 and any(
+        (sh.n_rows % dst_lay.tile_rows) != 0 for sh in nonempty_sh_all[:-1]
     )
-    target_b_shift = dst_lay.b_shift
-    if need_final_sr_repack:
+    target_tile_rows = dst_lay.tile_rows
+    if need_final_tr_repack:
         dst_lay = plan_bands(
             union_gnnz,
             union_gsum,
@@ -1263,10 +1276,10 @@ def concat_stores(
             pos_mode=pos_mode,
             gene_nnz_exact=True,
             has_row_order=False,
-            b_shift=0,
+            tile_rows=1,
         )
 
-    Np_u = dst_lay.n_phys_rows
+    Np_u = dst_lay.n_tile_rows
     rlen_u = np.zeros(Np_u, dtype=np.uint32)
     cnnz_u = np.zeros(Np_u, dtype=np.uint32)
     ctot_u = np.zeros(Np_u, dtype=np.uint64)
@@ -1278,7 +1291,7 @@ def concat_stores(
         nr = sh.n_rows
         if nr == 0:
             continue
-        nr_phys = ((nr - 1) >> dst_lay.b_shift) + 1
+        nr_tr = ((nr - 1) >> dst_lay.tile_row_shift) + 1
         u_of_st = map_k[sh.src_of_stored]
         new_st_of_old = np.where(u_of_st >= 0, dst_lay.stored_of_src[np.maximum(u_of_st, 0)], -1).astype(np.int32)
         new_st_of_old = np.ascontiguousarray(new_st_of_old, dtype=np.int32)
@@ -1300,13 +1313,13 @@ def concat_stores(
             None,
             want,
             nt,
-            rlen_u[cur_phys : cur_phys + nr_phys],
-            cnnz_u[cur_phys : cur_phys + nr_phys],
-            ctot_u[cur_phys : cur_phys + nr_phys],
+            rlen_u[cur_phys : cur_phys + nr_tr],
+            cnnz_u[cur_phys : cur_phys + nr_tr],
+            ctot_u[cur_phys : cur_phys + nr_tr],
         )
         framed_shards.append(fr_k)
         payload_views.append(memoryview(fr_k)[HEADER_BYTES:])
-        cur_phys += nr_phys
+        cur_phys += nr_tr
 
     total_nnz = int(cnnz_u.sum(dtype=np.uint64))
     framed_data = M.frame_data_chunks(
@@ -1330,9 +1343,9 @@ def concat_stores(
         dst_gnnz_st,
         None,
     )
-    st_out = Store(framed_data, aux, verify_checksum=validate and not need_final_sr_repack, validate_records=validate and not need_final_sr_repack)
-    if need_final_sr_repack and total_nnz > 0:
-        return compact_store_subset(st_out, RG=RG, band=band, dense_p=dense_p, b_shift=target_b_shift, validate=validate)
+    st_out = Store(framed_data, aux, verify_checksum=validate and not need_final_tr_repack, validate_records=validate and not need_final_tr_repack)
+    if need_final_tr_repack and total_nnz > 0:
+        return compact_store_subset(st_out, RG=RG, band=band, dense_p=dense_p, tile_rows=target_tile_rows, validate=validate)
     return st_out
 
 

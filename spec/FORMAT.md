@@ -187,15 +187,19 @@ Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
 
 ---
 
-## 5. `v1.1` Extension: Power-of-2 Super-Row Coalescing (`SSCM_FLAG_SUPERROW = 0x40`)
+## 5. `v1.1` Extension: Multi-Row Tiles (`SSCM_FLAG_ROW_TILES = 0x40`)
 
-When `flags & 0x40` (`SSCM_FLAG_SUPERROW`) is set in both `data` and `aux` headers (`version_minor >= 1`, `N >= 1`, `total_nnz >= 1`):
+SSCM partitions the `N x G` stored count matrix into a 2D grid of **Tiles** defined by:
+- **`Tile Columns` (`s in 0 .. n_tile_cols - 1`, `n_tile_cols = S <= 64`):** variable-width column partitions `[tile_col_cuts[s], tile_col_cuts[s + 1])` (`tile_cols[s] = tile_col_cuts[s + 1] - tile_col_cuts[s]`, `tile_col_cuts == seg_lo`).
+- **`Tile Rows` (`tr in 0 .. n_tile_rows - 1`):** uniform-height blocks of `tile_rows in {1, 2, 4, 8, 16, 32, 64}` consecutive stored rows (`tile_rows == 1` in `v1.0`; `tile_rows > 1` when `SSCM_FLAG_ROW_TILES` is set).
 
-1. **Super-Row Shift (`b_shift`):** `aux` layout table field `reserved0` (`uint32` at byte offset `76..80`) stores `b_shift in 1..6` (`B = 1 << b_shift in {2, 4, 8, 16, 32, 64}`), with `(G << b_shift) <= 2^31 - 1`. When `flags & 0x40 == 0` (`v1.0`), `reserved0` MUST be `0`.
-2. **Physical Record Count (`N_phys`):** Stored rows `0 .. N - 1` are partitioned into `N_phys = ((N - 1) >> b_shift) + 1` physical Super-Rows `ps in 0 .. N_phys - 1` spanning stored rows `[ps << b_shift, min(N, (ps + 1) << b_shift))`.
-   - `aux` Sections `0` (`row_byte_len`), `1` (`cell_nnz`), and `2` (`cell_excess`) contain **`N_phys`** elements (reducing per-row metadata footprint by up to `64x` on sub-cellular spatial grids).
+When `flags & 0x40` (`SSCM_FLAG_ROW_TILES`) is set in both `data` and `aux` headers (`version_minor >= 1`, `N >= 1`, `total_nnz >= 1`):
+
+1. **Tile Row Height (`tile_rows = 1 << tile_row_shift`):** `aux` layout table field `reserved0` (`uint32` at byte offset `76..80`) stores `tile_row_shift in 1..6` (`tile_rows in {2, 4, 8, 16, 32, 64}`), with `(G << tile_row_shift) <= 2^31 - 1`. When `(flags & 0x40) == 0` (`tile_rows == 1`, `v1.0`), `reserved0` MUST be `0`.
+2. **Tile Row Count (`n_tile_rows`):** Stored rows `0 .. N - 1` are partitioned into `n_tile_rows = ((N - 1) >> tile_row_shift) + 1` Tile Row records `tr in 0 .. n_tile_rows - 1` spanning stored rows `[tr << tile_row_shift, min(N, (tr + 1) << tile_row_shift))`.
+   - `aux` Sections `0` (`row_byte_len`), `1` (`tile_row_nnz`), and `2` (`tile_row_excess`) contain **`n_tile_rows`** elements (reducing per-row metadata footprint by up to `64x` on ultra-sparse spatial grids).
    - `aux` Section `5` (`row_order`, when `has_row_order == 1`) continues to contain `N` elements.
-3. **Interleaved Segment Position Universe:** Within physical Super-Row `ps` and active segment `s`:
-   - `U_s = (seg_lo[s + 1] - seg_lo[s]) << b_shift`.
-   - Each local position ID `loc_id in [0, U_s)` encodes stored column `st_col = seg_lo[s] + (loc_id >> b_shift)` and sub-row offset `lr = loc_id & (B - 1)`, mapping to stored row `(ps << b_shift) + lr`.
-   - On the final Super-Row `ps = N_phys - 1`, readers MUST reject any `lr >= N - (ps << b_shift)`.
+3. **Column-Major Intra-Tile Position Universe:** Within Tile `(tr, s)`:
+   - `U_s = tile_cols[s] << tile_row_shift = (tile_col_cuts[s + 1] - tile_col_cuts[s]) << tile_row_shift`.
+   - Each local position ID `loc_id in [0, U_s)` encodes stored column `st_col = tile_col_cuts[s] + (loc_id >> tile_row_shift)` and intra-tile row offset `r_sub = loc_id & (tile_rows - 1)`, mapping to stored row `(tr << tile_row_shift) + r_sub`.
+   - On the final Tile Row `tr = n_tile_rows - 1`, readers MUST reject any `r_sub >= N - (tr << tile_row_shift)` and any active Tile whose `m_s > max_tile_row_nnz`.

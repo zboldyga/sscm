@@ -503,24 +503,24 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     if d_vmin != a_vmin:
         raise CorruptFormatError("vmin mismatch between data and aux")
     if (d_flags & 0x41) != (a_flags & 0x41):
-        raise CorruptFormatError("pos_mode or superrow flag mismatch between data and aux")
+        raise CorruptFormatError("pos_mode or row_tiles flag mismatch between data and aux")
     if a_pay_len < AUX_TABLE_BYTES:
         raise CorruptFormatError("aux payload shorter than 480B layout table")
 
     S = d_S
     ndense = d_nd
     pos_mode = d_flags & 1
-    is_sr = bool((d_flags & 0x40) != 0)
-    if is_sr and d_vmin < 1:
-        raise CorruptFormatError("Super-Row flag requires vmin >= 1")
+    has_row_tiles = bool((d_flags & 0x40) != 0)
+    if has_row_tiles and d_vmin < 1:
+        raise CorruptFormatError("Row-tiles flag requires vmin >= 1")
     gene_nnz_exact = bool((a_flags >> 1) & 1)
     has_row_order = bool((a_flags >> 2) & 1)
     row_order_u64 = bool((a_flags >> 3) & 1)
     cell_excess_u64 = bool((a_flags >> 4) & 1)
     gene_nnz_u64 = bool((a_flags >> 5) & 1)
 
-    if total_nnz == 0 and (S != 0 or ndense != 0 or d_pay_len != 0 or is_sr):
-        raise CorruptFormatError("total_nnz == 0 requires S == 0, ndense == 0, payload_bytes == 0, !is_sr")
+    if total_nnz == 0 and (S != 0 or ndense != 0 or d_pay_len != 0 or has_row_tiles):
+        raise CorruptFormatError("total_nnz == 0 requires S == 0, ndense == 0, payload_bytes == 0, !has_row_tiles")
     if total_nnz > 0 and S == 0:
         raise CorruptFormatError("total_nnz > 0 requires S >= 1")
     if total_nnz > N * G:
@@ -529,16 +529,16 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     RG, band, max_value, rsv0 = struct.unpack_from("<4I", a_pay, 0)
     if RG < 1 or band < 1:
         raise CorruptFormatError("Invalid RG/band in aux table")
-    if not is_sr:
+    if not has_row_tiles:
         if rsv0 != 0:
             raise CorruptFormatError("Non-zero reserved0 in v1.0 aux table")
-        b_shift = 0
+        tr_shift = 0
     else:
         if rsv0 < 1 or rsv0 > 6 or N == 0 or (G << rsv0) > 0x7FFFFFFF:
-            raise CorruptFormatError("Invalid Super-Row b_shift in aux table")
-        b_shift = int(rsv0)
-    B = 1 << b_shift
-    Np = 0 if N == 0 else (((N - 1) >> b_shift) + 1)
+            raise CorruptFormatError("Invalid tile_row_shift in aux table")
+        tr_shift = int(rsv0)
+    B = 1 << tr_shift
+    Np = 0 if N == 0 else (((N - 1) >> tr_shift) + 1)
 
     if (total_nnz == 0 and max_value != 0) or (total_nnz > 0 and max_value == 0):
         raise CorruptFormatError("Inconsistent total_nnz vs max_value")
@@ -592,7 +592,7 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     cell_nnz = unpack_u32_ref(slices[1], Np)
     if int(cell_nnz.sum(dtype=np.uint64)) != total_nnz:
         raise CorruptFormatError("sum(cell_nnz) != total_nnz")
-    if Np > 0 and int(cell_nnz.max()) > (int(seg_lo[S]) << b_shift):
+    if Np > 0 and int(cell_nnz.max()) > (int(seg_lo[S]) << tr_shift):
         raise CorruptFormatError("cell_nnz exceeds active feature count")
 
     if cell_excess_u64:
@@ -674,7 +674,7 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
         active_segs = []
         for s in range(S):
             if (seg_mask >> s) & 1:
-                U_s = int(seg_lo[s + 1] - seg_lo[s]) << b_shift
+                U_s = int(seg_lo[s + 1] - seg_lo[s]) << tr_shift
                 m_s = (rec_br.get(p, int(wm[s])) + 1) if wm[s] > 0 else 1
                 p += int(wm[s])
                 if m_s < 1 or m_s > U_s:
@@ -689,8 +689,8 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
                 p += int(wl[s])
                 active_segs.append((s, U_s, m_s, tag, L_s))
 
-        sr_base = ps << b_shift
-        valid_b = min(B, N - sr_base)
+        tr_base = ps << tr_shift
+        valid_b = min(B, N - tr_base)
         sub_cols: list[list[int]] = [[] for _ in range(valid_b)]
         sub_vals: list[list[int]] = [[] for _ in range(valid_b)]
         rec_nnz = 0
@@ -711,7 +711,7 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
                 sub_r = loc_id & b_mask
                 if sub_r >= valid_b:
                     raise CorruptFormatError(f"Record {ps} seg {s}: tail sub-row {sub_r} >= {valid_b}")
-                st_c = lo + (loc_id >> b_shift)
+                st_c = lo + (loc_id >> tr_shift)
                 sub_cols[sub_r].append(int(src_of_stored[st_c]))
                 sub_vals[sub_r].append(val)
                 rec_nnz += 1
@@ -731,7 +731,7 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
         for lr in range(valid_b):
             if not sub_cols[lr]:
                 continue
-            r = sr_base + lr
+            r = tr_base + lr
             dst_r = int(row_order[r]) if row_order is not None else r
             c_arr = np.asarray(sub_cols[lr], dtype=np.int32)
             v_arr = np.asarray(sub_vals[lr], dtype=np.uint32)
