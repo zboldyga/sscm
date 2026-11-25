@@ -120,6 +120,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         S: int | None = None,
         row_order: np.ndarray | Sequence[int] | None = None,
         pos_mode: int = 0,
+        b_shift: int | None = None,
         validate: bool = False,
     ) -> None:
         if isinstance(data, SSCMMatrix):
@@ -133,7 +134,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             in_dt = np.dtype("uint32") if dtype is None else np.dtype(dtype)
             if in_dt.kind not in ("b", "i", "u", "f"):
                 raise NonCountInputError(f"Unsupported SSCMMatrix dtype {in_dt!r}")
-            st = compact_store_subset(data, validate=validate) if copy else data
+            st = (
+                compact_store_subset(data, b_shift=b_shift, validate=validate)
+                if (copy or (b_shift is not None and data.b_shift != b_shift))
+                else data
+            )
             self._init_raw(st, in_dt)
             return
 
@@ -158,6 +163,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             S=S,
             row_order=row_order,
             pos_mode=pos_mode,
+            b_shift=b_shift,
             validate=validate,
         )
         self._init_raw(st, target_dt)
@@ -338,13 +344,13 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             and self._pipe.c_post is None
             and self._col_idx is None
         ):
-            val = (
-                self._store.nnz
-                if self._row_idx is None
-                else int(self._store.cell_nnz[self._row_idx].sum(dtype=np.uint64))
-            )
-            self._cached_nnz = val
-            return val
+            if self._row_idx is None:
+                self._cached_nnz = self._store.nnz
+                return self._cached_nnz
+            if self._store.b_shift == 0 or "row_nnz_stored" in self._store.__dict__:
+                val = int(self._store.cell_nnz[self._row_idx].sum(dtype=np.uint64))
+                self._cached_nnz = val
+                return val
         val = int(self.axis_nnz(axis=1 if not self._T else 0).sum(dtype=np.int64))
         self._cached_nnz = val
         return val
@@ -1351,12 +1357,17 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         R, C = self.shape
         comp_str = _fmt_bytes(self.nbytes)
         if not self.has_offset and self._multi is None and self._col_idx is None:
-            nnz_val = (
-                self._store.nnz
-                if self._row_idx is None
-                else int(self._store.cell_nnz[self._row_idx].sum(dtype=np.uint64))
-            )
-            nnz_part = f" nnz={nnz_val:,}"
+            if self._row_idx is None:
+                nnz_part = f" nnz={self._store.nnz:,}"
+            elif self._store.b_shift == 0 or "row_nnz_stored" in self._store.__dict__:
+                nnz_val = int(self._store.cell_nnz[self._row_idx].sum(dtype=np.uint64))
+                nnz_part = f" nnz={nnz_val:,}"
+            elif self._cached_nnz is not None:
+                nnz_part = f" nnz={self._cached_nnz:,}"
+            elif R <= 100_000:
+                nnz_part = f" nnz={self.nnz:,}"
+            else:
+                nnz_part = ""
         elif self._cached_nnz is not None:
             nnz_part = f" nnz={self._cached_nnz:,}"
         elif not self.has_offset and R <= 100_000:
@@ -1652,6 +1663,7 @@ def from_csr_chunks(
     dense_p: float = 0.28,
     S: int | None = None,
     pos_mode: int = 0,
+    b_shift: int | None = None,
     validate: bool = False,
 ) -> SSCMMatrix:
     """Stream an iterable of CSR row blocks directly into a compressed `SSCMMatrix`."""
@@ -1667,7 +1679,7 @@ def from_csr_chunks(
             raise ValueError("n_cols is required when chunks is empty")
         out_dt = np.dtype("float32") if dtype is None else np.dtype(dtype)
         st = encode_csr_chunks(
-            (), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, pos_mode=pos_mode, validate=validate
+            (), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, pos_mode=pos_mode, b_shift=b_shift, validate=validate
         )
         return SSCMMatrix(st, dtype=out_dt)
 
@@ -1678,7 +1690,7 @@ def from_csr_chunks(
         yield from it
 
     st = encode_csr_chunks(
-        _chain(), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, pos_mode=pos_mode, validate=validate
+        _chain(), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, pos_mode=pos_mode, b_shift=b_shift, validate=validate
     )
     return SSCMMatrix(st, dtype=out_dt)
 

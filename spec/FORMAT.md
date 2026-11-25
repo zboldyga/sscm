@@ -184,3 +184,18 @@ Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
   - Optional `offset` subgroup:
     - `kind == "low_rank"`: `u` (`float64[N, r]`), `v` (`float64[G, r]`).
     - `kind == "group"`: `group_id` (`int32[N]`), `table` (`float64[B, G]`).
+
+---
+
+## 5. `v1.1` Extension: Power-of-2 Super-Row Coalescing (`SSCM_FLAG_SUPERROW = 0x40`)
+
+When `flags & 0x40` (`SSCM_FLAG_SUPERROW`) is set in both `data` and `aux` headers (`version_minor >= 1`, `N >= 1`, `total_nnz >= 1`):
+
+1. **Super-Row Shift (`b_shift`):** `aux` layout table field `reserved0` (`uint32` at byte offset `76..80`) stores `b_shift in 1..6` (`B = 1 << b_shift in {2, 4, 8, 16, 32, 64}`), with `(G << b_shift) <= 2^31 - 1`. When `flags & 0x40 == 0` (`v1.0`), `reserved0` MUST be `0`.
+2. **Physical Record Count (`N_phys`):** Stored rows `0 .. N - 1` are partitioned into `N_phys = ((N - 1) >> b_shift) + 1` physical Super-Rows `ps in 0 .. N_phys - 1` spanning stored rows `[ps << b_shift, min(N, (ps + 1) << b_shift))`.
+   - `aux` Sections `0` (`row_byte_len`), `1` (`cell_nnz`), and `2` (`cell_excess`) contain **`N_phys`** elements (reducing per-row metadata footprint by up to `64x` on sub-cellular spatial grids).
+   - `aux` Section `5` (`row_order`, when `has_row_order == 1`) continues to contain `N` elements.
+3. **Interleaved Segment Position Universe:** Within physical Super-Row `ps` and active segment `s`:
+   - `U_s = (seg_lo[s + 1] - seg_lo[s]) << b_shift`.
+   - Each local position ID `loc_id in [0, U_s)` encodes stored column `st_col = seg_lo[s] + (loc_id >> b_shift)` and sub-row offset `lr = loc_id & (B - 1)`, mapping to stored row `(ps << b_shift) + lr`.
+   - On the final Super-Row `ps = N_phys - 1`, readers MUST reject any `lr >= N - (ps << b_shift)`.

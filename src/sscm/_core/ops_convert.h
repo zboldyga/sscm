@@ -515,7 +515,7 @@ static int sscm_to_csr_indptr(
         memset(out_indptr, 0, sizeof(int64_t) * ((size_t)N_out + 1u));
         return SSCM_OK;
     }
-    if (!nz_only && !V->col_of_stored) {
+    if (!St->L.b_shift && !nz_only && !V->col_of_stored) {
         int64_t acc = 0;
         for (int64_t ro = 0; ro < N_out; ro++) {
             int64_t sr = sscm_view_stored_row(St, V, ro);
@@ -525,7 +525,7 @@ static int sscm_to_csr_indptr(
         return SSCM_OK;
     }
     int mono_chain = nz_only ? sscm_is_pos_monotone_chain(V) : 0;
-    if (mono_chain && !V->col_of_stored && N_out <= 4096) {
+    if (!St->L.b_shift && mono_chain && !V->col_of_stored && N_out <= 4096) {
         sscm_row_lut lut = {0};
         int64_t acc = 0;
         int all_fast = 1;
@@ -548,7 +548,7 @@ static int sscm_to_csr_indptr(
     if ((int64_t)nt > n_blocks) nt = (int)(n_blocks > 0 ? n_blocks : 1);
     sscm_csr_cnt_ctx ctx = {St, V, nz_only, mono_chain, block_rows, out_indptr + 1};
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_csr_cnt_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_csr_cnt_item_sr : sscm_csr_cnt_item, &ctx, &spec);
     if (rc != SSCM_OK) return rc;
     for (int64_t ro = 0; ro < N_out; ro++) out_indptr[ro + 1] += out_indptr[ro];
     return SSCM_OK;
@@ -570,7 +570,7 @@ static int sscm_to_csr_fill(
     if ((int64_t)nt > n_blocks) nt = (int)(n_blocks > 0 ? n_blocks : 1);
     sscm_csr_fill_ctx ctx = {St, V, nz_only, indptr, out_indices, idx_i64, out_data, out_kind, block_rows, 0};
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_csr_fill_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_csr_fill_item_sr : sscm_csr_fill_item, &ctx, &spec);
     int err = atomic_get32(&ctx.err);
     return (rc == 0 && err != 0) ? err : rc;
 }
@@ -832,7 +832,7 @@ static int sscm_to_csc_fill(
     if (block_rows > 32768) block_rows = 32768;
     int64_t n_blocks = (N_out + block_rows - 1) / block_rows;
 
-    int use_seek = (G_out <= 64 && !V->has_dup_cols);
+    int use_seek = (!St->L.b_shift && G_out <= 64 && !V->has_dup_cols);
     sscm_csc_seek_plan seek_plan;
     if (use_seek) sscm_build_csc_seek_plan(St, V, &seek_plan);
 
@@ -859,7 +859,7 @@ static int sscm_to_csc_fill(
             (int32_t)c0, (int32_t)c1, block_rows, blk_cnt, blk_cur,
             out_indices, idx_i64, out_data, out_kind, 0, 0
         };
-        rc = sscm_parallel_for(n_blocks, nt, sscm_csc_win_item, &ctx, &spec);
+        rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_csc_win_item_sr : sscm_csc_win_item, &ctx, &spec);
         int err = atomic_get32(&ctx.err);
         if (rc == SSCM_OK && err != 0) rc = err;
         if (rc != SSCM_OK) break;
@@ -876,7 +876,7 @@ static int sscm_to_csc_fill(
         if (mismatch) { rc = SSCM_ECORRUPT; break; }
 
         ctx.pass = 1;
-        rc = sscm_parallel_for(n_blocks, nt, sscm_csc_win_item, &ctx, &spec);
+        rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_csc_win_item_sr : sscm_csc_win_item, &ctx, &spec);
         err = atomic_get32(&ctx.err);
         if (rc == SSCM_OK && err != 0) rc = err;
         if (rc != SSCM_OK) break;
@@ -1132,12 +1132,12 @@ static int sscm_to_dense(
         if (block_rows < 32) block_rows = 32;
     }
     int64_t n_blocks = (N_out + block_rows - 1) / block_rows;
-    int use_seek = (G_out <= 64 && V->col_of_stored != NULL && !V->has_dup_cols && St->L.G > 128);
+    int use_seek = (!St->L.b_shift && G_out <= 64 && V->col_of_stored != NULL && !V->has_dup_cols && St->L.G > 128);
     sscm_csc_seek_plan seek_plan;
     if (use_seek) sscm_build_csc_seek_plan(St, V, &seek_plan);
     sscm_dense_ctx ctx = {St, V, use_seek, use_seek ? &seek_plan : NULL, out, out_kind, col_major, block_rows};
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    return sscm_parallel_for(n_blocks, nt, sscm_dense_item, &ctx, &spec);
+    return sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_dense_item_sr : sscm_dense_item, &ctx, &spec);
 }
 
 #endif /* SSCM_OPS_CONVERT_H */

@@ -1245,6 +1245,279 @@ static void sscm_merge_enc_stats(sscm_enc_stats *dst, const sscm_enc_stats *src)
     dst->n_ovf_entries += src->n_ovf_entries;
 }
 
+typedef struct {
+    const sscm_layout *L;
+    sscm_layout Lp;
+    int64_t nrows;
+    int64_t n_phys;
+    int64_t nnz_cap;
+    const void *indptr;
+    int indptr_i64;
+    const void *indices;
+    int indices_i64;
+    const void *data;
+    int data_kind;
+    const int64_t *src_rows;
+    int64_t block_phys;
+    uint32_t max_seg_u_phys;
+    uint8_t **chunk_bufs;
+    size_t *chunk_lens;
+    sscm_enc_stats *chunk_stats;
+    uint32_t *out_row_len;
+    uint32_t *out_cell_nnz;
+    uint64_t *out_cell_tot;
+    atomic_i32 err;
+} sscm_enc_csr_sr_ctx;
+
+static void sscm_enc_csr_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
+    sscm_enc_csr_sr_ctx *ctx = (sscm_enc_csr_sr_ctx *)vctx;
+    if (atomic_get32(&ctx->err)) return;
+    const sscm_layout *L = ctx->L;
+    const sscm_layout *Lp = &ctx->Lp;
+    const unsigned b_shift = L->b_shift;
+    const int64_t B = (int64_t)1 << b_shift;
+    const int32_t G = L->G;
+    const int64_t ps0 = blk * ctx->block_phys;
+    const int64_t ps1 = (ps0 + ctx->block_phys < ctx->n_phys) ? (ps0 + ctx->block_phys) : ctx->n_phys;
+
+    sscm_bw_t w = {NULL, 0u, 0u, 0};
+    sscm_bw_reserve(&w, 32768u);
+    size_t u_cap = (size_t)(ctx->max_seg_u_phys > 256u ? ctx->max_seg_u_phys : 256u);
+    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * u_cap);
+    size_t row_cap = 4096u;
+    uint64_t *kv = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
+    uint64_t *kv_tmp = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
+    uint32_t *ids_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
+    uint32_t *vals_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
+    if (w.err || !tmp_u32 || !kv || !kv_tmp || !ids_buf || !vals_buf) {
+        atomic_claim32(&ctx->err, SSCM_ENOMEM);
+        goto cleanup;
+    }
+
+    sscm_enc_stats *st = ctx->chunk_stats ? &ctx->chunk_stats[blk] : NULL;
+
+    for (int64_t ps = ps0; ps < ps1; ps++) {
+        int64_t ro_base = ps << b_shift;
+        int64_t b_cnt = (ctx->nrows - ro_base < B) ? (ctx->nrows - ro_base) : B;
+
+        size_t raw_tot = 0u;
+        for (int64_t lr = 0; lr < b_cnt; lr++) {
+            int64_t ro = ro_base + lr;
+            int64_t sr = ctx->src_rows ? ctx->src_rows[ro] : ro;
+            int64_t p0 = sscm_csr_ptr(ctx->indptr, ctx->indptr_i64, sr);
+            int64_t p1 = sscm_csr_ptr(ctx->indptr, ctx->indptr_i64, sr + 1);
+            if (p0 < 0 || p1 < p0 || p1 > ctx->nnz_cap) {
+                atomic_claim32(&ctx->err, SSCM_EINVAL);
+                goto cleanup;
+            }
+            raw_tot += (size_t)(p1 - p0);
+        }
+        if (raw_tot == 0u) {
+            ctx->out_row_len[ps] = 0u;
+            ctx->out_cell_nnz[ps] = 0u;
+            ctx->out_cell_tot[ps] = 0ULL;
+            continue;
+        }
+        if (raw_tot > row_cap) {
+            size_t nc = raw_tot + (raw_tot >> 1) + 64u;
+            uint64_t *nkv = (uint64_t *)realloc(kv, sizeof(uint64_t) * nc);
+            uint64_t *nkvt = (uint64_t *)realloc(kv_tmp, sizeof(uint64_t) * nc);
+            uint32_t *nids = (uint32_t *)realloc(ids_buf, sizeof(uint32_t) * nc);
+            uint32_t *nvals = (uint32_t *)realloc(vals_buf, sizeof(uint32_t) * nc);
+            if (!nkv || !nkvt || !nids || !nvals) {
+                if (nkv) kv = nkv;
+                if (nkvt) kv_tmp = nkvt;
+                if (nids) ids_buf = nids;
+                if (nvals) vals_buf = nvals;
+                atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                goto cleanup;
+            }
+            kv = nkv;
+            kv_tmp = nkvt;
+            ids_buf = nids;
+            vals_buf = nvals;
+            row_cap = nc;
+        }
+
+        uint32_t m = 0u;
+        for (int64_t lr = 0; lr < b_cnt; lr++) {
+            int64_t ro = ro_base + lr;
+            int64_t sr = ctx->src_rows ? ctx->src_rows[ro] : ro;
+            int64_t p0 = sscm_csr_ptr(ctx->indptr, ctx->indptr_i64, sr);
+            int64_t p1 = sscm_csr_ptr(ctx->indptr, ctx->indptr_i64, sr + 1);
+            for (int64_t p = p0; p < p1; p++) {
+                int64_t src_col = sscm_csr_col(ctx->indices, ctx->indices_i64, p);
+                if (src_col < 0 || src_col >= G) {
+                    atomic_claim32(&ctx->err, SSCM_EINVAL);
+                    goto cleanup;
+                }
+                uint32_t v = 0u;
+                int rc = sscm_read_count_entry(ctx->data, ctx->data_kind, p, &v);
+                if (rc != SSCM_OK) {
+                    atomic_claim32(&ctx->err, rc);
+                    goto cleanup;
+                }
+                if (v == 0u) continue;
+                uint32_t st_col = (uint32_t)L->stored_of_src[src_col];
+                uint32_t pcol = (st_col << b_shift) | (uint32_t)lr;
+                kv[m++] = ((uint64_t)pcol << 32) | (uint64_t)v;
+            }
+        }
+        if (m == 0u) {
+            ctx->out_row_len[ps] = 0u;
+            ctx->out_cell_nnz[ps] = 0u;
+            ctx->out_cell_tot[ps] = 0ULL;
+            continue;
+        }
+        sscm_sort_kv64(kv, kv_tmp, m);
+        {
+            int rc = sscm_dedup_kv64(kv, m, &m);
+            if (rc != SSCM_OK) {
+                atomic_claim32(&ctx->err, rc);
+                goto cleanup;
+            }
+        }
+        uint64_t rtot = 0ULL;
+        for (uint32_t i = 0; i < m; i++) rtot += (kv[i] & 0xFFFFFFFFULL);
+
+        uint32_t rec_bytes = 0u;
+        int rc = sscm_encode_row_from_sorted_st(Lp, kv, m, &w, ids_buf, vals_buf, tmp_u32, st, &rec_bytes);
+        if (rc != SSCM_OK) {
+            atomic_claim32(&ctx->err, rc);
+            goto cleanup;
+        }
+        ctx->out_row_len[ps] = rec_bytes;
+        ctx->out_cell_nnz[ps] = m;
+        ctx->out_cell_tot[ps] = rtot;
+        if (sscm_job_stop_often(sc)) goto cleanup;
+    }
+
+    ctx->chunk_bufs[blk] = w.buf;
+    ctx->chunk_lens[blk] = w.pos >> 3;
+    w.buf = NULL;
+
+cleanup:
+    free(w.buf);
+    free(tmp_u32);
+    free(kv);
+    free(kv_tmp);
+    free(ids_buf);
+    free(vals_buf);
+}
+
+static int sscm_encode_csr_payload_sr(
+    const sscm_layout *L,
+    int64_t nrows, int64_t nnz_cap,
+    const void *indptr, int indptr_i64,
+    const void *indices, int indices_i64,
+    const void *data, int data_kind,
+    const int64_t *src_rows,
+    int nthreads,
+    uint8_t **out_payload, size_t *out_payload_len,
+    uint32_t *out_row_len,
+    uint32_t *out_cell_nnz,
+    uint64_t *out_cell_tot,
+    sscm_enc_stats *out_stats
+) {
+    *out_payload = NULL;
+    *out_payload_len = 0u;
+    if (nrows < 0 || nnz_cap < 0) return SSCM_EINVAL;
+    const unsigned b_shift = L->b_shift;
+    const int64_t n_phys = sscm_calc_n_phys(nrows, b_shift);
+    if (nrows == 0 || L->S == 0) {
+        if (n_phys > 0) {
+            memset(out_row_len, 0, sizeof(uint32_t) * (size_t)n_phys);
+            memset(out_cell_nnz, 0, sizeof(uint32_t) * (size_t)n_phys);
+            memset(out_cell_tot, 0, sizeof(uint64_t) * (size_t)n_phys);
+        }
+        return SSCM_OK;
+    }
+
+    int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
+    int64_t block_phys = 512;
+    if (n_phys / block_phys < (int64_t)nt * 2) {
+        block_phys = n_phys / ((int64_t)nt * 4);
+        if (block_phys < 16) block_phys = 16;
+    }
+    int64_t n_blocks = (n_phys + block_phys - 1) / block_phys;
+
+    sscm_enc_csr_sr_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.L = L;
+    ctx.Lp = *L;
+    ctx.Lp.b_shift = 0u;
+    uint32_t max_u_phys = 0u;
+    for (int i = 0; i <= L->S; i++) ctx.Lp.seg_lo[i] = L->seg_lo[i] << b_shift;
+    for (int s = 0; s < L->S; s++) {
+        uint32_t u = (uint32_t)(ctx.Lp.seg_lo[s + 1] - ctx.Lp.seg_lo[s]);
+        if (u > max_u_phys) max_u_phys = u;
+    }
+    ctx.nrows = nrows;
+    ctx.n_phys = n_phys;
+    ctx.nnz_cap = nnz_cap;
+    ctx.indptr = indptr;
+    ctx.indptr_i64 = indptr_i64;
+    ctx.indices = indices;
+    ctx.indices_i64 = indices_i64;
+    ctx.data = data;
+    ctx.data_kind = data_kind;
+    ctx.src_rows = src_rows;
+    ctx.block_phys = block_phys;
+    ctx.max_seg_u_phys = max_u_phys;
+    ctx.out_row_len = out_row_len;
+    ctx.out_cell_nnz = out_cell_nnz;
+    ctx.out_cell_tot = out_cell_tot;
+    ctx.chunk_bufs = (uint8_t **)calloc((size_t)n_blocks, sizeof(uint8_t *));
+    ctx.chunk_lens = (size_t *)calloc((size_t)n_blocks, sizeof(size_t));
+    if (out_stats) ctx.chunk_stats = (sscm_enc_stats *)calloc((size_t)n_blocks, sizeof(sscm_enc_stats));
+    if (!ctx.chunk_bufs || !ctx.chunk_lens || (out_stats && !ctx.chunk_stats)) {
+        free(ctx.chunk_bufs);
+        free(ctx.chunk_lens);
+        free(ctx.chunk_stats);
+        return SSCM_ENOMEM;
+    }
+
+    int rc = sscm_parallel_for(n_blocks, nt, sscm_enc_csr_sr_item, &ctx, NULL);
+    int err = atomic_get32(&ctx.err);
+    if (rc == 0 && err != 0) rc = err;
+
+    if (rc == 0) {
+        size_t total = 0u;
+        for (int64_t b = 0; b < n_blocks; b++) {
+            if (ctx.chunk_lens[b] > (~(size_t)0) - total) {
+                rc = SSCM_ENOMEM;
+                break;
+            }
+            total += ctx.chunk_lens[b];
+            if (out_stats) sscm_merge_enc_stats(out_stats, &ctx.chunk_stats[b]);
+        }
+        if (rc == 0 && total > 0u) {
+            uint8_t *cat = (uint8_t *)malloc(total);
+            if (!cat) {
+                rc = SSCM_ENOMEM;
+            } else {
+                size_t off = 0u;
+                for (int64_t b = 0; b < n_blocks; b++) {
+                    if (ctx.chunk_lens[b] > 0u) {
+                        memcpy(cat + off, ctx.chunk_bufs[b], ctx.chunk_lens[b]);
+                        off += ctx.chunk_lens[b];
+                    }
+                    free(ctx.chunk_bufs[b]);
+                    ctx.chunk_bufs[b] = NULL;
+                }
+                *out_payload = cat;
+                *out_payload_len = total;
+            }
+        }
+    }
+
+    for (int64_t b = 0; b < n_blocks; b++) free(ctx.chunk_bufs[b]);
+    free(ctx.chunk_bufs);
+    free(ctx.chunk_lens);
+    free(ctx.chunk_stats);
+    return rc;
+}
+
 static int sscm_encode_csr_payload(
     const sscm_layout *L,
     int64_t nrows, int64_t nnz_cap,
@@ -1259,6 +1532,12 @@ static int sscm_encode_csr_payload(
     uint64_t *out_cell_tot,
     sscm_enc_stats *out_stats
 ) {
+    if (L->b_shift > 0u) {
+        return sscm_encode_csr_payload_sr(
+            L, nrows, nnz_cap, indptr, indptr_i64, indices, indices_i64, data, data_kind,
+            src_rows, nthreads, out_payload, out_payload_len, out_row_len, out_cell_nnz, out_cell_tot, out_stats
+        );
+    }
     *out_payload = NULL;
     *out_payload_len = 0u;
     if (nrows < 0 || nnz_cap < 0) return SSCM_EINVAL;
@@ -1362,10 +1641,11 @@ static void sscm_write_stream_header(
 ) {
     memset(hdr, 0, SSCM_HEADER_BYTES);
     memcpy(hdr, magic, 8u);
+    uint16_t vmin = (flags & SSCM_FLAG_SUPERROW) ? 1u : SSCM_VERSION_MINOR;
     hdr[8] = (uint8_t)(SSCM_VERSION_MAJOR & 0xFFu);
     hdr[9] = (uint8_t)((SSCM_VERSION_MAJOR >> 8) & 0xFFu);
-    hdr[10] = (uint8_t)(SSCM_VERSION_MINOR & 0xFFu);
-    hdr[11] = (uint8_t)((SSCM_VERSION_MINOR >> 8) & 0xFFu);
+    hdr[10] = (uint8_t)(vmin & 0xFFu);
+    hdr[11] = (uint8_t)((vmin >> 8) & 0xFFu);
     hdr[12] = 1u; /* little-endian */
     hdr[13] = S;
     hdr[14] = ndense;
@@ -1409,6 +1689,7 @@ static int sscm_frame_data_chunks(
     memset(buf + off, 0, SSCM_PAD);
 
     uint8_t flags = L->pos_mode ? SSCM_FLAG_POS_MODE : 0u;
+    if (L->b_shift > 0u && n_rows > 0ULL && total_nnz > 0ULL) flags |= SSCM_FLAG_SUPERROW;
     sscm_write_stream_header(buf, SSCM_MAGIC_DATA, (uint8_t)L->S, (uint8_t)L->ndense, flags,
                              n_rows, (uint64_t)L->G, total_nnz, buf + SSCM_HEADER_BYTES, (uint64_t)payload_bytes);
     *out_buf = buf;
@@ -1420,9 +1701,9 @@ static int sscm_frame_data_chunks(
 static int sscm_build_aux(
     const sscm_layout *L,
     int64_t N, uint64_t total_nnz,
-    const uint32_t *row_byte_len,   /* [N] */
-    const uint32_t *cell_nnz,       /* [N] */
-    const uint64_t *cell_total,     /* [N] */
+    const uint32_t *row_byte_len,   /* [n_phys] */
+    const uint32_t *cell_nnz,       /* [n_phys] */
+    const uint64_t *cell_total,     /* [n_phys] */
     const uint64_t *gene_nnz_st,    /* [G] */
     const int64_t *row_order,       /* [N] or NULL */
     uint8_t **out_aux, size_t *out_aux_len
@@ -1430,11 +1711,15 @@ static int sscm_build_aux(
     *out_aux = NULL;
     *out_aux_len = 0u;
     const int32_t G = L->G;
+    const unsigned b_shift = (L->b_shift > 0u && N > 0 && total_nnz > 0ULL) ? L->b_shift : 0u;
+    const int64_t n_phys = sscm_calc_n_phys(N, b_shift);
 
     uint8_t *sec_buf[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
     size_t sec_len[6] = {0, 0, 0, 0, 0, 0};
     uint32_t *tmp = NULL;
-    size_t max_ng = (size_t)((N > G ? N : G) > 0 ? (N > G ? N : G) : 1);
+    size_t max_ng = (size_t)(n_phys > G ? n_phys : G);
+    if ((size_t)N > max_ng) max_ng = (size_t)N;
+    if (max_ng == 0u) max_ng = 1u;
     tmp = (uint32_t *)malloc(sizeof(uint32_t) * max_ng);
     if (!tmp) return SSCM_ENOMEM;
 
@@ -1442,34 +1727,44 @@ static int sscm_build_aux(
     uint8_t flags = 0u;
     if (L->pos_mode) flags |= SSCM_FLAG_POS_MODE;
     if (L->gene_nnz_exact) flags |= SSCM_FLAG_GENE_NNZ_EXACT;
+    if (b_shift > 0u) flags |= SSCM_FLAG_SUPERROW;
 
-    /* Sec 0: row_byte_len */
-    rc = sscm_pack_u32(row_byte_len, N, &sec_buf[0], &sec_len[0]);
-    if (rc != SSCM_OK) goto fail;
-
-    /* Sec 1: cell_nnz */
-    rc = sscm_pack_u32(cell_nnz, N, &sec_buf[1], &sec_len[1]);
-    if (rc != SSCM_OK) goto fail;
-
-    /* Sec 2: cell_excess = cell_total - cell_nnz */
-    int exc_u64 = 0;
-    for (int64_t r = 0; r < N; r++) {
-        if (cell_total[r] < (uint64_t)cell_nnz[r]) { rc = SSCM_EINVAL; goto fail; }
-        uint64_t ex = cell_total[r] - (uint64_t)cell_nnz[r];
-        if (ex > 0xFFFFFFFFULL) { exc_u64 = 1; break; }
-        tmp[r] = (uint32_t)ex;
-    }
-    if (exc_u64) {
-        flags |= SSCM_FLAG_CELL_EXC_U64;
-        sec_len[2] = (size_t)N * 8u;
-        sec_buf[2] = (uint8_t *)malloc(sec_len[2] > 0u ? sec_len[2] : 1u);
-        if (!sec_buf[2]) { rc = SSCM_ENOMEM; goto fail; }
-        for (int64_t r = 0; r < N; r++) {
-            store_u64_le(sec_buf[2] + (size_t)r * 8u, cell_total[r] - (uint64_t)cell_nnz[r]);
+    if (total_nnz == 0ULL && L->b_shift > 0u) {
+        /* All-zero store falls back to v1.0 (`b_shift == 0`, `n_phys == N`): pack `N` zeros safely */
+        if (n_phys > 0) memset(tmp, 0, sizeof(uint32_t) * (size_t)n_phys);
+        for (int sec = 0; sec < 3; sec++) {
+            rc = sscm_pack_u32(tmp, n_phys, &sec_buf[sec], &sec_len[sec]);
+            if (rc != SSCM_OK) goto fail;
         }
     } else {
-        rc = sscm_pack_u32(tmp, N, &sec_buf[2], &sec_len[2]);
+        /* Sec 0: row_byte_len (`[n_phys]`) */
+        rc = sscm_pack_u32(row_byte_len, n_phys, &sec_buf[0], &sec_len[0]);
         if (rc != SSCM_OK) goto fail;
+
+        /* Sec 1: cell_nnz (`[n_phys]`) */
+        rc = sscm_pack_u32(cell_nnz, n_phys, &sec_buf[1], &sec_len[1]);
+        if (rc != SSCM_OK) goto fail;
+
+        /* Sec 2: cell_excess = cell_total - cell_nnz (`[n_phys]`) */
+        int exc_u64 = 0;
+        for (int64_t r = 0; r < n_phys; r++) {
+            if (cell_total[r] < (uint64_t)cell_nnz[r]) { rc = SSCM_EINVAL; goto fail; }
+            uint64_t ex = cell_total[r] - (uint64_t)cell_nnz[r];
+            if (ex > 0xFFFFFFFFULL) { exc_u64 = 1; break; }
+            tmp[r] = (uint32_t)ex;
+        }
+        if (exc_u64) {
+            flags |= SSCM_FLAG_CELL_EXC_U64;
+            sec_len[2] = (size_t)n_phys * 8u;
+            sec_buf[2] = (uint8_t *)malloc(sec_len[2] > 0u ? sec_len[2] : 1u);
+            if (!sec_buf[2]) { rc = SSCM_ENOMEM; goto fail; }
+            for (int64_t r = 0; r < n_phys; r++) {
+                store_u64_le(sec_buf[2] + (size_t)r * 8u, cell_total[r] - (uint64_t)cell_nnz[r]);
+            }
+        } else {
+            rc = sscm_pack_u32(tmp, n_phys, &sec_buf[2], &sec_len[2]);
+            if (rc != SSCM_OK) goto fail;
+        }
     }
 
     /* Sec 3: gene_nnz_st */
@@ -1521,7 +1816,7 @@ static int sscm_build_aux(
     store_u32_le(atab + 0, (uint32_t)L->RG);
     store_u32_le(atab + 4, (uint32_t)L->band);
     store_u32_le(atab + 8, L->max_value);
-    store_u32_le(atab + 12, 0u);
+    store_u32_le(atab + 12, (uint32_t)b_shift);
     for (int i = 0; i <= L->S; i++) store_u32_le(atab + 16 + 4 * i, (uint32_t)L->seg_lo[i]);
     for (int s = 0; s < L->S; s++) {
         atab[276 + s] = L->wm[s];
@@ -1654,6 +1949,76 @@ static void sscm_scan_sub_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     if (slot < ctx->n_slots && lmax > ctx->slot_max[slot]) ctx->slot_max[slot] = lmax;
 }
 
+static void sscm_scan_sub_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
+    sscm_scan_sub_ctx *ctx = (sscm_scan_sub_ctx *)vctx;
+    const sscm_store *St = ctx->St;
+    const unsigned b_shift = St->L.b_shift;
+    const int32_t G = St->L.G;
+    const int slot = sc->slot;
+    uint64_t *gnnz = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gnnz + (size_t)slot * (size_t)G) : NULL;
+    uint64_t *gsum = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gsum + (size_t)slot * (size_t)G) : NULL;
+    uint32_t lmax = 0u;
+
+    int64_t r0 = blk * ctx->block_rows;
+    int64_t r1 = (r0 + ctx->block_rows < ctx->n_out_rows) ? (r0 + ctx->block_rows) : ctx->n_out_rows;
+
+    if (!ctx->st_rows) {
+        /* Full-store scan: `r0..r1` indexes physical Super-Rows `0..St->n_phys_rows` directly! */
+        for (int64_t ps = r0; ps < r1; ps++) {
+            sscm_rec R;
+            const uint8_t *buf = sscm_rec_open_sr(St, ps, ctx->want_mask, &R);
+            uint64_t mk = R.seg_mask & ctx->want_mask;
+            for (; mk; mk &= mk - 1ULL) {
+                int s = ctz64(mk);
+                uint32_t glo = (uint32_t)St->L.seg_lo[s];
+                uint32_t U = sscm_seg_u(St, s) << b_shift;
+                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+                for (uint32_t j = 0; j < m; j++) {
+                    uint32_t sid = glo + (sc->ids[j] >> b_shift);
+                    if (ctx->keep_col && !ctx->keep_col[sid]) continue;
+                    uint32_t v = sc->vals[j];
+                    if (v > lmax) lmax = v;
+                    if (gnnz) {
+                        gnnz[sid]++;
+                        gsum[sid] += v;
+                    } else {
+                        atomic_add64((atomic_i64 *)&ctx->shared_gnnz[sid], 1);
+                        atomic_add64((atomic_i64 *)&ctx->shared_gsum[sid], (int64_t)v);
+                    }
+                }
+            }
+            if (sscm_job_stop_often(sc)) break;
+        }
+    } else {
+        sscm_sr_cache cache;
+        sscm_sr_cache_init(&cache);
+        for (int64_t ro = r0; ro < r1; ro++) {
+            int64_t sr = ctx->st_rows[ro];
+            int share = (ro + 1 < r1) && ((ctx->st_rows[ro + 1] >> b_shift) == (sr >> b_shift));
+            const int32_t *sids = NULL;
+            const uint32_t *vals = NULL;
+            uint32_t m = 0u;
+            if (sscm_sr_get_row(&cache, St, sr, ctx->want_mask, 1, share, sc, &sids, &vals, &m) != SSCM_OK) break;
+            for (uint32_t j = 0; j < m; j++) {
+                uint32_t sid = (uint32_t)sids[j];
+                if (ctx->keep_col && !ctx->keep_col[sid]) continue;
+                uint32_t v = vals[j];
+                if (v > lmax) lmax = v;
+                if (gnnz) {
+                    gnnz[sid]++;
+                    gsum[sid] += v;
+                } else {
+                    atomic_add64((atomic_i64 *)&ctx->shared_gnnz[sid], 1);
+                    atomic_add64((atomic_i64 *)&ctx->shared_gsum[sid], (int64_t)v);
+                }
+            }
+            if (sscm_job_stop_often(sc)) break;
+        }
+        sscm_sr_cache_free(&cache);
+    }
+    if (slot < ctx->n_slots && lmax > ctx->slot_max[slot]) ctx->slot_max[slot] = lmax;
+}
+
 static int sscm_scan_store_subset(
     const sscm_store *St,
     const int64_t *st_rows, int64_t n_out_rows,
@@ -1665,13 +2030,15 @@ static int sscm_scan_store_subset(
 ) {
     *out_max_val = 0u;
     if (n_out_rows <= 0 || St->total_nnz == 0ULL || want_mask == 0ULL) return SSCM_OK;
+    const int is_sr = (St->L.b_shift > 0u);
+    const int64_t n_iter = (is_sr && !st_rows) ? St->n_phys_rows : n_out_rows;
     int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
-    int64_t block_rows = 1024;
-    if (n_out_rows / block_rows < (int64_t)nt * 2) {
-        block_rows = n_out_rows / ((int64_t)nt * 4);
-        if (block_rows < 64) block_rows = 64;
+    int64_t block_rows = is_sr && !st_rows ? 512 : 1024;
+    if (n_iter / block_rows < (int64_t)nt * 2) {
+        block_rows = n_iter / ((int64_t)nt * 4);
+        if (block_rows < 32) block_rows = 32;
     }
-    int64_t n_blocks = (n_out_rows + block_rows - 1) / block_rows;
+    int64_t n_blocks = (n_iter + block_rows - 1) / block_rows;
     int n_slots = nt + 2;
     int32_t G = St->L.G;
     size_t hist_elems = (size_t)n_slots * (size_t)(G > 0 ? G : 1);
@@ -1681,7 +2048,7 @@ static int sscm_scan_store_subset(
     memset(&ctx, 0, sizeof(ctx));
     ctx.St = St;
     ctx.st_rows = st_rows;
-    ctx.n_out_rows = n_out_rows;
+    ctx.n_out_rows = n_iter;
     ctx.keep_col = keep_col;
     ctx.want_mask = want_mask;
     ctx.block_rows = block_rows;
@@ -1704,7 +2071,7 @@ static int sscm_scan_store_subset(
     }
 
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_scan_sub_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, is_sr ? sscm_scan_sub_sr_item : sscm_scan_sub_item, &ctx, &spec);
     if (rc == 0) {
         for (int s = 0; s < n_slots; s++) {
             if (ctx.slot_max[s] > *out_max_val) *out_max_val = ctx.slot_max[s];
@@ -1878,6 +2245,308 @@ cleanup:
     free(tmp_u32);
 }
 
+typedef struct {
+    const sscm_store *St;
+    const sscm_layout *DstL;
+    sscm_layout DstLp;
+    const int64_t *st_rows;
+    int64_t n_out_rows;
+    int64_t n_dst_phys;
+    const int32_t *new_st_of_old;
+    const int64_t *dup_ptr;
+    const int32_t *dup_new_st;
+    uint64_t want_mask;
+    int64_t block_phys;
+    uint32_t dst_max_u_phys;
+    uint8_t **chunk_bufs;
+    size_t *chunk_lens;
+    uint32_t *out_row_len;
+    uint32_t *out_cell_nnz;
+    uint64_t *out_cell_tot;
+    atomic_i32 err;
+} sscm_transcode_sr_ctx;
+
+static int sscm_tr_grow_bufs(
+    size_t need, size_t *row_cap,
+    uint64_t **kv, uint64_t **kv_tmp, uint32_t **ids_buf, uint32_t **vals_buf
+) {
+    if (need <= *row_cap) return SSCM_OK;
+    size_t nc = need + (need >> 1) + 64u;
+    uint64_t *nkv = (uint64_t *)realloc(*kv, sizeof(uint64_t) * nc);
+    uint64_t *nkvt = (uint64_t *)realloc(*kv_tmp, sizeof(uint64_t) * nc);
+    uint32_t *nids = (uint32_t *)realloc(*ids_buf, sizeof(uint32_t) * nc);
+    uint32_t *nvals = (uint32_t *)realloc(*vals_buf, sizeof(uint32_t) * nc);
+    if (nkv) *kv = nkv;
+    if (nkvt) *kv_tmp = nkvt;
+    if (nids) *ids_buf = nids;
+    if (nvals) *vals_buf = nvals;
+    if (!nkv || !nkvt || !nids || !nvals) return SSCM_ENOMEM;
+    *row_cap = nc;
+    return SSCM_OK;
+}
+
+static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
+    sscm_transcode_sr_ctx *ctx = (sscm_transcode_sr_ctx *)vctx;
+    if (atomic_get32(&ctx->err)) return;
+    const sscm_store *St = ctx->St;
+    const sscm_layout *DstL = ctx->DstL;
+    const sscm_layout *DstLp = &ctx->DstLp;
+    const unsigned src_b = St->L.b_shift;
+    const unsigned dst_b = DstL->b_shift;
+    const int64_t dst_B = (int64_t)1 << dst_b;
+    const int64_t ps0 = blk * ctx->block_phys;
+    const int64_t ps1 = (ps0 + ctx->block_phys < ctx->n_dst_phys) ? (ps0 + ctx->block_phys) : ctx->n_dst_phys;
+
+    sscm_bw_t w = {NULL, 0u, 0u, 0};
+    sscm_bw_reserve(&w, 32768u);
+    size_t row_cap = 4096u;
+    size_t u_cap = (size_t)(ctx->dst_max_u_phys > 256u ? ctx->dst_max_u_phys : 256u);
+    uint64_t *kv = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
+    uint64_t *kv_tmp = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
+    uint32_t *ids_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
+    uint32_t *vals_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
+    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * u_cap);
+    sscm_sr_cache cache;
+    sscm_sr_cache_init(&cache);
+
+    if (w.err || !kv || !kv_tmp || !ids_buf || !vals_buf || !tmp_u32) {
+        atomic_claim32(&ctx->err, SSCM_ENOMEM);
+        goto cleanup;
+    }
+
+    for (int64_t ps = ps0; ps < ps1; ps++) {
+        int64_t ro_base = ps << dst_b;
+        int64_t b_cnt = (ctx->n_out_rows - ro_base < dst_B) ? (ctx->n_out_rows - ro_base) : dst_B;
+        uint32_t m_out = 0u;
+        uint64_t rtot = 0ULL;
+        int sorted = (dst_b == 0u);
+        int32_t prev_key = -1;
+
+        for (int64_t lr = 0; lr < b_cnt; lr++) {
+            int64_t ro = ro_base + lr;
+            int64_t sr = ctx->st_rows ? ctx->st_rows[ro] : (St->stored_of_row ? St->stored_of_row[ro] : ro);
+
+            if (src_b == 0u) {
+                sscm_rec R;
+                const uint8_t *buf = sscm_rec_open_mask(St, sr, ctx->want_mask, &R);
+                uint64_t mk = R.seg_mask & ctx->want_mask;
+                for (; mk; mk &= mk - 1ULL) {
+                    int s = ctz64(mk);
+                    uint32_t glo = (uint32_t)St->L.seg_lo[s];
+                    uint32_t U = sscm_seg_u(St, s);
+                    uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+                    for (uint32_t j = 0; j < m; j++) {
+                        uint32_t old_sid = glo + sc->ids[j];
+                        uint32_t v = sc->vals[j];
+                        if (ctx->dup_ptr) {
+                            int64_t d0 = ctx->dup_ptr[old_sid], d1 = ctx->dup_ptr[old_sid + 1];
+                            if (d0 >= d1) continue;
+                            if (sscm_tr_grow_bufs((size_t)m_out + (size_t)(d1 - d0), &row_cap,
+                                                  &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                                atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                                goto cleanup;
+                            }
+                            for (int64_t d = d0; d < d1; d++) {
+                                uint32_t pcol = ((uint32_t)ctx->dup_new_st[d] << dst_b) | (uint32_t)lr;
+                                if ((int32_t)pcol <= prev_key) sorted = 0;
+                                prev_key = (int32_t)pcol;
+                                kv[m_out++] = ((uint64_t)pcol << 32) | (uint64_t)v;
+                                rtot += v;
+                            }
+                        } else {
+                            int32_t nst = ctx->new_st_of_old[old_sid];
+                            if (nst < 0) continue;
+                            if (sscm_tr_grow_bufs((size_t)m_out + 1u, &row_cap,
+                                                  &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                                atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                                goto cleanup;
+                            }
+                            uint32_t pcol = ((uint32_t)nst << dst_b) | (uint32_t)lr;
+                            if ((int32_t)pcol <= prev_key) sorted = 0;
+                            prev_key = (int32_t)pcol;
+                            kv[m_out++] = ((uint64_t)pcol << 32) | (uint64_t)v;
+                            rtot += v;
+                        }
+                    }
+                }
+            } else {
+                int64_t next_ro = ro + 1;
+                int share = 0;
+                if (next_ro < ro_base + b_cnt || next_ro < ps1 * dst_B) {
+                    if (next_ro < ctx->n_out_rows) {
+                        int64_t next_sr = ctx->st_rows ? ctx->st_rows[next_ro]
+                                                       : (St->stored_of_row ? St->stored_of_row[next_ro] : next_ro);
+                        share = ((next_sr >> src_b) == (sr >> src_b));
+                    }
+                }
+                const int32_t *sids = NULL;
+                const uint32_t *vals = NULL;
+                uint32_t m = 0u;
+                int rc = sscm_sr_get_row(&cache, St, sr, ctx->want_mask, 1, share, sc, &sids, &vals, &m);
+                if (rc != SSCM_OK) {
+                    atomic_claim32(&ctx->err, rc);
+                    goto cleanup;
+                }
+                for (uint32_t j = 0; j < m; j++) {
+                    uint32_t old_sid = (uint32_t)sids[j];
+                    uint32_t v = vals[j];
+                    if (ctx->dup_ptr) {
+                        int64_t d0 = ctx->dup_ptr[old_sid], d1 = ctx->dup_ptr[old_sid + 1];
+                        if (d0 >= d1) continue;
+                        if (sscm_tr_grow_bufs((size_t)m_out + (size_t)(d1 - d0), &row_cap,
+                                              &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                            atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                            goto cleanup;
+                        }
+                        for (int64_t d = d0; d < d1; d++) {
+                            uint32_t pcol = ((uint32_t)ctx->dup_new_st[d] << dst_b) | (uint32_t)lr;
+                            if ((int32_t)pcol <= prev_key) sorted = 0;
+                            prev_key = (int32_t)pcol;
+                            kv[m_out++] = ((uint64_t)pcol << 32) | (uint64_t)v;
+                            rtot += v;
+                        }
+                    } else {
+                        int32_t nst = ctx->new_st_of_old[old_sid];
+                        if (nst < 0) continue;
+                        if (sscm_tr_grow_bufs((size_t)m_out + 1u, &row_cap,
+                                              &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                            atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                            goto cleanup;
+                        }
+                        uint32_t pcol = ((uint32_t)nst << dst_b) | (uint32_t)lr;
+                        if ((int32_t)pcol <= prev_key) sorted = 0;
+                        prev_key = (int32_t)pcol;
+                        kv[m_out++] = ((uint64_t)pcol << 32) | (uint64_t)v;
+                        rtot += v;
+                    }
+                }
+            }
+        }
+
+        if (m_out == 0u) {
+            ctx->out_row_len[ps] = 0u;
+            ctx->out_cell_nnz[ps] = 0u;
+            ctx->out_cell_tot[ps] = 0ULL;
+            continue;
+        }
+        if (!sorted) sscm_sort_kv64(kv, kv_tmp, m_out);
+        uint32_t rec_bytes = 0u;
+        int rc = sscm_encode_row_from_sorted_st(DstLp, kv, m_out, &w, ids_buf, vals_buf, tmp_u32, NULL, &rec_bytes);
+        if (rc != SSCM_OK) {
+            atomic_claim32(&ctx->err, rc);
+            goto cleanup;
+        }
+        ctx->out_row_len[ps] = rec_bytes;
+        ctx->out_cell_nnz[ps] = m_out;
+        ctx->out_cell_tot[ps] = rtot;
+        if (sscm_job_stop_often(sc)) goto cleanup;
+    }
+
+    if (cache.corrupt) {
+        atomic_claim32(&ctx->err, SSCM_ECORRUPT);
+        goto cleanup;
+    }
+    ctx->chunk_bufs[blk] = w.buf;
+    ctx->chunk_lens[blk] = w.pos >> 3;
+    w.buf = NULL;
+
+cleanup:
+    sscm_sr_cache_free(&cache);
+    free(w.buf);
+    free(kv);
+    free(kv_tmp);
+    free(ids_buf);
+    free(vals_buf);
+    free(tmp_u32);
+}
+
+static int sscm_transcode_rows_sr(
+    const sscm_store *St,
+    const sscm_layout *DstL,
+    const int64_t *st_rows, int64_t n_out_rows,
+    const int32_t *new_st_of_old,
+    const int64_t *dup_ptr, const int32_t *dup_new_st,
+    uint64_t want_mask,
+    int nthreads,
+    uint8_t **out_framed_data, size_t *out_framed_len,
+    uint32_t *out_row_len,
+    uint32_t *out_cell_nnz,
+    uint64_t *out_cell_tot
+) {
+    *out_framed_data = NULL;
+    *out_framed_len = 0u;
+    if (n_out_rows < 0) return SSCM_EINVAL;
+    const unsigned dst_b = DstL->b_shift;
+    const int64_t n_dst_phys = sscm_calc_n_phys(n_out_rows, dst_b);
+    if (n_out_rows == 0 || DstL->S == 0 || St->total_nnz == 0ULL || want_mask == 0ULL) {
+        if (n_dst_phys > 0) {
+            memset(out_row_len, 0, sizeof(uint32_t) * (size_t)n_dst_phys);
+            memset(out_cell_nnz, 0, sizeof(uint32_t) * (size_t)n_dst_phys);
+            memset(out_cell_tot, 0, sizeof(uint64_t) * (size_t)n_dst_phys);
+        }
+        return sscm_frame_data_chunks(DstL, (uint64_t)n_out_rows, 0ULL, NULL, NULL, 0u,
+                                      out_framed_data, out_framed_len);
+    }
+
+    int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
+    int64_t block_phys = (dst_b > 0u) ? 512 : 1024;
+    if (n_dst_phys / block_phys < (int64_t)nt * 2) {
+        block_phys = n_dst_phys / ((int64_t)nt * 4);
+        if (block_phys < 16) block_phys = 16;
+    }
+    int64_t n_blocks = (n_dst_phys + block_phys - 1) / block_phys;
+
+    sscm_transcode_sr_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.St = St;
+    ctx.DstL = DstL;
+    ctx.DstLp = *DstL;
+    ctx.DstLp.b_shift = 0u;
+    uint32_t dst_max_u_phys = 0u;
+    for (int i = 0; i <= DstL->S; i++) ctx.DstLp.seg_lo[i] = DstL->seg_lo[i] << dst_b;
+    for (int s = 0; s < DstL->S; s++) {
+        uint32_t u = (uint32_t)(ctx.DstLp.seg_lo[s + 1] - ctx.DstLp.seg_lo[s]);
+        if (u > dst_max_u_phys) dst_max_u_phys = u;
+    }
+    ctx.st_rows = st_rows;
+    ctx.n_out_rows = n_out_rows;
+    ctx.n_dst_phys = n_dst_phys;
+    ctx.new_st_of_old = new_st_of_old;
+    ctx.dup_ptr = dup_ptr;
+    ctx.dup_new_st = dup_new_st;
+    ctx.want_mask = want_mask;
+    ctx.block_phys = block_phys;
+    ctx.dst_max_u_phys = dst_max_u_phys;
+    ctx.out_row_len = out_row_len;
+    ctx.out_cell_nnz = out_cell_nnz;
+    ctx.out_cell_tot = out_cell_tot;
+    ctx.chunk_bufs = (uint8_t **)calloc((size_t)n_blocks, sizeof(uint8_t *));
+    ctx.chunk_lens = (size_t *)calloc((size_t)n_blocks, sizeof(size_t));
+    if (!ctx.chunk_bufs || !ctx.chunk_lens) {
+        free(ctx.chunk_bufs);
+        free(ctx.chunk_lens);
+        return SSCM_ENOMEM;
+    }
+
+    sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
+    int rc = sscm_parallel_for(n_blocks, nt, sscm_transcode_sr_item, &ctx, &spec);
+    int err = atomic_get32(&ctx.err);
+    if (rc == 0 && err != 0) rc = err;
+
+    if (rc == 0) {
+        uint64_t total_nnz = 0ULL;
+        for (int64_t ps = 0; ps < n_dst_phys; ps++) total_nnz += out_cell_nnz[ps];
+        rc = sscm_frame_data_chunks(DstL, (uint64_t)n_out_rows, total_nnz,
+                                    (const uint8_t *const *)ctx.chunk_bufs, ctx.chunk_lens, (size_t)n_blocks,
+                                    out_framed_data, out_framed_len);
+    }
+
+    for (int64_t b = 0; b < n_blocks; b++) free(ctx.chunk_bufs[b]);
+    free(ctx.chunk_bufs);
+    free(ctx.chunk_lens);
+    return rc;
+}
+
 static int sscm_transcode_rows(
     const sscm_store *St,
     const sscm_layout *DstL,
@@ -1891,6 +2560,12 @@ static int sscm_transcode_rows(
     uint32_t *out_cell_nnz,
     uint64_t *out_cell_tot
 ) {
+    if (St->L.b_shift > 0u || DstL->b_shift > 0u) {
+        return sscm_transcode_rows_sr(
+            St, DstL, st_rows, n_out_rows, new_st_of_old, dup_ptr, dup_new_st, want_mask,
+            nthreads, out_framed_data, out_framed_len, out_row_len, out_cell_nnz, out_cell_tot
+        );
+    }
     *out_framed_data = NULL;
     *out_framed_len = 0u;
     if (n_out_rows < 0) return SSCM_EINVAL;

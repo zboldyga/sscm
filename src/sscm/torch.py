@@ -320,10 +320,24 @@ class SSCMDataLoader:
                 f"residence={eff_res!r} requires a CUDA GPU (or `backend='emu'`), but device={dev_str!r}."
             )
 
-        # In `stream` mode, compact row-sliced or multi-formula views once on CPU if needed so `pack_batch_records`
-        # slices directly from a single canonical `Store`!
-        if eff_res == "stream" and (cpu_mat._row_idx is not None or cpu_mat._col_idx is not None or cpu_mat._multi is not None):
+        # In `stream` mode, compact row-sliced, multi-formula, or Super-Row views once on CPU so `pack_batch_records`
+        # slices directly from a single canonical B=1 `Store`!
+        if eff_res == "stream" and (
+            cpu_mat._row_idx is not None
+            or cpu_mat._col_idx is not None
+            or cpu_mat._multi is not None
+            or cpu_mat._store.b_shift > 0
+        ):
+            from ._writer import compact_store_subset
+
             cpu_mat = cpu_mat.copy()
+            if cpu_mat._store.b_shift > 0:
+                cpu_mat = SSCMMatrix._from_parts(
+                    compact_store_subset(cpu_mat._store, b_shift=0),
+                    cpu_mat._pipe,
+                    transposed=cpu_mat._T,
+                    multi=cpu_mat._multi,
+                )
 
         self.residence = eff_res
         self.cpu_matrix = cpu_mat

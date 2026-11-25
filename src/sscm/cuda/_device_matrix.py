@@ -315,6 +315,10 @@ class DeviceStore:
     ) -> None:
         if not isinstance(store, Store):
             raise TypeError(f"DeviceStore expects an sscm.Store, got {type(store)!r}")
+        if store.b_shift > 0:
+            from .._writer import compact_store_subset
+
+            store = compact_store_subset(store, b_shift=0)
         self._cpu_store = store
         self.backend = get_backend(backend, device_id=device_id)
         self.n_rows = store.n_rows

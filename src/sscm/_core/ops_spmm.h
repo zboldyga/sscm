@@ -275,7 +275,7 @@ static int sscm_matmul(
     ctx.block_rows = block_rows;
 
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), fast_gt1 ? ((size_t)ncols * elem_sz + 64u) : 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_matmul_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_matmul_item_sr : sscm_matmul_item, &ctx, &spec);
     free(W_st);
     return rc;
 }
@@ -459,7 +459,7 @@ static int sscm_matmul_sparse(
         Y, ldy, block_rows
     };
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_matmul_sparse_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_matmul_sparse_item_sr : sscm_matmul_sparse_item, &ctx, &spec);
 
     free(st_ptr);
     free(st_col);
@@ -647,7 +647,7 @@ static int sscm_rmatmul(
 
     int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
 
-    if (fast_gt1) {
+    if (!St->L.b_shift && fast_gt1) {
         /* Windowed single-pass segment-owned `rSpMM`: decodes store 1x for all `ncols <= 64` regardless of `G`! */
         const int64_t W_ROWS = 4096;
         int64_t nw_cap = (M < W_ROWS) ? M : W_ROWS;
@@ -757,6 +757,7 @@ static int sscm_rmatmul(
     int64_t block_rows = 1024;
     if (M / block_rows < (int64_t)nt * 2) {
         block_rows = M / ((int64_t)nt * 4);
+        if (St->L.b_shift > 0) block_rows = (block_rows + 63) & ~(int64_t)63;
         if (block_rows < 64) block_rows = 64;
     }
     int64_t n_blocks = (M + block_rows - 1) / block_rows;
@@ -782,7 +783,7 @@ static int sscm_rmatmul(
         ctx.block_rows = block_rows;
 
         sscm_scratch_spec spec = {sscm_seg_buf_len(St), fast_gt1 ? ((size_t)kt * elem_sz + 64u) : 0u};
-        rc = sscm_parallel_for(n_blocks, nt, sscm_rmatmul_item, &ctx, &spec);
+        rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_rmatmul_item_sr : sscm_rmatmul_item, &ctx, &spec);
         if (rc != SSCM_OK) break;
 
         /* Reduce across slots & scatter/scale to `Z[:, k0 .. k0 + kt)` */
@@ -1029,7 +1030,7 @@ static int sscm_dense_f32_shifted(
     int64_t n_blocks = (nrows + block_rows - 1) / block_rows;
     sscm_shifted_ctx ctx = {St, V, r_start, r_end, neg_shift, out_f32, n_slots, slot_csum, block_rows};
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_shifted_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_shifted_item_sr : sscm_shifted_item, &ctx, &spec);
     if (rc == 0 && accum_col_sum) {
         for (int s = 1; s < n_slots; s++) {
             const double *src = slot_csum + (size_t)s * (size_t)G_out;

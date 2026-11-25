@@ -2013,4 +2013,344 @@ static inline uint32_t sscm_seg(const uint8_t *buf, sscm_rec *R, int s, uint32_t
     return m;
 }
 
+/* ---------------------------------------------------------------- Super-Row (`L.b_shift > 0`) Zone-0 & L1 Bucket Cache */
+
+/* Open physical Super-Row `ps` (`0 <= ps < St->n_phys_rows`) where segment `s` has physical universe
+   `Us = (seg_lo[s + 1] - seg_lo[s]) << L->b_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
+SSCM_INLINE const uint8_t *sscm_rec_open_sr(const sscm_store *St, int64_t ps, uint64_t want_mask, sscm_rec *R) {
+    uint64_t b0 = St->row_byte_off[ps], b1 = St->row_byte_off[ps + 1];
+    const uint8_t *buf = St->data + b0;
+    R->corrupt = 0;
+    if (b0 >= b1 || St->L.S <= 0) {
+        R->seg_mask = 0ULL;
+        R->end_bit = 0u;
+        return buf;
+    }
+    const sscm_layout *L = &St->L;
+    const unsigned b_shift = L->b_shift;
+    const int S = L->S, nd = L->ndense;
+    const size_t rec_bits = (size_t)(b1 - b0) * 8u;
+    if ((size_t)S > rec_bits) {
+        R->seg_mask = 0ULL;
+        R->end_bit = 0u;
+        R->corrupt = 1;
+        return buf;
+    }
+    uint64_t mask = sscm_get_bits(buf, 0, (unsigned)S);
+    if (mask == 0ULL) {
+        R->seg_mask = 0ULL;
+        R->end_bit = 0u;
+        R->corrupt = 1;
+        return buf;
+    }
+    if (!(mask & want_mask)) {
+        R->seg_mask = 0ULL;
+        R->end_bit = 0u;
+        return buf;
+    }
+    R->seg_mask = mask;
+
+    const uint64_t sp_mask = (nd >= 64) ? 0ULL : (mask & ~sscm_lowmask((unsigned)nd));
+    const unsigned n_sp = (unsigned)popcount64(sp_mask);
+    if ((size_t)n_sp > rec_bits - (size_t)S) {
+        R->seg_mask = 0ULL;
+        R->end_bit = 0u;
+        R->corrupt = 1;
+        return buf;
+    }
+    const uint64_t tag_bits = n_sp ? sscm_get_bits(buf, (size_t)S, n_sp) : 0ULL;
+    size_t p = (size_t)S + (size_t)n_sp;
+
+    unsigned j_sp = 0u;
+    for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        unsigned wm = L->wm[s];
+        unsigned wl = L->wl[s];
+        size_t hdr_bits = (size_t)wm + (size_t)wl;
+        if (hdr_bits > rec_bits - p) {
+            R->seg_mask = 0ULL;
+            R->end_bit = 0u;
+            R->corrupt = 1;
+            return buf;
+        }
+        uint32_t ms, Ls;
+        if (wm + wl <= 56u) {
+            uint64_t ml = sscm_get_bits(buf, p, wm + wl);
+            p += wm + wl;
+            ms = wm ? ((uint32_t)(ml & sscm_lowmask(wm)) + 1u) : 1u;
+            Ls = (uint32_t)((ml >> wm) & sscm_lowmask(wl));
+        } else {
+            ms = wm ? ((uint32_t)sscm_get_bits(buf, p, wm) + 1u) : 1u;
+            p += wm;
+            Ls = (uint32_t)sscm_get_bits(buf, p, wl);
+            p += wl;
+        }
+        uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]) << b_shift;
+        if (ms == 0u || ms > Us) {
+            R->seg_mask = 0ULL;
+            R->end_bit = 0u;
+            R->corrupt = 1;
+            return buf;
+        }
+        R->m[s] = ms;
+        R->seg[s] = Ls;
+        if (s >= nd) {
+            unsigned tbit = (unsigned)((tag_bits >> j_sp) & 1ULL);
+            j_sp++;
+            R->tag[s] = (uint8_t)(tbit + (tbit & (unsigned)(2ULL * (uint64_t)ms > (uint64_t)Us)));
+        } else {
+            R->tag[s] = SSCM_TAG_BITMAP64;
+        }
+    }
+
+    size_t cur = p;
+    for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        uint32_t Ls = R->seg[s];
+        if ((size_t)Ls > rec_bits - cur) {
+            R->seg_mask = 0ULL;
+            R->end_bit = 0u;
+            R->corrupt = 1;
+            return buf;
+        }
+        R->seg[s] = (uint32_t)cur;
+        cur += Ls;
+        R->seg_end[s] = (uint32_t)cur;
+    }
+    R->end_bit = (uint32_t)cur;
+    return buf;
+}
+
+typedef struct {
+    int64_t ps;
+    uint64_t mask;
+    uint8_t has_vals;
+    uint8_t corrupt;
+    uint8_t mem_err;
+    uint32_t off[65];
+    int32_t *sids;
+    uint32_t *vals;
+    int32_t *tmp_sid;
+    uint32_t *tmp_val;
+    uint8_t *tmp_lr;
+    uint32_t cap;
+} sscm_sr_cache;
+
+static inline void sscm_sr_cache_init(sscm_sr_cache *C) {
+    memset(C, 0, sizeof(*C));
+    C->ps = -1;
+}
+
+static inline void sscm_sr_cache_free(sscm_sr_cache *C) {
+    free(C->sids);
+    free(C->vals);
+    free(C->tmp_sid);
+    free(C->tmp_val);
+    free(C->tmp_lr);
+    memset(C, 0, sizeof(*C));
+    C->ps = -1;
+}
+
+static inline int sscm_sr_cache_reserve(sscm_sr_cache *C, uint32_t need) {
+    if (need <= C->cap) return SSCM_OK;
+    size_t nc = (size_t)need + ((size_t)need >> 1) + 256u;
+    int32_t *ns = (int32_t *)realloc(C->sids, sizeof(int32_t) * nc);
+    uint32_t *nv = (uint32_t *)realloc(C->vals, sizeof(uint32_t) * nc);
+    int32_t *nts = (int32_t *)realloc(C->tmp_sid, sizeof(int32_t) * nc);
+    uint32_t *ntv = (uint32_t *)realloc(C->tmp_val, sizeof(uint32_t) * nc);
+    uint8_t *ntl = (uint8_t *)realloc(C->tmp_lr, sizeof(uint8_t) * nc);
+    if (ns) C->sids = ns;
+    if (nv) C->vals = nv;
+    if (nts) C->tmp_sid = nts;
+    if (ntv) C->tmp_val = ntv;
+    if (ntl) C->tmp_lr = ntl;
+    if (!ns || !nv || !nts || !ntv || !ntl) {
+        C->mem_err = 1;
+        return SSCM_ENOMEM;
+    }
+    C->cap = (uint32_t)nc;
+    return SSCM_OK;
+}
+
+/* Retrieve strictly ascending `(sids[0..m), vals[0..m))` for stored row `sr` (`0 <= sr < St->n_rows`)
+   inside a Super-Row store (`St->L.b_shift > 0`). When `share_next != 0`, buckets all `B` rows of `ps`
+   into L1 cache so subsequent rows in `ps` return in 3 instructions; when `share_next == 0`, extracts
+   only `lr = sr & (B - 1)` directly using `sscm_value_at_vh` without decoding unused segment value blocks! */
+static inline int sscm_sr_get_row(
+    sscm_sr_cache *C,
+    const sscm_store *St,
+    int64_t sr,
+    uint64_t want_mask,
+    int need_vals,
+    int share_next,
+    sscm_scratch *sc,
+    const int32_t **out_sids,
+    const uint32_t **out_vals,
+    uint32_t *out_m
+) {
+    const unsigned b_shift = St->L.b_shift;
+    const uint32_t B = 1u << b_shift;
+    const uint32_t b_mask = B - 1u;
+    const int64_t ps = sr >> b_shift;
+    const uint32_t lr = (uint32_t)sr & b_mask;
+
+    if (C->ps == ps && C->mask == want_mask && (!need_vals || C->has_vals)) {
+        uint32_t i0 = C->off[lr], i1 = C->off[lr + 1u];
+        *out_sids = C->sids + i0;
+        *out_vals = C->vals + i0;
+        *out_m = i1 - i0;
+        return SSCM_OK;
+    }
+
+    sscm_rec R;
+    const uint8_t *buf = sscm_rec_open_sr(St, ps, want_mask, &R);
+    C->corrupt |= R.corrupt;
+    uint64_t mk = R.seg_mask & want_mask;
+
+    if (!share_next) {
+        C->ps = -1;
+        if (!mk) {
+            *out_sids = C->sids;
+            *out_vals = C->vals;
+            *out_m = 0u;
+            return SSCM_OK;
+        }
+        uint64_t ub64 = 0ULL;
+        for (uint64_t t = mk; t; t &= t - 1ULL) ub64 += R.m[ctz64(t)];
+        if (ub64 > 0x3FFFFFFFULL) {
+            C->corrupt = 1;
+            *out_m = 0u;
+            return SSCM_OK;
+        }
+        if (sscm_sr_cache_reserve(C, (uint32_t)(ub64 > 0ULL ? ub64 : 1ULL)) != SSCM_OK) {
+            *out_m = 0u;
+            return SSCM_ENOMEM;
+        }
+        uint32_t m_out = 0u;
+        for (; mk; mk &= mk - 1ULL) {
+            int s = ctz64(mk);
+            uint32_t glo = (uint32_t)St->L.seg_lo[s];
+            uint32_t U_phys = sscm_seg_u(St, s) << b_shift;
+            size_t vpos = 0u;
+            uint32_t ms = sscm_seg(buf, &R, s, U_phys, sc->ids, NULL, sc, &vpos);
+            C->corrupt |= R.corrupt;
+            if (!ms) continue;
+            uint32_t seg_hits = 0u;
+            for (uint32_t j = 0; j < ms; j++) {
+                uint32_t pid = sc->ids[j];
+                if ((pid & b_mask) == lr) {
+                    C->sids[m_out + seg_hits] = (int32_t)(glo + (pid >> b_shift));
+                    sc->aux[seg_hits] = j;
+                    seg_hits++;
+                }
+            }
+            if (seg_hits && need_vals) {
+                sscm_vh H;
+                size_t vend = sscm_vhdr(buf, vpos, R.seg_end[s], ms, &H);
+                if (vend != R.seg_end[s]) C->corrupt = 1;
+                if (H.all_ones) {
+                    for (uint32_t h = 0; h < seg_hits; h++) C->vals[m_out + h] = 1u;
+                } else if (seg_hits <= 8u || (uint64_t)seg_hits * 8ULL < (uint64_t)ms) {
+                    for (uint32_t h = 0; h < seg_hits; h++) {
+                        C->vals[m_out + h] = sscm_value_at_vh(buf, &H, ms, sc->aux[h]);
+                    }
+                } else {
+                    sscm_values_from_vh(buf, &H, ms, sc->vals);
+                    for (uint32_t h = 0; h < seg_hits; h++) C->vals[m_out + h] = sc->vals[sc->aux[h]];
+                }
+            }
+            m_out += seg_hits;
+        }
+        *out_sids = C->sids;
+        *out_vals = C->vals;
+        *out_m = m_out;
+        return SSCM_OK;
+    }
+
+    if (!mk) {
+        memset(C->off, 0, sizeof(uint32_t) * ((size_t)B + 1u));
+        C->ps = ps;
+        C->mask = want_mask;
+        C->has_vals = 1;
+        *out_sids = C->sids;
+        *out_vals = C->vals;
+        *out_m = 0u;
+        return SSCM_OK;
+    }
+
+    uint64_t ub64 = 0ULL;
+    for (uint64_t t = mk; t; t &= t - 1ULL) ub64 += R.m[ctz64(t)];
+    if (ub64 > 0x3FFFFFFFULL) {
+        C->corrupt = 1;
+        memset(C->off, 0, sizeof(uint32_t) * ((size_t)B + 1u));
+        *out_m = 0u;
+        return SSCM_OK;
+    }
+    if (sscm_sr_cache_reserve(C, (uint32_t)(ub64 > 0ULL ? ub64 : 1ULL)) != SSCM_OK) {
+        *out_m = 0u;
+        return SSCM_ENOMEM;
+    }
+
+    uint32_t cnt[64] = {0};
+    uint32_t tot = 0u;
+    for (; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        uint32_t glo = (uint32_t)St->L.seg_lo[s];
+        uint32_t U_phys = sscm_seg_u(St, s) << b_shift;
+        uint32_t ms = sscm_seg(buf, &R, s, U_phys, sc->ids, need_vals ? sc->vals : NULL, sc, NULL);
+        C->corrupt |= R.corrupt;
+        if (need_vals) {
+            for (uint32_t j = 0; j < ms; j++) {
+                uint32_t pid = sc->ids[j];
+                uint8_t l = (uint8_t)(pid & b_mask);
+                C->tmp_sid[tot] = (int32_t)(glo + (pid >> b_shift));
+                C->tmp_lr[tot] = l;
+                C->tmp_val[tot] = sc->vals[j];
+                cnt[l]++;
+                tot++;
+            }
+        } else {
+            for (uint32_t j = 0; j < ms; j++) {
+                uint32_t pid = sc->ids[j];
+                uint8_t l = (uint8_t)(pid & b_mask);
+                C->tmp_sid[tot] = (int32_t)(glo + (pid >> b_shift));
+                C->tmp_lr[tot] = l;
+                cnt[l]++;
+                tot++;
+            }
+        }
+    }
+
+    uint32_t cur[64];
+    uint32_t acc = 0u;
+    for (uint32_t b = 0u; b < B; b++) {
+        C->off[b] = acc;
+        cur[b] = acc;
+        acc += cnt[b];
+    }
+    C->off[B] = acc;
+
+    if (need_vals) {
+        for (uint32_t k = 0u; k < tot; k++) {
+            uint32_t d = cur[C->tmp_lr[k]]++;
+            C->sids[d] = C->tmp_sid[k];
+            C->vals[d] = C->tmp_val[k];
+        }
+    } else {
+        for (uint32_t k = 0u; k < tot; k++) {
+            uint32_t d = cur[C->tmp_lr[k]]++;
+            C->sids[d] = C->tmp_sid[k];
+        }
+    }
+
+    C->ps = ps;
+    C->mask = want_mask;
+    C->has_vals = (uint8_t)(need_vals != 0);
+    uint32_t i0 = C->off[lr], i1 = C->off[lr + 1u];
+    *out_sids = C->sids + i0;
+    *out_vals = C->vals + i0;
+    *out_m = i1 - i0;
+    return SSCM_OK;
+}
+
 #endif /* SSCM_DECODE_H */

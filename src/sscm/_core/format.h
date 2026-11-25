@@ -52,15 +52,17 @@
 #define SSCM_ABSEF_GUARD_NUM  5
 #define SSCM_ABSEF_GUARD_DEN  4
 
-/* Stream header flags (`spec/FORMAT.md` §1.1 & §1.2) */
+/* Stream header flags (`spec/FORMAT.md` §1.1, §1.2, & §1.3 Super-Row v1.1) */
 #define SSCM_FLAG_POS_MODE        0x01u
 #define SSCM_FLAG_GENE_NNZ_EXACT  0x02u
 #define SSCM_FLAG_HAS_ROW_ORDER   0x04u
 #define SSCM_FLAG_ROW_ORDER_U64   0x08u
 #define SSCM_FLAG_CELL_EXC_U64    0x10u
 #define SSCM_FLAG_GENE_NNZ_U64    0x20u
-#define SSCM_DATA_FLAG_MASK       0x01u
-#define SSCM_AUX_FLAG_MASK        0x3Fu
+#define SSCM_FLAG_SUPERROW        0x40u
+#define SSCM_DATA_FLAG_MASK       0x41u
+#define SSCM_AUX_FLAG_MASK        0x7Fu
+#define SSCM_MAX_B_SHIFT          6u
 
 /* Output element kinds (`to_csr`, `to_csc`, `to_dense`) */
 #define SSCM_OK_F64  0
@@ -90,6 +92,7 @@ typedef struct {
     uint8_t pos_mode;
     uint8_t gene_nnz_exact;
     uint8_t has_row_order;
+    uint8_t b_shift;              /* 0 = B=1 (v1.0), 1..6 = Super-Row B = 1 << b_shift (v1.1) */
     int32_t seg_lo[SSCM_MAX_SEG + 1];
     uint8_t wm[SSCM_MAX_SEG];
     uint8_t wl[SSCM_MAX_SEG];
@@ -99,16 +102,18 @@ typedef struct {
 
 typedef struct {
     sscm_layout L;
-    int64_t n_rows;               /* N */
+    int64_t n_rows;               /* N logical rows */
+    int64_t n_phys_rows;          /* ceil(N / B) physical records (== N when L.b_shift == 0) */
     int64_t n_cols;               /* G */
     uint64_t total_nnz;
     uint64_t payload_bytes;
-    int64_t ng;                   /* ceil(N / RG) */
-    uint32_t max_seg_u;           /* max_{0 <= s < S} (seg_lo[s+1] - seg_lo[s]) */
+    int64_t ng;                   /* ceil(n_phys_rows / RG) */
+    uint32_t max_seg_u;           /* max_{0 <= s < S} ((seg_lo[s+1] - seg_lo[s]) << L.b_shift) */
+    uint32_t max_phys_nnz;        /* max_{0 <= ps < n_phys_rows} cell_nnz[ps] */
     const uint8_t *data;          /* points to record payload (64B after SSCMDAT header), followed by >= 64 zero bytes */
-    const uint64_t *row_byte_off; /* [N + 1] */
-    const uint32_t *cell_nnz;     /* [N] per stored row */
-    const uint64_t *cell_total;   /* [N] per stored row */
+    const uint64_t *row_byte_off; /* [n_phys_rows + 1] */
+    const uint32_t *cell_nnz;     /* [n_phys_rows] per physical record (stored row when b_shift == 0, else super-row) */
+    const uint64_t *cell_total;   /* [n_phys_rows] per physical record */
     const uint64_t *gene_nnz_st;  /* [G] per stored column */
     const int64_t *row_of_stored; /* [N] stored row -> logical row, or NULL when identity */
     const int64_t *stored_of_row; /* [N] logical row -> stored row, or NULL when identity */
@@ -197,6 +202,10 @@ static inline uint32_t sscm_seg_u(const sscm_store *S, int s) {
 static inline uint32_t sscm_seg_buf_len(const sscm_store *S) {
     uint32_t u = S->max_seg_u + 128u;
     return u < 256u ? 256u : u;
+}
+
+static inline int64_t sscm_calc_n_phys(int64_t n_rows, unsigned b_shift) {
+    return (n_rows > 0) ? (((n_rows - 1) >> b_shift) + 1) : 0;
 }
 
 static inline int64_t sscm_view_stored_row(const sscm_store *S, const sscm_view *V, int64_t ro) {

@@ -196,6 +196,7 @@ def _build_diagnostics(mat: Any) -> str:
     feats = cpu_features()
     p_workers, p_active, p_peak, p_calls = M.pool_stats()
 
+    sr_suffix = f", b_shift={st.b_shift} (B={st.superrow_size})" if st.b_shift > 0 else ""
     lines = [
         "SSCMDiagnostics (privacy-safe: contains zero dataset labels, paths, or values)",
         f"  versions     : sscm={__version__}, python={sys.version.split()[0]}, numpy={np.__version__}, scipy={scipy.__version__}",
@@ -203,7 +204,7 @@ def _build_diagnostics(mat: Any) -> str:
         f"  runtime      : threads={get_num_threads()} (pool_workers={p_workers}, peak_active={p_peak}, calls={p_calls}), decode_limit={_memory.get_decode_limit()!r}",
         f"  matrix       : shape={mat.shape}, dtype={mat.dtype}, transposed={mat._T}, is_view={mat.is_view}, nbytes={mat.nbytes:,}",
         f"  store        : shape={st.shape}, nnz={nnz_s:,}, data_bytes={st.data_bytes:,}, aux_bytes={st.aux_bytes:,} ({bpn:.2f} bits/nnz)",
-        f"  layout       : S={st.S}, ndense={st.ndense} (D={st.D}), RG={st.RG}, band={st.band}, max_value={st.max_value}, pos_mode={st.pos_mode}, col_nnz_exact={st.gene_nnz_exact}, has_row_order={st.has_row_order}",
+        f"  layout       : S={st.S}, ndense={st.ndense} (D={st.D}), RG={st.RG}, band={st.band}, max_value={st.max_value}, pos_mode={st.pos_mode}, col_nnz_exact={st.gene_nnz_exact}, has_row_order={st.has_row_order}{sr_suffix}",
     ]
     _ = p_active
 

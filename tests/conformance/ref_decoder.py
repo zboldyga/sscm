@@ -494,35 +494,52 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     dmv = memoryview(data_bytes).cast("B")
     amv = memoryview(aux_bytes).cast("B")
 
-    _, _, d_S, d_nd, d_flags, N, G, total_nnz, d_pay_len, d_pay = _parse_header(dmv, MAGIC_DATA, 0x01)
-    _, _, a_S, a_nd, a_flags, a_N, a_G, a_nnz, a_pay_len, a_pay = _parse_header(amv, MAGIC_AUX, 0x3F)
+    d_vmaj, d_vmin, d_S, d_nd, d_flags, N, G, total_nnz, d_pay_len, d_pay = _parse_header(dmv, MAGIC_DATA, 0x41)
+    a_vmaj, a_vmin, a_S, a_nd, a_flags, a_N, a_G, a_nnz, a_pay_len, a_pay = _parse_header(amv, MAGIC_AUX, 0x7F)
+    _ = (d_vmaj, a_vmaj)
 
     if (d_S, d_nd, N, G, total_nnz) != (a_S, a_nd, a_N, a_G, a_nnz):
         raise CorruptFormatError("Header mismatch between data and aux")
-    if (d_flags & 1) != (a_flags & 1):
-        raise CorruptFormatError("pos_mode mismatch between data and aux")
+    if d_vmin != a_vmin:
+        raise CorruptFormatError("vmin mismatch between data and aux")
+    if (d_flags & 0x41) != (a_flags & 0x41):
+        raise CorruptFormatError("pos_mode or superrow flag mismatch between data and aux")
     if a_pay_len < AUX_TABLE_BYTES:
         raise CorruptFormatError("aux payload shorter than 480B layout table")
 
     S = d_S
     ndense = d_nd
     pos_mode = d_flags & 1
+    is_sr = bool((d_flags & 0x40) != 0)
+    if is_sr and d_vmin < 1:
+        raise CorruptFormatError("Super-Row flag requires vmin >= 1")
     gene_nnz_exact = bool((a_flags >> 1) & 1)
     has_row_order = bool((a_flags >> 2) & 1)
     row_order_u64 = bool((a_flags >> 3) & 1)
     cell_excess_u64 = bool((a_flags >> 4) & 1)
     gene_nnz_u64 = bool((a_flags >> 5) & 1)
 
-    if total_nnz == 0 and (S != 0 or ndense != 0 or d_pay_len != 0):
-        raise CorruptFormatError("total_nnz == 0 requires S == 0, ndense == 0, payload_bytes == 0")
+    if total_nnz == 0 and (S != 0 or ndense != 0 or d_pay_len != 0 or is_sr):
+        raise CorruptFormatError("total_nnz == 0 requires S == 0, ndense == 0, payload_bytes == 0, !is_sr")
     if total_nnz > 0 and S == 0:
         raise CorruptFormatError("total_nnz > 0 requires S >= 1")
     if total_nnz > N * G:
         raise CorruptFormatError("total_nnz > N * G")
 
     RG, band, max_value, rsv0 = struct.unpack_from("<4I", a_pay, 0)
-    if RG < 1 or band < 1 or rsv0 != 0:
-        raise CorruptFormatError("Invalid RG/band/reserved0 in aux table")
+    if RG < 1 or band < 1:
+        raise CorruptFormatError("Invalid RG/band in aux table")
+    if not is_sr:
+        if rsv0 != 0:
+            raise CorruptFormatError("Non-zero reserved0 in v1.0 aux table")
+        b_shift = 0
+    else:
+        if rsv0 < 1 or rsv0 > 6 or N == 0 or (G << rsv0) > 0x7FFFFFFF:
+            raise CorruptFormatError("Invalid Super-Row b_shift in aux table")
+        b_shift = int(rsv0)
+    B = 1 << b_shift
+    Np = 0 if N == 0 else (((N - 1) >> b_shift) + 1)
+
     if (total_nnz == 0 and max_value != 0) or (total_nnz > 0 and max_value == 0):
         raise CorruptFormatError("Inconsistent total_nnz vs max_value")
     seg_lo_all = np.frombuffer(a_pay[16:276], dtype="<i4").copy()
@@ -535,10 +552,10 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
         raise CorruptFormatError("Non-zero reserved fields in aux layout table")
     if AUX_TABLE_BYTES + sum(sec_len) != a_pay_len:
         raise CorruptFormatError("Section lengths do not sum to aux.payload_bytes")
-    if N > 0:
-        min_n_bytes = ((((N - 1) >> 8) + 1) * 7 + 7) >> 3
+    if Np > 0:
+        min_n_bytes = ((((Np - 1) >> 8) + 1) * 7 + 7) >> 3
         if sec_len[0] < min_n_bytes or sec_len[1] < min_n_bytes:
-            raise CorruptFormatError("FOR-256 decompression bomb detected on N")
+            raise CorruptFormatError("FOR-256 decompression bomb detected on Np")
     if G > 0:
         min_g_bytes = ((((G - 1) >> 8) + 1) * 7 + 7) >> 3
         if sec_len[4] < min_g_bytes:
@@ -565,25 +582,25 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
         slices.append(a_pay[off : off + ln])
         off += ln
 
-    row_byte_len = unpack_u32_ref(slices[0], N)
-    row_byte_off = np.zeros(N + 1, dtype=np.uint64)
-    if N > 0:
+    row_byte_len = unpack_u32_ref(slices[0], Np)
+    row_byte_off = np.zeros(Np + 1, dtype=np.uint64)
+    if Np > 0:
         np.cumsum(row_byte_len.astype(np.uint64), out=row_byte_off[1:])
-    if int(row_byte_off[N]) != d_pay_len:
-        raise CorruptFormatError(f"row_byte_off[N]={int(row_byte_off[N])} != data.payload_bytes={d_pay_len}")
+    if int(row_byte_off[Np]) != d_pay_len:
+        raise CorruptFormatError(f"row_byte_off[Np]={int(row_byte_off[Np])} != data.payload_bytes={d_pay_len}")
 
-    cell_nnz = unpack_u32_ref(slices[1], N)
+    cell_nnz = unpack_u32_ref(slices[1], Np)
     if int(cell_nnz.sum(dtype=np.uint64)) != total_nnz:
         raise CorruptFormatError("sum(cell_nnz) != total_nnz")
-    if N > 0 and int(cell_nnz.max()) > int(seg_lo[S]):
+    if Np > 0 and int(cell_nnz.max()) > (int(seg_lo[S]) << b_shift):
         raise CorruptFormatError("cell_nnz exceeds active feature count")
 
     if cell_excess_u64:
-        if len(slices[2]) != N * 8:
+        if len(slices[2]) != Np * 8:
             raise CorruptFormatError("Bad uint64 cell_excess byte length")
         cell_exc = np.frombuffer(slices[2], dtype="<u8").copy()
     else:
-        cell_exc = unpack_u32_ref(slices[2], N).astype(np.uint64)
+        cell_exc = unpack_u32_ref(slices[2], Np).astype(np.uint64)
     cell_total = cell_nnz.astype(np.uint64) + cell_exc
 
     if gene_nnz_u64:
@@ -628,24 +645,25 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     elif len(slices[5]) != 0:
         raise CorruptFormatError("Unexpected bytes in row_order section when has_row_order == 0")
 
-    # Decode all N stored records into logical source rows
+    # Decode all Np stored records into N logical source rows
     rows_cols: list[np.ndarray] = [np.zeros(0, dtype=np.int32) for _ in range(N)]
     rows_vals: list[np.ndarray] = [np.zeros(0, dtype=np.uint32) for _ in range(N)]
+    b_mask = B - 1
 
-    for r in range(N):
-        b0 = int(row_byte_off[r])
-        b1 = int(row_byte_off[r + 1])
+    for ps in range(Np):
+        b0 = int(row_byte_off[ps])
+        b1 = int(row_byte_off[ps + 1])
         rec_bytes = b1 - b0
-        if cell_nnz[r] == 0:
-            if rec_bytes != 0 or cell_total[r] != 0:
-                raise CorruptFormatError(f"Empty row {r} has non-zero bytes or cell_total")
+        if cell_nnz[ps] == 0:
+            if rec_bytes != 0 or cell_total[ps] != 0:
+                raise CorruptFormatError(f"Empty record {ps} has non-zero bytes or cell_total")
             continue
         if rec_bytes == 0:
-            raise CorruptFormatError(f"Non-empty row {r} has 0 bytes")
+            raise CorruptFormatError(f"Non-empty record {ps} has 0 bytes")
         rec_br = BitReader(d_pay[b0:b1], rec_bytes * 8)
         seg_mask = rec_br.get(0, S)
         if seg_mask == 0:
-            raise CorruptFormatError(f"Non-empty row {r} has seg_mask == 0")
+            raise CorruptFormatError(f"Non-empty record {ps} has seg_mask == 0")
 
         sp_mask = seg_mask & ~((1 << ndense) - 1)
         n_sp = sp_mask.bit_count()
@@ -656,11 +674,11 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
         active_segs = []
         for s in range(S):
             if (seg_mask >> s) & 1:
-                U_s = int(seg_lo[s + 1] - seg_lo[s])
+                U_s = int(seg_lo[s + 1] - seg_lo[s]) << b_shift
                 m_s = (rec_br.get(p, int(wm[s])) + 1) if wm[s] > 0 else 1
                 p += int(wm[s])
                 if m_s < 1 or m_s > U_s:
-                    raise CorruptFormatError(f"Row {r} seg {s}: m_s={m_s} out of [1, {U_s}]")
+                    raise CorruptFormatError(f"Record {ps} seg {s}: m_s={m_s} out of [1, {U_s}]")
                 if s >= ndense:
                     tbit = (tag_bits >> sp_idx) & 1
                     sp_idx += 1
@@ -671,38 +689,55 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
                 p += int(wl[s])
                 active_segs.append((s, U_s, m_s, tag, L_s))
 
-        r_cols: list[int] = []
-        r_vals: list[int] = []
+        sr_base = ps << b_shift
+        valid_b = min(B, N - sr_base)
+        sub_cols: list[list[int]] = [[] for _ in range(valid_b)]
+        sub_vals: list[list[int]] = [[] for _ in range(valid_b)]
+        rec_nnz = 0
+        rec_tot = 0
+
         for s, U_s, m_s, tag, L_s in active_segs:
             seg_start = p
             seg_end = seg_start + L_s
             if seg_end > rec_bytes * 8:
-                raise CorruptFormatError(f"Row {r} seg {s} L_s overflows record")
+                raise CorruptFormatError(f"Record {ps} seg {s} L_s overflows record")
             seg_br = BitReader(d_pay[b0:b1], seg_end)
             ids, vpos = _decode_positions(seg_br, seg_start, tag, m_s, U_s, s, ndense)
             vals, end_pos = _decode_values(seg_br, vpos, m_s, max_value)
             if end_pos != seg_end:
-                raise CorruptFormatError(f"Row {r} seg {s}: decoded bit end {end_pos} != {seg_end}")
+                raise CorruptFormatError(f"Record {ps} seg {s}: decoded bit end {end_pos} != {seg_end}")
             lo = int(seg_lo[s])
             for loc_id, val in zip(ids, vals):
-                r_cols.append(int(src_of_stored[lo + loc_id]))
-                r_vals.append(val)
+                sub_r = loc_id & b_mask
+                if sub_r >= valid_b:
+                    raise CorruptFormatError(f"Record {ps} seg {s}: tail sub-row {sub_r} >= {valid_b}")
+                st_c = lo + (loc_id >> b_shift)
+                sub_cols[sub_r].append(int(src_of_stored[st_c]))
+                sub_vals[sub_r].append(val)
+                rec_nnz += 1
+                rec_tot += val
             p = seg_end
 
         pad = (8 - (p & 7)) & 7
         if pad and rec_br.get(p, pad) != 0:
-            raise CorruptFormatError(f"Row {r}: non-zero record padding bits")
+            raise CorruptFormatError(f"Record {ps}: non-zero record padding bits")
         if ((p + pad) >> 3) != rec_bytes:
-            raise CorruptFormatError(f"Row {r}: record length mismatch {(p + pad) >> 3} != {rec_bytes}")
-        if len(r_cols) != int(cell_nnz[r]):
-            raise CorruptFormatError(f"Row {r}: decoded nnz {len(r_cols)} != cell_nnz {cell_nnz[r]}")
-        if sum(r_vals) != int(cell_total[r]):
-            raise CorruptFormatError(f"Row {r}: decoded sum {sum(r_vals)} != cell_total {cell_total[r]}")
+            raise CorruptFormatError(f"Record {ps}: record length mismatch {(p + pad) >> 3} != {rec_bytes}")
+        if rec_nnz != int(cell_nnz[ps]):
+            raise CorruptFormatError(f"Record {ps}: decoded nnz {rec_nnz} != cell_nnz {cell_nnz[ps]}")
+        if rec_tot != int(cell_total[ps]):
+            raise CorruptFormatError(f"Record {ps}: decoded sum {rec_tot} != cell_total {cell_total[ps]}")
 
-        order = np.argsort(r_cols, kind="mergesort")
-        dst_r = int(row_order[r]) if row_order is not None else r
-        rows_cols[dst_r] = np.asarray(r_cols, dtype=np.int32)[order]
-        rows_vals[dst_r] = np.asarray(r_vals, dtype=np.uint32)[order]
+        for lr in range(valid_b):
+            if not sub_cols[lr]:
+                continue
+            r = sr_base + lr
+            dst_r = int(row_order[r]) if row_order is not None else r
+            c_arr = np.asarray(sub_cols[lr], dtype=np.int32)
+            v_arr = np.asarray(sub_vals[lr], dtype=np.uint32)
+            ord_c = np.argsort(c_arr, kind="mergesort")
+            rows_cols[dst_r] = c_arr[ord_c]
+            rows_vals[dst_r] = v_arr[ord_c]
 
     indptr = np.zeros(N + 1, dtype=np.int64)
     for r in range(N):

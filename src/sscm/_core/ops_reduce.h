@@ -153,16 +153,17 @@ static int sscm_scan_raw(
         extra_bytes = (size_t)n_arrs * bg64;
     }
 
+    const int64_t n_iter = St->L.b_shift ? St->n_phys_rows : N;
     int64_t block_rows = St->L.RG;
-    if (use_slot && N / block_rows < (int64_t)nt * 2) {
-        block_rows = N / ((int64_t)nt * 4);
+    if (use_slot && n_iter / block_rows < (int64_t)nt * 2) {
+        block_rows = n_iter / ((int64_t)nt * 4);
         if (block_rows < 64) block_rows = 64;
     }
     ctx.block_rows = block_rows;
-    int64_t n_blocks = (N + block_rows - 1) / block_rows;
+    int64_t n_blocks = (n_iter + block_rows - 1) / block_rows;
 
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), extra_bytes};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_scan_raw_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_scan_raw_item_sr : sscm_scan_raw_item, &ctx, &spec);
     if (rc == 0) {
         if (use_slot) {
             for (int s = 0; s < n_slots; s++) {
@@ -737,7 +738,7 @@ static int sscm_reduce(
     }
 
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), extra_bytes};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_reduce_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_reduce_item_sr : sscm_reduce_item, &ctx, &spec);
     if (rc == 0 && want_col) {
         const int32_t *s2o = V->col_of_stored ? NULL : St->L.src_of_stored;
         if (ctx.use_slot_col) {
@@ -1041,7 +1042,7 @@ static int sscm_reduce_u64(
     }
 
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), extra_bytes};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_reduce_u64_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_reduce_u64_item_sr : sscm_reduce_u64_item, &ctx, &spec);
     if (rc == 0 && want_col) {
         const int32_t *s2o = V->col_of_stored ? NULL : St->L.src_of_stored;
         if (ctx.use_slot_col) {
@@ -1311,7 +1312,7 @@ static int sscm_row_topn(
     int64_t n_blocks = (V->n_out_rows + block_rows - 1) / block_rows;
     sscm_topn_ctx ctx = {St, V, ns, nn, block_rows, out, 0};
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_topn_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_topn_item_sr : sscm_topn_item, &ctx, &spec);
     int err = atomic_get32(&ctx.err);
     return (rc == 0 && err != 0) ? err : rc;
 }
@@ -1732,7 +1733,7 @@ static int sscm_group_reduce(
         size_t grp_extra = (can_sid && (size_t)nt * (size_t)n_arrs * b8 <= ((size_t)64 << 20))
                            ? ((size_t)n_arrs * b8) : 0u;
         sscm_scratch_spec spec = {sscm_seg_buf_len(St), grp_extra};
-        int rc = sscm_parallel_for(n_groups, nt, sscm_group_reduce_item, &ctx, &spec);
+        int rc = sscm_parallel_for(n_groups, nt, St->L.b_shift ? sscm_group_reduce_item_sr : sscm_group_reduce_item, &ctx, &spec);
         free(offsets);
         free(grp_rows);
         return rc;
@@ -1751,7 +1752,7 @@ static int sscm_group_reduce(
     }
     int64_t n_blocks = (N_out + ctx.block_rows - 1) / ctx.block_rows;
     sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
-    int rc = sscm_parallel_for(n_blocks, nt, sscm_group_reduce_item, &ctx, &spec);
+    int rc = sscm_parallel_for(n_blocks, nt, St->L.b_shift ? sscm_group_reduce_item_sr : sscm_group_reduce_item, &ctx, &spec);
     if (rc == 0) {
         const int32_t *s2o = can_sid ? St->L.src_of_stored : NULL;
         for (int s = 1; s < n_slots; s++) {

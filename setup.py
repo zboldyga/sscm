@@ -148,6 +148,7 @@ CORE_HEADERS = (
     "ops_reduce.h",
     "ops_spmm.h",
     "ops_spmm_tmpl.h",
+    "ops_superrow.h",
     "ops_wilcoxon.h",
     "pool.h",
     "port.h",

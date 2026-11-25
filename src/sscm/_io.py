@@ -46,7 +46,7 @@ from ._transforms import (
     OffsetTerm,
     TransformPipeline,
 )
-from ._writer import encode_csr_chunks
+from ._writer import compact_store_subset, encode_csr_chunks
 
 ENCODING_TYPE = "sscm_matrix"
 ENCODING_VERSION = "1.0.0"
@@ -529,7 +529,7 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
         raise CorruptFormatError("Corrupt SSCMAUX\\x01 header in read_rows")
     _ = vmin
 
-    RG, band, max_value, _ = struct.unpack_from("<IIII", mv, 64)
+    RG, band, max_value, rsv0 = struct.unpack_from("<IIII", mv, 64)
     seg_lo_all = struct.unpack_from("<65i", mv, 80)
     wm = np.frombuffer(mv[340 : 340 + S], dtype=np.uint8).copy()
     wl = np.frombuffer(mv[404 : 404 + S], dtype=np.uint8).copy()
@@ -543,6 +543,11 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     row_order_u64 = bool((flags & 0x08) != 0)
     cell_exc_u64 = bool((flags & 0x10) != 0)
     gene_nnz_u64 = bool((flags & 0x20) != 0)
+    is_sr = bool((flags & 0x40) != 0)
+    b_shift = int(rsv0) if is_sr else 0
+    if is_sr and (b_shift < 1 or b_shift > 6):
+        raise CorruptFormatError(f"Invalid Super-Row b_shift={b_shift} in read_rows")
+    Np = 0 if N == 0 else (((N - 1) >> b_shift) + 1)
 
     sec_mv = []
     off = 544
@@ -550,23 +555,23 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
         sec_mv.append(mv[off : off + int(slen)])
         off += int(slen)
 
-    rlen = np.empty(N, dtype=np.uint32)
-    cnnz = np.empty(N, dtype=np.uint32)
-    if N > 0:
-        M.unpack_u32(sec_mv[0], N, rlen)
-        M.unpack_u32(sec_mv[1], N, cnnz)
+    rlen = np.empty(Np, dtype=np.uint32)
+    cnnz = np.empty(Np, dtype=np.uint32)
+    if Np > 0:
+        M.unpack_u32(sec_mv[0], Np, rlen)
+        M.unpack_u32(sec_mv[1], Np, cnnz)
 
-    rbo = np.empty(N + 1, dtype=np.uint64)
+    rbo = np.empty(Np + 1, dtype=np.uint64)
     rbo[0] = 0
-    if N > 0:
+    if Np > 0:
         np.cumsum(rlen, dtype=np.uint64, out=rbo[1:])
 
     if cell_exc_u64:
-        cexc = np.frombuffer(sec_mv[2], dtype="<u8").copy() if N > 0 else np.empty(0, dtype=np.uint64)
+        cexc = np.frombuffer(sec_mv[2], dtype="<u8").copy() if Np > 0 else np.empty(0, dtype=np.uint64)
     else:
-        cexc32 = np.empty(N, dtype=np.uint32)
-        if N > 0:
-            M.unpack_u32(sec_mv[2], N, cexc32)
+        cexc32 = np.empty(Np, dtype=np.uint32)
+        if Np > 0:
+            M.unpack_u32(sec_mv[2], Np, cexc32)
         cexc = cexc32.astype(np.uint64)
     ctot = cnnz.astype(np.uint64) + cexc
 
@@ -600,6 +605,8 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     _ = total_nnz
     return {
         "N": N,
+        "Np": Np,
+        "b_shift": b_shift,
         "G": G,
         "S": int(S),
         "ndense": int(ndense),
@@ -611,6 +618,7 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
         "seg_lo": np.array(seg_lo_all[: int(S) + 1], dtype=np.int32),
         "wm": wm,
         "wl": wl,
+        "rlen": rlen,
         "rbo": rbo,
         "cnnz": cnnz,
         "ctot": ctot,
@@ -666,13 +674,284 @@ def read_rows(
 
     N = meta["N"]
     G = meta["G"]
+    b_shift = meta["b_shift"]
     sor = meta["stored_of_row"]
     rbo = meta["rbo"]
 
+    if b_shift > 0:
+        B = 1 << b_shift
+        if isinstance(rows, slice) and (rows.step is None or int(rows.step) == 1) and sor is None:
+            s_start, s_stop, _ = rows.indices(N)
+            a = int(s_start)
+            b = int(max(s_start, s_stop))
+            if a == 0 and b == N:
+                return read_elem(grp)
+            M_out = b - a
+            row_sel_obj_sr: slice | np.ndarray = slice(a, b)
+            r_norm_sr: np.ndarray | None = None
+            if M_out == 0:
+                empty_lay = Layout(
+                    n_rows=0,
+                    G=G,
+                    seg_lo=np.array([0], dtype=np.int32),
+                    src_of_stored=meta["src_of_stored"],
+                    stored_of_src=meta["stored_of_src"],
+                    RG=meta["RG"],
+                    band=meta["band"],
+                    max_value=0,
+                    ndense=0,
+                    wm=np.zeros(0, dtype=np.uint8),
+                    wl=np.zeros(0, dtype=np.uint8),
+                    pos_mode=meta["pos_mode"],
+                    gene_nnz_exact=True,
+                    has_row_order=False,
+                    b_shift=0,
+                )
+                lt0 = empty_lay.c_tuple()
+                z32 = np.zeros(0, dtype=np.uint32)
+                z64 = np.zeros(0, dtype=np.uint64)
+                fd0 = M.frame_data_chunks(lt0, empty_lay.src_of_stored, empty_lay.stored_of_src, 0, 0, ())
+                ax0 = M.build_aux(
+                    lt0, empty_lay.src_of_stored, empty_lay.stored_of_src, 0, 0, z32, z32, z64, np.zeros(G, dtype=np.uint64), None
+                )
+                sub_store = Store(fd0, ax0, verify_checksum=False)
+            else:
+                ps_a = a >> b_shift
+                ps_b = ((b - 1) >> b_shift) + 1
+                b_lo = int(rbo[ps_a])
+                b_hi = int(rbo[ps_b])
+                out_payload_bytes = b_hi - b_lo
+                _memory.check(
+                    out_payload_bytes + (ps_b - ps_a) * 24 + G * 16,
+                    lambda: f"Selective read_rows ({M_out:,} of {N:,} rows)",
+                    _memory.READ_ADVICE,
+                )
+                sub_rlen = np.ascontiguousarray(meta["rlen"][ps_a:ps_b], dtype=np.uint32)
+                sub_cnnz = np.ascontiguousarray(meta["cnnz"][ps_a:ps_b], dtype=np.uint32)
+                sub_ctot = np.ascontiguousarray(meta["ctot"][ps_a:ps_b], dtype=np.uint64)
+                sub_nnz = int(sub_cnnz.sum(dtype=np.uint64))
+                payload = np.empty(out_payload_bytes, dtype=np.uint8)
+                if out_payload_bytes > 0 and sub_nnz > 0:
+                    start_off = HEADER_BYTES + b_lo
+                    end_off = HEADER_BYTES + b_hi
+                    if not is_zarr and read_h5_contiguous_slice_into(
+                        ds_data, start_off, end_off, payload, min_bytes=_PREAD_MIN_BYTES
+                    ):
+                        pass
+                    else:
+                        payload[:] = ds_data[start_off:end_off]
+                N_win = min(N - (ps_a << b_shift), (ps_b - ps_a) * B)
+                if sub_nnz == 0:
+                    w_lay = Layout(
+                        n_rows=N_win,
+                        G=G,
+                        seg_lo=np.array([0], dtype=np.int32),
+                        src_of_stored=meta["src_of_stored"],
+                        stored_of_src=meta["stored_of_src"],
+                        RG=meta["RG"],
+                        band=meta["band"],
+                        max_value=0,
+                        ndense=0,
+                        wm=np.zeros(0, dtype=np.uint8),
+                        wl=np.zeros(0, dtype=np.uint8),
+                        pos_mode=meta["pos_mode"],
+                        gene_nnz_exact=True,
+                        has_row_order=False,
+                        b_shift=0,
+                    )
+                    w_rlen = np.zeros(N_win, dtype=np.uint32)
+                    w_cnnz = np.zeros(N_win, dtype=np.uint32)
+                    w_ctot = np.zeros(N_win, dtype=np.uint64)
+                    w_gnnz = np.zeros(G, dtype=np.uint64)
+                    w_chunks: tuple[np.ndarray, ...] = ()
+                else:
+                    w_lay = Layout(
+                        n_rows=N_win,
+                        G=G,
+                        seg_lo=meta["seg_lo"],
+                        src_of_stored=meta["src_of_stored"],
+                        stored_of_src=meta["stored_of_src"],
+                        RG=meta["RG"],
+                        band=meta["band"],
+                        max_value=meta["max_value"],
+                        ndense=meta["ndense"],
+                        wm=meta["wm"],
+                        wl=meta["wl"],
+                        pos_mode=meta["pos_mode"],
+                        gene_nnz_exact=False,
+                        has_row_order=False,
+                        b_shift=b_shift,
+                    )
+                    w_rlen = sub_rlen
+                    w_cnnz = sub_cnnz
+                    w_ctot = sub_ctot
+                    w_gnnz = np.minimum(meta["gnnz_st"], np.uint64(N_win)) if G > 0 else np.zeros(0, dtype=np.uint64)
+                    w_chunks = (payload,) if out_payload_bytes > 0 else ()
+                wlt = w_lay.c_tuple()
+                w_fd = M.frame_data_chunks(wlt, w_lay.src_of_stored, w_lay.stored_of_src, N_win, sub_nnz, w_chunks)
+                w_ax = M.build_aux(
+                    wlt, w_lay.src_of_stored, w_lay.stored_of_src, N_win, sub_nnz, w_rlen, w_cnnz, w_ctot, w_gnnz, None
+                )
+                win_store = Store(w_fd, w_ax, verify_checksum=False)
+                off_a = a - (ps_a << b_shift)
+                if off_a == 0 and N_win == M_out:
+                    sub_store = win_store
+                else:
+                    sub_store = compact_store_subset(win_store, np.arange(off_a, off_a + M_out, dtype=np.int64))
+        else:
+            r_norm_sr = _normalize_1d_indexer(rows, N)
+            if r_norm_sr is None:
+                return read_elem(grp)
+            M_out = len(r_norm_sr)
+            row_sel_obj_sr = r_norm_sr
+            if M_out == 0:
+                empty_lay = Layout(
+                    n_rows=0,
+                    G=G,
+                    seg_lo=np.array([0], dtype=np.int32),
+                    src_of_stored=meta["src_of_stored"],
+                    stored_of_src=meta["stored_of_src"],
+                    RG=meta["RG"],
+                    band=meta["band"],
+                    max_value=0,
+                    ndense=0,
+                    wm=np.zeros(0, dtype=np.uint8),
+                    wl=np.zeros(0, dtype=np.uint8),
+                    pos_mode=meta["pos_mode"],
+                    gene_nnz_exact=True,
+                    has_row_order=False,
+                    b_shift=0,
+                )
+                lt0 = empty_lay.c_tuple()
+                z32 = np.zeros(0, dtype=np.uint32)
+                z64 = np.zeros(0, dtype=np.uint64)
+                fd0 = M.frame_data_chunks(lt0, empty_lay.src_of_stored, empty_lay.stored_of_src, 0, 0, ())
+                ax0 = M.build_aux(
+                    lt0, empty_lay.src_of_stored, empty_lay.stored_of_src, 0, 0, z32, z32, z64, np.zeros(G, dtype=np.uint64), None
+                )
+                sub_store = Store(fd0, ax0, verify_checksum=False)
+            else:
+                st_idx = sor[r_norm_sr] if sor is not None else r_norm_sr
+                ps_idx = st_idx >> b_shift
+                u_ps, inv_ps = np.unique(ps_idx, return_inverse=True)
+                u_rlen = np.ascontiguousarray(meta["rlen"][u_ps], dtype=np.uint32)
+                u_cnnz = np.ascontiguousarray(meta["cnnz"][u_ps], dtype=np.uint32)
+                u_ctot = np.ascontiguousarray(meta["ctot"][u_ps], dtype=np.uint64)
+                sub_nnz = int(u_cnnz.sum(dtype=np.uint64))
+                out_payload_bytes = int(u_rlen.sum(dtype=np.uint64))
+                _memory.check(
+                    out_payload_bytes + len(u_ps) * 24 + G * 16,
+                    lambda: f"Selective read_rows ({M_out:,} of {N:,} rows)",
+                    _memory.READ_ADVICE,
+                )
+                payload = np.empty(out_payload_bytes, dtype=np.uint8)
+                if out_payload_bytes > 0 and sub_nnz > 0:
+                    dst_off = np.empty(len(u_ps) + 1, dtype=np.uint64)
+                    dst_off[0] = 0
+                    np.cumsum(u_rlen, dtype=np.uint64, out=dst_off[1:])
+                    ne_pos = np.flatnonzero(u_rlen > 0)
+                    ne_ps = u_ps[ne_pos]
+                    u_s = rbo[ne_ps]
+                    u_e = rbo[ne_ps + 1]
+                    spans_sr: list[tuple[int, int, int, int]] = []
+                    cur_lo = int(u_s[0])
+                    cur_hi = int(u_e[0])
+                    u_lo = 0
+                    for ui in range(1, len(ne_ps)):
+                        s_i = int(u_s[ui])
+                        e_i = int(u_e[ui])
+                        if s_i - cur_hi <= max_gap_bytes and (e_i - cur_lo) <= _PREAD_PIECE_BYTES:
+                            cur_hi = e_i
+                        else:
+                            spans_sr.append((cur_lo, cur_hi, u_lo, ui))
+                            cur_lo, cur_hi, u_lo = s_i, e_i, ui
+                    spans_sr.append((cur_lo, cur_hi, u_lo, len(ne_ps)))
+                    h5_bufs = (
+                        None
+                        if is_zarr
+                        else read_h5_coalesced_spans(
+                            ds_data, [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans_sr]
+                        )
+                    )
+                    if h5_bufs is not None:
+                        s_bufs: list[bytes | np.ndarray] = list(h5_bufs)
+                    else:
+                        s_bufs = [
+                            np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
+                            for blo, bhi, _, _ in spans_sr
+                        ]
+                    pmv = memoryview(payload)
+                    for si, (blo, _, ulo, uhi) in enumerate(spans_sr):
+                        bmv = memoryview(s_bufs[si])
+                        for ui in range(ulo, uhi):
+                            out_p = int(ne_pos[ui])
+                            d0 = int(dst_off[out_p])
+                            d1 = int(dst_off[out_p + 1])
+                            pmv[d0:d1] = bmv[int(u_s[ui]) - blo : int(u_e[ui]) - blo]
+
+                tail_b = (N - ((meta["Np"] - 1) << b_shift)) if (int(u_ps[-1]) == meta["Np"] - 1) else B
+                N_win = (len(u_ps) - 1) * B + tail_b
+                if sub_nnz == 0:
+                    w_lay = Layout(
+                        n_rows=M_out,
+                        G=G,
+                        seg_lo=np.array([0], dtype=np.int32),
+                        src_of_stored=meta["src_of_stored"],
+                        stored_of_src=meta["stored_of_src"],
+                        RG=meta["RG"],
+                        band=meta["band"],
+                        max_value=0,
+                        ndense=0,
+                        wm=np.zeros(0, dtype=np.uint8),
+                        wl=np.zeros(0, dtype=np.uint8),
+                        pos_mode=meta["pos_mode"],
+                        gene_nnz_exact=True,
+                        has_row_order=False,
+                        b_shift=0,
+                    )
+                    wlt = w_lay.c_tuple()
+                    z_r = np.zeros(M_out, dtype=np.uint32)
+                    z_t = np.zeros(M_out, dtype=np.uint64)
+                    w_fd = M.frame_data_chunks(wlt, w_lay.src_of_stored, w_lay.stored_of_src, M_out, 0, ())
+                    w_ax = M.build_aux(
+                        wlt, w_lay.src_of_stored, w_lay.stored_of_src, M_out, 0, z_r, z_r, z_t, np.zeros(G, dtype=np.uint64), None
+                    )
+                    sub_store = Store(w_fd, w_ax, verify_checksum=False)
+                else:
+                    w_lay = Layout(
+                        n_rows=N_win,
+                        G=G,
+                        seg_lo=meta["seg_lo"],
+                        src_of_stored=meta["src_of_stored"],
+                        stored_of_src=meta["stored_of_src"],
+                        RG=meta["RG"],
+                        band=meta["band"],
+                        max_value=meta["max_value"],
+                        ndense=meta["ndense"],
+                        wm=meta["wm"],
+                        wl=meta["wl"],
+                        pos_mode=meta["pos_mode"],
+                        gene_nnz_exact=False,
+                        has_row_order=False,
+                        b_shift=b_shift,
+                    )
+                    wlt = w_lay.c_tuple()
+                    w_gnnz = np.minimum(meta["gnnz_st"], np.uint64(N_win)) if G > 0 else np.zeros(0, dtype=np.uint64)
+                    w_fd = M.frame_data_chunks(
+                        wlt, w_lay.src_of_stored, w_lay.stored_of_src, N_win, sub_nnz, (payload,)
+                    )
+                    w_ax = M.build_aux(
+                        wlt, w_lay.src_of_stored, w_lay.stored_of_src, N_win, sub_nnz, u_rlen, u_cnnz, u_ctot, w_gnnz, None
+                    )
+                    win_store = Store(w_fd, w_ax, verify_checksum=False)
+                    local_rows = np.ascontiguousarray((inv_ps << b_shift) | (st_idx & (B - 1)), dtype=np.int64)
+                    sub_store = compact_store_subset(win_store, local_rows)
+        row_sel_obj = row_sel_obj_sr
+        r_norm = r_norm_sr
     # Contiguous step-1 `slice(a, b)` fast path when `stored_of_row is None`:
     # reads `ds_data[HEADER_BYTES + rbo[a] : HEADER_BYTES + rbo[b]]` straight into `payload`
     # with zero `np.arange`, zero `np.unique`, and zero per-row Python scatter loops!
-    if isinstance(rows, slice) and (rows.step is None or int(rows.step) == 1) and sor is None:
+    elif isinstance(rows, slice) and (rows.step is None or int(rows.step) == 1) and sor is None:
         s_start, s_stop, _ = rows.indices(N)
         a = int(s_start)
         b = int(max(s_start, s_stop))
@@ -832,48 +1111,49 @@ def read_rows(
             exact = False
         row_sel_obj = r_norm
 
-    if total_nnz == 0:
-        lay = Layout(
-            n_rows=M_out,
-            G=G,
-            seg_lo=np.array([0], dtype=np.int32),
-            src_of_stored=meta["src_of_stored"],
-            stored_of_src=meta["stored_of_src"],
-            RG=meta["RG"],
-            band=meta["band"],
-            max_value=0,
-            ndense=0,
-            wm=np.zeros(0, dtype=np.uint8),
-            wl=np.zeros(0, dtype=np.uint8),
-            pos_mode=meta["pos_mode"],
-            gene_nnz_exact=True,
-            has_row_order=False,
+    if b_shift == 0:
+        if total_nnz == 0:
+            lay = Layout(
+                n_rows=M_out,
+                G=G,
+                seg_lo=np.array([0], dtype=np.int32),
+                src_of_stored=meta["src_of_stored"],
+                stored_of_src=meta["stored_of_src"],
+                RG=meta["RG"],
+                band=meta["band"],
+                max_value=0,
+                ndense=0,
+                wm=np.zeros(0, dtype=np.uint8),
+                wl=np.zeros(0, dtype=np.uint8),
+                pos_mode=meta["pos_mode"],
+                gene_nnz_exact=True,
+                has_row_order=False,
+            )
+        else:
+            lay = Layout(
+                n_rows=M_out,
+                G=G,
+                seg_lo=meta["seg_lo"],
+                src_of_stored=meta["src_of_stored"],
+                stored_of_src=meta["stored_of_src"],
+                RG=meta["RG"],
+                band=meta["band"],
+                max_value=meta["max_value"],
+                ndense=meta["ndense"],
+                wm=meta["wm"],
+                wl=meta["wl"],
+                pos_mode=meta["pos_mode"],
+                gene_nnz_exact=exact,
+                has_row_order=False,
+            )
+        lt = lay.c_tuple()
+        framed_data = M.frame_data_chunks(
+            lt, lay.src_of_stored, lay.stored_of_src, M_out, total_nnz, (payload,) if out_payload_bytes > 0 else ()
         )
-    else:
-        lay = Layout(
-            n_rows=M_out,
-            G=G,
-            seg_lo=meta["seg_lo"],
-            src_of_stored=meta["src_of_stored"],
-            stored_of_src=meta["stored_of_src"],
-            RG=meta["RG"],
-            band=meta["band"],
-            max_value=meta["max_value"],
-            ndense=meta["ndense"],
-            wm=meta["wm"],
-            wl=meta["wl"],
-            pos_mode=meta["pos_mode"],
-            gene_nnz_exact=exact,
-            has_row_order=False,
+        aux_out = M.build_aux(
+            lt, lay.src_of_stored, lay.stored_of_src, M_out, total_nnz, row_len, dst_cnnz, dst_ctot, dst_gnnz_st, None
         )
-    lt = lay.c_tuple()
-    framed_data = M.frame_data_chunks(
-        lt, lay.src_of_stored, lay.stored_of_src, M_out, total_nnz, (payload,) if out_payload_bytes > 0 else ()
-    )
-    aux_out = M.build_aux(
-        lt, lay.src_of_stored, lay.stored_of_src, M_out, total_nnz, row_len, dst_cnnz, dst_ctot, dst_gnnz_st, None
-    )
-    sub_store = Store(framed_data, aux_out, verify_checksum=False)
+        sub_store = Store(framed_data, aux_out, verify_checksum=False)
 
     dt = np.dtype(str(grp.attrs.get("dtype", "uint32")))
     if "pipeline" not in grp:
