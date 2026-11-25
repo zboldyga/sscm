@@ -1,4 +1,4 @@
-/* decode.h: Memory-safe 2codec-lean cell-record & segment decoders ({0: Bitmap-64, 1: Present SEF-64,
+/* decode.h: Memory-safe 2codec-lean cell-record & tile decoders ({0: Bitmap-64, 1: Present SEF-64,
    2: Absent SEF-64}, k <= 22 transposed planes + dual-mode sparse/checkpointed-mask overflow value blocks,
    O(log) sub-chunk seeks, and count=1 chunk factoring) across Portable C11, ARM64 NEON, ARM64 SVE/SVE2,
    x86-64-v3 (AVX2+BMI2), and x86-64-v4 (AVX-512 / AVX10.1-512). */
@@ -132,7 +132,7 @@ SSCM_INLINE void sscm_emit_iota_u32(uint32_t *SSCM_RESTRICT dst, uint32_t base, 
 
 /* Carve aligned worker buffers from persistent `sscm_arena` (`pool.h` forward declaration). */
 static int sscm_scratch_carve(sscm_arena *a, const sscm_scratch_spec *spec, sscm_scratch *s) {
-    uint32_t B = spec->seg_buf ? spec->seg_buf : 256u;
+    uint32_t B = spec->tile_buf ? spec->tile_buf : 256u;
     size_t qw = (size_t)(B + 63u) / 64u + 4u;
     size_t b_u32 = (((size_t)B * sizeof(uint32_t)) + 63u) & ~(size_t)63u;
     size_t b_u64 = ((qw * sizeof(uint64_t)) + 63u) & ~(size_t)63u;
@@ -154,54 +154,54 @@ static int sscm_scratch_carve(sscm_arena *a, const sscm_scratch_spec *spec, sscm
 
 /* Parsed Zone-0 record directory for one stored row */
 typedef struct {
-    uint64_t seg_mask;                /* bit s == 1 iff segment s is active */
-    uint32_t m[SSCM_MAX_SEG];         /* 1 <= m[s] <= U_s */
-    uint8_t tag[SSCM_MAX_SEG];        /* SSCM_TAG_{BITMAP64=0, SEF64=1, ABSEF64=2} */
-    uint32_t seg[SSCM_MAX_SEG];       /* payload start bit offset from record byte 0 */
-    uint32_t seg_end[SSCM_MAX_SEG];   /* payload end bit offset from record byte 0 */
+    uint64_t tile_mask;                /* bit s == 1 iff tile s is active */
+    uint32_t m[SSCM_MAX_TILE_COLS];         /* 1 <= m[s] <= U_s */
+    uint8_t tag[SSCM_MAX_TILE_COLS];        /* SSCM_TAG_{BITMAP64=0, SEF64=1, ABSEF64=2} */
+    uint32_t tile_off[SSCM_MAX_TILE_COLS];       /* payload start bit offset from record byte 0 */
+    uint32_t tile_end[SSCM_MAX_TILE_COLS];   /* payload end bit offset from record byte 0 */
     uint32_t end_bit;                 /* total bits before 0..7 byte-alignment pad */
     uint8_t corrupt;                  /* 1 iff header/bounds invariant violated */
 } sscm_rec;
 
 /* Open stored row `r` (`0 <= r < S->n_rows`), skipping Zone-0 parse completely if empty or disjoint
    from `want_mask`. Reads all `n_sp` 1-bit sparse tags in a single 64-bit load and maps each sparse
-   segment tag branchlessly via `tbit + (tbit & (2*m > U))`. */
+   tile tag branchlessly via `tbit + (tbit & (2*m > U))`. */
 SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, uint64_t want_mask, sscm_rec *R) {
-    uint64_t b0 = St->row_byte_off[r], b1 = St->row_byte_off[r + 1];
+    uint64_t b0 = St->tile_row_byte_off[r], b1 = St->tile_row_byte_off[r + 1];
     const uint8_t *buf = St->data + b0;
     R->corrupt = 0;
-    if (b0 >= b1 || St->L.S <= 0) {
-        R->seg_mask = 0ULL;
+    if (b0 >= b1 || St->L.n_tile_cols <= 0) {
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         return buf;
     }
     const sscm_layout *L = &St->L;
-    const int S = L->S, nd = L->ndense;
+    const int S = L->n_tile_cols, nd = L->ndense;
     const size_t rec_bits = (size_t)(b1 - b0) * 8u;
     if ((size_t)S > rec_bits) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
     }
     uint64_t mask = sscm_get_bits(buf, 0, (unsigned)S);
     if (mask == 0ULL) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
     }
     if (!(mask & want_mask)) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         return buf;
     }
-    R->seg_mask = mask;
+    R->tile_mask = mask;
 
     const uint64_t sp_mask = (nd >= 64) ? 0ULL : (mask & ~sscm_lowmask((unsigned)nd));
     const unsigned n_sp = (unsigned)popcount64(sp_mask);
     if ((size_t)n_sp > rec_bits - (size_t)S) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
@@ -216,7 +216,7 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
         unsigned wl = L->wl[s];
         size_t hdr_bits = (size_t)wm + (size_t)wl;
         if (hdr_bits > rec_bits - p) {
-            R->seg_mask = 0ULL;
+            R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
@@ -233,15 +233,15 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
             Ls = (uint32_t)sscm_get_bits(buf, p, wl);
             p += wl;
         }
-        uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]);
+        uint32_t Us = (uint32_t)(L->tile_col_cuts[s + 1] - L->tile_col_cuts[s]);
         if (ms == 0u || ms > Us || ms > St->max_tile_row_nnz) {
-            R->seg_mask = 0ULL;
+            R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
         R->m[s] = ms;
-        R->seg[s] = Ls;
+        R->tile_off[s] = Ls;
         if (s >= nd) {
             unsigned tbit = (unsigned)((tag_bits >> j_sp) & 1ULL);
             j_sp++;
@@ -254,16 +254,16 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
     size_t cur = p;
     for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t Ls = R->seg[s];
+        uint32_t Ls = R->tile_off[s];
         if ((size_t)Ls > rec_bits - cur) {
-            R->seg_mask = 0ULL;
+            R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
-        R->seg[s] = (uint32_t)cur;
+        R->tile_off[s] = (uint32_t)cur;
         cur += Ls;
-        R->seg_end[s] = (uint32_t)cur;
+        R->tile_end[s] = (uint32_t)cur;
     }
     R->end_bit = (uint32_t)cur;
     return buf;
@@ -1207,7 +1207,7 @@ static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
     return nf;
 }
 
-/* Checkpointed `O(log(m/64))` sub-chunk seek on `Absent-SEF-64` without materializing full segment!
+/* Checkpointed `O(log(m/64))` sub-chunk seek on `Absent-SEF-64` without materializing full tile!
    Uses the `ncp = (m - 1) >> 6` present-column checkpoints to narrow `abs_ids` to `[a_start, a_end)`
    (with `O(1)` 0-probe resolution whenever `a_start == a_end`!), then binary searches `SEF-64(abs_ids, z, U)`. */
 static inline uint32_t sscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
@@ -1933,15 +1933,15 @@ static inline uint64_t sscm_vchunk_gt1(const uint8_t *buf, const sscm_vh *H, uin
     return gt1 & emask;
 }
 
-/* Decode positions `ids[0..m)` and optionally `vals[0..m)` for segment `s` of record `R`. */
-static inline uint32_t sscm_seg(const uint8_t *buf, sscm_rec *R, int s, uint32_t U, uint32_t *ids, uint32_t *vals,
+/* Decode positions `ids[0..m)` and optionally `vals[0..m)` for tile `s` of record `R`. */
+static inline uint32_t sscm_tile(const uint8_t *buf, sscm_rec *R, int s, uint32_t U, uint32_t *ids, uint32_t *vals,
                                 sscm_scratch *sc, size_t *vpos) {
-    if (!((R->seg_mask >> s) & 1ULL)) {
+    if (!((R->tile_mask >> s) & 1ULL)) {
         if (vpos) *vpos = 0u;
         return 0u;
     }
-    size_t pos = R->seg[s];
-    size_t limit = R->seg_end[s];
+    size_t pos = R->tile_off[s];
+    size_t limit = R->tile_end[s];
     uint32_t m = R->m[s];
     int tag = R->tag[s];
     if (tag == SSCM_TAG_BITMAP64) {
@@ -2015,45 +2015,45 @@ static inline uint32_t sscm_seg(const uint8_t *buf, sscm_rec *R, int s, uint32_t
 
 /* ---------------------------------------------------------------- Tile Row (`L.tile_row_shift > 0`) Zone-0 & L1 Bucket Cache */
 
-/* Open physical Tile Row `ps` (`0 <= ps < St->n_tile_rows`) where segment `s` has physical universe
-   `Us = (seg_lo[s + 1] - seg_lo[s]) << L->tile_row_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
+/* Open physical Tile Row `ps` (`0 <= ps < St->n_tile_rows`) where tile `s` has physical universe
+   `Us = (tile_col_cuts[s + 1] - tile_col_cuts[s]) << L->tile_row_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
 SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, uint64_t want_mask, sscm_rec *R) {
-    uint64_t b0 = St->row_byte_off[ps], b1 = St->row_byte_off[ps + 1];
+    uint64_t b0 = St->tile_row_byte_off[ps], b1 = St->tile_row_byte_off[ps + 1];
     const uint8_t *buf = St->data + b0;
     R->corrupt = 0;
-    if (b0 >= b1 || St->L.S <= 0) {
-        R->seg_mask = 0ULL;
+    if (b0 >= b1 || St->L.n_tile_cols <= 0) {
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         return buf;
     }
     const sscm_layout *L = &St->L;
     const unsigned tr_shift = L->tile_row_shift;
-    const int S = L->S, nd = L->ndense;
+    const int S = L->n_tile_cols, nd = L->ndense;
     const size_t rec_bits = (size_t)(b1 - b0) * 8u;
     if ((size_t)S > rec_bits) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
     }
     uint64_t mask = sscm_get_bits(buf, 0, (unsigned)S);
     if (mask == 0ULL) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
     }
     if (!(mask & want_mask)) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         return buf;
     }
-    R->seg_mask = mask;
+    R->tile_mask = mask;
 
     const uint64_t sp_mask = (nd >= 64) ? 0ULL : (mask & ~sscm_lowmask((unsigned)nd));
     const unsigned n_sp = (unsigned)popcount64(sp_mask);
     if ((size_t)n_sp > rec_bits - (size_t)S) {
-        R->seg_mask = 0ULL;
+        R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
@@ -2068,7 +2068,7 @@ SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, ui
         unsigned wl = L->wl[s];
         size_t hdr_bits = (size_t)wm + (size_t)wl;
         if (hdr_bits > rec_bits - p) {
-            R->seg_mask = 0ULL;
+            R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
@@ -2085,15 +2085,15 @@ SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, ui
             Ls = (uint32_t)sscm_get_bits(buf, p, wl);
             p += wl;
         }
-        uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]) << tr_shift;
+        uint32_t Us = (uint32_t)(L->tile_col_cuts[s + 1] - L->tile_col_cuts[s]) << tr_shift;
         if (ms == 0u || ms > Us || ms > St->max_tile_row_nnz) {
-            R->seg_mask = 0ULL;
+            R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
         R->m[s] = ms;
-        R->seg[s] = Ls;
+        R->tile_off[s] = Ls;
         if (s >= nd) {
             unsigned tbit = (unsigned)((tag_bits >> j_sp) & 1ULL);
             j_sp++;
@@ -2106,16 +2106,16 @@ SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, ui
     size_t cur = p;
     for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t Ls = R->seg[s];
+        uint32_t Ls = R->tile_off[s];
         if ((size_t)Ls > rec_bits - cur) {
-            R->seg_mask = 0ULL;
+            R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
-        R->seg[s] = (uint32_t)cur;
+        R->tile_off[s] = (uint32_t)cur;
         cur += Ls;
-        R->seg_end[s] = (uint32_t)cur;
+        R->tile_end[s] = (uint32_t)cur;
     }
     R->end_bit = (uint32_t)cur;
     return buf;
@@ -2175,7 +2175,7 @@ static inline int sscm_tr_cache_reserve(sscm_tr_cache *C, uint32_t need) {
 /* Retrieve strictly ascending `(sids[0..m), vals[0..m))` for stored row `sr` (`0 <= sr < St->n_rows`)
    inside a Tile Row store (`St->L.tile_row_shift > 0`). When `share_next != 0`, buckets all `B` rows of `ps`
    into L1 cache so subsequent rows in `ps` return in 3 instructions; when `share_next == 0`, extracts
-   only `lr = sr & (B - 1)` directly using `sscm_value_at_vh` without decoding unused segment value blocks! */
+   only `lr = sr & (B - 1)` directly using `sscm_value_at_vh` without decoding unused tile value blocks! */
 static inline int sscm_tr_get_row(
     sscm_tr_cache *C,
     const sscm_store *St,
@@ -2205,7 +2205,7 @@ static inline int sscm_tr_get_row(
     sscm_rec R;
     const uint8_t *buf = sscm_rec_open_tr(St, ps, want_mask, &R);
     C->corrupt |= R.corrupt;
-    uint64_t mk = R.seg_mask & want_mask;
+    uint64_t mk = R.tile_mask & want_mask;
 
     if (!share_next) {
         C->ps = -1;
@@ -2229,10 +2229,10 @@ static inline int sscm_tr_get_row(
         uint32_t m_out = 0u;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U_phys = sscm_seg_u(St, s) << tr_shift;
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U_phys = sscm_tile_cols(St, s) << tr_shift;
             size_t vpos = 0u;
-            uint32_t ms = sscm_seg(buf, &R, s, U_phys, sc->ids, NULL, sc, &vpos);
+            uint32_t ms = sscm_tile(buf, &R, s, U_phys, sc->ids, NULL, sc, &vpos);
             C->corrupt |= R.corrupt;
             if (!ms) continue;
             uint32_t seg_hits = 0u;
@@ -2246,8 +2246,8 @@ static inline int sscm_tr_get_row(
             }
             if (seg_hits && need_vals) {
                 sscm_vh H;
-                size_t vend = sscm_vhdr(buf, vpos, R.seg_end[s], ms, &H);
-                if (vend != R.seg_end[s]) C->corrupt = 1;
+                size_t vend = sscm_vhdr(buf, vpos, R.tile_end[s], ms, &H);
+                if (vend != R.tile_end[s]) C->corrupt = 1;
                 if (H.all_ones) {
                     for (uint32_t h = 0; h < seg_hits; h++) C->vals[m_out + h] = 1u;
                 } else if (seg_hits <= 8u || (uint64_t)seg_hits * 8ULL < (uint64_t)ms) {
@@ -2295,9 +2295,9 @@ static inline int sscm_tr_get_row(
     uint32_t tot = 0u;
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t glo = (uint32_t)St->L.seg_lo[s];
-        uint32_t U_phys = sscm_seg_u(St, s) << tr_shift;
-        uint32_t ms = sscm_seg(buf, &R, s, U_phys, sc->ids, need_vals ? sc->vals : NULL, sc, NULL);
+        uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+        uint32_t U_phys = sscm_tile_cols(St, s) << tr_shift;
+        uint32_t ms = sscm_tile(buf, &R, s, U_phys, sc->ids, need_vals ? sc->vals : NULL, sc, NULL);
         C->corrupt |= R.corrupt;
         if (need_vals) {
             for (uint32_t j = 0; j < ms; j++) {

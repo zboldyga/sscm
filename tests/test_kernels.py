@@ -191,7 +191,7 @@ def test_reduce_and_csr_csc_dense_modes(mode):
     rows = rng.choice(80, size=55, replace=True).astype(np.int64)
     # Include both narrow (<= 64 cols -> CSC seek fast path!) and wide/duplicated column views
     for cols in [
-        np.array([2, 9, 17, 45, 90], dtype=np.int64),  # 5 cols -> sub-segment seek fast path!
+        np.array([2, 9, 17, 45, 90], dtype=np.int64),  # 5 cols -> sub-tile seek fast path!
         rng.choice(95, size=70, replace=True).astype(np.int64),  # 70 cols with duplicates
         None,  # all 95 cols
     ]:
@@ -488,7 +488,7 @@ def test_matmul_sparse_all_paths(dt, rtol):
 
 def test_keyword_reduce_and_layout_object_marshaling():
     import sscm
-    from sscm._plan import plan_bands
+    from sscm._plan import plan_layout
 
     store, dense, rng = _build_fixture(seed=104, N=50, G=64, density=0.25)
     v_raw = M.CoreView(store, 50, 64)
@@ -532,7 +532,7 @@ def test_keyword_reduce_and_layout_object_marshaling():
     csr = sp.csr_array(dense)
     gnnz = np.asarray((dense > 0).sum(axis=0), dtype=np.int64)
     gsum = np.asarray(dense.sum(axis=0), dtype=np.float64)
-    lay = plan_bands(gnnz, gsum, 50, max_row_nnz=int((dense > 0).sum(axis=1).max()), max_value=int(dense.max()))
+    lay = plan_layout(gnnz, gsum, 50, max_row_nnz=int((dense > 0).sum(axis=1).max()), max_value=int(dense.max()))
 
     rlen_a = np.zeros(50, dtype=np.uint32)
     cnnz_a = np.zeros(50, dtype=np.uint32)

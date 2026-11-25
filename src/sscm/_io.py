@@ -523,16 +523,16 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     if len(mv) < 544 or bytes(mv[:8]) != b"SSCMAUX\x01":
         raise CorruptFormatError("Invalid SSCMAUX\\x01 stream in read_rows")
 
-    vmaj, vmin, end, S, ndense, flags = struct.unpack_from("<HHBBBB", mv, 8)
+    vmaj, vmin, end, n_tile_cols, ndense, flags = struct.unpack_from("<HHBBBB", mv, 8)
     n_rows, n_cols, total_nnz, payload_bytes, _, _ = struct.unpack_from("<QQQQQQ", mv, 16)
     if vmaj != 1 or end != 1 or len(mv) < 64 + payload_bytes:
         raise CorruptFormatError("Corrupt SSCMAUX\\x01 header in read_rows")
     _ = vmin
 
     RG, band, max_value, rsv0 = struct.unpack_from("<IIII", mv, 64)
-    seg_lo_all = struct.unpack_from("<65i", mv, 80)
-    wm = np.frombuffer(mv[340 : 340 + S], dtype=np.uint8).copy()
-    wl = np.frombuffer(mv[404 : 404 + S], dtype=np.uint8).copy()
+    tile_col_cuts_all = struct.unpack_from("<65i", mv, 80)
+    wm = np.frombuffer(mv[340 : 340 + n_tile_cols], dtype=np.uint8).copy()
+    wl = np.frombuffer(mv[404 : 404 + n_tile_cols], dtype=np.uint8).copy()
     sec_len = struct.unpack_from("<6Q", mv, 472)
 
     N = int(n_rows)
@@ -608,14 +608,14 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
         "Np": Np,
         "tile_row_shift": tr_shift,
         "G": G,
-        "S": int(S),
+        "n_tile_cols": int(n_tile_cols),
         "ndense": int(ndense),
         "RG": int(RG),
         "band": int(band),
         "max_value": int(max_value),
         "pos_mode": pos_mode,
         "gene_nnz_exact": gene_nnz_exact,
-        "seg_lo": np.array(seg_lo_all[: int(S) + 1], dtype=np.int32),
+        "tile_col_cuts": np.array(tile_col_cuts_all[: int(n_tile_cols) + 1], dtype=np.int32),
         "wm": wm,
         "wl": wl,
         "rlen": rlen,
@@ -693,7 +693,7 @@ def read_rows(
                 empty_lay = Layout(
                     n_rows=0,
                     G=G,
-                    seg_lo=np.array([0], dtype=np.int32),
+                    tile_col_cuts=np.array([0], dtype=np.int32),
                     src_of_stored=meta["src_of_stored"],
                     stored_of_src=meta["stored_of_src"],
                     RG=meta["RG"],
@@ -745,7 +745,7 @@ def read_rows(
                     w_lay = Layout(
                         n_rows=N_win,
                         G=G,
-                        seg_lo=np.array([0], dtype=np.int32),
+                        tile_col_cuts=np.array([0], dtype=np.int32),
                         src_of_stored=meta["src_of_stored"],
                         stored_of_src=meta["stored_of_src"],
                         RG=meta["RG"],
@@ -768,7 +768,7 @@ def read_rows(
                     w_lay = Layout(
                         n_rows=N_win,
                         G=G,
-                        seg_lo=meta["seg_lo"],
+                        tile_col_cuts=meta["tile_col_cuts"],
                         src_of_stored=meta["src_of_stored"],
                         stored_of_src=meta["stored_of_src"],
                         RG=meta["RG"],
@@ -808,7 +808,7 @@ def read_rows(
                 empty_lay = Layout(
                     n_rows=0,
                     G=G,
-                    seg_lo=np.array([0], dtype=np.int32),
+                    tile_col_cuts=np.array([0], dtype=np.int32),
                     src_of_stored=meta["src_of_stored"],
                     stored_of_src=meta["stored_of_src"],
                     RG=meta["RG"],
@@ -895,7 +895,7 @@ def read_rows(
                     w_lay = Layout(
                         n_rows=M_out,
                         G=G,
-                        seg_lo=np.array([0], dtype=np.int32),
+                        tile_col_cuts=np.array([0], dtype=np.int32),
                         src_of_stored=meta["src_of_stored"],
                         stored_of_src=meta["stored_of_src"],
                         RG=meta["RG"],
@@ -921,7 +921,7 @@ def read_rows(
                     w_lay = Layout(
                         n_rows=N_win,
                         G=G,
-                        seg_lo=meta["seg_lo"],
+                        tile_col_cuts=meta["tile_col_cuts"],
                         src_of_stored=meta["src_of_stored"],
                         stored_of_src=meta["stored_of_src"],
                         RG=meta["RG"],
@@ -1116,7 +1116,7 @@ def read_rows(
             lay = Layout(
                 n_rows=M_out,
                 G=G,
-                seg_lo=np.array([0], dtype=np.int32),
+                tile_col_cuts=np.array([0], dtype=np.int32),
                 src_of_stored=meta["src_of_stored"],
                 stored_of_src=meta["stored_of_src"],
                 RG=meta["RG"],
@@ -1133,7 +1133,7 @@ def read_rows(
             lay = Layout(
                 n_rows=M_out,
                 G=G,
-                seg_lo=meta["seg_lo"],
+                tile_col_cuts=meta["tile_col_cuts"],
                 src_of_stored=meta["src_of_stored"],
                 stored_of_src=meta["stored_of_src"],
                 RG=meta["RG"],

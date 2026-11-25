@@ -22,13 +22,13 @@ def build_all_codec_matrix(n_rows: int = 320, seed: int = 7) -> tuple[sp.csr_mat
     rng = np.random.default_rng(seed)
     n_cols = 384
     dense = np.zeros((n_rows, n_cols), dtype=np.uint32)
-    # Segment 0: ultra-dense (>92%) -> Absent-EF-64 (exercises shared-memory sv[64] complement)
+    # Tile Column 0: ultra-dense (>92%) -> Absent-EF-64 (exercises shared-memory sv[64] complement)
     m0 = rng.random((n_rows, 96)) < 0.95
     dense[:, :96] = np.where(m0, rng.integers(1, 30, size=(n_rows, 96)), 0)
-    # Segment 1: medium-dense (~45%) -> Bitmap-64
+    # Tile Column 1: medium-dense (~45%) -> Bitmap-64
     m1 = rng.random((n_rows, 96)) < 0.45
     dense[:, 96:192] = np.where(m1, rng.integers(1, 12, size=(n_rows, 96)), 0)
-    # Segment 2..3: sparse (~5%) -> CRice-64 & EF-64 + >16 overflow values
+    # Tile Columns 2..3: sparse (~5%) -> SEF-64 & Bitmap-64 + overflow values
     m2 = rng.random((n_rows, 192)) < 0.06
     vals2 = rng.integers(1, 500, size=(n_rows, 192))
     dense[:, 192:] = np.where(m2, vals2, 0)

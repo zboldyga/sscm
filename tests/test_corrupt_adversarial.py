@@ -102,12 +102,12 @@ def test_structural_header_and_aux_invariants_with_valid_checksums() -> None:
     struct.pack_into("<Q", d, 16, 999)
     _expect_reject(d, aux_b)
 
-    # 5. `S > 64` (`S = 65` at header byte 13)
+    # 5. `n_tile_cols > 64` (`n_tile_cols = 65` at header byte 13)
     d = bytearray(data_b); a = bytearray(aux_b)
     d[13] = 65; a[13] = 65
     _expect_reject(d, a)
 
-    # 6. `ndense > S` (`ndense = 60` at header byte 14)
+    # 6. `ndense > n_tile_cols` (`ndense = 60` at header byte 14)
     d = bytearray(data_b); a = bytearray(aux_b)
     d[14] = 60; a[14] = 60
     _expect_reject(d, a)
@@ -127,7 +127,7 @@ def test_structural_header_and_aux_invariants_with_valid_checksums() -> None:
     struct.pack_into("<I", a, 76, 1)
     _expect_reject(data_b, a)
 
-    # 10. Non-monotonic `seg_lo` (`seg_lo[1] = 0` at `aux` file offset `64 + 16 + 4 = 84`)
+    # 10. Non-monotonic `tile_col_cuts` (`tile_col_cuts[1] = 0` at `aux` file offset `64 + 16 + 4 = 84`)
     a = bytearray(aux_b)
     struct.pack_into("<i", a, 84, 0)
     _expect_reject(data_b, a)

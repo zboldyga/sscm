@@ -819,7 +819,7 @@ class _SSCMContainerBase(SystemAdapter):
             dense_f = a[:, cols_f].X.toarray().astype(np.float32, copy=False)
             return AdapterCallResult(
                 output=FeatureReadOutput(cols=cols_f, mode="norm", dense=dense_f),
-                impl_detail="AnnData[:, cols].X.toarray() (segment-skipping column decode)",
+                impl_detail="AnnData[:, cols].X.toarray() (tile-skipping column decode)",
             )
 
         if op_name == "diagnostic.all_features_blocks_256":

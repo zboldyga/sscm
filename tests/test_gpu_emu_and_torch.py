@@ -18,10 +18,10 @@ from sscm.cuda._backend import get_backend, raise_if_kernel_error
 
 def _build_all_codecs_matrix(seed: int = 123) -> sp.csr_matrix:
     """Build a compact (18, 384) count matrix exercising all 4 position codecs + multi-subchunk `m > 64` + overflows:
-    - Dense segment (`Bitmap-64` with `m > 64`)
-    - High-occupancy sparse segment (`Absent-EF-64` with `m > 64`, `span <= 1024`)
-    - Medium-sparse clustered segment (`CRice-64` with `m > 64`)
-    - Uniform sparse segment (`EF-64`)
+    - Dense tile (`Bitmap-64` with `m > 64`)
+    - High-occupancy sparse tile (`Absent-EF-64` with `m > 64`, `span <= 1024`)
+    - Medium-sparse clustered tile (`CRice-64` with `m > 64`)
+    - Uniform sparse tile (`EF-64`)
     - Values spanning 1 (all-ones), 2..15 (`<= 2` planes), 17..5000 (overflow patch binary search `n_ovf > 32`),
       and `2^31 + 77` (`32`-bit overflow patch), plus an empty row (`row 3 == 0`).
     """
@@ -38,13 +38,13 @@ def _build_all_codecs_matrix(seed: int = 123) -> sp.csr_matrix:
 
         # Cols 96..255: ~55% (`CRice-64` with `m > 64` checkpoints)
         m_mid = rng.random(160) < 0.55
-        arr[r, 96:256][m_mid] = 1  # exercises all-ones value block (`vhdr & 1 == 1`) on pure segments
+        arr[r, 96:256][m_mid] = 1  # exercises all-ones value block (`vhdr & 1 == 1`) on pure tiles
 
         # Cols 256..383: ~12% (`EF-64`)
         m_lo = rng.random(128) < 0.12
         arr[r, 256:][m_lo] = rng.integers(1, 40, size=int(m_lo.sum()), dtype=np.uint32)
 
-    # Row 0: >32 overflow values in segment 0 to exercise warp binary search + multi-round overflow patch loop!
+    # Row 0: >32 overflow values in tile 0 to exercise warp binary search + multi-round overflow patch loop!
     arr[0, :80] = np.arange(100, 180, dtype=np.uint32)
     arr[0, 5] = np.uint32((1 << 31) + 77)
     return sp.csr_matrix(arr)
@@ -203,9 +203,9 @@ def test_gpu_kernel_bounds_and_corrupt_guards() -> None:
             ds.stored_of_row,
             ds.wm_arr,
             ds.wl_arr,
-            ds.seg_lo,
+            ds.tile_col_cuts,
             ds.n_rows,
-            ds.S,
+            ds.n_tile_cols,
             ds.ndense,
             ds.RG,
             bad_rows,

@@ -68,7 +68,7 @@ def test_zero_ulp_scale_log1p_mod64_high_cache_and_f32_lut() -> None:
     ref_log2 = ((np.log1p(ref_dat.toarray() * sf) / np.log(2.0)) * r_post).astype(np.float32)
     np.testing.assert_array_equal(X_log2.toarray().view(np.uint32), ref_log2.view(np.uint32))
 
-    # 3. Check SpMM, rSpMM, reduce, and subset reduce on both all-ones and mixed segments
+    # 3. Check SpMM, rSpMM, reduce, and subset reduce on both all-ones and mixed tiles
     W = rng.standard_normal((G, 32)).astype(np.float32)
     U = rng.standard_normal((N, 24)).astype(np.float32)
     np.testing.assert_allclose(X_norm_f32 @ W, ref_csr_f32 @ W, rtol=1e-5, atol=1e-5)

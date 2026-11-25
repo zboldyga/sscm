@@ -649,7 +649,7 @@ SSCM_NOINLINE unsigned sscm_eval_gt1_f32(
     return ng;
 }
 
-/* Unified segment-chunk evaluator (`e <= 64`, `!V->has_dup_cols`) for `EVAL_INLINE` and `c_post` paths.
+/* Unified tile-chunk evaluator (`e <= 64`, `!V->has_dup_cols`) for `EVAL_INLINE` and `c_post` paths.
    - `vals` may be `NULL` when `H.all_ones` holds (initializes all lanes to `1.0`).
    - Either `(glo, ids)` or `sids` provides stored column indices.
    - When `apply_c_post == 1`, multiplies by `V->c_post_st[sid]` (if `V->c_post != NULL`) and applies `vt` rounding.

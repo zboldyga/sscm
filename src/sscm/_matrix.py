@@ -37,7 +37,7 @@ from ._matrix_ufunc import (
     _MultiPipelineState,
     _promote_arith_dtype,
 )
-from ._plan import plan_bands
+from ._plan import plan_layout
 from ._store import Store
 from ._threads import get_num_threads
 from ._transforms import (
@@ -117,7 +117,6 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         RG: int = 2048,
         band: int = 256,
         dense_p: float = 0.28,
-        S: int | None = None,
         max_tile_cols: int | None = None,
         row_order: np.ndarray | Sequence[int] | None = None,
         pos_mode: int = 0,
@@ -161,7 +160,6 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             RG=RG,
             band=band,
             dense_p=dense_p,
-            S=S,
             max_tile_cols=max_tile_cols,
             row_order=row_order,
             pos_mode=pos_mode,
@@ -774,7 +772,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return SSCMMatrix._from_parts(new_store, padded_pipes[0])
 
         # Row reindex (`ax == 0`) with `-1` zero rows: append 1 empty row to store and gather!
-        empty_lay = plan_bands(np.zeros(K_cols, dtype=np.int64), np.zeros(K_cols, dtype=np.float64), 1, max_value=0)
+        empty_lay = plan_layout(np.zeros(K_cols, dtype=np.int64), np.zeros(K_cols, dtype=np.float64), 1, max_value=0)
         fr_e = M.frame_data_chunks(empty_lay, empty_lay.src_of_stored, empty_lay.stored_of_src, 1, 0, ())
         aux_e = M.build_aux(
             empty_lay,
@@ -1663,7 +1661,6 @@ def from_csr_chunks(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
-    S: int | None = None,
     max_tile_cols: int | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
@@ -1682,7 +1679,7 @@ def from_csr_chunks(
             raise ValueError("n_cols is required when chunks is empty")
         out_dt = np.dtype("float32") if dtype is None else np.dtype(dtype)
         st = encode_csr_chunks(
-            (), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, max_tile_cols=max_tile_cols, pos_mode=pos_mode, tile_rows=tile_rows, validate=validate
+            (), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, max_tile_cols=max_tile_cols, pos_mode=pos_mode, tile_rows=tile_rows, validate=validate
         )
         return SSCMMatrix(st, dtype=out_dt)
 
@@ -1693,7 +1690,7 @@ def from_csr_chunks(
         yield from it
 
     st = encode_csr_chunks(
-        _chain(), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, S=S, max_tile_cols=max_tile_cols, pos_mode=pos_mode, tile_rows=tile_rows, validate=validate
+        _chain(), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, max_tile_cols=max_tile_cols, pos_mode=pos_mode, tile_rows=tile_rows, validate=validate
     )
     return SSCMMatrix(st, dtype=out_dt)
 

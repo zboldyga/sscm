@@ -98,7 +98,7 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
         int64_t sr = sscm_view_stored_row(St, V, ro);
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, ctx->win_want_mask, &R);
-        uint64_t mk = R.seg_mask & ctx->win_want_mask;
+        uint64_t mk = R.tile_mask & ctx->win_want_mask;
         if (!mk) continue;
 
         if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
@@ -107,9 +107,9 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
         if (ctx->by_sid && ctx->pass == 0 && sscm_row_is_strictly_nonzero_ex(V, ctx->mono, &lut, ro)) {
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                uint32_t glo = (uint32_t)St->L.seg_lo[s];
-                uint32_t U = sscm_seg_u(St, s);
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, NULL);
+                uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+                uint32_t U = sscm_tile_cols(St, s);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, NULL);
                 if (!V->col_of_stored) {
                     for (uint32_t j = 0; j < m; j++) {
                         int32_t sid = (int32_t)(glo + sc->ids[j]);
@@ -132,13 +132,13 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
             double vchunk_d[64];
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                uint32_t glo = (uint32_t)St->L.seg_lo[s];
-                uint32_t U = sscm_seg_u(St, s);
+                uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+                uint32_t U = sscm_tile_cols(St, s);
                 size_t vpos = 0u;
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
                 if (!m) continue;
                 sscm_vh H;
-                sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
                 if (H.all_ones && row_const_one) {
                     double y1 = (V->eval_mode == SSCM_EVAL_RAW) ? sscm_finish_vt(V, 1.0) : lut.w1;
                     if (y1 == 0.0) continue;
@@ -211,9 +211,9 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
 
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t rx = sc->vals[j];
@@ -557,7 +557,7 @@ static int sscm_wilcoxon(
     const uint64_t MAX_WIN_NNZ = 72000000ULL; /* <= 1.15 GiB `entries` buffer (< 2 GB cap) even at 1M+ cells */
     sscm_mono_info mono;
     sscm_build_mono_info(St, V, &mono);
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), 0u};
     int rc = SSCM_OK;
 
     int64_t c0 = 0;
@@ -585,7 +585,7 @@ static int sscm_wilcoxon(
             int32_t s_lo = (int32_t)c0, s_hi = (int32_t)c0 + M_win;
             for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                int32_t glo = St->L.seg_lo[s], ghi = St->L.seg_lo[s + 1];
+                int32_t glo = St->L.tile_col_cuts[s], ghi = St->L.tile_col_cuts[s + 1];
                 if (ghi <= s_lo || glo >= s_hi) continue;
                 int32_t a = (glo > s_lo) ? glo : s_lo;
                 int32_t b = (ghi < s_hi) ? ghi : s_hi;
@@ -600,7 +600,7 @@ static int sscm_wilcoxon(
         } else {
             for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                int32_t glo = St->L.seg_lo[s], ghi = St->L.seg_lo[s + 1];
+                int32_t glo = St->L.tile_col_cuts[s], ghi = St->L.tile_col_cuts[s + 1];
                 for (int32_t sid = glo; sid < ghi; sid++) {
                     int hit = 0;
                     for (int64_t d = V->col_dup_ptr[sid]; d < V->col_dup_ptr[sid + 1]; d++) {

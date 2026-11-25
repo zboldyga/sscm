@@ -40,11 +40,10 @@
 #define SSCM_AUX_SEC_OFFSET   544
 #define SSCM_PAD              64
 #define SSCM_MAX_TILE_COLS    64
-#define SSCM_MAX_SEG          SSCM_MAX_TILE_COLS
 #define SSCM_MAX_K            22
 #define SSCM_MAX_OPS          32
 
-/* In-memory tile position container tags (active tile columns gated by `R->seg_mask`) */
+/* In-memory tile position container tags (active tile columns gated by `R->tile_mask`) */
 #define SSCM_TAG_BITMAP64     0
 #define SSCM_TAG_SEF64        1  /* Present Strict-EF-64 (`2 * m <= U`, 0 bits when `m == U`) */
 #define SSCM_TAG_ABSEF64      2  /* Absent Strict-EF-64 (`2 * m > U`, 0 bits when `m == U`) */
@@ -53,7 +52,7 @@
 #define SSCM_ABSEF_GUARD_NUM  5
 #define SSCM_ABSEF_GUARD_DEN  4
 
-/* Stream header flags (`spec/FORMAT.md` §1.1, §1.2, & §5 Multi-Row Tiles v1.1) */
+/* Stream header flags (`spec/FORMAT.md` §1.1 & §1.2) */
 #define SSCM_FLAG_POS_MODE        0x01u
 #define SSCM_FLAG_GENE_NNZ_EXACT  0x02u
 #define SSCM_FLAG_HAS_ROW_ORDER   0x04u
@@ -86,7 +85,7 @@ static const uint8_t SSCM_MAGIC_AUX[8]  = {'S', 'S', 'C', 'M', 'A', 'U', 'X', 0x
 
 typedef struct {
     int32_t G;
-    int32_t S;                    /* n_tile_cols (<= SSCM_MAX_TILE_COLS) */
+    int32_t n_tile_cols;          /* active Tile Columns (<= SSCM_MAX_TILE_COLS) */
     int32_t ndense;
     int32_t RG;
     int32_t band;
@@ -95,9 +94,9 @@ typedef struct {
     uint8_t gene_nnz_exact;
     uint8_t has_row_order;
     uint8_t tile_row_shift;       /* log2(tile_rows) in 0..6 (0 -> tile_rows=1, 1..6 -> tile_rows = 1 << tile_row_shift) */
-    int32_t seg_lo[SSCM_MAX_SEG + 1];
-    uint8_t wm[SSCM_MAX_SEG];
-    uint8_t wl[SSCM_MAX_SEG];
+    int32_t tile_col_cuts[SSCM_MAX_TILE_COLS + 1];
+    uint8_t wm[SSCM_MAX_TILE_COLS];
+    uint8_t wl[SSCM_MAX_TILE_COLS];
     const int32_t *src_of_stored; /* [G] stored col -> logical source col */
     const int32_t *stored_of_src; /* [G] logical source col -> stored col */
 } sscm_layout;
@@ -110,10 +109,10 @@ typedef struct {
     uint64_t total_nnz;
     uint64_t payload_bytes;
     int64_t ng;                   /* ceil(n_tile_rows / RG) */
-    uint32_t max_seg_u;           /* max_{0 <= s < S} ((seg_lo[s+1] - seg_lo[s]) << L.tile_row_shift) */
+    uint32_t max_tile_u;           /* max_{0 <= s < n_tile_cols} ((tile_col_cuts[s+1] - tile_col_cuts[s]) << L.tile_row_shift) */
     uint32_t max_tile_row_nnz;    /* max_{0 <= tr < n_tile_rows} cell_nnz[tr] */
     const uint8_t *data;          /* points to record payload (64B after SSCMDAT header), followed by >= 64 zero bytes */
-    const uint64_t *row_byte_off; /* [n_tile_rows + 1] */
+    const uint64_t *tile_row_byte_off; /* [n_tile_rows + 1] */
     const uint32_t *cell_nnz;     /* [n_tile_rows] per Tile Row record */
     const uint64_t *cell_total;   /* [n_tile_rows] per Tile Row record */
     const uint64_t *gene_nnz_st;  /* [G] per stored column */
@@ -132,8 +131,8 @@ typedef struct {
     const int32_t *col_of_stored; /* [G] stored col -> output col in [0, n_out_cols) (-1 = dropped), or NULL when full cols */
     const int64_t *col_dup_ptr;   /* [G + 1] when has_dup_cols == 1, else NULL */
     const int32_t *col_dup_out;   /* [n_out_cols] output column indices per stored col when has_dup_cols == 1, else NULL */
-    uint64_t want_mask;           /* bit s == 1 iff segment s contains >= 1 selected stored column */
-    uint8_t seg_all[SSCM_MAX_SEG];/* 1 iff every stored col in segment s is selected exactly once */
+    uint64_t want_mask;           /* bit s == 1 iff Tile Column s contains >= 1 selected stored column */
+    uint8_t tile_col_all[SSCM_MAX_TILE_COLS];/* 1 iff every stored col in Tile Column s is selected exactly once */
     uint8_t is_full_rows;         /* 1 iff st_rows == NULL (all N rows in logical order) */
     uint8_t is_full_cols;         /* 1 iff all G columns in identity source order 0..G-1 */
     uint8_t has_dup_cols;         /* 1 iff >= 1 stored column maps to >= 2 output columns */
@@ -158,13 +157,13 @@ typedef struct {
 /* Optional compression diagnostics accumulated during encoding */
 typedef struct {
     uint64_t tab_mask;
-    uint64_t tab_m[SSCM_MAX_SEG];
-    uint64_t tab_tag[SSCM_MAX_SEG];
-    uint64_t tab_L[SSCM_MAX_SEG];
-    uint64_t pos_bits[SSCM_MAX_SEG];
-    uint64_t val_bits[SSCM_MAX_SEG];
-    uint64_t seg_nnz[SSCM_MAX_SEG];
-    uint64_t n_tag[SSCM_MAX_SEG][3];
+    uint64_t tab_m[SSCM_MAX_TILE_COLS];
+    uint64_t tab_tag[SSCM_MAX_TILE_COLS];
+    uint64_t tab_L[SSCM_MAX_TILE_COLS];
+    uint64_t pos_bits[SSCM_MAX_TILE_COLS];
+    uint64_t val_bits[SSCM_MAX_TILE_COLS];
+    uint64_t tile_col_nnz[SSCM_MAX_TILE_COLS];
+    uint64_t n_tag[SSCM_MAX_TILE_COLS][3];
     uint64_t pad_bits;
     uint64_t n_vblocks;
     uint64_t n_all_ones;
@@ -176,19 +175,19 @@ typedef struct {
 
 /* Per-worker-thread scratch carved in O(1) from the persistent 64 MiB `sscm_arena` in `pool.h` */
 typedef struct {
-    uint32_t seg_buf;    /* >= min(max_tile_row_nnz, max_seg_u) + 128 (0 if unused) */
+    uint32_t tile_buf;    /* >= min(max_tile_row_nnz, max_tile_u) + 128 (0 if unused) */
     size_t extra_bytes;  /* additional 64-byte-aligned bytes carved into `s->extra` */
 } sscm_scratch_spec;
 
 struct sscm_job;
 
 typedef struct {
-    uint32_t *ids;       /* [seg_buf] decoded local IDs */
-    uint32_t *vals;      /* [seg_buf] decoded uint32 counts */
-    uint32_t *aux;       /* [seg_buf] auxiliary uint32 workspace */
-    uint32_t *x;         /* [seg_buf] Absent-EF absent IDs */
-    uint64_t *qbm;       /* [(seg_buf + 63)/64 + 4] Absent-EF complement word bitmap */
-    uint64_t *kr;        /* [(seg_buf + 63)/64 + 4] kept-rank mask */
+    uint32_t *ids;       /* [tile_buf] decoded local IDs */
+    uint32_t *vals;      /* [tile_buf] decoded uint32 counts */
+    uint32_t *aux;       /* [tile_buf] auxiliary uint32 workspace */
+    uint32_t *x;         /* [tile_buf] Absent-EF absent IDs */
+    uint64_t *qbm;       /* [(tile_buf + 63)/64 + 4] Absent-EF complement word bitmap */
+    uint64_t *kr;        /* [(tile_buf + 63)/64 + 4] kept-rank mask */
     void *extra;         /* 64-byte-aligned kernel-specific scratch (`spec->extra_bytes`) */
     size_t qw;
     struct sscm_job *job;
@@ -197,12 +196,12 @@ typedef struct {
     uint32_t ticks;
 } sscm_scratch;
 
-static inline uint32_t sscm_seg_u(const sscm_store *S, int s) {
-    return (uint32_t)(S->L.seg_lo[s + 1] - S->L.seg_lo[s]);
+static inline uint32_t sscm_tile_cols(const sscm_store *St, int s) {
+    return (uint32_t)(St->L.tile_col_cuts[s + 1] - St->L.tile_col_cuts[s]);
 }
 
-static inline uint32_t sscm_seg_buf_len(const sscm_store *S) {
-    uint32_t bound = (S->max_tile_row_nnz < S->max_seg_u) ? S->max_tile_row_nnz : S->max_seg_u;
+static inline uint32_t sscm_tile_buf_len(const sscm_store *S) {
+    uint32_t bound = (S->max_tile_row_nnz < S->max_tile_u) ? S->max_tile_row_nnz : S->max_tile_u;
     uint64_t u64 = (uint64_t)bound + 128ULL;
     if (u64 < 256ULL) u64 = 256ULL;
     if (u64 > 0x7FFFFFFFULL) u64 = 0x7FFFFFFFULL;

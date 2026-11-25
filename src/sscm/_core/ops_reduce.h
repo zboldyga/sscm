@@ -48,11 +48,11 @@ static void sscm_scan_raw_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         uint64_t msum = 0ULL;
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open(St, sr, &R);
-        for (uint64_t mk = R.seg_mask; mk; mk &= mk - 1ULL) {
+        for (uint64_t mk = R.tile_mask; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 uint32_t sid = glo + sc->ids[j];
                 uint32_t v = sc->vals[j];
@@ -162,7 +162,7 @@ static int sscm_scan_raw(
     ctx.block_rows = block_rows;
     int64_t n_blocks = (n_iter + block_rows - 1) / block_rows;
 
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), extra_bytes};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), extra_bytes};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_scan_raw_item_tr : sscm_scan_raw_item, &ctx, &spec);
     if (rc == 0) {
         if (use_slot) {
@@ -279,7 +279,7 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                              (csum != NULL || csumsq != NULL || cnnz != NULL));
 
     if (fast_col_mv) {
-        /* 64-row segment-tiled + `all_ones` / `gt1` algebraic factoring + adaptive register/SIMD evaluation */
+        /* 64-row tile-tiled + `all_ones` / `gt1` algebraic factoring + adaptive register/SIMD evaluation */
         const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
         const int is_raw_mv = (V->eval_mode == SSCM_EVAL_RAW);
         sscm_rec Rs[64];
@@ -297,7 +297,7 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 int64_t ro = cb0 + bi;
                 int64_t sr = sscm_view_stored_row(St, V, ro);
                 bufs[bi] = sscm_rec_open_mask(St, sr, V->want_mask, &Rs[bi]);
-                uint64_t rmk = Rs[bi].seg_mask & V->want_mask;
+                uint64_t rmk = Rs[bi].tile_mask & V->want_mask;
                 any_mask |= rmk;
                 if (is_raw_mv) {
                     w1_arr[bi] = 1.0;
@@ -312,15 +312,15 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
             for (uint64_t smk = any_mask; smk; smk &= smk - 1ULL) {
                 int s = ctz64(smk);
-                uint32_t glo = (uint32_t)St->L.seg_lo[s];
-                uint32_t U = sscm_seg_u(St, s);
+                uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+                uint32_t U = sscm_tile_cols(St, s);
                 for (int bi = 0; bi < nb; bi++) {
-                    if (!((Rs[bi].seg_mask >> s) & 1ULL)) continue;
+                    if (!((Rs[bi].tile_mask >> s) & 1ULL)) continue;
                     size_t vpos = 0u;
-                    uint32_t m = sscm_seg(bufs[bi], &Rs[bi], s, U, sc->ids, NULL, sc, &vpos);
+                    uint32_t m = sscm_tile(bufs[bi], &Rs[bi], s, U, sc->ids, NULL, sc, &vpos);
                     if (!m) continue;
                     sscm_vh H;
-                    sscm_vhdr(bufs[bi], vpos, Rs[bi].seg_end[s], m, &H);
+                    sscm_vhdr(bufs[bi], vpos, Rs[bi].tile_end[s], m, &H);
 
                     if (is_inline) {
                         int64_t ro = cb0 + bi;
@@ -510,7 +510,7 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         int64_t sr = sscm_view_stored_row(St, V, ro);
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         if (mk && V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
         double w1 = is_raw ? 1.0 : (mk ? lut.w1 : 0.0);
         double w1_sq = w1 * w1;
@@ -521,15 +521,15 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
 
             if (row_uniform_one) {
                 size_t vpos = 0u;
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
                 if (!m) continue;
                 sscm_vh H;
-                sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
 
                 if (H.all_ones) {
                     if (!V->col_of_stored) {
@@ -682,10 +682,10 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
             if (!V->has_dup_cols) {
                 size_t vpos = 0u;
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
                 if (!m) continue;
                 sscm_vh H;
-                sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
                 if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
                 double vchunk[64];
                 if (!V->col_of_stored) {
@@ -759,7 +759,7 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 continue;
             }
 
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
 
             if (!V->col_of_stored) {
                 /* Accumulate in monotonic stored order `sid`; unpermuted once after parallel pass! */
@@ -947,7 +947,7 @@ static int sscm_reduce(
         }
     }
 
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), extra_bytes};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), extra_bytes};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_reduce_item_tr : sscm_reduce_item, &ctx, &spec);
     if (rc == 0 && want_col) {
         const int32_t *s2o = V->col_of_stored ? NULL : St->L.src_of_stored;
@@ -1109,12 +1109,12 @@ static void sscm_reduce_u64_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
 
             if (!V->col_of_stored) {
                 for (uint32_t j = 0; j < m; j++) {
@@ -1255,7 +1255,7 @@ static int sscm_reduce_u64(
         }
     }
 
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), extra_bytes};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), extra_bytes};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_reduce_u64_item_tr : sscm_reduce_u64_item, &ctx, &spec);
     if (rc == 0 && want_col) {
         const int32_t *s2o = V->col_of_stored ? NULL : St->L.src_of_stored;
@@ -1369,7 +1369,7 @@ static void sscm_topn_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         int64_t sr = sscm_view_stored_row(St, V, ro);
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         double *out_row = ctx->out + ro * (int64_t)nn;
 
         if (mk == 0ULL) {
@@ -1383,9 +1383,9 @@ static void sscm_topn_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             size_t n_big = 0u;
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                uint32_t glo = (uint32_t)St->L.seg_lo[s];
-                uint32_t U = sscm_seg_u(St, s);
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+                uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+                uint32_t U = sscm_tile_cols(St, s);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
                 for (uint32_t j = 0; j < m; j++) {
                     int32_t sid = (int32_t)(glo + sc->ids[j]);
                     int64_t mult = 1;
@@ -1435,14 +1435,14 @@ static void sscm_topn_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             size_t cnt = 0u;
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                uint32_t glo = (uint32_t)St->L.seg_lo[s];
-                uint32_t U = sscm_seg_u(St, s);
+                uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+                uint32_t U = sscm_tile_cols(St, s);
                 if (!V->has_dup_cols) {
                     size_t vpos = 0u;
-                    uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                    uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
                     if (!m) continue;
                     sscm_vh H;
-                    sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                    sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
                     if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
                     if (cnt + (size_t)m > rval_cap) {
                         size_t nc = (cnt + (size_t)m) * 2u + 256u;
@@ -1478,7 +1478,7 @@ static void sscm_topn_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                     }
                     continue;
                 }
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
                 for (uint32_t j = 0; j < m; j++) {
                     int32_t sid = (int32_t)(glo + sc->ids[j]);
                     int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
@@ -1545,7 +1545,7 @@ static int sscm_row_topn(
     }
     int64_t n_blocks = (V->n_out_rows + block_rows - 1) / block_rows;
     sscm_topn_ctx ctx = {St, V, ns, nn, block_rows, out, 0};
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), 0u};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_topn_item_tr : sscm_topn_item, &ctx, &spec);
     int err = atomic_get32(&ctx.err);
     return (rc == 0 && err != 0) ? err : rc;
@@ -1604,7 +1604,7 @@ static void sscm_group_reduce_row(
     int64_t sr = sscm_view_stored_row(St, V, ro);
     sscm_rec R;
     const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-    uint64_t mk = R.seg_mask & V->want_mask;
+    uint64_t mk = R.tile_mask & V->want_mask;
     if (!mk) return;
 
     if (!V->col_of_stored && use_sid && !V->c_post) {
@@ -1624,13 +1624,13 @@ static void sscm_group_reduce_row(
 
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
             size_t vpos = 0u;
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
             if (!m) continue;
             sscm_vh H;
-            sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+            sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
 
             if (is_inline) {
                 if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
@@ -1761,14 +1761,14 @@ static void sscm_group_reduce_row(
 
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t glo = (uint32_t)St->L.seg_lo[s];
-        uint32_t U = sscm_seg_u(St, s);
+        uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+        uint32_t U = sscm_tile_cols(St, s);
         if (row_uniform_one) {
             size_t vpos = 0u;
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
             if (!m) continue;
             sscm_vh H;
-            sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+            sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
             if (H.all_ones) {
                 if (!V->col_of_stored) {
                     if (use_sid) {
@@ -1872,7 +1872,7 @@ static void sscm_group_reduce_row(
             continue;
         }
         if (!lut_ready) { sscm_lut_init(lut, V, ro); lut_ready = 1; }
-        uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+        uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
         if (!V->col_of_stored) {
             if (use_sid) {
                 for (uint32_t j = 0; j < m; j++) {
@@ -2054,7 +2054,7 @@ static int sscm_group_reduce(
             ctx.g_batch = g_batch;
             size_t b8 = (((size_t)G_out * 8u) + 63u) & ~(size_t)63u;
             size_t grp_extra = (can_sid && (size_t)nt * b8 <= ((size_t)64 << 20)) ? b8 : 0u;
-            sscm_scratch_spec spec = {sscm_seg_buf_len(St), grp_extra};
+            sscm_scratch_spec spec = {sscm_tile_buf_len(St), grp_extra};
             return sscm_parallel_for(n_tasks, nt, sscm_group_reduce_item_tr, &ctx, &spec);
         }
         int64_t *offsets = (int64_t *)calloc((size_t)n_groups + 1u, sizeof(int64_t));
@@ -2081,7 +2081,7 @@ static int sscm_group_reduce(
         size_t b8 = (((size_t)G_out * 8u) + 63u) & ~(size_t)63u;
         size_t grp_extra = (can_sid && (size_t)nt * (size_t)n_arrs * b8 <= ((size_t)64 << 20))
                            ? ((size_t)n_arrs * b8) : 0u;
-        sscm_scratch_spec spec = {sscm_seg_buf_len(St), grp_extra};
+        sscm_scratch_spec spec = {sscm_tile_buf_len(St), grp_extra};
         int rc = sscm_parallel_for(n_groups, nt, St->L.tile_row_shift ? sscm_group_reduce_item_tr : sscm_group_reduce_item, &ctx, &spec);
         free(offsets);
         free(grp_rows);
@@ -2104,7 +2104,7 @@ static int sscm_group_reduce(
         ctx.block_rows = (ctx.block_rows + tr_align - 1) & ~(tr_align - 1);
     }
     int64_t n_blocks = (N_out + ctx.block_rows - 1) / ctx.block_rows;
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), 0u};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_group_reduce_item_tr : sscm_group_reduce_item, &ctx, &spec);
     if (rc == 0) {
         const int32_t *s2o = can_sid ? St->L.src_of_stored : NULL;

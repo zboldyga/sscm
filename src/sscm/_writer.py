@@ -3,7 +3,7 @@
 Implements:
 - Strict non-negative integer count validation (`0 <= x <= 2^32 - 1`), raising `NonCountInputError`
   (subclass of both `TypeError` and `ValueError`) on negative, fractional, `NaN`/`Inf`, or unsupported dtypes.
-- `encode_csr`, `encode_csc`, `encode_dense`, `encode_any`: streaming C11 `scan_csr_chunk` + DP `plan_bands`
+- `encode_csr`, `encode_csc`, `encode_dense`, `encode_any`: streaming C11 `scan_csr_chunk` + DP `plan_layout`
   + canonicalizing `encode_csr_payload` (sorting and summing unsorted/duplicate CSR column indices).
 - `slice_store_rows`: zero-decode parallel cell-record gather (`shuffle_frame_rows`, W3).
 - `compact_store_subset`: CSR-free compressed subset/permutation transcoder (`scan_store_subset` + `transcode_rows`),
@@ -29,7 +29,7 @@ import scipy.sparse as sp
 
 from . import _memory
 from ._lib import HEADER_BYTES, PAD_BYTES, M
-from ._plan import Layout, _tile_row_shift_of, compute_widths, plan_bands, plan_layout, resolve_tile_rows
+from ._plan import Layout, _tile_row_shift_of, compute_widths, plan_layout, resolve_tile_rows
 from ._store import Store
 from ._threads import get_num_threads
 
@@ -153,7 +153,6 @@ def encode_csr(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
-    S: int | None = None,
     max_tile_cols: int | None = None,
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
@@ -204,7 +203,6 @@ def encode_csr(
         RG=RG,
         col_sumsq=gsumsq,
         dense_p=dense_p,
-        S=S,
         max_tile_cols=max_tile_cols,
         n_nonempty_rows=n_ne,
         n_nonempty_tile_rows=n_ne_tr,
@@ -262,7 +260,7 @@ def encode_csr(
         lay_tmp = Layout(
             n_rows=N,
             G=G,
-            seg_lo=lay.seg_lo,
+            tile_col_cuts=lay.tile_col_cuts,
             src_of_stored=lay.src_of_stored,
             stored_of_src=lay.stored_of_src,
             RG=lay.RG,
@@ -285,7 +283,7 @@ def encode_csr(
         st_tmp = Store(framed_tmp, aux_tmp, verify_checksum=False)
         gnnz_exact = np.zeros(G, dtype=np.uint64)
         gsum_exact = np.zeros(G, dtype=np.uint64)
-        want_all = (1 << lay.S) - 1 if lay.S < 64 else ((1 << 64) - 1)
+        want_all = (1 << lay.n_tile_cols) - 1 if lay.n_tile_cols < 64 else ((1 << 64) - 1)
         exact_mv = int(M.scan_store_subset(st_tmp.core, None, N, None, want_all, nt, gnnz_exact, gsum_exact))
         del st_tmp, framed_tmp, aux_tmp
         lay.max_value = exact_mv
@@ -305,7 +303,6 @@ def encode_csr_chunks(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
-    S: int | None = None,
     max_tile_cols: int | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
@@ -321,7 +318,6 @@ def encode_csr_chunks(
             RG=RG,
             band=band,
             dense_p=dense_p,
-            S=S,
             max_tile_cols=max_tile_cols,
             pos_mode=pos_mode,
             tile_rows=tile_rows,
@@ -337,7 +333,6 @@ def encode_csr_chunks(
             RG=RG,
             band=band,
             dense_p=dense_p,
-            S=S,
             max_tile_cols=max_tile_cols,
             pos_mode=pos_mode,
             tile_rows=tile_rows,
@@ -410,7 +405,6 @@ def encode_csr_chunks(
         RG=RG,
         col_sumsq=gsumsq,
         dense_p=dense_p,
-        S=S,
         max_tile_cols=max_tile_cols,
         n_nonempty_rows=n_ne,
         n_nonempty_tile_rows=n_ne_tr,
@@ -499,7 +493,6 @@ def encode_dense(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
-    S: int | None = None,
     max_tile_cols: int | None = None,
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
@@ -518,7 +511,6 @@ def encode_dense(
             RG=RG,
             band=band,
             dense_p=dense_p,
-            S=S,
             max_tile_cols=max_tile_cols,
             row_order=row_order,
             pos_mode=pos_mode,
@@ -590,7 +582,6 @@ def encode_dense(
         RG=RG,
         col_sumsq=gsumsq,
         dense_p=dense_p,
-        S=S,
         max_tile_cols=max_tile_cols,
         n_nonempty_rows=n_ne,
         n_nonempty_tile_rows=n_ne_tr,
@@ -651,7 +642,6 @@ def encode_any(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
-    S: int | None = None,
     max_tile_cols: int | None = None,
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
@@ -673,7 +663,6 @@ def encode_any(
             RG=RG,
             band=band,
             dense_p=dense_p,
-            S=S,
             max_tile_cols=max_tile_cols,
             row_order=row_order,
             pos_mode=pos_mode,
@@ -686,7 +675,6 @@ def encode_any(
         RG=RG,
         band=band,
         dense_p=dense_p,
-        S=S,
         max_tile_cols=max_tile_cols,
         row_order=row_order,
         pos_mode=pos_mode,
@@ -720,7 +708,7 @@ def slice_store_rows(
 
     sor = store.stored_of_row
     st_idx = np.ascontiguousarray(sor[ridx] if sor is not None else ridx, dtype=np.int64)
-    rbo = store.row_byte_off
+    rbo = store.tile_row_byte_off
     row_len = np.ascontiguousarray((rbo[st_idx + 1] - rbo[st_idx]).astype(np.uint32))
     dst_off = np.empty(M_out + 1, dtype=np.uint64)
     dst_off[0] = 0
@@ -750,13 +738,13 @@ def slice_store_rows(
             dst_gnnz_st = np.minimum(store.gene_nnz_stored * np.uint64(max_mult), np.uint64(M_out))
             gene_nnz_exact = False
 
-    # If total_nnz == 0 on a non-zero-G slice, keep parent's segment layout (valid since gene_nnz_exact=False
-    # or S=0 if parent had S=0); when total_nnz == 0 and gene_nnz_exact=True, validate.c requires g >= seg_lo[S]
+    # If total_nnz == 0 on a non-zero-G slice, keep parent's tile layout (valid since gene_nnz_exact=False
+    # or n_tile_cols=0 if parent had n_tile_cols=0); when total_nnz == 0 and gene_nnz_exact=True, validate.c requires g >= tile_col_cuts[n_tile_cols]
     # or ow->gene_nnz_st == 0 (which holds since dst_gnnz_st is all zeros and sum == 0 == total_nnz!).
     dst_lay = Layout(
         n_rows=M_out,
         G=G,
-        seg_lo=np.array(store.seg_lo, dtype=np.int32),
+        tile_col_cuts=np.array(store.tile_col_cuts, dtype=np.int32),
         src_of_stored=store.src_of_stored,
         stored_of_src=store.stored_of_src,
         RG=store.RG,
@@ -847,7 +835,7 @@ def _compact_store_subset_uncached(
     nt = get_num_threads()
 
     if NewG == 0 or M_out == 0 or store.nnz == 0:
-        empty_lay = plan_bands(
+        empty_lay = plan_layout(
             np.zeros(NewG, dtype=np.int64),
             np.zeros(NewG, dtype=np.float64),
             M_out,
@@ -872,10 +860,10 @@ def _compact_store_subset_uncached(
     keep_col = np.zeros(OldG, dtype=np.uint8)
     keep_col[old_st_for_out] = 1
 
-    seg_lo_old = store.seg_lo
+    cuts_old = store.tile_col_cuts
     want_mask = 0
-    for s in range(store.S):
-        if np.any(keep_col[seg_lo_old[s] : seg_lo_old[s + 1]]):
+    for s in range(store.n_tile_cols):
+        if np.any(keep_col[cuts_old[s] : cuts_old[s + 1]]):
             want_mask |= 1 << s
 
     gnnz_old_st = np.zeros(OldG, dtype=np.uint64)
@@ -903,7 +891,7 @@ def _compact_store_subset_uncached(
         max_row_nnz = min(NewG, int(src_cnnz.max(initial=0)) * max_dup)
         max_cell_exc = int((src_ctot - src_cnnz.astype(np.uint64)).max(initial=0)) * max_dup
 
-    dst_lay = plan_bands(
+    dst_lay = plan_layout(
         new_gnnz,
         new_gsum,
         M_out,
@@ -1063,10 +1051,10 @@ def _layouts_compatible_for_raw_concat(a: Store, b: Store) -> bool:
     return (
         a.n_cols == b.n_cols
         and a.tile_rows == b.tile_rows
-        and a.S == b.S
+        and a.n_tile_cols == b.n_tile_cols
         and a.ndense == b.ndense
         and a.pos_mode == b.pos_mode
-        and a.seg_lo == b.seg_lo
+        and a.tile_col_cuts == b.tile_col_cuts
         and a.wm == b.wm
         and a.wl == b.wl
         and np.array_equal(a.src_of_stored, b.src_of_stored)
@@ -1110,7 +1098,7 @@ def concat_stores(
                 raise ValueError(
                     f"Store {k} has {sh.n_cols} columns, expected {G_u} (provide shard_cols for union/subset concat)"
                 )
-        # Zero-decode fast path when all shards share an identical segment/header layout!
+        # Zero-decode fast path when all shards share an identical tile/header layout!
         nonempty_sh = [sh for sh in stores if sh.n_rows > 0]
         tr0 = stores[0].tile_rows
         aligned_tr = tr0 == 1 or all((sh.n_rows % tr0) == 0 for sh in nonempty_sh[:-1])
@@ -1148,7 +1136,7 @@ def concat_stores(
             dst_lay = Layout(
                 n_rows=N_u,
                 G=G_u,
-                seg_lo=np.array(s0.seg_lo, dtype=np.int32),
+                tile_col_cuts=np.array(s0.tile_col_cuts, dtype=np.int32),
                 src_of_stored=s0.src_of_stored,
                 stored_of_src=s0.stored_of_src,
                 RG=s0.RG,
@@ -1227,9 +1215,9 @@ def concat_stores(
         u_of_st = map_k[sh.src_of_stored]
         keep = (u_of_st >= 0).astype(np.uint8)
         want = 0
-        seg_lo_sh = sh.seg_lo
-        for s in range(sh.S):
-            if np.any(keep[seg_lo_sh[s] : seg_lo_sh[s + 1]]):
+        cuts_sh = sh.tile_col_cuts
+        for s in range(sh.n_tile_cols):
+            if np.any(keep[cuts_sh[s] : cuts_sh[s + 1]]):
                 want |= 1 << s
         if want == 0:
             continue
@@ -1241,7 +1229,7 @@ def concat_stores(
         union_gnnz[u_of_st[m]] += gn_st[m].astype(np.int64)
         union_gsum[u_of_st[m]] += gs_st[m].astype(np.float64)
 
-    dst_lay = plan_bands(
+    dst_lay = plan_layout(
         union_gnnz,
         union_gsum,
         N_u,
@@ -1262,7 +1250,7 @@ def concat_stores(
     )
     target_tile_rows = dst_lay.tile_rows
     if need_final_tr_repack:
-        dst_lay = plan_bands(
+        dst_lay = plan_layout(
             union_gnnz,
             union_gsum,
             N_u,
@@ -1296,9 +1284,9 @@ def concat_stores(
         new_st_of_old = np.where(u_of_st >= 0, dst_lay.stored_of_src[np.maximum(u_of_st, 0)], -1).astype(np.int32)
         new_st_of_old = np.ascontiguousarray(new_st_of_old, dtype=np.int32)
         want = 0
-        seg_lo_sh = sh.seg_lo
-        for s in range(sh.S):
-            if np.any(new_st_of_old[seg_lo_sh[s] : seg_lo_sh[s + 1]] >= 0):
+        cuts_sh = sh.tile_col_cuts
+        for s in range(sh.n_tile_cols):
+            if np.any(new_st_of_old[cuts_sh[s] : cuts_sh[s + 1]] >= 0):
                 want |= 1 << s
         srows = np.ascontiguousarray(sh.stored_of_row, dtype=np.int64) if sh.stored_of_row is not None else None
         fr_k = M.transcode_rows(

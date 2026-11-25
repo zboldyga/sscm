@@ -31,8 +31,8 @@ static void init_full_raw_view(const sscm_store *St, sscm_view *V) {
     memset(V, 0, sizeof(*V));
     V->n_out_rows = St->n_rows;
     V->n_out_cols = St->n_cols;
-    V->want_mask = (St->L.S == 64) ? ~0ULL : ((1ULL << St->L.S) - 1ULL);
-    for (int s = 0; s < St->L.S; s++) V->seg_all[s] = 1u;
+    V->want_mask = (St->L.n_tile_cols == 64) ? ~0ULL : ((1ULL << St->L.n_tile_cols) - 1ULL);
+    for (int s = 0; s < St->L.n_tile_cols; s++) V->tile_col_all[s] = 1u;
     V->is_full_rows = 1u;
     V->is_full_cols = 1u;
     V->eval_mode = SSCM_EVAL_RAW;
@@ -354,7 +354,7 @@ static void build_csr_seed_ex(
     sscm_layout L;
     memset(&L, 0, sizeof(L));
     L.G = G;
-    L.S = (nnz == 0) ? 0 : S;
+    L.n_tile_cols = (nnz == 0) ? 0 : S;
     L.ndense = (nnz == 0) ? 0 : ndense;
     L.RG = 16;
     L.band = 16;
@@ -368,18 +368,18 @@ static void build_csr_seed_ex(
     uint64_t *gene_nnz_st = (uint64_t *)calloc((size_t)(G > 0 ? G : 1), sizeof(uint64_t));
     assert(src_of_stored && stored_of_src && gene_nnz_st);
 
-    if (L.S > 0) {
-        for (int s = 0; s <= L.S; s++) {
-            L.seg_lo[s] = (int32_t)(((int64_t)G * s) / L.S);
+    if (L.n_tile_cols > 0) {
+        for (int s = 0; s <= L.n_tile_cols; s++) {
+            L.tile_col_cuts[s] = (int32_t)(((int64_t)G * s) / L.n_tile_cols);
         }
-        /* Keep canonical ascending source columns within each segment */
+        /* Keep canonical ascending source columns within each tile */
         for (int32_t g = 0; g < G; g++) {
             src_of_stored[g] = g;
             stored_of_src[g] = g;
             gene_nnz_st[g] = gene_nnz_src[g];
         }
-        for (int s = 0; s < L.S; s++) {
-            uint32_t u = (uint32_t)(L.seg_lo[s + 1] - L.seg_lo[s]) << L.tile_row_shift;
+        for (int s = 0; s < L.n_tile_cols; s++) {
+            uint32_t u = (uint32_t)(L.tile_col_cuts[s + 1] - L.tile_col_cuts[s]) << L.tile_row_shift;
             L.wm[s] = (uint8_t)sscm_bw32(u);
             L.wl[s] = 28u;
         }
@@ -439,7 +439,7 @@ static void build_csr_seed_ex(
     exercise_store_kernels(&St, 4, 0xFFu);
 
     /* Also exercise transcode_rows & shuffle_copy on non-empty stores */
-    if (N >= 8 && G >= 8 && L.S > 0) {
+    if (N >= 8 && G >= 8 && L.n_tile_cols > 0) {
         int64_t n_sub = N / 2;
         int64_t n_sub_tr = sscm_calc_n_tile_rows(n_sub, St.L.tile_row_shift);
         int64_t *st_rows = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_sub);
@@ -452,7 +452,7 @@ static void build_csr_seed_ex(
         for (int32_t g = 0; g < G; g++) new_st[g] = (g % 3 == 0) ? -1 : g;
         uint8_t *tr_data = NULL;
         size_t tr_dlen = 0u;
-        uint64_t wmask = (L.S == 64) ? ~0ULL : ((1ULL << L.S) - 1ULL);
+        uint64_t wmask = (L.n_tile_cols == 64) ? ~0ULL : ((1ULL << L.n_tile_cols) - 1ULL);
         rc = sscm_transcode_rows(&St, &St.L, st_rows, n_sub, new_st, NULL, NULL, wmask,
                                  2, &tr_data, &tr_dlen, tr_len, tr_nnz, tr_tot);
         assert(rc == SSCM_OK);
@@ -568,7 +568,7 @@ int main(int argc, char **argv) {
     build_csr_seed(96, 192, 4, 1, 0, 1, 0, 0, &seeds[2]); /* CRice-64 + EF-64 + row_order */
     build_csr_seed(80, 320, 4, 2, 1, 0, 1, 1, &seeds[3]); /* Bitmap-64 + Absent-EF-64 + >2^31 overflow */
     build_csr_seed(48, 768, 3, 0, 0, 1, 1, 0, &seeds[4]); /* Wide U=256 Absent-EF-64 + CRice-64 */
-    build_csr_seed(64, 96, 6, 2, 0, 0, 0, 1, &seeds[5]);  /* Multi-segment mixed planes */
+    build_csr_seed(64, 96, 6, 2, 0, 0, 0, 1, &seeds[5]);  /* Multi-tile mixed planes */
     build_csr_seed_ex(99, 192, 4, 1, 0, 0, 0, 1, 4u, &seeds[6]); /* tile_rows=16 unaligned N=99 */
     build_csr_seed_ex(70, 256, 3, 1, 0, 1, 1, 0, 2u, &seeds[7]); /* tile_rows=4 + row_order */
 

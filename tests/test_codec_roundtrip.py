@@ -2,7 +2,7 @@
 
 Verifies bit-for-bit spec conformance and exact integer/floating-point parity across:
 - `FOR-256` / Rice metadata packing (`pack_u32` / `unpack_u32`)
-- 1-bit sparse `tag_bits` Zone-0 layout (`S <= 32` and `S > 32` up to `64` segments) and all 3 internal position regimes:
+- 1-bit sparse `tag_bits` Zone-0 layout (`S <= 32` and `S > 32` up to `64` tiles) and all 3 internal position regimes:
   `Bitmap-64` (`tag == 0`, including `U > 1024, m > 64` checkpoints and `>= 20%` speed-guard boundary),
   `Present SEF-64` (`tag == 1`, `2*m <= U`, including `max_hq == 0` and `m > 64` checkpoints), and
   `Absent SEF-64` (`tag == 2`, `2*m > U`, including `m == U` `0`-bit fast path, `m > 64` present checkpoints, and `z > 64` absent checkpoints)
@@ -75,7 +75,7 @@ def _make_test_layout(
     else:
         active_sorted = active
 
-    seg_lo = [0]
+    tile_col_cuts = [0]
     wm = []
     wl = []
     src_parts = []
@@ -86,7 +86,7 @@ def _make_test_layout(
         u = min(u, active_sorted.size - pos)
         seg_cols = np.sort(active_sorted[pos : pos + u]).astype(np.int32)
         src_parts.append(seg_cols)
-        seg_lo.append(seg_lo[-1] + int(u))
+        tile_col_cuts.append(tile_col_cuts[-1] + int(u))
         wm.append(_bw(u - 1) if u > 1 else 0)
         max_ls = int(u) * 64 + 256
         wl.append(max(1, _bw(max_ls)))
@@ -111,7 +111,7 @@ def _make_test_layout(
         int(pos_mode),
         1,
         int(has_row_order),
-        tuple(seg_lo),
+        tuple(tile_col_cuts),
         tuple(wm),
         tuple(wl),
     )
@@ -252,7 +252,7 @@ def test_pack_unpack_u32_all_modes():
 def test_2codec_lean_all_position_regimes_checkpoints_and_gt32_segments():
     """Verify `Bitmap-64`, `Present SEF-64` (`m <= 64` & `m > 64`), and `Absent SEF-64` (`m == U`, `z <= 64`,
     `z > 64` with absent checkpoints, and `>= 20%` speed guard choosing `Bitmap-64` around 55..75% density),
-    plus `S = 48 > 32` sparse segments exercising both halves of the 64-bit `tag_bits` word on CPU & GPU `emu`.
+    plus `S = 48 > 32` sparse tiles exercising both halves of the 64-bit `tag_bits` word on CPU & GPU `emu`.
     """
     import sscm
 
@@ -297,20 +297,18 @@ def test_2codec_lean_all_position_regimes_checkpoints_and_gt32_segments():
     arr = np.vstack(rows)
     mat = sp.csr_array(arr)
     _, stats, _, _, _ = _encode_and_verify(mat, seg_width=1200, ndense=0)
-    assert stats["n_crice64"] == 0
     assert stats["n_sef64"] >= 2
-    assert stats["n_ef64"] == stats["n_sef64"]
     assert stats["n_bitmap64"] >= 1
     assert stats["n_absef64"] >= 3
     assert stats["n_all_ones"] >= 2
 
-    # Also verify `S = 48` segments (`ndense = 3`, `n_sp <= 45`) so `tag_bits` spans > 32 bits in `decode.h` & `kernels.cu`!
+    # Also verify `S = 48` tiles (`ndense = 3`, `n_sp <= 45`) so `tag_bits` spans > 32 bits in `decode.h` & `kernels.cu`!
     _, stats_48, layout_48, sos_48, sts_48 = _encode_and_verify(mat, seg_width=25, ndense=3)
     assert layout_48[1] == 48
     assert stats_48["n_bitmap64"] > 0 and stats_48["n_sef64"] > 0 and stats_48["n_absef64"] > 0
 
     # Verify narrow `<= 64`-col `to_dense` and `to_csc` sub-chunk seek paths across all 3 codecs!
-    st_hi = sscm.encode_csr(sp.csr_matrix(arr), band=1200, S=1, validate=True)
+    st_hi = sscm.encode_csr(sp.csr_matrix(arr), band=1200, max_tile_cols=1, validate=True)
     X_hi = sscm.SSCMMatrix(st_hi, dtype=np.float64)
     narrow_cols = np.array([0, 3, 63, 64, 65, 77, 199, 600, 610, 1023, 1024, 1198, 1199], dtype=np.int64)
     np.testing.assert_array_equal(X_hi[:, narrow_cols].toarray(), arr[:, narrow_cols].astype(np.float64))
@@ -319,8 +317,8 @@ def test_2codec_lean_all_position_regimes_checkpoints_and_gt32_segments():
         np.asfortranarray(X_hi[:, narrow_cols].toarray()), arr[:, narrow_cols].astype(np.float64)
     )
 
-    # Verify `EmuBackend` GPU parity on `S = 48` multi-segment store across `T1`, `T2`, `T4_csr`, `T4_tok`, and `stream`!
-    st_48 = sscm.encode_csr(sp.csr_matrix(arr), S=48, band=25, RG=4, validate=True)
+    # Verify `EmuBackend` GPU parity on `S = 48` multi-tile store across `T1`, `T2`, `T4_csr`, `T4_tok`, and `stream`!
+    st_48 = sscm.encode_csr(sp.csr_matrix(arr), max_tile_cols=48, band=25, RG=4, validate=True)
     X_cpu = sscm.SSCMMatrix(st_48, dtype=np.float32)
     X_gpu = X_cpu.to_device("emu")
     np.testing.assert_allclose(X_gpu.toarray(), arr.astype(np.float32), rtol=1e-6, atol=0.0)
@@ -487,7 +485,7 @@ def test_degenerate_shapes_wide_segments_and_row_order():
     ]:
         _encode_and_verify(sp.csr_array(data_fn()))
 
-    # Wide 2 x 5000 all-ones segment (`Absent-SEF-64` `m == U == 5000`, `0` pos bits + `1` value bit -> 2 bytes/row!)
+    # Wide 2 x 5000 all-ones tile (`Absent-SEF-64` `m == U == 5000`, `0` pos bits + `1` value bit -> 2 bytes/row!)
     wide = sp.csr_array(np.ones((2, 5000), dtype=np.uint32))
     _encode_and_verify(wide, seg_width=5000)
 
@@ -855,8 +853,8 @@ def test_sef64_and_absef64_seek_many_and_wide_guards():
     w_dat = rng.integers(1, 25, size=N_wide * nnz_per_row, dtype=np.int32)
     w_csr = sp.csr_matrix((w_dat, w_idx, w_ip), shape=(N_wide, G_wide))
     st_w = sscm.encode_csr(w_csr, validate=True)
-    # Planner micro-segment guard: every sparse segment on `G = 220_000` has `U >= 64`!
-    seg_widths = np.diff(st_w.seg_lo)
+    # Planner micro-tile guard: every sparse tile on `G = 220_000` has `U >= 64`!
+    seg_widths = np.diff(st_w.tile_col_cuts)
     assert np.all(seg_widths >= 64)
 
     X_wi64 = sscm.SSCMMatrix(st_w, dtype=np.int64)
@@ -893,7 +891,7 @@ def test_validate_and_ref_decoder_reject_corrupt_kext_and_ovf_mode1():
             else:
                 buf[bp >> 3] &= ~(1 << (bp & 7))
 
-    # Build a clean 1-row, 1-segment (`ndense=0`, `U=80`, `m=80` -> `tbit=1` Absent-SEF-64 with `0` pos payload bits!)
+    # Build a clean 1-row, 1-tile (`ndense=0`, `U=80`, `m=80` -> `tbit=1` Absent-SEF-64 with `0` pos payload bits!)
     vals = np.ones(80, dtype=np.uint32)
     vals[1::2] = 2
     vals[:20] = np.arange(1000, 1020, dtype=np.uint32)
@@ -911,7 +909,7 @@ def test_validate_and_ref_decoder_reject_corrupt_kext_and_ovf_mode1():
     aux_orig = bytes(M.build_aux(layout, src_id, src_id, 1, 80, rlen, cnnz, ctot, gnnz, None))
 
     # Exact `2codec-lean` Zone-0 layout for `S = 1, ndense = 0, wm[0] = 7, wl[0] = wl0`:
-    #   seg_mask: 1 bit (`1`)
+    #   tile_mask: 1 bit (`1`)
     #   tag_bits: 1 bit (`1` = Minority-SEF-64 -> `Absent-SEF-64` since `2*80 > 80`)
     #   m_raw: 7 bits (`79`)
     #   L_s: `wl[0]` bits
@@ -974,7 +972,7 @@ def test_plan_wire_and_guard_constants_match_c_core():
     """Verify `_plan.py` imports wire & speed-guard constants from `_sscm` and `compute_widths` respects C bounds."""
     from sscm import _plan
 
-    assert _plan.MAX_SEG == M.MAX_SEG == 64
+    assert _plan.MAX_TILE_COLS == M.MAX_TILE_COLS == 64
     assert _plan.MAX_K == _plan.SSCM_MAX_K == M.MAX_K == 22
     assert _plan.ABSEF_GUARD_NUM == M.ABSEF_GUARD_NUM == 5
     assert _plan.ABSEF_GUARD_DEN == M.ABSEF_GUARD_DEN == 4
@@ -987,10 +985,10 @@ def test_plan_wire_and_guard_constants_match_c_core():
         vals = np.ones(U, dtype=np.uint32)
         vals[0] = np.uint32(vmax)
         vals[1::3] = np.uint32(min(vmax, (1 << M.MAX_K) + 7))
-        seg_lo = np.array([0, U], dtype=np.int32)
+        tile_col_cuts = np.array([0, U], dtype=np.int32)
         emax = int((vals.astype(np.uint64) - 1).sum())
         for ndense in (0, 1):
-            wm, wl = _plan.compute_widths(seg_lo, ndense, max_row_nnz=U, max_value=vmax, max_cell_excess=emax)
+            wm, wl = _plan.compute_widths(tile_col_cuts, ndense, max_row_nnz=U, max_value=vmax, max_cell_excess=emax)
             assert 1 <= int(wl[0]) <= 32
             assert int(wm[0]) == _bw(U - 1)
             src_id = np.arange(U, dtype=np.int32)
@@ -1050,7 +1048,7 @@ def test_heavy_tailed_zipf_dispersion_aware_planner_roundtrip():
         max_row_nnz=int(np.diff(csr.indptr).max()),
         max_value=250_000,
     )
-    assert 1 <= lay_disp.S <= M.MAX_SEG
+    assert 1 <= lay_disp.n_tile_cols <= M.MAX_TILE_COLS
 
     # Full encode + deep bitstream `validate_records` + independent Python reference decoder + GPU emu parity!
     st = sscm.encode_csr(csr, validate=True)

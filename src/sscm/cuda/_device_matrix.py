@@ -48,7 +48,7 @@ from ._backend import (
 class _ColMapping:
     ncol: int
     colmap: Any  # int32[G]
-    seg_keep: Any | None  # int32[S] or None
+    tile_col_keep: Any | None  # int32[n_tile_cols] or None
     dup_ptr: Any | None  # int64[G + 1] or None
     dup_cols: Any | None  # int32[n_dup] or None
     col_idx_h: np.ndarray | None  # int64[ncol] logical source columns or None
@@ -58,16 +58,16 @@ class _ColMapping:
 def _build_col_mapping(
     backend: CupyBackend | EmuBackend,
     src_of_stored_h: np.ndarray,
-    seg_lo_h: np.ndarray,
+    tile_col_cuts_h: np.ndarray,
     G: int,
-    S: int,
+    n_tile_cols: int,
     col_idx_h: np.ndarray | None,
 ) -> _ColMapping:
     if col_idx_h is None:
         return _ColMapping(
             ncol=G,
             colmap=backend.asarray(src_of_stored_h, dtype=np.int32),
-            seg_keep=None,
+            tile_col_keep=None,
             dup_ptr=None,
             dup_cols=None,
             col_idx_h=None,
@@ -80,7 +80,7 @@ def _build_col_mapping(
         return _ColMapping(
             ncol=ncol,
             colmap=backend.asarray(np.full(G, -1, dtype=np.int32)),
-            seg_keep=backend.asarray(np.zeros(S, dtype=np.int32)),
+            tile_col_keep=backend.asarray(np.zeros(n_tile_cols, dtype=np.int32)),
             dup_ptr=None,
             dup_cols=None,
             col_idx_h=cidx,
@@ -96,13 +96,13 @@ def _build_col_mapping(
         out_of_src[cidx] = np.arange(ncol, dtype=np.int32)
         cm_h = np.ascontiguousarray(out_of_src[src_of_stored_h], dtype=np.int32)
         keep_h = np.array(
-            [int(np.any(cm_h[seg_lo_h[s] : seg_lo_h[s + 1]] >= 0)) for s in range(S)],
+            [int(np.any(cm_h[tile_col_cuts_h[s] : tile_col_cuts_h[s + 1]] >= 0)) for s in range(n_tile_cols)],
             dtype=np.int32,
         )
         return _ColMapping(
             ncol=ncol,
             colmap=backend.asarray(cm_h),
-            seg_keep=backend.asarray(keep_h),
+            tile_col_keep=backend.asarray(keep_h),
             dup_ptr=None,
             dup_cols=None,
             col_idx_h=cidx,
@@ -124,14 +124,14 @@ def _build_col_mapping(
         cursors[sid] = pos + 1
 
     keep_h = np.array(
-        [int((dptr_h[seg_lo_h[s + 1]] - dptr_h[seg_lo_h[s]]) > 0) for s in range(S)],
+        [int((dptr_h[tile_col_cuts_h[s + 1]] - dptr_h[tile_col_cuts_h[s]]) > 0) for s in range(n_tile_cols)],
         dtype=np.int32,
     )
     cm_dummy = np.where(cnt_st > 0, 0, -1).astype(np.int32)
     return _ColMapping(
         ncol=ncol,
         colmap=backend.asarray(cm_dummy),
-        seg_keep=backend.asarray(keep_h),
+        tile_col_keep=backend.asarray(keep_h),
         dup_ptr=backend.asarray(dptr_h),
         dup_cols=backend.asarray(dcols_h),
         col_idx_h=cidx,
@@ -324,13 +324,13 @@ class DeviceStore:
         self.n_rows = store.n_rows
         self.n_cols = store.n_cols
         self.nnz = store.nnz
-        self.S = store.S
+        self.n_tile_cols = store.n_tile_cols
         self.ndense = store.ndense
         self.RG = store.RG
         self.max_value = store.max_value
         self.mean_nnz = self.nnz / max(self.n_rows, 1)
 
-        self.seg_lo_h = np.array(store.seg_lo, dtype=np.int32)
+        self.tile_col_cuts_h = np.array(store.tile_col_cuts, dtype=np.int32)
         self.src_of_stored_h = np.ascontiguousarray(store.src_of_stored, dtype=np.int32)
         self.wm_h = np.array(store.wm, dtype=np.uint8)
         self.wl_h = np.array(store.wl, dtype=np.uint8)
@@ -369,8 +369,8 @@ class DeviceStore:
             self.W = w_u8.view(np.uint64)
 
         # Row byte offsets: compact `rg_base + uint32 rec_rel` when every row group <= 4 GiB,
-        # falling back automatically to `uint64 row_byte_off` (`rg_base = None`) if any group > 4 GiB!
-        rbo = store.row_byte_off
+        # falling back automatically to `uint64 tile_row_byte_off` (`rg_base = None`) if any group > 4 GiB!
+        rbo = store.tile_row_byte_off
         n_base = (self.n_rows // self.RG) + 1
         rg_base_h = np.array([int(rbo[g * self.RG]) for g in range(n_base)], dtype=np.uint64)
         g_idx = np.arange(self.n_rows + 1, dtype=np.int64) // self.RG
@@ -388,12 +388,12 @@ class DeviceStore:
         )
         self.wm_arr = self.backend.asarray(self.wm_h, dtype=np.uint8)
         self.wl_arr = self.backend.asarray(self.wl_h, dtype=np.uint8)
-        self.seg_lo = self.backend.asarray(self.seg_lo_h, dtype=np.int32)
+        self.tile_col_cuts = self.backend.asarray(self.tile_col_cuts_h, dtype=np.int32)
         self.src_of_stored = self.backend.asarray(self.src_of_stored_h, dtype=np.int32)
         self.cell_nnz = self.backend.asarray(self.cell_nnz_h, dtype=np.uint32)
 
         self._full_col_map = _build_col_mapping(
-            self.backend, self.src_of_stored_h, self.seg_lo_h, self.n_cols, self.S, None
+            self.backend, self.src_of_stored_h, self.tile_col_cuts_h, self.n_cols, self.n_tile_cols, None
         )
 
     @property
@@ -403,7 +403,7 @@ class DeviceStore:
     @property
     def nbytes(self) -> int:
         total = int(self.W.nbytes + self.rec_off.nbytes + self.wm_arr.nbytes + self.wl_arr.nbytes)
-        total += int(self.seg_lo.nbytes + self.src_of_stored.nbytes + self.cell_nnz.nbytes)
+        total += int(self.tile_col_cuts.nbytes + self.src_of_stored.nbytes + self.cell_nnz.nbytes)
         if self.rg_base is not None:
             total += int(self.rg_base.nbytes)
         if self.stored_of_row is not None:
@@ -418,7 +418,7 @@ class DeviceStore:
             raise ValueError(f"col_idx must be 1D, got {c_arr.shape}")
         if len(c_arr) > 0 and (int(c_arr.min()) < 0 or int(c_arr.max()) >= self.n_cols):
             raise IndexError(f"Column index out of bounds for {self.n_cols} columns")
-        return _build_col_mapping(self.backend, self.src_of_stored_h, self.seg_lo_h, self.n_cols, self.S, c_arr)
+        return _build_col_mapping(self.backend, self.src_of_stored_h, self.tile_col_cuts_h, self.n_cols, self.n_tile_cols, c_arr)
 
 
 class DeviceSSCMMatrix:
@@ -746,15 +746,15 @@ class DeviceSSCMMatrix:
                     ds.stored_of_row,
                     ds.wm_arr,
                     ds.wl_arr,
-                    ds.seg_lo,
+                    ds.tile_col_cuts,
                     ds.n_rows,
-                    ds.S,
+                    ds.n_tile_cols,
                     ds.ndense,
                     ds.RG,
                     rows_d,
                     nslot,
                     cmap.colmap,
-                    cmap.seg_keep,
+                    cmap.tile_col_keep,
                     cmap.dup_ptr,
                     cmap.dup_cols,
                     pipe_d,
@@ -873,9 +873,9 @@ class DeviceSSCMMatrix:
                             ds.stored_of_row,
                             ds.wm_arr,
                             ds.wl_arr,
-                            ds.seg_lo,
+                            ds.tile_col_cuts,
                             ds.n_rows,
-                            ds.S,
+                            ds.n_tile_cols,
                             ds.ndense,
                             ds.RG,
                             rows_d,
@@ -906,15 +906,15 @@ class DeviceSSCMMatrix:
                         ds.stored_of_row,
                         ds.wm_arr,
                         ds.wl_arr,
-                        ds.seg_lo,
+                        ds.tile_col_cuts,
                         ds.n_rows,
-                        ds.S,
+                        ds.n_tile_cols,
                         ds.ndense,
                         ds.RG,
                         rows_d,
                         nslot,
                         cmap.colmap,
-                        cmap.seg_keep,
+                        cmap.tile_col_keep,
                         cmap.dup_ptr,
                         cmap.dup_cols,
                         pipe_d,
@@ -943,15 +943,15 @@ class DeviceSSCMMatrix:
                             ds.stored_of_row,
                             ds.wm_arr,
                             ds.wl_arr,
-                            ds.seg_lo,
+                            ds.tile_col_cuts,
                             ds.n_rows,
-                            ds.S,
+                            ds.n_tile_cols,
                             ds.ndense,
                             ds.RG,
                             rows_d,
                             nslot,
                             cmap.colmap,
-                            cmap.seg_keep,
+                            cmap.tile_col_keep,
                             cmap.dup_ptr,
                             cmap.dup_cols,
                             pipe_d,
@@ -1081,9 +1081,9 @@ class DeviceSSCMMatrix:
                     ds.stored_of_row,
                     ds.wm_arr,
                     ds.wl_arr,
-                    ds.seg_lo,
+                    ds.tile_col_cuts,
                     ds.n_rows,
-                    ds.S,
+                    ds.n_tile_cols,
                     ds.ndense,
                     ds.RG,
                     rows_d,
@@ -1175,15 +1175,15 @@ class DeviceSSCMMatrix:
                 ds.stored_of_row,
                 ds.wm_arr,
                 ds.wl_arr,
-                ds.seg_lo,
+                ds.tile_col_cuts,
                 ds.n_rows,
-                ds.S,
+                ds.n_tile_cols,
                 ds.ndense,
                 ds.RG,
                 rows_d,
                 nr,
                 cmap.colmap,
-                cmap.seg_keep,
+                cmap.tile_col_keep,
                 cmap.dup_ptr,
                 cmap.dup_cols,
                 pipe_d,
@@ -1236,15 +1236,15 @@ class DeviceSSCMMatrix:
                 ds.stored_of_row,
                 ds.wm_arr,
                 ds.wl_arr,
-                ds.seg_lo,
+                ds.tile_col_cuts,
                 ds.n_rows,
-                ds.S,
+                ds.n_tile_cols,
                 ds.ndense,
                 ds.RG,
                 rows_d,
                 nr,
                 cmap.colmap,
-                cmap.seg_keep,
+                cmap.tile_col_keep,
                 cmap.dup_ptr,
                 cmap.dup_cols,
                 pipe_d,
@@ -1289,15 +1289,15 @@ class DeviceSSCMMatrix:
                 ds.stored_of_row,
                 ds.wm_arr,
                 ds.wl_arr,
-                ds.seg_lo,
+                ds.tile_col_cuts,
                 ds.n_rows,
-                ds.S,
+                ds.n_tile_cols,
                 ds.ndense,
                 ds.RG,
                 rows_d,
                 nr,
                 cmap.colmap,
-                cmap.seg_keep,
+                cmap.tile_col_keep,
                 cmap.dup_ptr,
                 cmap.dup_cols,
                 pipe_d,
@@ -1515,12 +1515,12 @@ def decode_packed_batch(
     cell_nnz_batch: Any | None,
     wm_arr: Any,
     wl_arr: Any,
-    seg_lo: Any,
+    tile_col_cuts: Any,
     src_of_stored: Any,
     src_of_stored_h: np.ndarray,
-    seg_lo_h: np.ndarray,
+    tile_col_cuts_h: np.ndarray,
     G: int,
-    S: int,
+    n_tile_cols: int,
     ndense: int,
     nslot: int,
     mode: str,
@@ -1538,7 +1538,7 @@ def decode_packed_batch(
     Used by `sscm.torch.SSCMDataLoader(residence='stream')` for zero-host-decode pinned-memory H2D streaming!
     """
     with backend.stream_context(stream):
-        cmap = _build_col_mapping(backend, src_of_stored_h, seg_lo_h, G, S, cols_h)
+        cmap = _build_col_mapping(backend, src_of_stored_h, tile_col_cuts_h, G, n_tile_cols, cols_h)
         pipe_cols = pipe if cols_h is None else pipe.slice_pipeline(None, cols_h)
         tgt_dt = np.dtype(pipe_cols.dtype if dtype is None else dtype)
         use_f64 = tgt_dt == np.dtype("float64")
@@ -1567,15 +1567,15 @@ def decode_packed_batch(
                         None,
                         wm_arr,
                         wl_arr,
-                        seg_lo,
+                        tile_col_cuts,
                         nslot,
-                        S,
+                        n_tile_cols,
                         ndense,
                         max(nslot, 1),
                         None,
                         nslot,
                         cmap.colmap,
-                        cmap.seg_keep,
+                        cmap.tile_col_keep,
                         cmap.dup_ptr,
                         cmap.dup_cols,
                         pipe_d,
@@ -1617,9 +1617,9 @@ def decode_packed_batch(
                             None,
                             wm_arr,
                             wl_arr,
-                            seg_lo,
+                            tile_col_cuts,
                             nslot,
-                            S,
+                            n_tile_cols,
                             ndense,
                             max(nslot, 1),
                             None,
@@ -1651,15 +1651,15 @@ def decode_packed_batch(
                     None,
                     wm_arr,
                     wl_arr,
-                    seg_lo,
+                    tile_col_cuts,
                     nslot,
-                    S,
+                    n_tile_cols,
                     ndense,
                     max(nslot, 1),
                     None,
                     nslot,
                     cmap.colmap,
-                    cmap.seg_keep,
+                    cmap.tile_col_keep,
                     cmap.dup_ptr,
                     cmap.dup_cols,
                     pipe_d,
@@ -1688,15 +1688,15 @@ def decode_packed_batch(
                         None,
                         wm_arr,
                         wl_arr,
-                        seg_lo,
+                        tile_col_cuts,
                         nslot,
-                        S,
+                        n_tile_cols,
                         ndense,
                         max(nslot, 1),
                         None,
                         nslot,
                         cmap.colmap,
-                        cmap.seg_keep,
+                        cmap.tile_col_keep,
                         cmap.dup_ptr,
                         cmap.dup_cols,
                         pipe_d,
@@ -1747,9 +1747,9 @@ def decode_packed_batch(
                         None,
                         wm_arr,
                         wl_arr,
-                        seg_lo,
+                        tile_col_cuts,
                         nslot,
-                        S,
+                        n_tile_cols,
                         ndense,
                         max(nslot, 1),
                         None,

@@ -82,13 +82,13 @@ typedef struct {
 static inline uint32_t sscm_seg_ro(const uint8_t *buf, const sscm_rec *R, int s, uint32_t U,
                                    uint32_t *ids, sscm_scratch *sc, size_t *vpos) {
     sscm_rec Rloc;
-    Rloc.seg_mask = R->seg_mask;
+    Rloc.tile_mask = R->tile_mask;
     Rloc.corrupt = R->corrupt;
-    Rloc.seg[s] = R->seg[s];
-    Rloc.seg_end[s] = R->seg_end[s];
+    Rloc.tile_off[s] = R->tile_off[s];
+    Rloc.tile_end[s] = R->tile_end[s];
     Rloc.m[s] = R->m[s];
     Rloc.tag[s] = R->tag[s];
-    return sscm_seg(buf, &Rloc, s, U, ids, NULL, sc, vpos);
+    return sscm_tile(buf, &Rloc, s, U, ids, NULL, sc, vpos);
 }
 
 #define SSCM_SCALAR float
@@ -110,7 +110,7 @@ static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
 
     if (ctx->fast_gt1) {
-        /* KM_C = 64 L2 segment-tiled + single-load `count == 1` (`eq = ~gt1`) algebraic factoring */
+        /* KM_C = 64 L2 tile-tiled + single-load `count == 1` (`eq = ~gt1`) algebraic factoring */
         sscm_rec Rs[SSCM_KMC];
         const uint8_t *bufs[SSCM_KMC];
         sscm_row_lut luts[SSCM_KMC];
@@ -124,7 +124,7 @@ static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 int64_t ro = cb0 + bi;
                 int64_t sr = sscm_view_stored_row(St, V, ro);
                 bufs[bi] = sscm_rec_open_mask(St, sr, V->want_mask, &Rs[bi]);
-                uint64_t rmk = Rs[bi].seg_mask & V->want_mask;
+                uint64_t rmk = Rs[bi].tile_mask & V->want_mask;
                 any_mask |= rmk;
                 if (V->eval_mode == SSCM_EVAL_RAW) {
                     w1_d[bi] = 1.0;
@@ -163,12 +163,12 @@ static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t raw_x = sc->vals[j];
@@ -276,7 +276,7 @@ static int sscm_matmul(
     ctx.ldy = ldy;
     ctx.block_rows = block_rows;
 
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), fast_gt1 ? ((size_t)ncols * elem_sz + 64u) : 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), fast_gt1 ? ((size_t)ncols * elem_sz + 64u) : 0u};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_matmul_item_tr : sscm_matmul_item, &ctx, &spec);
     free(W_st);
     return rc;
@@ -303,7 +303,7 @@ static void sscm_matmul_sparse_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             }
             sscm_rec R;
             const uint8_t *buf = sscm_rec_open_mask(St, sr, ctx->w_mask, &R);
-            uint64_t mk = R.seg_mask & ctx->w_mask;
+            uint64_t mk = R.tile_mask & ctx->w_mask;
             if (!mk) continue;
 
             double w1_d = 1.0;
@@ -329,12 +329,12 @@ static void sscm_matmul_sparse_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t rx = sc->vals[j];
@@ -440,8 +440,8 @@ static int sscm_matmul_sparse(
             }
         }
         w_mask = 0ULL;
-        for (int s = 0; s < St->L.S; s++) {
-            if (st_ptr[St->L.seg_lo[s + 1]] > st_ptr[St->L.seg_lo[s]]) w_mask |= (1ULL << s);
+        for (int s = 0; s < St->L.n_tile_cols; s++) {
+            if (st_ptr[St->L.tile_col_cuts[s + 1]] > st_ptr[St->L.tile_col_cuts[s]]) w_mask |= (1ULL << s);
         }
         w_mask &= V->want_mask;
     }
@@ -460,7 +460,7 @@ static int sscm_matmul_sparse(
         st_ptr, st_col, st_val_d, st_val_f,
         Y, ldy, block_rows
     };
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), 0u};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_matmul_sparse_item_tr : sscm_matmul_sparse_item, &ctx, &spec);
 
     free(st_ptr);
@@ -491,7 +491,7 @@ static void sscm_rmatmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             int64_t sr = sscm_view_stored_row(St, V, ro);
             sscm_rec R;
             const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-            uint64_t mk = R.seg_mask & V->want_mask;
+            uint64_t mk = R.tile_mask & V->want_mask;
             if (!mk) continue;
 
             double w1_d = 1.0;
@@ -516,12 +516,12 @@ static void sscm_rmatmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t raw_x = sc->vals[j];
@@ -591,7 +591,7 @@ static void sscm_rmm_open_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         int64_t ro = ctx->w0 + i;
         int64_t sr = sscm_view_stored_row(St, V, ro);
         ctx->win_buf[i] = sscm_rec_open_mask(St, sr, V->want_mask, &ctx->win_R[i]);
-        uint64_t mk = ctx->win_R[i].seg_mask & V->want_mask;
+        uint64_t mk = ctx->win_R[i].tile_mask & V->want_mask;
         m_or |= mk;
         if (!mk || V->eval_mode != SSCM_EVAL_LUT16) {
             ctx->win_w1[i] = 1.0;
@@ -613,9 +613,9 @@ static void sscm_rmm_seg_item(void *vctx, int64_t tid, sscm_scratch *sc) {
     if (i0 >= i1) return;
 
     const int kt = ctx->kt;
-    const uint32_t glo = (uint32_t)St->L.seg_lo[s];
-    const uint32_t U = sscm_seg_u(St, s);
-    const int seg_all = V->col_of_stored ? V->seg_all[s] : 1;
+    const uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+    const uint32_t U = sscm_tile_cols(St, s);
+    const int tile_col_all = V->col_of_stored ? V->tile_col_all[s] : 1;
     const size_t elem_sz = (ctx->dtype_tag == SSCM_OK_F32) ? 4u : 8u;
     const int use_zseg = (U <= SSCM_RMM_SEG_CAP) && (tk->needs_lock || (uint32_t)(i1 - i0) >= (U >> 3));
 
@@ -624,9 +624,9 @@ static void sscm_rmm_seg_item(void *vctx, int64_t tid, sscm_scratch *sc) {
     if (use_zseg) memset(Z_seg, 0, (size_t)U * (size_t)kt * elem_sz);
 
     if (ctx->dtype_tag == SSCM_OK_F32) {
-        sscm_rmm_seg_run_f32(ctx, St, V, tk, glo, U, seg_all, use_zseg, u_w1_buf, Z_seg, sc);
+        sscm_rmm_seg_run_f32(ctx, St, V, tk, glo, U, tile_col_all, use_zseg, u_w1_buf, Z_seg, sc);
     } else {
-        sscm_rmm_seg_run_f64(ctx, St, V, tk, glo, U, seg_all, use_zseg, u_w1_buf, Z_seg, sc);
+        sscm_rmm_seg_run_f64(ctx, St, V, tk, glo, U, tile_col_all, use_zseg, u_w1_buf, Z_seg, sc);
     }
 }
 
@@ -650,29 +650,29 @@ static int sscm_rmatmul(
     int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
 
     if (!St->L.tile_row_shift && fast_gt1) {
-        /* Windowed single-pass segment-owned `rSpMM`: decodes store 1x for all `ncols <= 64` regardless of `G`! */
+        /* Windowed single-pass tile-owned `rSpMM`: decodes store 1x for all `ncols <= 64` regardless of `G`! */
         const int64_t W_ROWS = 4096;
         int64_t nw_cap = (M < W_ROWS) ? M : W_ROWS;
         int kt_max = (ncols <= 64) ? ncols : 64;
-        uint32_t U_buf = (St->max_seg_u < SSCM_RMM_SEG_CAP) ? St->max_seg_u : SSCM_RMM_SEG_CAP;
+        uint32_t U_buf = (St->max_tile_u < SSCM_RMM_SEG_CAP) ? St->max_tile_u : SSCM_RMM_SEG_CAP;
 
         sscm_rec *win_R = (sscm_rec *)malloc(sizeof(sscm_rec) * (size_t)nw_cap);
         const uint8_t **win_buf = (const uint8_t **)malloc(sizeof(const uint8_t *) * (size_t)nw_cap);
         double *win_w1 = (double *)malloc(sizeof(double) * (size_t)nw_cap);
         int max_p = (nt <= 32) ? nt : 32;
         if (max_p < 1) max_p = 1;
-        sscm_rmm_task *tasks = (sscm_rmm_task *)malloc(sizeof(sscm_rmm_task) * (size_t)(SSCM_MAX_SEG * max_p));
+        sscm_rmm_task *tasks = (sscm_rmm_task *)malloc(sizeof(sscm_rmm_task) * (size_t)(SSCM_MAX_TILE_COLS * max_p));
         if (!win_R || !win_buf || !win_w1 || !tasks) {
             free(win_R); free((void *)win_buf); free(win_w1); free(tasks);
             return SSCM_ENOMEM;
         }
 
-        sscm_mutex seg_mu[SSCM_MAX_SEG];
-        for (int s = 0; s < SSCM_MAX_SEG; s++) mutex_init(&seg_mu[s]);
+        sscm_mutex seg_mu[SSCM_MAX_TILE_COLS];
+        for (int s = 0; s < SSCM_MAX_TILE_COLS; s++) mutex_init(&seg_mu[s]);
         uint64_t blk_masks[64];
 
         sscm_scratch_spec seg_spec = {
-            sscm_seg_buf_len(St),
+            sscm_tile_buf_len(St),
             512u + (size_t)U_buf * (size_t)kt_max * elem_sz + 64u
         };
 
@@ -704,7 +704,7 @@ static int sscm_rmatmul(
             int64_t n_tasks = 0;
             for (uint64_t mk = win_mask; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
-                uint32_t U = sscm_seg_u(St, s);
+                uint32_t U = sscm_tile_cols(St, s);
                 int Ps = (U <= SSCM_RMM_SEG_CAP) ? P_base : 1;
                 int64_t chunk = (nw + Ps - 1) / Ps;
                 for (int p = 0; p < Ps; p++) {
@@ -784,7 +784,7 @@ static int sscm_rmatmul(
         ctx.slot_Z = slot_Z;
         ctx.block_rows = block_rows;
 
-        sscm_scratch_spec spec = {sscm_seg_buf_len(St), fast_gt1 ? ((size_t)kt * elem_sz + 64u) : 0u};
+        sscm_scratch_spec spec = {sscm_tile_buf_len(St), fast_gt1 ? ((size_t)kt * elem_sz + 64u) : 0u};
         rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_rmatmul_item_tr : sscm_rmatmul_item, &ctx, &spec);
         if (rc != SSCM_OK) break;
 
@@ -878,7 +878,7 @@ static void sscm_shifted_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         int64_t sr = sscm_view_stored_row(St, V, ro);
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
-        uint64_t mk = R.seg_mask & V->want_mask;
+        uint64_t mk = R.tile_mask & V->want_mask;
         if (!mk) {
             if (sscm_job_stop_often(sc)) return;
             continue;
@@ -888,14 +888,14 @@ static void sscm_shifted_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         float w1_f32 = is_raw ? 1.0f : lut.w1_f32;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.seg_lo[s];
-            uint32_t U = sscm_seg_u(St, s);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U = sscm_tile_cols(St, s);
             if (row_uniform_one) {
                 size_t vpos = 0u;
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
                 if (!m) continue;
                 sscm_vh H;
-                sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
                 if (H.all_ones) {
                     if (!V->col_of_stored) {
                         const int32_t *SSCM_RESTRICT sos = St->L.src_of_stored;
@@ -1036,10 +1036,10 @@ static void sscm_shifted_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             }
             if (!V->has_dup_cols) {
                 size_t vpos = 0u;
-                uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, NULL, sc, &vpos);
                 if (!m) continue;
                 sscm_vh H;
-                sscm_vhdr(buf, vpos, R.seg_end[s], m, &H);
+                sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
                 if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
                 double vchunk_d[64];
                 if (!V->col_of_stored) {
@@ -1092,7 +1092,7 @@ static void sscm_shifted_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 }
                 continue;
             }
-            uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+            uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
             for (uint32_t j = 0; j < m; j++) {
                 int32_t sid = (int32_t)(glo + sc->ids[j]);
                 uint32_t rx = sc->vals[j];
@@ -1156,7 +1156,7 @@ static int sscm_dense_f32_shifted(
     }
     int64_t n_blocks = (nrows + block_rows - 1) / block_rows;
     sscm_shifted_ctx ctx = {St, V, r_start, r_end, neg_shift, out_f32, n_slots, slot_csum, block_rows};
-    sscm_scratch_spec spec = {sscm_seg_buf_len(St), 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), 0u};
     int rc = sscm_parallel_for(n_blocks, nt, St->L.tile_row_shift ? sscm_shifted_item_tr : sscm_shifted_item, &ctx, &spec);
     if (rc == 0 && accum_col_sum) {
         for (int s = 1; s < n_slots; s++) {

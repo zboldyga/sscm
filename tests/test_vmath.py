@@ -11,7 +11,7 @@ from sscm._lib import M
 
 
 def _make_high_and_mixed_csr(n_rows: int = 96, n_cols: int = 260, seed: int = 20261124) -> sp.csr_matrix:
-    """Include all-ones segments, <64 UMI segments, mixed <64 & >=64 segments, and pure >=64 high-count segments."""
+    """Include all-ones tiles, <64 UMI tiles, mixed <64 & >=64 tiles, and pure >=64 high-count tiles."""
     rng = np.random.default_rng(seed)
     dense = np.zeros((n_rows, n_cols), dtype=np.uint32)
     for r in range(n_rows):

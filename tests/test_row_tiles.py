@@ -1,4 +1,4 @@
-"""Comprehensive conformance, kernel-parity, I/O, GPU loader, and zero-allocation tests for v1.1 Multi-Row Tiles."""
+"""Comprehensive conformance, kernel-parity, I/O, GPU loader, and zero-allocation tests for Multi-Row Tiles."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def test_row_tiles_roundtrip_and_ref_oracle(tile_rows: int) -> None:
     st = encode_csr(csr, tile_rows=tile_rows, validate=True)
     assert st.tile_rows == tile_rows
     assert st.n_tile_rows == -(-259 // tile_rows)
-    assert st.n_tile_cols == st.S
+    assert 0 <= st.n_tile_cols <= 64
     assert len(st.tile_cols) == st.n_tile_cols
     assert tuple(np.cumsum((0, *st.tile_cols))) == st.tile_col_cuts
 

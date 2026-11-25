@@ -63,7 +63,7 @@ def test_bitmap_sef_absef_lut_and_iota_boundaries(m_count: int) -> None:
     """Exercise every byte-LUT (`m + 8 <= max_m`), scalar-tail, and `sscm_emit_iota_u32` boundary."""
     rng = np.random.default_rng(10_000 + m_count)
     n_rows = 24
-    # U = 1200 ensures both U > 1024 bitmap checkpoints and sparse/dense segment regimes are exercised
+    # U = 1200 ensures both U > 1024 bitmap checkpoints and sparse/dense tile regimes are exercised
     n_cols = 1200
     dense = np.zeros((n_rows, n_cols), dtype=np.int32)
 
@@ -84,15 +84,15 @@ def test_bitmap_sef_absef_lut_and_iota_boundaries(m_count: int) -> None:
                 drop = rng.choice(n_cols, size=n_drop, replace=False)
                 cols = np.setdiff1d(cols, drop, assume_unique=True)
         else:
-            # Fully populated segment (`m == U`) -> `sscm_emit_iota_u32` full-segment fast path
+            # Fully populated tile (`m == U`) -> `sscm_emit_iota_u32` full-tile fast path
             cols = np.arange(n_cols, dtype=np.int64)
 
         vals = rng.integers(1, 45, size=len(cols), dtype=np.int32)
         dense[r, cols] = vals
 
     csr_ref = sp.csr_matrix(dense)
-    # Single-band (`band=n_cols`) forces a single U=1200 sparse segment (`ndense=0`) on sparse matrix,
-    # and default band exercises multi-segment (`ndense > 0` + sparse segments) simultaneously!
+    # Single-band (`band=n_cols`) forces a single U=1200 sparse tile (`ndense=0`) on sparse matrix,
+    # and default band exercises multi-tile (`ndense > 0` + sparse tiles) simultaneously!
     for band in (256, n_cols):
         X = sscm.SSCMMatrix(csr_ref, band=band, dtype=np.float64)
         X.store.validate_records(2)
@@ -125,23 +125,23 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
     assert be64.is_hip is True
 
     rng = np.random.default_rng(202611)
-    # 40 segments (`band=64`, `G=2560` -> `S = 40 > 32`) exercises single-pass 64-lane `sscm_warp0_parse_cell`!
+    # 40 tiles (`band=64`, `G=2560` -> `S = 40 > 32`) exercises single-pass 64-lane `sscm_warp0_parse_cell`!
     N, G = 42, 2560
     dense = np.zeros((N, G), dtype=np.int32)
     for r in range(N):
-        # Mix dense segments, Bitmap-64, Present-SEF-64 (`max_hq=0` & `max_hq>0`), Absent-SEF-64 (`z=0` & `z>0`),
+        # Mix dense tiles, Bitmap-64, Present-SEF-64 (`max_hq=0` & `max_hq>0`), Absent-SEF-64 (`z=0` & `z>0`),
         # and overflow modes (`ovf_mode=0` sparse >64 entries & `ovf_mode=1` dense mask)
         dense[r, :128] = rng.integers(0, 6, size=128, dtype=np.int32)
-        # Segment 2 (`128..192`): Absent-SEF-64 (`m = 58 / 64`)
+        # Tile 2 (`128..192`): Absent-SEF-64 (`m = 58 / 64`)
         keep = rng.choice(64, size=58, replace=False)
         dense[r, 128 + keep] = rng.integers(1, 20, size=58, dtype=np.int32)
-        # Segment 3 (`192..256`): fully dense (`m == U == 64`) with large overflow values
+        # Tile 3 (`192..256`): fully dense (`m == U == 64`) with large overflow values
         dense[r, 192:256] = rng.integers(1, 5000, size=64, dtype=np.int32)
-        # Remaining segments (`256..2560`): sparse Present-SEF-64 + multi-chunk (`U=64` x 36 segments)
+        # Remaining tiles (`256..2560`): sparse Present-SEF-64 + multi-chunk (`U=64` x 36 tiles)
         sp_cols = rng.choice(np.arange(256, G), size=220, replace=False)
         dense[r, sp_cols] = rng.choice([1, 1, 2, 3, 19, 400], size=220).astype(np.int32)
 
-    # Also test a large-segment (`band=512`, `m > 130` per segment) store so multi-subchunk (`c >= 1`, checkpoints,
+    # Also test a large-tile (`band=512`, `m > 130` per tile) store so multi-subchunk (`c >= 1`, checkpoints,
     # and >64 sparse overflows) is tested on 64-lane wavefronts!
     for band in (64, 512):
         X_raw = sscm.SSCMMatrix(sp.csr_matrix(dense), band=band, dtype=np.float64)
@@ -215,7 +215,7 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         # `decode_packed_batch` streaming path on wave64
         st = X_raw.store
         b_rows = np.array([1, 5, 12], dtype=np.int64)
-        cap_bytes = int(np.sum(np.diff(st.row_byte_off)[b_rows])) + 256
+        cap_bytes = int(np.sum(np.diff(st.tile_row_byte_off)[b_rows])) + 256
         pack_u8 = np.zeros(((cap_bytes + 7) // 8 + 32) * 8, dtype=np.uint8)
         rbo_b = np.zeros(len(b_rows) + 1, dtype=np.uint64)
         cnnz_b = np.zeros(len(b_rows), dtype=np.uint32)
@@ -229,12 +229,12 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
             cell_nnz_batch=cnnz_b,
             wm_arr=np.array(st.wm, dtype=np.uint8),
             wl_arr=np.array(st.wl, dtype=np.uint8),
-            seg_lo=np.array(st.seg_lo, dtype=np.int32),
+            tile_col_cuts=np.array(st.tile_col_cuts, dtype=np.int32),
             src_of_stored=np.ascontiguousarray(st.src_of_stored, dtype=np.int32),
             src_of_stored_h=np.ascontiguousarray(st.src_of_stored, dtype=np.int32),
-            seg_lo_h=np.array(st.seg_lo, dtype=np.int32),
+            tile_col_cuts_h=np.array(st.tile_col_cuts, dtype=np.int32),
             G=G,
-            S=st.S,
+            n_tile_cols=st.n_tile_cols,
             ndense=st.ndense,
             nslot=len(b_rows),
             mode="dense",

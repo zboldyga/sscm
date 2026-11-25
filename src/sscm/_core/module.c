@@ -58,7 +58,7 @@ static PyObject *sscm_raise_rc(int rc, const char *detail) {
     }
     if (rc == SSCM_EOVERFLOW) {
         PyErr_SetString(PyExc_OverflowError,
-                        detail ? detail : "Count exceeds uint32 maximum (4294967295) or segment bit-length limit");
+                        detail ? detail : "Count exceeds uint32 maximum (4294967295) or tile bit-length limit");
         return NULL;
     }
     if (rc == SSCM_ENEG) {
@@ -357,15 +357,15 @@ static PyObject *CoreStore_info(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     PyObject *d = PyDict_New();
     if (!d) return NULL;
 
-    PyObject *seg_lo = PyTuple_New(L->S + 1);
-    PyObject *wm = PyTuple_New(L->S);
-    PyObject *wl = PyTuple_New(L->S);
-    if (!seg_lo || !wm || !wl) {
-        Py_XDECREF(seg_lo); Py_XDECREF(wm); Py_XDECREF(wl); Py_DECREF(d);
+    PyObject *tile_col_cuts = PyTuple_New(L->n_tile_cols + 1);
+    PyObject *wm = PyTuple_New(L->n_tile_cols);
+    PyObject *wl = PyTuple_New(L->n_tile_cols);
+    if (!tile_col_cuts || !wm || !wl) {
+        Py_XDECREF(tile_col_cuts); Py_XDECREF(wm); Py_XDECREF(wl); Py_DECREF(d);
         return NULL;
     }
-    for (int i = 0; i <= L->S; i++) PyTuple_SetItem(seg_lo, i, PyLong_FromLong(L->seg_lo[i]));
-    for (int s = 0; s < L->S; s++) {
+    for (int i = 0; i <= L->n_tile_cols; i++) PyTuple_SetItem(tile_col_cuts, i, PyLong_FromLong(L->tile_col_cuts[i]));
+    for (int s = 0; s < L->n_tile_cols; s++) {
         PyTuple_SetItem(wm, s, PyLong_FromLong(L->wm[s]));
         PyTuple_SetItem(wl, s, PyLong_FromLong(L->wl[s]));
     }
@@ -385,8 +385,7 @@ static PyObject *CoreStore_info(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     SET_LL("n_cols", St->n_cols);
     SET_ULL("nnz", St->total_nnz);
     SET_ULL("payload_bytes", St->payload_bytes);
-    SET_LL("S", L->S);
-    SET_LL("n_tile_cols", L->S);
+    SET_LL("n_tile_cols", L->n_tile_cols);
     SET_LL("ndense", L->ndense);
     SET_LL("RG", L->RG);
     SET_LL("band", L->band);
@@ -394,8 +393,7 @@ static PyObject *CoreStore_info(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     SET_LL("pos_mode", L->pos_mode);
     SET_LL("gene_nnz_exact", L->gene_nnz_exact);
     SET_LL("has_row_order", L->has_row_order);
-    SET_ULL("max_seg_u", St->max_seg_u);
-    SET_ULL("max_tile_u", St->max_seg_u);
+    SET_ULL("max_tile_u", St->max_tile_u);
     SET_ULL("max_tile_row_nnz", St->max_tile_row_nnz);
     SET_LL("tile_rows", 1 << L->tile_row_shift);
     SET_LL("tile_row_shift", L->tile_row_shift);
@@ -404,19 +402,18 @@ static PyObject *CoreStore_info(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     #undef SET_LL
     #undef SET_ULL
 
-    if (PyDict_SetItemString(d, "seg_lo", seg_lo) < 0 ||
-        PyDict_SetItemString(d, "tile_col_cuts", seg_lo) < 0 ||
+    if (PyDict_SetItemString(d, "tile_col_cuts", tile_col_cuts) < 0 ||
         PyDict_SetItemString(d, "wm", wm) < 0 ||
         PyDict_SetItemString(d, "wl", wl) < 0) {
         goto fail;
     }
-    Py_DECREF(seg_lo);
+    Py_DECREF(tile_col_cuts);
     Py_DECREF(wm);
     Py_DECREF(wl);
     return d;
 
 fail:
-    Py_XDECREF(seg_lo);
+    Py_XDECREF(tile_col_cuts);
     Py_XDECREF(wm);
     Py_XDECREF(wl);
     Py_DECREF(d);
@@ -444,7 +441,7 @@ static PyObject *CoreStore_fill_metadata(PyObject *self, PyObject *args) {
     int rc = SSCM_OK;
     size_t N = (size_t)St->n_rows, Np = (size_t)St->n_tile_rows, G = (size_t)St->n_cols;
 
-    if (sscm_get_opt_rw_buf(o_rbo, &b_rbo, &h_rbo, (Np + 1u) * 8u, "row_byte_off") != 0) goto done;
+    if (sscm_get_opt_rw_buf(o_rbo, &b_rbo, &h_rbo, (Np + 1u) * 8u, "tile_row_byte_off") != 0) goto done;
     if (!St->L.tile_row_shift) {
         if (sscm_get_opt_rw_buf(o_cnnz, &b_cnnz, &h_cnnz, N * 4u, "cell_nnz") != 0) goto done;
         if (sscm_get_opt_rw_buf(o_ctot, &b_ctot, &h_ctot, N * 8u, "cell_total") != 0) goto done;
@@ -482,7 +479,7 @@ static PyObject *CoreStore_fill_metadata(PyObject *self, PyObject *args) {
     if (sscm_get_opt_rw_buf(o_ros, &b_ros, &h_ros, N * 8u, "row_of_stored") != 0) goto done;
     if (sscm_get_opt_rw_buf(o_sor, &b_sor, &h_sor, N * 8u, "stored_of_row") != 0) goto done;
 
-    if (h_rbo) memcpy(b_rbo.buf, St->row_byte_off, (Np + 1u) * 8u);
+    if (h_rbo) memcpy(b_rbo.buf, St->tile_row_byte_off, (Np + 1u) * 8u);
     if (h_cnnz && !want_log_cnnz && Np > 0u) memcpy(b_cnnz.buf, St->cell_nnz, Np * 4u);
     if (h_ctot && !want_log_ctot && Np > 0u) memcpy(b_ctot.buf, St->cell_total, Np * 8u);
     if (want_log_cnnz || want_log_ctot) {
@@ -697,8 +694,8 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         vo->V.st_rows = vo->owned_st_rows;
     }
 
-    /* 2. Column index mapping (`stored_col -> output_col(s)`, `want_mask`, `seg_all`) */
-    const int S = St->L.S;
+    /* 2. Column index mapping (`stored_col -> output_col(s)`, `want_mask`, `tile_col_all`) */
+    const int S = St->L.n_tile_cols;
     if (col_idx_obj == Py_None) {
         if (G_out != G) {
             Py_DECREF(vo);
@@ -709,7 +706,7 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         vo->V.has_dup_cols = 0;
         vo->V.col_of_stored = NULL;
         vo->V.want_mask = (S == 64) ? ~0ULL : ((S > 0) ? ((1ULL << S) - 1ULL) : 0ULL);
-        for (int s = 0; s < S; s++) vo->V.seg_all[s] = 1;
+        for (int s = 0; s < S; s++) vo->V.tile_col_all[s] = 1;
     } else {
         Py_buffer cb;
         int hc = 0;
@@ -735,7 +732,7 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
             vo->V.has_dup_cols = 0;
             vo->V.col_of_stored = NULL;
             vo->V.want_mask = (S == 64) ? ~0ULL : ((S > 0) ? ((1ULL << S) - 1ULL) : 0ULL);
-            for (int s = 0; s < S; s++) vo->V.seg_all[s] = 1;
+            for (int s = 0; s < S; s++) vo->V.tile_col_all[s] = 1;
         } else {
             size_t g_alloc = (size_t)(G > 0 ? G : 1);
             vo->owned_col_of_stored = (int32_t *)malloc(sizeof(int32_t) * g_alloc);
@@ -782,14 +779,14 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
 
             uint64_t wmask = 0ULL;
             for (int s = 0; s < S; s++) {
-                int32_t glo = St->L.seg_lo[s], ghi = St->L.seg_lo[s + 1];
+                int32_t glo = St->L.tile_col_cuts[s], ghi = St->L.tile_col_cuts[s + 1];
                 int any = 0, all = !has_dup;
                 for (int32_t sid = glo; sid < ghi; sid++) {
                     if (vo->owned_col_of_stored[sid] >= 0) any = 1;
                     else all = 0;
                 }
                 if (any) wmask |= 1ULL << s;
-                vo->V.seg_all[s] = (uint8_t)(any && all);
+                vo->V.tile_col_all[s] = (uint8_t)(any && all);
             }
             vo->V.want_mask = wmask;
         }
@@ -1101,20 +1098,20 @@ static int sscm_parse_layout(
     int G = 0, S = 0, ndense = 0, RG = 0, band = 0;
     unsigned long long max_val_ull = 0ULL;
     int pos_mode = 0, gene_nnz_exact = 0, has_row_order = 0, tr_shift = 0;
-    PyObject *seg_lo_seq = NULL, *wm_seq = NULL, *wl_seq = NULL;
-    PyObject *owned_seg_lo = NULL, *owned_wm = NULL, *owned_wl = NULL;
+    PyObject *cuts_seq = NULL, *wm_seq = NULL, *wl_seq = NULL;
+    PyObject *owned_cuts = NULL, *owned_wm = NULL, *owned_wl = NULL;
     PyObject *owned_src = NULL, *owned_st = NULL;
 
     if (PyTuple_Check(layout_obj)) {
         if (!PyArg_ParseTuple(layout_obj, "iiiiiKiiiOOO|i",
                               &G, &S, &ndense, &RG, &band, &max_val_ull,
                               &pos_mode, &gene_nnz_exact, &has_row_order,
-                              &seg_lo_seq, &wm_seq, &wl_seq, &tr_shift)) {
+                              &cuts_seq, &wm_seq, &wl_seq, &tr_shift)) {
             return -1;
         }
     } else {
         if (sscm_getattr_i32(layout_obj, "G", &G) != 0 ||
-            sscm_getattr_i32(layout_obj, "S", &S) != 0 ||
+            sscm_getattr_i32(layout_obj, "n_tile_cols", &S) != 0 ||
             sscm_getattr_i32(layout_obj, "ndense", &ndense) != 0 ||
             sscm_getattr_i32(layout_obj, "RG", &RG) != 0 ||
             sscm_getattr_i32(layout_obj, "band", &band) != 0 ||
@@ -1127,22 +1124,20 @@ static int sscm_parse_layout(
         if (PyObject_HasAttrString(layout_obj, "tile_row_shift")) {
             if (sscm_getattr_i32(layout_obj, "tile_row_shift", &tr_shift) != 0) return -1;
         }
-        owned_seg_lo = PyObject_HasAttrString(layout_obj, "tile_col_cuts")
-                       ? PyObject_GetAttrString(layout_obj, "tile_col_cuts")
-                       : PyObject_GetAttrString(layout_obj, "seg_lo");
+        owned_cuts = PyObject_GetAttrString(layout_obj, "tile_col_cuts");
         owned_wm = PyObject_GetAttrString(layout_obj, "wm");
         owned_wl = PyObject_GetAttrString(layout_obj, "wl");
-        if (!owned_seg_lo || !owned_wm || !owned_wl) {
-            Py_XDECREF(owned_seg_lo); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
+        if (!owned_cuts || !owned_wm || !owned_wl) {
+            Py_XDECREF(owned_cuts); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
             return -1;
         }
-        seg_lo_seq = owned_seg_lo;
+        cuts_seq = owned_cuts;
         wm_seq = owned_wm;
         wl_seq = owned_wl;
         if (src_obj == NULL || src_obj == Py_None) {
             owned_src = PyObject_GetAttrString(layout_obj, "src_of_stored");
             if (!owned_src) {
-                Py_DECREF(owned_seg_lo); Py_DECREF(owned_wm); Py_DECREF(owned_wl);
+                Py_DECREF(owned_cuts); Py_DECREF(owned_wm); Py_DECREF(owned_wl);
                 return -1;
             }
             src_obj = owned_src;
@@ -1151,28 +1146,28 @@ static int sscm_parse_layout(
             owned_st = PyObject_GetAttrString(layout_obj, "stored_of_src");
             if (!owned_st) {
                 Py_XDECREF(owned_src);
-                Py_DECREF(owned_seg_lo); Py_DECREF(owned_wm); Py_DECREF(owned_wl);
+                Py_DECREF(owned_cuts); Py_DECREF(owned_wm); Py_DECREF(owned_wl);
                 return -1;
             }
             st_obj = owned_st;
         }
     }
 
-    if (G < 0 || S < 0 || S > SSCM_MAX_SEG || ndense < 0 || ndense > S ||
+    if (G < 0 || S < 0 || S > SSCM_MAX_TILE_COLS || ndense < 0 || ndense > S ||
         RG <= 0 || band <= 0 || max_val_ull > 0xFFFFFFFFULL ||
         tr_shift < 0 || tr_shift > (int)SSCM_MAX_TILE_ROW_SHIFT ||
         ((uint64_t)(uint32_t)G << tr_shift) > 0x7FFFFFFFULL ||
         (G == 0 && S != 0)) {
-        Py_XDECREF(owned_seg_lo); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
+        Py_XDECREF(owned_cuts); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
         Py_XDECREF(owned_src); Py_XDECREF(owned_st);
         PyErr_SetString(PyExc_ValueError, "Invalid sscm_layout parameters");
         return -1;
     }
 
-    PyObject *t_seg = PySequence_Tuple(seg_lo_seq);
+    PyObject *t_seg = PySequence_Tuple(cuts_seq);
     PyObject *t_wm = PySequence_Tuple(wm_seq);
     PyObject *t_wl = PySequence_Tuple(wl_seq);
-    Py_XDECREF(owned_seg_lo);
+    Py_XDECREF(owned_cuts);
     Py_XDECREF(owned_wm);
     Py_XDECREF(owned_wl);
     if (!t_seg || !t_wm || !t_wl) {
@@ -1185,7 +1180,7 @@ static int sscm_parse_layout(
         PyTuple_Size(t_wl) != (Py_ssize_t)S) {
         Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
         Py_XDECREF(owned_src); Py_XDECREF(owned_st);
-        PyErr_SetString(PyExc_ValueError, "Layout segment tuple lengths do not match S");
+        PyErr_SetString(PyExc_ValueError, "Layout tile tuple lengths do not match S");
         return -1;
     }
 
@@ -1196,7 +1191,7 @@ static int sscm_parse_layout(
             Py_XDECREF(owned_src); Py_XDECREF(owned_st);
             return -1;
         }
-        L->seg_lo[i] = (int32_t)v;
+        L->tile_col_cuts[i] = (int32_t)v;
     }
     for (int s = 0; s < S; s++) {
         long wm = PyLong_AsLong(PyTuple_GetItem(t_wm, s));
@@ -1209,17 +1204,17 @@ static int sscm_parse_layout(
         if (wm < 0 || wm > 32 || wl < 1 || wl > 32) {
             Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
             Py_XDECREF(owned_src); Py_XDECREF(owned_st);
-            PyErr_SetString(PyExc_ValueError, "Invalid segment bit width wm/wl");
+            PyErr_SetString(PyExc_ValueError, "Invalid tile bit width wm/wl");
             return -1;
         }
         L->wm[s] = (uint8_t)wm;
         L->wl[s] = (uint8_t)wl;
-        int32_t U = L->seg_lo[s + 1] - L->seg_lo[s];
+        int32_t U = L->tile_col_cuts[s + 1] - L->tile_col_cuts[s];
         uint64_t max_m = (wm == 32) ? 0xFFFFFFFFULL : (1ULL << wm);
         if (U <= 0 || ((uint64_t)(uint32_t)U << tr_shift) > max_m) {
             Py_DECREF(t_seg); Py_DECREF(t_wm); Py_DECREF(t_wl);
             Py_XDECREF(owned_src); Py_XDECREF(owned_st);
-            PyErr_SetString(PyExc_ValueError, "Invalid segment boundaries seg_lo vs wm");
+            PyErr_SetString(PyExc_ValueError, "Invalid tile boundaries tile_col_cuts vs wm");
             return -1;
         }
     }
@@ -1227,9 +1222,9 @@ static int sscm_parse_layout(
     Py_DECREF(t_wm);
     Py_DECREF(t_wl);
 
-    if (L->seg_lo[0] != 0 || L->seg_lo[S] > G) {
+    if (L->tile_col_cuts[0] != 0 || L->tile_col_cuts[S] > G) {
         Py_XDECREF(owned_src); Py_XDECREF(owned_st);
-        PyErr_SetString(PyExc_ValueError, "seg_lo[0] != 0 or seg_lo[S] > G");
+        PyErr_SetString(PyExc_ValueError, "tile_col_cuts[0] != 0 or tile_col_cuts[S] > G");
         return -1;
     }
 
@@ -1255,7 +1250,7 @@ static int sscm_parse_layout(
     }
 
     L->G = G;
-    L->S = S;
+    L->n_tile_cols = S;
     L->ndense = ndense;
     L->RG = RG;
     L->band = band;
@@ -1281,7 +1276,7 @@ static PyObject *sscm_enc_stats_to_dict(const sscm_enc_stats *st, int S) {
         tab_L_sum += st->tab_L[s];
         pos_sum += st->pos_bits[s];
         val_sum += st->val_bits[s];
-        nnz_sum += st->seg_nnz[s];
+        nnz_sum += st->tile_col_nnz[s];
         for (int t = 0; t < 3; t++) n_tag_tot[t] += st->n_tag[s][t];
     }
     #define ST_SET(k, v) do { \
@@ -1294,10 +1289,9 @@ static PyObject *sscm_enc_stats_to_dict(const sscm_enc_stats *st, int S) {
     ST_SET("tab_tag_bits", tab_tag_sum);
     ST_SET("tab_L_bits", tab_L_sum);
     ST_SET("pos_bits", pos_sum);
-    ST_SET("crice_cp_bits", 0ULL);
     ST_SET("val_bits", val_sum);
     ST_SET("pad_bits", st->pad_bits);
-    ST_SET("seg_nnz", nnz_sum);
+    ST_SET("tile_col_nnz", nnz_sum);
     ST_SET("n_vblocks", st->n_vblocks);
     ST_SET("n_all_ones", st->n_all_ones);
     ST_SET("n_k_ext", st->n_k_ext);
@@ -1306,9 +1300,7 @@ static PyObject *sscm_enc_stats_to_dict(const sscm_enc_stats *st, int S) {
     ST_SET("n_ovf_entries", st->n_ovf_entries);
     ST_SET("n_bitmap64", n_tag_tot[0]);
     ST_SET("n_sef64", n_tag_tot[1]);
-    ST_SET("n_ef64", n_tag_tot[1]);
     ST_SET("n_absef64", n_tag_tot[2]);
-    ST_SET("n_crice64", 0ULL);
     #undef ST_SET
     return d;
 }
@@ -1666,7 +1658,7 @@ done:
     }
     PyObject *cb = SscmBytes_Wrap(out_payload, out_len, out_len, 0);
     if (!cb || !want_stats) return cb;
-    PyObject *sd = sscm_enc_stats_to_dict(&stats, L.S);
+    PyObject *sd = sscm_enc_stats_to_dict(&stats, L.n_tile_cols);
     if (!sd) { Py_DECREF(cb); return NULL; }
     PyObject *ret = PyTuple_New(2);
     if (!ret) { Py_DECREF(cb); Py_DECREF(sd); return NULL; }
@@ -1835,7 +1827,7 @@ static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args
             goto done;
         }
         src_data = so->St.data;
-        src_off = so->St.row_byte_off;
+        src_off = so->St.tile_row_byte_off;
         src_pay_len = so->St.payload_bytes;
         n_src_rows = so->St.n_rows;
     } else {
@@ -1900,7 +1892,7 @@ static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args
     if (rc == SSCM_OK) {
         memset(buf + SSCM_HEADER_BYTES + payload_bytes, 0, SSCM_PAD);
         uint8_t flags = L.pos_mode ? SSCM_FLAG_POS_MODE : 0u;
-        sscm_write_stream_header(buf, SSCM_MAGIC_DATA, (uint8_t)L.S, (uint8_t)L.ndense, flags,
+        sscm_write_stream_header(buf, SSCM_MAGIC_DATA, (uint8_t)L.n_tile_cols, (uint8_t)L.ndense, flags,
                                  (uint64_t)n_out, (uint64_t)L.G, (uint64_t)total_nnz_ull,
                                  buf + SSCM_HEADER_BYTES, (uint64_t)payload_bytes);
     }
@@ -2866,8 +2858,8 @@ static void sscm_pack_batch_item(void *vctx, int64_t blk, sscm_scratch *Py_UNUSE
     for (int64_t i = i0; i < i1; i++) {
         int64_t r = ctx->rows[i];
         int64_t sr = St->stored_of_row ? St->stored_of_row[r] : r;
-        uint64_t s0 = St->row_byte_off[sr];
-        uint64_t s1 = St->row_byte_off[sr + 1];
+        uint64_t s0 = St->tile_row_byte_off[sr];
+        uint64_t s1 = St->tile_row_byte_off[sr + 1];
         if (s1 > s0) {
             memcpy(ctx->dst + ctx->dst_off[i], St->data + s0, (size_t)(s1 - s0));
         }
@@ -2922,7 +2914,7 @@ static PyObject *py_pack_batch_records(PyObject *Py_UNUSED(self), PyObject *args
             goto done;
         }
         int64_t sr = St->stored_of_row ? St->stored_of_row[r] : r;
-        uint64_t len = St->row_byte_off[sr + 1] - St->row_byte_off[sr];
+        uint64_t len = St->tile_row_byte_off[sr + 1] - St->tile_row_byte_off[sr];
         cur += len;
         rbo[i + 1u] = cur;
         cnnz[i] = St->cell_nnz[sr];
@@ -3036,7 +3028,6 @@ static int sscm_mod_exec(PyObject *m) {
     MCONST("ABI_VERSION", SSCM_ABI_VERSION);
     MCONST("HEADER_BYTES", SSCM_HEADER_BYTES);
     MCONST("PAD_BYTES", SSCM_PAD);
-    MCONST("MAX_SEG", SSCM_MAX_SEG);
     MCONST("MAX_TILE_COLS", SSCM_MAX_TILE_COLS);
     MCONST("MAX_K", SSCM_MAX_K);
     MCONST("ABSEF_GUARD_NUM", SSCM_ABSEF_GUARD_NUM);

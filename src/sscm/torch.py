@@ -2,7 +2,7 @@
 
 Supports all four single-cell ML batch formats:
 - `mode="dense", cols=None` (`T1`): full-feature dense batch `[B, G]`.
-- `mode="dense", cols=hvg_idx` (`T2` / `T3`): HVG-subsetted dense batch `[B, len(cols)]` (skipping unused segments!).
+- `mode="dense", cols=hvg_idx` (`T2` / `T3`): HVG-subsetted dense batch `[B, len(cols)]` (skipping unused tiles!).
 - `mode="csr"` (`T4_csr`): sparse CSR batch (`torch.sparse_csr_tensor` when `as_torch=True`, else `(indptr, indices, data)`).
 - `mode="tokens"` (`T4_tok`): jagged padded foundation-model token batch `(gene_ids, values, lengths)` (`-1` / `0.0` pad).
 
@@ -349,13 +349,13 @@ class SSCMDataLoader:
         if eff_res == "stream":
             assert self._backend is not None
             st = cpu_mat.store
-            seg_lo_h = np.array(st.tile_col_cuts, dtype=np.int32)
+            tile_col_cuts_h = np.array(st.tile_col_cuts, dtype=np.int32)
             sos_h = np.ascontiguousarray(st.src_of_stored, dtype=np.int32)
             if st.tile_rows > 1:
                 from ._plan import Layout, compute_widths
 
                 wm_b1, wl_b1 = compute_widths(
-                    seg_lo_h,
+                    tile_col_cuts_h,
                     st.ndense,
                     max_row_nnz=min(st.n_cols, int(st._info["max_tile_row_nnz"])),
                     max_value=max(1, st.max_value),
@@ -364,7 +364,7 @@ class SSCMDataLoader:
                 lay_b1: Any = Layout(
                     n_rows=max(1, self.batch_size),
                     G=st.n_cols,
-                    seg_lo=seg_lo_h,
+                    tile_col_cuts=tile_col_cuts_h,
                     src_of_stored=sos_h,
                     stored_of_src=np.ascontiguousarray(st.stored_of_src, dtype=np.int32),
                     RG=st.RG,
@@ -379,7 +379,7 @@ class SSCMDataLoader:
                     tile_rows=1,
                 )
                 id_col: np.ndarray | None = np.arange(st.n_cols, dtype=np.int32)
-                want_all = ((1 << st.S) - 1) if st.S < 64 else ((1 << 64) - 1)
+                want_all = ((1 << st.n_tile_cols) - 1) if st.n_tile_cols < 64 else ((1 << 64) - 1)
             else:
                 wm_b1 = np.array(st.wm, dtype=np.uint8)
                 wl_b1 = np.array(st.wl, dtype=np.uint8)
@@ -389,12 +389,12 @@ class SSCMDataLoader:
             self._stream_meta = {
                 "wm_arr": self._backend.asarray(wm_b1),
                 "wl_arr": self._backend.asarray(wl_b1),
-                "seg_lo": self._backend.asarray(seg_lo_h),
+                "tile_col_cuts": self._backend.asarray(tile_col_cuts_h),
                 "src_of_stored": self._backend.asarray(sos_h),
-                "seg_lo_h": seg_lo_h,
+                "tile_col_cuts_h": tile_col_cuts_h,
                 "src_of_stored_h": sos_h,
                 "G": st.n_cols,
-                "S": st.S,
+                "n_tile_cols": st.n_tile_cols,
                 "ndense": st.ndense,
                 "lay_b1": lay_b1,
                 "id_col": id_col,
@@ -650,12 +650,12 @@ class SSCMDataLoader:
                     cell_nnz_batch=cnnz_d,
                     wm_arr=meta["wm_arr"],
                     wl_arr=meta["wl_arr"],
-                    seg_lo=meta["seg_lo"],
+                    tile_col_cuts=meta["tile_col_cuts"],
                     src_of_stored=meta["src_of_stored"],
                     src_of_stored_h=meta["src_of_stored_h"],
-                    seg_lo_h=meta["seg_lo_h"],
+                    tile_col_cuts_h=meta["tile_col_cuts_h"],
                     G=meta["G"],
-                    S=meta["S"],
+                    n_tile_cols=meta["n_tile_cols"],
                     ndense=meta["ndense"],
                     nslot=B,
                     mode=self.mode,
@@ -717,12 +717,12 @@ class SSCMDataLoader:
                         cell_nnz_batch=cnnz_d,
                         wm_arr=meta["wm_arr"],
                         wl_arr=meta["wl_arr"],
-                        seg_lo=meta["seg_lo"],
+                        tile_col_cuts=meta["tile_col_cuts"],
                         src_of_stored=meta["src_of_stored"],
                         src_of_stored_h=meta["src_of_stored_h"],
-                        seg_lo_h=meta["seg_lo_h"],
+                        tile_col_cuts_h=meta["tile_col_cuts_h"],
                         G=meta["G"],
-                        S=meta["S"],
+                        n_tile_cols=meta["n_tile_cols"],
                         ndense=meta["ndense"],
                         nslot=B,
                         mode=self.mode,
@@ -753,12 +753,12 @@ class SSCMDataLoader:
                 cell_nnz_batch=cnnz_d,
                 wm_arr=meta["wm_arr"],
                 wl_arr=meta["wl_arr"],
-                seg_lo=meta["seg_lo"],
+                tile_col_cuts=meta["tile_col_cuts"],
                 src_of_stored=meta["src_of_stored"],
                 src_of_stored_h=meta["src_of_stored_h"],
-                seg_lo_h=meta["seg_lo_h"],
+                tile_col_cuts_h=meta["tile_col_cuts_h"],
                 G=meta["G"],
-                S=meta["S"],
+                n_tile_cols=meta["n_tile_cols"],
                 ndense=meta["ndense"],
                 nslot=B,
                 mode=self.mode,

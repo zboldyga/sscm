@@ -93,10 +93,6 @@ class Store:
         return int(self._info["n_tile_cols"])
 
     @property
-    def S(self) -> int:
-        return self.n_tile_cols
-
-    @property
     def ndense(self) -> int:
         return int(self._info["ndense"])
 
@@ -146,10 +142,6 @@ class Store:
         return tuple(int(cuts[i + 1] - cuts[i]) for i in range(len(cuts) - 1))
 
     @property
-    def seg_lo(self) -> tuple[int, ...]:
-        return self.tile_col_cuts
-
-    @property
     def wm(self) -> tuple[int, ...]:
         return tuple(self._info["wm"])
 
@@ -159,9 +151,9 @@ class Store:
 
     @property
     def D(self) -> int:
-        seg_lo = self._info["seg_lo"]
+        cuts = self._info["tile_col_cuts"]
         nd = int(self._info["ndense"])
-        return int(seg_lo[nd]) if (len(seg_lo) > 1 and nd > 0) else 0
+        return int(cuts[nd]) if (len(cuts) > 1 and nd > 0) else 0
 
     def framed_data_view(self) -> memoryview:
         """Return a read-only zero-copy `memoryview` of the framed `SSCMDAT\\x01` stream (`data_logical_len` bytes)."""
@@ -206,7 +198,7 @@ class Store:
         return Layout(
             n_rows=self.n_rows,
             G=self.n_cols,
-            seg_lo=np.array(self.tile_col_cuts, dtype=np.int32),
+            tile_col_cuts=np.array(self.tile_col_cuts, dtype=np.int32),
             src_of_stored=self.src_of_stored,
             stored_of_src=self.stored_of_src,
             RG=self.RG,
@@ -227,10 +219,6 @@ class Store:
         self._core.fill_metadata(out, None, None, None, None, None, None, None)
         out.setflags(write=False)
         return out
-
-    @property
-    def row_byte_off(self) -> np.ndarray:
-        return self.tile_row_byte_off
 
     @cached_property
     def tile_row_nnz(self) -> np.ndarray:
