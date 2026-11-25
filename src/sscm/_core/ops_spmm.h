@@ -113,7 +113,7 @@ static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         /* KM_C = 64 L2 segment-tiled + single-load `count == 1` (`eq = ~gt1`) algebraic factoring */
         sscm_rec Rs[SSCM_KMC];
         const uint8_t *bufs[SSCM_KMC];
-        sscm_row_lut luts[SSCM_KMC] = {{0}};
+        sscm_row_lut luts[SSCM_KMC];
         double w1_d[SSCM_KMC];
 
         for (int64_t cb0 = r0; cb0 < r1; cb0 += SSCM_KMC) {

@@ -961,6 +961,7 @@ static void sscm_matmul_item_sr(void *vctx, int64_t blk, sscm_scratch *sc) {
                                           : (float)((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx));
                         float *SSCM_RESTRICT yr = (float *)ctx->Y + (ro_base + (int64_t)lr) * ctx->ldy;
                         const float *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                        SSCM_VEC_LOOP
                         for (int k = 0; k < K; k++) yr[k] += vf * wr[k];
                     }
                 } else {
@@ -976,6 +977,7 @@ static void sscm_matmul_item_sr(void *vctx, int64_t blk, sscm_scratch *sc) {
                                            : ((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx));
                         double *SSCM_RESTRICT yr = (double *)ctx->Y + (ro_base + (int64_t)lr) * ctx->ldy;
                         const double *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                        SSCM_VEC_LOOP
                         for (int k = 0; k < K; k++) yr[k] += vd * wr[k];
                     }
                 }
@@ -1286,6 +1288,7 @@ static void sscm_rmatmul_item_sr(void *vctx, int64_t blk, sscm_scratch *sc) {
                                           : (float)((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx));
                         float *SSCM_RESTRICT zr = Zf + (size_t)sid * (size_t)kt;
                         const float *SSCM_RESTRICT ur = (const float *)ctx->U_mat + (ro_base + (int64_t)lr) * ctx->ldu + k0;
+                        SSCM_VEC_LOOP
                         for (int k = 0; k < kt; k++) zr[k] += vf * ur[k];
                     }
                 } else {
@@ -1301,6 +1304,7 @@ static void sscm_rmatmul_item_sr(void *vctx, int64_t blk, sscm_scratch *sc) {
                                            : ((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx));
                         double *SSCM_RESTRICT zr = Zd + (size_t)sid * (size_t)kt;
                         const double *SSCM_RESTRICT ur = (const double *)ctx->U_mat + (ro_base + (int64_t)lr) * ctx->ldu + k0;
+                        SSCM_VEC_LOOP
                         for (int k = 0; k < kt; k++) zr[k] += vd * ur[k];
                     }
                 }

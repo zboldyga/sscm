@@ -207,13 +207,34 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                             for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
                         }
                     } else {
-                        unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&luts[bi], V, gt1, e, vv, gpos, wv_arr);
-                        for (unsigned gi = 0; gi < ng; gi++) {
-                            uint32_t sid = glo + id[gpos[gi]];
-                            SSCM_SCALAR wv = wv_arr[gi];
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
-                            SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                        uint64_t cold = gt1;
+                        if (!luts[bi].has_hi && !luts[bi].has_c) {
+                            uint64_t vm = luts[bi].valid_mask;
+                            const double *SSCM_RESTRICT tbl = luts[bi].lut;
+                            cold = 0ULL;
+                            for (uint64_t w = gt1; w; w &= w - 1ULL) {
+                                unsigned u = (unsigned)ctz64(w);
+                                uint32_t x = vv[u];
+                                if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
+                                    uint32_t sid = glo + id[u];
+                                    SSCM_SCALAR wv = (SSCM_SCALAR)tbl[x];
+                                    const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                                    SSCM_VEC_LOOP
+                                    for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                                } else {
+                                    cold |= (1ULL << u);
+                                }
+                            }
+                        }
+                        if (cold) {
+                            unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&luts[bi], V, cold, e, vv, gpos, wv_arr);
+                            for (unsigned gi = 0; gi < ng; gi++) {
+                                uint32_t sid = glo + id[gpos[gi]];
+                                SSCM_SCALAR wv = wv_arr[gi];
+                                const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                                SSCM_VEC_LOOP
+                                for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                            }
                         }
                     }
                 }
@@ -423,13 +444,45 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     }
                     if (!gt1) continue;
                 }
-                unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(lut, V, gt1, e, vv, gpos, wv_arr);
-                for (unsigned gi = 0; gi < ng; gi++) {
-                    uint32_t sid = glo + id[gpos[gi]];
-                    SSCM_SCALAR wv = wv_arr[gi];
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
-                    SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                if (V->eval_mode == SSCM_EVAL_RAW) {
+                    for (; gt1; gt1 &= gt1 - 1ULL) {
+                        unsigned u = (unsigned)ctz64(gt1);
+                        uint32_t sid = glo + id[u];
+                        SSCM_SCALAR wv = (SSCM_SCALAR)vv[u];
+                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                        SSCM_VEC_LOOP
+                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                    }
+                } else {
+                    uint64_t cold = gt1;
+                    if (!lut->has_hi && !lut->has_c) {
+                        uint64_t vm = lut->valid_mask;
+                        const double *SSCM_RESTRICT tbl = lut->lut;
+                        cold = 0ULL;
+                        for (uint64_t w = gt1; w; w &= w - 1ULL) {
+                            unsigned u = (unsigned)ctz64(w);
+                            uint32_t x = vv[u];
+                            if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
+                                uint32_t sid = glo + id[u];
+                                SSCM_SCALAR wv = (SSCM_SCALAR)tbl[x];
+                                SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                                SSCM_VEC_LOOP
+                                for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                            } else {
+                                cold |= (1ULL << u);
+                            }
+                        }
+                    }
+                    if (cold) {
+                        unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(lut, V, cold, e, vv, gpos, wv_arr);
+                        for (unsigned gi = 0; gi < ng; gi++) {
+                            uint32_t sid = glo + id[gpos[gi]];
+                            SSCM_SCALAR wv = wv_arr[gi];
+                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                            SSCM_VEC_LOOP
+                            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        }
+                    }
                 }
             }
         }
@@ -447,7 +500,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
     const int k0 = ctx->k0;
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
     SSCM_SCALAR *SSCM_RESTRICT u_w1 = (SSCM_SCALAR *)u_w1_buf;
-    sscm_row_lut lut = {0};
+    sscm_row_lut lut;
     int64_t lut_ro = -1;
     uint32_t vv[64];
     uint8_t gpos[64];
@@ -587,17 +640,47 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                         }
                         if (!gt1) continue;
                     }
-                    if (V->eval_mode == SSCM_EVAL_LUT16 && lut_ro != ro) {
-                        sscm_lut_init_with_w1(&lut, V, ro, ctx->win_w1[i]);
-                        lut_ro = ro;
-                    }
-                    unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&lut, V, gt1, e, vv, gpos, wv_arr);
-                    for (unsigned gi = 0; gi < ng; gi++) {
-                        uint32_t idu = id[gpos[gi]];
-                        SSCM_SCALAR wv = wv_arr[gi];
-                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
-                        SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                    if (V->eval_mode == SSCM_EVAL_RAW) {
+                        for (; gt1; gt1 &= gt1 - 1ULL) {
+                            unsigned u = (unsigned)ctz64(gt1);
+                            SSCM_SCALAR wv = (SSCM_SCALAR)vv[u];
+                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)id[u] * (size_t)kt;
+                            SSCM_VEC_LOOP
+                            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        }
+                    } else {
+                        if (V->eval_mode == SSCM_EVAL_LUT16 && lut_ro != ro) {
+                            sscm_lut_init_with_w1(&lut, V, ro, ctx->win_w1[i]);
+                            lut_ro = ro;
+                        }
+                        uint64_t cold = gt1;
+                        if (!lut.has_hi && !lut.has_c) {
+                            uint64_t vm = lut.valid_mask;
+                            const double *SSCM_RESTRICT tbl = lut.lut;
+                            cold = 0ULL;
+                            for (uint64_t w = gt1; w; w &= w - 1ULL) {
+                                unsigned u = (unsigned)ctz64(w);
+                                uint32_t x = vv[u];
+                                if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
+                                    SSCM_SCALAR wv = (SSCM_SCALAR)tbl[x];
+                                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)id[u] * (size_t)kt;
+                                    SSCM_VEC_LOOP
+                                    for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                                } else {
+                                    cold |= (1ULL << u);
+                                }
+                            }
+                        }
+                        if (cold) {
+                            unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&lut, V, cold, e, vv, gpos, wv_arr);
+                            for (unsigned gi = 0; gi < ng; gi++) {
+                                uint32_t idu = id[gpos[gi]];
+                                SSCM_SCALAR wv = wv_arr[gi];
+                                SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                                SSCM_VEC_LOOP
+                                for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                            }
+                        }
                     }
                 }
             }

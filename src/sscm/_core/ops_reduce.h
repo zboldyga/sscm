@@ -279,11 +279,12 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                              (csum != NULL || csumsq != NULL || cnnz != NULL));
 
     if (fast_col_mv) {
-        /* 64-row segment-tiled + `all_ones` / `gt1` algebraic factoring + SIMD chunk evaluation in L1/L2 cache */
+        /* 64-row segment-tiled + `all_ones` / `gt1` algebraic factoring + adaptive register/SIMD evaluation */
         const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
+        const int is_raw_mv = (V->eval_mode == SSCM_EVAL_RAW);
         sscm_rec Rs[64];
         const uint8_t *bufs[64];
-        sscm_row_lut luts[64] = {{0}};
+        sscm_row_lut luts[64];
         double w1_arr[64];
         uint32_t vv[64];
         uint8_t gpos[64];
@@ -298,9 +299,9 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 bufs[bi] = sscm_rec_open_mask(St, sr, V->want_mask, &Rs[bi]);
                 uint64_t rmk = Rs[bi].seg_mask & V->want_mask;
                 any_mask |= rmk;
-                if (V->eval_mode == SSCM_EVAL_RAW) {
+                if (is_raw_mv) {
                     w1_arr[bi] = 1.0;
-                } else if (rmk && V->eval_mode == SSCM_EVAL_LUT16) {
+                } else if (rmk && !is_inline) {
                     sscm_lut_init(&luts[bi], V, ro);
                     w1_arr[bi] = luts[bi].w1;
                 } else {
@@ -395,18 +396,48 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                             }
                         } else {
                             uint64_t eq = (~gt1) & sscm_lowmask(e);
-                            unsigned ng = sscm_eval_gt1_f64(&luts[bi], V, gt1, e, vv, gpos, wv_arr);
                             if (csum && csumsq && !cnnz) {
                                 for (; eq; eq &= eq - 1ULL) {
                                     uint32_t sid = glo + id[(unsigned)ctz64(eq)];
                                     csum[sid] += w1;
                                     csumsq[sid] += w1_sq;
                                 }
-                                for (unsigned gi = 0; gi < ng; gi++) {
-                                    uint32_t sid = glo + id[gpos[gi]];
-                                    double wv = wv_arr[gi];
-                                    csum[sid] += wv;
-                                    csumsq[sid] += wv * wv;
+                                if (is_raw_mv) {
+                                    for (; gt1; gt1 &= gt1 - 1ULL) {
+                                        unsigned u = (unsigned)ctz64(gt1);
+                                        uint32_t sid = glo + id[u];
+                                        double wv = (double)vv[u];
+                                        csum[sid] += wv;
+                                        csumsq[sid] += wv * wv;
+                                    }
+                                } else {
+                                    uint64_t cold = gt1;
+                                    if (!luts[bi].has_hi) {
+                                        uint64_t vm = luts[bi].valid_mask;
+                                        const double *SSCM_RESTRICT tbl = luts[bi].lut;
+                                        cold = 0ULL;
+                                        for (uint64_t w = gt1; w; w &= w - 1ULL) {
+                                            unsigned u = (unsigned)ctz64(w);
+                                            uint32_t x = vv[u];
+                                            if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
+                                                uint32_t sid = glo + id[u];
+                                                double wv = tbl[x];
+                                                csum[sid] += wv;
+                                                csumsq[sid] += wv * wv;
+                                            } else {
+                                                cold |= (1ULL << u);
+                                            }
+                                        }
+                                    }
+                                    if (cold) {
+                                        unsigned ng = sscm_eval_gt1_f64(&luts[bi], V, cold, e, vv, gpos, wv_arr);
+                                        for (unsigned gi = 0; gi < ng; gi++) {
+                                            uint32_t sid = glo + id[gpos[gi]];
+                                            double wv = wv_arr[gi];
+                                            csum[sid] += wv;
+                                            csumsq[sid] += wv * wv;
+                                        }
+                                    }
                                 }
                             } else {
                                 for (; eq; eq &= eq - 1ULL) {
@@ -415,12 +446,45 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                                     if (csumsq) csumsq[sid] += w1_sq;
                                     if (cnnz && nz1) cnnz[sid]++;
                                 }
-                                for (unsigned gi = 0; gi < ng; gi++) {
-                                    uint32_t sid = glo + id[gpos[gi]];
-                                    double wv = wv_arr[gi];
-                                    if (csum) csum[sid] += wv;
-                                    if (csumsq) csumsq[sid] += wv * wv;
-                                    if (cnnz && (!ctx->nz_only || wv != 0.0)) cnnz[sid]++;
+                                if (is_raw_mv) {
+                                    for (; gt1; gt1 &= gt1 - 1ULL) {
+                                        unsigned u = (unsigned)ctz64(gt1);
+                                        uint32_t sid = glo + id[u];
+                                        double wv = (double)vv[u];
+                                        if (csum) csum[sid] += wv;
+                                        if (csumsq) csumsq[sid] += wv * wv;
+                                        if (cnnz && (!ctx->nz_only || wv != 0.0)) cnnz[sid]++;
+                                    }
+                                } else {
+                                    uint64_t cold = gt1;
+                                    if (!luts[bi].has_hi) {
+                                        uint64_t vm = luts[bi].valid_mask;
+                                        const double *SSCM_RESTRICT tbl = luts[bi].lut;
+                                        cold = 0ULL;
+                                        for (uint64_t w = gt1; w; w &= w - 1ULL) {
+                                            unsigned u = (unsigned)ctz64(w);
+                                            uint32_t x = vv[u];
+                                            if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
+                                                uint32_t sid = glo + id[u];
+                                                double wv = tbl[x];
+                                                if (csum) csum[sid] += wv;
+                                                if (csumsq) csumsq[sid] += wv * wv;
+                                                if (cnnz && (!ctx->nz_only || wv != 0.0)) cnnz[sid]++;
+                                            } else {
+                                                cold |= (1ULL << u);
+                                            }
+                                        }
+                                    }
+                                    if (cold) {
+                                        unsigned ng = sscm_eval_gt1_f64(&luts[bi], V, cold, e, vv, gpos, wv_arr);
+                                        for (unsigned gi = 0; gi < ng; gi++) {
+                                            uint32_t sid = glo + id[gpos[gi]];
+                                            double wv = wv_arr[gi];
+                                            if (csum) csum[sid] += wv;
+                                            if (csumsq) csumsq[sid] += wv * wv;
+                                            if (cnnz && (!ctx->nz_only || wv != 0.0)) cnnz[sid]++;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1529,18 +1593,20 @@ static void sscm_group_reduce_row(
 ) {
     const int64_t G_out = V->n_out_cols;
     int64_t sr = sscm_view_stored_row(St, V, ro);
-    if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(lut, V, ro);
     sscm_rec R;
     const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
     uint64_t mk = R.seg_mask & V->want_mask;
+    if (!mk) return;
 
     if (!V->col_of_stored && use_sid && !V->c_post) {
+        if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(lut, V, ro);
         size_t gb = (size_t)g * (size_t)G_out;
         int64_t *SSCM_RESTRICT gn = gnnz ? (gnnz + gb) : NULL;
         double *SSCM_RESTRICT gs = gsum ? (gsum + gb) : NULL;
         double *SSCM_RESTRICT gss = gsumsq ? (gsumsq + gb) : NULL;
         const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
-        double w1 = (V->eval_mode == SSCM_EVAL_RAW) ? 1.0 : (is_inline ? 0.0 : lut->w1);
+        const int is_raw_gr = (V->eval_mode == SSCM_EVAL_RAW);
+        double w1 = is_raw_gr ? 1.0 : (is_inline ? 0.0 : lut->w1);
         double w1_sq = w1 * w1;
         int nz1 = (!nz_only || w1 != 0.0);
         uint32_t vv[64];
@@ -1629,13 +1695,45 @@ static void sscm_group_reduce_row(
                         if (gs) gs[sid] += w1;
                         if (gss) gss[sid] += w1_sq;
                     }
-                    unsigned ng = sscm_eval_gt1_f64(lut, V, gt1, e, vv, gpos, wv_arr);
-                    for (unsigned gi = 0; gi < ng; gi++) {
-                        uint32_t sid = glo + id[gpos[gi]];
-                        double wv = wv_arr[gi];
-                        if (gn && (!nz_only || wv != 0.0)) gn[sid]++;
-                        if (gs) gs[sid] += wv;
-                        if (gss) gss[sid] += wv * wv;
+                    if (is_raw_gr) {
+                        for (; gt1; gt1 &= gt1 - 1ULL) {
+                            unsigned u = (unsigned)ctz64(gt1);
+                            uint32_t sid = glo + id[u];
+                            double wv = (double)vv[u];
+                            if (gn && (!nz_only || wv != 0.0)) gn[sid]++;
+                            if (gs) gs[sid] += wv;
+                            if (gss) gss[sid] += wv * wv;
+                        }
+                    } else {
+                        uint64_t cold = gt1;
+                        if (!lut->has_hi) {
+                            uint64_t vm = lut->valid_mask;
+                            const double *SSCM_RESTRICT tbl = lut->lut;
+                            cold = 0ULL;
+                            for (uint64_t w = gt1; w; w &= w - 1ULL) {
+                                unsigned u = (unsigned)ctz64(w);
+                                uint32_t x = vv[u];
+                                if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
+                                    uint32_t sid = glo + id[u];
+                                    double wv = tbl[x];
+                                    if (gn && (!nz_only || wv != 0.0)) gn[sid]++;
+                                    if (gs) gs[sid] += wv;
+                                    if (gss) gss[sid] += wv * wv;
+                                } else {
+                                    cold |= (1ULL << u);
+                                }
+                            }
+                        }
+                        if (cold) {
+                            unsigned ng = sscm_eval_gt1_f64(lut, V, cold, e, vv, gpos, wv_arr);
+                            for (unsigned gi = 0; gi < ng; gi++) {
+                                uint32_t sid = glo + id[gpos[gi]];
+                                double wv = wv_arr[gi];
+                                if (gn && (!nz_only || wv != 0.0)) gn[sid]++;
+                                if (gs) gs[sid] += wv;
+                                if (gss) gss[sid] += wv * wv;
+                            }
+                        }
                     }
                 }
             }
@@ -1645,7 +1743,12 @@ static void sscm_group_reduce_row(
 
     const int row_uniform_one = (V->eval_mode != SSCM_EVAL_INLINE && !V->c_post);
     const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
-    double w1 = is_raw ? 1.0 : lut->w1;
+    int lut_ready = (V->eval_mode != SSCM_EVAL_LUT16);
+    if (!V->col_of_stored && !lut_ready) {
+        sscm_lut_init(lut, V, ro);
+        lut_ready = 1;
+    }
+    double w1 = is_raw ? 1.0 : (lut_ready ? lut->w1 : 0.0);
 
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
@@ -1674,12 +1777,15 @@ static void sscm_group_reduce_row(
                     for (uint32_t j = 0; j < m; j++) {
                         int32_t co = V->col_of_stored[glo + sc->ids[j]];
                         if (co < 0) continue;
+                        if (!lut_ready) { sscm_lut_init(lut, V, ro); w1 = lut->w1; lut_ready = 1; }
                         sscm_group_accum_one(w1, g, co, G_out, clip_hi, clip_per_group, nz_only, gnnz, gsum, gsumsq);
                     }
                 } else {
                     for (uint32_t j = 0; j < m; j++) {
                         int32_t sid = (int32_t)(glo + sc->ids[j]);
-                        for (int64_t d = V->col_dup_ptr[sid]; d < V->col_dup_ptr[sid + 1]; d++) {
+                        int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                        if (d0 < d1 && !lut_ready) { sscm_lut_init(lut, V, ro); w1 = lut->w1; lut_ready = 1; }
+                        for (int64_t d = d0; d < d1; d++) {
                             int32_t co = V->col_dup_out[d];
                             sscm_group_accum_one(w1, g, co, G_out, clip_hi, clip_per_group, nz_only, gnnz, gsum, gsumsq);
                         }
@@ -1715,6 +1821,7 @@ static void sscm_group_reduce_row(
                     sel_co[ns] = co;
                     sel_v[ns] = sc->vals[j];
                     if (++ns == 64u) {
+                        if (!lut_ready) { sscm_lut_init(lut, V, ro); w1 = lut->w1; lut_ready = 1; }
                         if (is_raw) vmath_u32_to_f64(sel_v, vchunk, 64u);
                         else sscm_eval_lut_chunk_f64(lut, V, sel_v, vchunk, 64u);
                         for (unsigned u = 0; u < 64u; u++) {
@@ -1724,18 +1831,30 @@ static void sscm_group_reduce_row(
                     }
                 }
                 if (ns > 0u) {
-                    if (is_raw) vmath_u32_to_f64(sel_v, vchunk, ns);
-                    else sscm_eval_lut_chunk_f64(lut, V, sel_v, vchunk, ns);
-                    for (unsigned u = 0; u < ns; u++) {
-                        sscm_group_accum_one(vchunk[u], g, sel_co[u], G_out, clip_hi, clip_per_group, nz_only, gnnz, gsum, gsumsq);
+                    if (!lut_ready) { sscm_lut_init(lut, V, ro); w1 = lut->w1; lut_ready = 1; }
+                    if (ns <= 4u) {
+                        for (unsigned u = 0; u < ns; u++) {
+                            uint32_t rx = sel_v[u];
+                            double v = (rx == 1u) ? w1 : (is_raw ? (double)rx : sscm_lut_eval_row(lut, V, rx));
+                            sscm_group_accum_one(v, g, sel_co[u], G_out, clip_hi, clip_per_group, nz_only, gnnz, gsum, gsumsq);
+                        }
+                    } else {
+                        if (is_raw) vmath_u32_to_f64(sel_v, vchunk, ns);
+                        else sscm_eval_lut_chunk_f64(lut, V, sel_v, vchunk, ns);
+                        for (unsigned u = 0; u < ns; u++) {
+                            sscm_group_accum_one(vchunk[u], g, sel_co[u], G_out, clip_hi, clip_per_group, nz_only, gnnz, gsum, gsumsq);
+                        }
                     }
                 }
             } else {
                 for (uint32_t j = 0; j < m; j++) {
                     int32_t sid = (int32_t)(glo + sc->ids[j]);
+                    int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+                    if (d0 >= d1) continue;
+                    if (!lut_ready) { sscm_lut_init(lut, V, ro); w1 = lut->w1; lut_ready = 1; }
                     uint32_t rx = sc->vals[j];
                     double v = (rx == 1u) ? w1 : (is_raw ? (double)rx : sscm_lut_eval_row(lut, V, rx));
-                    for (int64_t d = V->col_dup_ptr[sid]; d < V->col_dup_ptr[sid + 1]; d++) {
+                    for (int64_t d = d0; d < d1; d++) {
                         int32_t co = V->col_dup_out[d];
                         sscm_group_accum_one(v, g, co, G_out, clip_hi, clip_per_group, nz_only, gnnz, gsum, gsumsq);
                     }
@@ -1743,6 +1862,7 @@ static void sscm_group_reduce_row(
             }
             continue;
         }
+        if (!lut_ready) { sscm_lut_init(lut, V, ro); lut_ready = 1; }
         uint32_t m = sscm_seg(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
         if (!V->col_of_stored) {
             if (use_sid) {

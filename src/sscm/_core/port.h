@@ -28,10 +28,16 @@
 #define SSCM_TLS __declspec(thread)
 #define SSCM_UNUSED
 #define SSCM_INLINE static __forceinline
+#define SSCM_NOINLINE static __declspec(noinline)
+#define SSCM_LIKELY(x) (x)
+#define SSCM_UNLIKELY(x) (x)
 #else
 #define SSCM_TLS _Thread_local
 #define SSCM_UNUSED __attribute__((unused))
 #define SSCM_INLINE static inline __attribute__((always_inline))
+#define SSCM_NOINLINE static __attribute__((noinline, unused))
+#define SSCM_LIKELY(x) __builtin_expect(!!(x), 1)
+#define SSCM_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 #define SSCM_RESTRICT __restrict
 
