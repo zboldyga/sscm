@@ -1,12 +1,15 @@
 /* val_eval.h: Zero-preserving Layer-1 nonzero evaluator (`phi_core`) + post-axis scales (`r_post`, `c_post`)
-   + per-row lazy/eager 16-entry LUT (`SSCM_EVAL_LUT16`) + O(n) partition row bucketer. */
+   + per-row 64-entry `< 64` bitmask LUT (`SSCM_EVAL_LUT16`) + branchless SIMD chunk evaluators (`vmath.h`)
+   + O(n) partition row bucketer. */
 #ifndef SSCM_VAL_EVAL_H
 #define SSCM_VAL_EVAL_H
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "format.h"
+#include "vmath.h"
 
 /* Zero-preserving Layer-1 opcodes (`phi_core(0) == 0`) */
 #define SSCM_OP_ROWMUL  1  /* v *= vec[ro] */
@@ -28,9 +31,9 @@
 #define SSCM_OP_MAX    16
 
 /* Evaluation tiers */
-#define SSCM_EVAL_RAW     0  /* nops == 0, r_post == NULL, c_post == NULL, vt != BOOL */
-#define SSCM_EVAL_LUT16   1  /* phi_core has no COLMUL -> per-row 16-entry LUT + c == 1 factoring */
-#define SSCM_EVAL_INLINE  2  /* phi_core contains COLMUL -> inline register evaluation per entry */
+#define SSCM_EVAL_RAW     0  /* nops == 0, r_post == NULL, c_post == NULL, vt != BOOL, vt != F32 */
+#define SSCM_EVAL_LUT16   1  /* phi_core has no COLMUL -> per-row 64-entry `< 64` LUT + SIMD `>= 64` chunk fallback */
+#define SSCM_EVAL_INLINE  2  /* phi_core contains COLMUL -> contiguous SIMD vector tape per chunk */
 
 #define SSCM_INV_LN2  1.442695040888963407359924681001892137
 #define SSCM_INV_LN10 0.434294481903251827651128918916605082
@@ -79,7 +82,15 @@ static inline void sscm_init_view_eval(sscm_view *V) {
     }
 }
 
-/* Evaluate `phi_core(x; ro, co, sid)` WITHOUT `r_post` / `c_post` / final `vt` cast. */
+SSCM_INLINE int sscm_vt_mode(const sscm_view *V) {
+    if (V->vt == SSCM_VT_F32) return 1;
+    if (V->vt == SSCM_VT_INT) return 2;
+    if (V->vt == SSCM_VT_BOOL) return 3;
+    return 0;
+}
+
+/* Evaluate `phi_core(x; ro, co, sid)` WITHOUT `r_post` / `c_post` / final `vt` cast.
+   Uses `vmath_scalar_*_f64` so scalar fallbacks and SIMD chunk evaluations are 0-ULP bit-identical. */
 SSCM_INLINE double sscm_eval_core_only(const sscm_view *V, int64_t ro, int32_t co, int32_t sid, uint32_t x) {
     double v = (double)x;
     for (int32_t i = 0; i < V->nops; i++) {
@@ -96,23 +107,23 @@ SSCM_INLINE double sscm_eval_core_only(const sscm_view *V, int64_t ro, int32_t c
             v *= a;
             break;
         case SSCM_OP_LOG1P:
-            v = log1p(v);
+            v = vmath_scalar_log1p_f64(v);
             if (a == 2.0) v *= SSCM_INV_LN2;
             else if (a == 10.0) v *= SSCM_INV_LN10;
             break;
         case SSCM_OP_EXPM1:
             if (a == 2.0) v *= SSCM_LN2;
             else if (a == 10.0) v *= SSCM_LN10;
-            v = expm1(v);
+            v = vmath_scalar_expm1_f64(v);
             break;
         case SSCM_OP_SQRT:
             v = sqrt(v);
             break;
         case SSCM_OP_ASINH:
-            v = asinh(v);
+            v = vmath_scalar_asinh_f64(v);
             break;
         case SSCM_OP_POW:
-            v = pow(v, a);
+            v = vmath_scalar_pow_f64(v, a);
             break;
         case SSCM_OP_CLIP: {
             double hi = V->op_args2[i];
@@ -157,18 +168,88 @@ SSCM_INLINE double sscm_finish_vt(const sscm_view *V, double v) {
     return (v == 0.0) ? 0.0 : v; /* canonicalize -0.0 -> +0.0 */
 }
 
-/* Per-row 64-entry low LUT (`x < 64`) + 64-slot modulo-64 (`x & 63`) direct-mapped high tag cache (`x >= 64`)
-   for `SSCM_EVAL_LUT16`:
-   - `sscm_lut_init` clears the high tag cache in O(1) by incrementing `L->gen++` (zero `memset` except on 32-bit
-     wraparound every 4.29B rows) and eagerly precomputes `L->w1` / `L->w1_f32` (`x == 1`).
-   - Canonical `[ROWMUL|MUL] -> LOG1P` pipelines bypass the opcode switch loop with 0-ULP IEEE-754 parity.
-   - `lut_f32` / `hi_val_f32` cache `(float)` outputs when `!L->has_c` to avoid repeated `cvtsd2ss` conversions. */
+/* Evaluate `phi_core` across a contiguous vector `buf[0..n)` in L1 using `vmath.h` SIMD primitives.
+   For `SSCM_OP_COLMUL` (`!V->has_dup_cols`), pass either `(glo, ids)` (`sid = glo + ids[j]`) or `sids` (`sid = sids[j]`). */
+static inline void sscm_eval_core_vec_f64(
+    const sscm_view *V, int64_t ro, uint32_t glo, const uint32_t *ids, const int32_t *sids,
+    double *buf, size_t n
+) {
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t code = V->op_codes[i];
+        double a = V->op_args[i];
+        switch (code) {
+        case SSCM_OP_ROWMUL:
+            vmath_scale_f64(buf, V->op_vecs[i][ro], n);
+            break;
+        case SSCM_OP_COLMUL: {
+            const double *SSCM_RESTRICT cv = V->op_vecs[i];
+            if (ids) {
+                const double *SSCM_RESTRICT cseg = cv + glo;
+                for (size_t j = 0u; j < n; j++) buf[j] *= cseg[ids[j]];
+            } else {
+                for (size_t j = 0u; j < n; j++) buf[j] *= cv[sids[j]];
+            }
+            break;
+        }
+        case SSCM_OP_MUL:
+            vmath_scale_f64(buf, a, n);
+            break;
+        case SSCM_OP_LOG1P:
+            vmath_log1p_f64(buf, buf, n);
+            if (a == 2.0) vmath_scale_f64(buf, SSCM_INV_LN2, n);
+            else if (a == 10.0) vmath_scale_f64(buf, SSCM_INV_LN10, n);
+            break;
+        case SSCM_OP_EXPM1:
+            if (a == 2.0) vmath_scale_f64(buf, SSCM_LN2, n);
+            else if (a == 10.0) vmath_scale_f64(buf, SSCM_LN10, n);
+            vmath_expm1_f64(buf, buf, n);
+            break;
+        case SSCM_OP_SQRT:
+            vmath_sqrt_f64(buf, buf, n);
+            break;
+        case SSCM_OP_ASINH:
+            vmath_asinh_f64(buf, buf, n);
+            break;
+        case SSCM_OP_POW:
+            vmath_pow_f64(buf, buf, a, n);
+            break;
+        case SSCM_OP_CLIP:
+            vmath_clip_f64(buf, buf, a, V->op_args2[i], n);
+            break;
+        case SSCM_OP_GT:
+            vmath_gt_f64(buf, buf, V->op_vecs[i] ? V->op_vecs[i][ro] : a, n);
+            break;
+        case SSCM_OP_ABS:
+            vmath_abs_f64(buf, buf, n);
+            break;
+        case SSCM_OP_SIGN:
+            vmath_sign_f64(buf, buf, n);
+            break;
+        case SSCM_OP_FLOOR:
+            vmath_floor_f64(buf, buf, n);
+            break;
+        case SSCM_OP_CEIL:
+            vmath_ceil_f64(buf, buf, n);
+            break;
+        case SSCM_OP_RINT:
+            vmath_rint_f64(buf, buf, n);
+            break;
+        case SSCM_OP_TRUNC:
+            vmath_trunc_f64(buf, buf, n);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* Per-row 64-entry `< 64` bitmask LUT (`SSCM_EVAL_LUT16`, ~840 B — 64 rows fit entirely in L1D cache):
+   - Zero `memset` required on init: `valid_mask = 3ULL` tracks populated `< 64` slots directly.
+   - Chunks with all values `< 64` batch-fill any cold LUT slots via SIMD `vmath` and gather unconditionally.
+   - Chunks containing `>= 64` values bypass the LUT and evaluate the contiguous chunk via SIMD `vmath`. */
 typedef struct {
     double lut[64];
     float lut_f32[64];
-    uint64_t hi_tag[64];
-    double hi_val[64];
-    float hi_val_f32[64];
     uint64_t valid_mask;
     int64_t ro;
     double r_mul;
@@ -177,7 +258,6 @@ typedef struct {
     double log_mul;
     double w1;
     float w1_f32;
-    uint32_t gen;
     uint8_t has_r;
     uint8_t has_c;
     uint8_t is_scale_log1p;
@@ -190,7 +270,7 @@ SSCM_INLINE double sscm_lut_compute_miss(const sscm_row_lut *L, const sscm_view 
     if (L->is_scale_log1p) {
         double scaled = (double)x * L->row_scale;
         if (L->has_s2) scaled *= L->scale2;
-        v = log1p(scaled) * L->log_mul;
+        v = vmath_scalar_log1p_f64(scaled) * L->log_mul;
         if (L->has_post_r2) v *= L->r_mul;
     } else {
         v = sscm_eval_core_only(V, L->ro, 0, 0, x);
@@ -200,13 +280,7 @@ SSCM_INLINE double sscm_lut_compute_miss(const sscm_row_lut *L, const sscm_view 
     return v;
 }
 
-SSCM_INLINE void sscm_lut_init(sscm_row_lut *L, const sscm_view *V, int64_t ro) {
-    uint32_t next_gen = L->gen + 1u;
-    if (next_gen == 0u) {
-        memset(L->hi_tag, 0, sizeof(L->hi_tag));
-        next_gen = 1u;
-    }
-    L->gen = next_gen;
+SSCM_INLINE void sscm_lut_setup_params(sscm_row_lut *L, const sscm_view *V, int64_t ro) {
     L->ro = ro;
     L->has_r = (V->r_post != NULL);
     L->r_mul = V->r_post ? V->r_post[ro] : 1.0;
@@ -234,6 +308,21 @@ SSCM_INLINE void sscm_lut_init(sscm_row_lut *L, const sscm_view *V, int64_t ro) 
         L->has_s2 = 0u;
         L->has_post_r2 = 0u;
     }
+}
+
+SSCM_INLINE void sscm_lut_init_with_w1(sscm_row_lut *L, const sscm_view *V, int64_t ro, double w1) {
+    sscm_lut_setup_params(L, V, ro);
+    L->lut[0] = 0.0;
+    L->lut_f32[0] = 0.0f;
+    L->w1 = w1;
+    L->w1_f32 = (float)w1;
+    L->lut[1] = w1;
+    L->lut_f32[1] = L->w1_f32;
+    L->valid_mask = 3ULL;
+}
+
+SSCM_INLINE void sscm_lut_init(sscm_row_lut *L, const sscm_view *V, int64_t ro) {
+    sscm_lut_setup_params(L, V, ro);
     L->lut[0] = 0.0;
     L->lut_f32[0] = 0.0f;
     double w1 = sscm_lut_compute_miss(L, V, 1u);
@@ -244,7 +333,307 @@ SSCM_INLINE void sscm_lut_init(sscm_row_lut *L, const sscm_view *V, int64_t ro) 
     L->valid_mask = 3ULL; /* slots 0 and 1 are valid */
 }
 
-/* Evaluate `r_post[ro] * phi_core(x; ro)` (without `c_post`; with `vt` cast iff `c_post == NULL`). */
+/* Vector evaluate `xs[0..n)` for row `L` (without `c_post`; with `vt` cast iff `!L->has_c`), 0-ULP identical to `sscm_lut_compute_miss`. */
+static inline void sscm_eval_lut_vec_u32_f64(
+    const sscm_row_lut *L, const sscm_view *V, const uint32_t *xs, double *out, size_t n
+) {
+    if (L->is_scale_log1p && !L->has_c) {
+        vmath_scale_log1p_u32_f64(
+            xs, out, n,
+            L->row_scale, (int)L->has_s2, L->scale2,
+            L->log_mul, (int)L->has_post_r2, L->r_mul, sscm_vt_mode(V)
+        );
+        return;
+    }
+    vmath_u32_to_f64(xs, out, n);
+    if (L->is_scale_log1p) {
+        if (L->row_scale != 1.0) vmath_scale_f64(out, L->row_scale, n);
+        if (L->has_s2) vmath_scale_f64(out, L->scale2, n);
+        vmath_log1p_f64(out, out, n);
+        if (L->log_mul != 1.0) vmath_scale_f64(out, L->log_mul, n);
+        if (L->has_post_r2) vmath_scale_f64(out, L->r_mul, n);
+    } else {
+        sscm_eval_core_vec_f64(V, L->ro, 0u, NULL, NULL, out, n);
+        if (L->has_r) vmath_scale_f64(out, L->r_mul, n);
+    }
+    if (!L->has_c) vmath_finish_vt_f64(out, sscm_vt_mode(V), n);
+}
+
+static inline void sscm_eval_lut_vec_u32_f32(
+    const sscm_row_lut *L, const sscm_view *V, const uint32_t *xs, float *out, size_t n
+) {
+    if (L->is_scale_log1p && !L->has_c) {
+        vmath_scale_log1p_u32_f32(
+            xs, out, n,
+            L->row_scale, (int)L->has_s2, L->scale2,
+            L->log_mul, (int)L->has_post_r2, L->r_mul, sscm_vt_mode(V)
+        );
+        return;
+    }
+    double tmp[64];
+    sscm_eval_lut_vec_u32_f64(L, V, xs, tmp, n);
+    vmath_f64_to_f32(tmp, out, n);
+}
+
+/* Populate any cold `< 64` slots requested by `miss` (`miss & ~L->valid_mask`) in one SIMD batch. */
+static inline void sscm_lut_fill_mask(sscm_row_lut *L, const sscm_view *V, uint64_t miss) {
+    uint32_t mx[64];
+    double mv[64];
+    unsigned nm = 0u;
+    for (uint64_t w = miss; w; w &= w - 1ULL) {
+        mx[nm++] = (uint32_t)ctz64(w);
+    }
+    sscm_eval_lut_vec_u32_f64(L, V, mx, mv, nm);
+    for (unsigned i = 0u; i < nm; i++) {
+        uint32_t x = mx[i];
+        double v = mv[i];
+        L->lut[x] = v;
+        L->lut_f32[x] = (float)v;
+    }
+    L->valid_mask |= miss;
+}
+
+/* Chunk-level `SSCM_EVAL_LUT16` evaluator (`e <= 64`, `v_or = bitwise_or(vals[0..e))`):
+   - `v_or < 64`: batch-fills cold LUT misses in SIMD once, then gathers `lut[vals[j]]` with zero branches.
+   - `v_or >= 64`: evaluates the entire chunk uniformly via SIMD `vmath` with zero `< 64` branches! */
+SSCM_INLINE void sscm_eval_lut_chunk_or_f64(
+    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, double *out, unsigned e, uint32_t v_or
+) {
+    if (v_or < 64u) {
+        uint64_t need = 0ULL;
+        for (unsigned j = 0u; j < e; j++) need |= (1ULL << vals[j]);
+        uint64_t miss = need & ~L->valid_mask;
+        if (miss) sscm_lut_fill_mask(L, V, miss);
+        const double *SSCM_RESTRICT tbl = L->lut;
+        for (unsigned j = 0u; j < e; j++) out[j] = tbl[vals[j]];
+        return;
+    }
+    sscm_eval_lut_vec_u32_f64(L, V, vals, out, e);
+}
+
+SSCM_INLINE void sscm_eval_lut_chunk_or_f32(
+    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, float *out, unsigned e, uint32_t v_or
+) {
+    if (v_or < 64u) {
+        uint64_t need = 0ULL;
+        for (unsigned j = 0u; j < e; j++) need |= (1ULL << vals[j]);
+        uint64_t miss = need & ~L->valid_mask;
+        if (miss) sscm_lut_fill_mask(L, V, miss);
+        const float *SSCM_RESTRICT tbl = L->lut_f32;
+        for (unsigned j = 0u; j < e; j++) out[j] = tbl[vals[j]];
+        return;
+    }
+    sscm_eval_lut_vec_u32_f32(L, V, vals, out, e);
+}
+
+SSCM_INLINE void sscm_eval_lut_chunk_f64(
+    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, double *out, unsigned e
+) {
+    sscm_eval_lut_chunk_or_f64(L, V, vals, out, e, vmath_or_u32(vals, e));
+}
+
+SSCM_INLINE void sscm_eval_lut_chunk_f32(
+    sscm_row_lut *L, const sscm_view *V, const uint32_t *vals, float *out, unsigned e
+) {
+    sscm_eval_lut_chunk_or_f32(L, V, vals, out, e, vmath_or_u32(vals, e));
+}
+
+/* Evaluate sparse `gt1` bitmask (`count >= 2` entries of a 64-element chunk) into compact `(pos_out, wv_out)`. */
+SSCM_INLINE unsigned sscm_eval_gt1_f64(
+    sscm_row_lut *L, const sscm_view *V, uint64_t gt1, unsigned e, const uint32_t vv[64],
+    uint8_t pos_out[64], double wv_out[64]
+) {
+    if (V->eval_mode == SSCM_EVAL_RAW) {
+        unsigned ng = 0u;
+        for (uint64_t w = gt1; w; w &= w - 1ULL) {
+            unsigned u = (unsigned)ctz64(w);
+            pos_out[ng] = (uint8_t)u;
+            wv_out[ng] = (double)vv[u];
+            ng++;
+        }
+        return ng;
+    }
+    if (e > 0u && gt1 == ((e == 64u) ? ~0ULL : ((1ULL << e) - 1ULL))) {
+        for (unsigned j = 0u; j < e; j++) pos_out[j] = (uint8_t)j;
+        sscm_eval_lut_chunk_f64(L, V, vv, wv_out, e);
+        return e;
+    }
+    uint32_t xc[64];
+    unsigned ng = 0u;
+    uint32_t v_or = 0u;
+    uint64_t need = 0ULL;
+    for (uint64_t w = gt1; w; w &= w - 1ULL) {
+        unsigned u = (unsigned)ctz64(w);
+        uint32_t x = vv[u];
+        pos_out[ng] = (uint8_t)u;
+        xc[ng] = x;
+        v_or |= x;
+        need |= (1ULL << (x & 63u));
+        ng++;
+    }
+    if (v_or < 64u) {
+        uint64_t miss = need & ~L->valid_mask;
+        if (miss) sscm_lut_fill_mask(L, V, miss);
+        const double *SSCM_RESTRICT tbl = L->lut;
+        for (unsigned j = 0u; j < ng; j++) wv_out[j] = tbl[xc[j]];
+        return ng;
+    }
+    sscm_eval_lut_vec_u32_f64(L, V, xc, wv_out, ng);
+    return ng;
+}
+
+SSCM_INLINE unsigned sscm_eval_gt1_f32(
+    sscm_row_lut *L, const sscm_view *V, uint64_t gt1, unsigned e, const uint32_t vv[64],
+    uint8_t pos_out[64], float wv_out[64]
+) {
+    if (V->eval_mode == SSCM_EVAL_RAW) {
+        unsigned ng = 0u;
+        for (uint64_t w = gt1; w; w &= w - 1ULL) {
+            unsigned u = (unsigned)ctz64(w);
+            pos_out[ng] = (uint8_t)u;
+            wv_out[ng] = (float)vv[u];
+            ng++;
+        }
+        return ng;
+    }
+    if (!L->has_c) {
+        if (e > 0u && gt1 == ((e == 64u) ? ~0ULL : ((1ULL << e) - 1ULL))) {
+            for (unsigned j = 0u; j < e; j++) pos_out[j] = (uint8_t)j;
+            sscm_eval_lut_chunk_f32(L, V, vv, wv_out, e);
+            return e;
+        }
+        uint32_t xc[64];
+        unsigned ng = 0u;
+        uint32_t v_or = 0u;
+        uint64_t need = 0ULL;
+        for (uint64_t w = gt1; w; w &= w - 1ULL) {
+            unsigned u = (unsigned)ctz64(w);
+            uint32_t x = vv[u];
+            pos_out[ng] = (uint8_t)u;
+            xc[ng] = x;
+            v_or |= x;
+            need |= (1ULL << (x & 63u));
+            ng++;
+        }
+        if (v_or < 64u) {
+            uint64_t miss = need & ~L->valid_mask;
+            if (miss) sscm_lut_fill_mask(L, V, miss);
+            const float *SSCM_RESTRICT tbl = L->lut_f32;
+            for (unsigned j = 0u; j < ng; j++) wv_out[j] = tbl[xc[j]];
+            return ng;
+        }
+        sscm_eval_lut_vec_u32_f32(L, V, xc, wv_out, ng);
+        return ng;
+    }
+    double tmp[64];
+    unsigned ng = sscm_eval_gt1_f64(L, V, gt1, e, vv, pos_out, tmp);
+    vmath_f64_to_f32(tmp, wv_out, ng);
+    return ng;
+}
+
+/* Unified segment-chunk evaluator (`e <= 64`, `!V->has_dup_cols`) for `EVAL_INLINE` and `c_post` paths.
+   - `vals` may be `NULL` when `H.all_ones` holds (initializes all lanes to `1.0`).
+   - Either `(glo, ids)` or `sids` provides stored column indices.
+   - When `apply_c_post == 1`, multiplies by `V->c_post_st[sid]` (if `V->c_post != NULL`) and applies `vt` rounding.
+   - When `apply_c_post == 0` (e.g. `SpMM` `W_st` / `rSpMM` epilogue handles `c_post_st`), applies `vt` rounding iff `!V->c_post`. */
+static inline void sscm_eval_chunk_ex_f64(
+    const sscm_view *V, sscm_row_lut *L, int64_t ro,
+    uint32_t glo, const uint32_t *ids, const int32_t *sids, const uint32_t *vals,
+    unsigned e, int apply_c_post, double *out
+) {
+    if (V->eval_mode == SSCM_EVAL_RAW) {
+        if (vals) vmath_u32_to_f64(vals, out, e);
+        else for (unsigned j = 0u; j < e; j++) out[j] = 1.0;
+        return;
+    }
+    if (V->eval_mode == SSCM_EVAL_LUT16 && L) {
+        if (vals) {
+            sscm_eval_lut_chunk_f64(L, V, vals, out, e);
+        } else {
+            double w1 = L->w1;
+            for (unsigned j = 0u; j < e; j++) out[j] = w1;
+        }
+        if (apply_c_post && L->has_c) {
+            const double *SSCM_RESTRICT cp = V->c_post_st;
+            if (ids) {
+                const double *SSCM_RESTRICT cseg = cp + glo;
+                for (unsigned j = 0u; j < e; j++) out[j] *= cseg[ids[j]];
+            } else {
+                for (unsigned j = 0u; j < e; j++) out[j] *= cp[sids[j]];
+            }
+            vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+        }
+        return;
+    }
+    /* `SSCM_EVAL_INLINE` vector tape */
+    if (vals) {
+        vmath_u32_to_f64(vals, out, e);
+    } else {
+        for (unsigned j = 0u; j < e; j++) out[j] = 1.0;
+    }
+    sscm_eval_core_vec_f64(V, ro, glo, ids, sids, out, e);
+    if (V->r_post) vmath_scale_f64(out, V->r_post[ro], e);
+    if (V->c_post) {
+        if (apply_c_post) {
+            const double *SSCM_RESTRICT cp = V->c_post_st;
+            if (ids) {
+                const double *SSCM_RESTRICT cseg = cp + glo;
+                for (unsigned j = 0u; j < e; j++) out[j] *= cseg[ids[j]];
+            } else {
+                for (unsigned j = 0u; j < e; j++) out[j] *= cp[sids[j]];
+            }
+            vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+        }
+    } else {
+        vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+    }
+}
+
+SSCM_INLINE void sscm_eval_seg_chunk_f64(
+    const sscm_view *V, sscm_row_lut *L, int64_t ro, uint32_t glo, const uint32_t *ids, const uint32_t *vals,
+    unsigned e, int apply_c_post, double *out
+) {
+    sscm_eval_chunk_ex_f64(V, L, ro, glo, ids, NULL, vals, e, apply_c_post, out);
+}
+
+SSCM_INLINE void sscm_eval_seg_chunk_f32(
+    const sscm_view *V, sscm_row_lut *L, int64_t ro, uint32_t glo, const uint32_t *ids, const uint32_t *vals,
+    unsigned e, int apply_c_post, float *out
+) {
+    if (V->eval_mode == SSCM_EVAL_LUT16 && L && (!L->has_c || !apply_c_post)) {
+        if (!L->has_c) {
+            if (vals) sscm_eval_lut_chunk_f32(L, V, vals, out, e);
+            else { float w1 = L->w1_f32; for (unsigned j = 0u; j < e; j++) out[j] = w1; }
+            return;
+        }
+    }
+    double tmp[64];
+    sscm_eval_chunk_ex_f64(V, L, ro, glo, ids, NULL, vals, e, apply_c_post, tmp);
+    vmath_f64_to_f32(tmp, out, e);
+}
+
+SSCM_INLINE void sscm_eval_sids_chunk_f64(
+    const sscm_view *V, sscm_row_lut *L, int64_t ro, const int32_t *sids, const uint32_t *vals,
+    unsigned e, int apply_c_post, double *out
+) {
+    sscm_eval_chunk_ex_f64(V, L, ro, 0u, NULL, sids, vals, e, apply_c_post, out);
+}
+
+SSCM_INLINE void sscm_eval_sids_chunk_f32(
+    const sscm_view *V, sscm_row_lut *L, int64_t ro, const int32_t *sids, const uint32_t *vals,
+    unsigned e, int apply_c_post, float *out
+) {
+    if (V->eval_mode == SSCM_EVAL_LUT16 && L && !L->has_c) {
+        if (vals) sscm_eval_lut_chunk_f32(L, V, vals, out, e);
+        else { float w1 = L->w1_f32; for (unsigned j = 0u; j < e; j++) out[j] = w1; }
+        return;
+    }
+    double tmp[64];
+    sscm_eval_chunk_ex_f64(V, L, ro, 0u, NULL, sids, vals, e, apply_c_post, tmp);
+    vmath_f64_to_f32(tmp, out, e);
+}
+
+/* Single-entry evaluators (kept for point seeks `<= 64` cols and `has_dup_cols` paths). */
 SSCM_INLINE double sscm_lut_eval_row(sscm_row_lut *L, const sscm_view *V, uint32_t x) {
     if (x < 64u) {
         uint64_t bit = 1ULL << x;
@@ -255,17 +644,9 @@ SSCM_INLINE double sscm_lut_eval_row(sscm_row_lut *L, const sscm_view *V, uint32
         L->valid_mask |= bit;
         return v;
     }
-    unsigned slot = x & 63u;
-    uint64_t tag = ((uint64_t)L->gen << 32) | (uint64_t)x;
-    if (L->hi_tag[slot] == tag) return L->hi_val[slot];
-    double v = sscm_lut_compute_miss(L, V, x);
-    L->hi_tag[slot] = tag;
-    L->hi_val[slot] = v;
-    L->hi_val_f32[slot] = (float)v;
-    return v;
+    return sscm_lut_compute_miss(L, V, x);
 }
 
-/* Float32 counterpart when `!L->has_c` (0-ULP identical to `(float)sscm_lut_eval_row(L, V, x)`). */
 SSCM_INLINE float sscm_lut_eval_row_f32(sscm_row_lut *L, const sscm_view *V, uint32_t x) {
     if (x < 64u) {
         uint64_t bit = 1ULL << x;
@@ -277,18 +658,9 @@ SSCM_INLINE float sscm_lut_eval_row_f32(sscm_row_lut *L, const sscm_view *V, uin
         L->valid_mask |= bit;
         return vf;
     }
-    unsigned slot = x & 63u;
-    uint64_t tag = ((uint64_t)L->gen << 32) | (uint64_t)x;
-    if (L->hi_tag[slot] == tag) return L->hi_val_f32[slot];
-    double v = sscm_lut_compute_miss(L, V, x);
-    float vf = (float)v;
-    L->hi_tag[slot] = tag;
-    L->hi_val[slot] = v;
-    L->hi_val_f32[slot] = vf;
-    return vf;
+    return (float)sscm_lut_compute_miss(L, V, x);
 }
 
-/* Evaluate full Layer-1 + post-axis value `r_post[ro] * phi_core(x; ro, co) * c_post[co]` with `vt` rounding. */
 SSCM_INLINE double sscm_eval_entry(const sscm_view *V, sscm_row_lut *L, int64_t ro, int32_t co, int32_t sid,
                                    uint32_t x) {
     if (V->eval_mode == SSCM_EVAL_RAW) return (double)x;
@@ -332,7 +704,6 @@ static inline int sscm_bucket_rows_by_pipe(
         offsets[p + 1]++;
     }
     for (int32_t p = 0; p < n_pipes; p++) offsets[p + 1] += offsets[p];
-    /* Use `grouped_rows` cursor temporarily or stack/heap cursor */
     int64_t stack_cur[64];
     int64_t *cur = (n_pipes <= 64) ? stack_cur : (int64_t *)malloc(sizeof(int64_t) * (size_t)n_pipes);
     if (!cur) return SSCM_ENOMEM;

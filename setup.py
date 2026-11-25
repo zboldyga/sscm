@@ -154,6 +154,7 @@ CORE_HEADERS = (
     "port.h",
     "val_eval.h",
     "validate.c",
+    "vmath.h",
     "xxhash64.h",
 )
 

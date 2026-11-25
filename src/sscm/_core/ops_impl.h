@@ -68,6 +68,115 @@ SSCM_INLINE void sscm_write_u32(void *out, int out_kind, int64_t idx, uint32_t u
     }
 }
 
+typedef struct {
+    int active;
+    int has_col_dep;
+    double col_min[16];
+    double c_post_min;
+} sscm_mono_info;
+
+static inline void sscm_build_mono_info(const sscm_store *St, const sscm_view *V, sscm_mono_info *M) {
+    memset(M, 0, sizeof(*M));
+    if (V->eval_mode == SSCM_EVAL_RAW) {
+        M->active = 1;
+        return;
+    }
+    if (V->nops > 16 || V->has_dup_cols) return;
+    const int32_t G = St->L.G;
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t c = V->op_codes[i];
+        double a = V->op_args[i];
+        switch (c) {
+        case SSCM_OP_ROWMUL:
+            if (!V->op_vecs[i]) return;
+            break;
+        case SSCM_OP_COLMUL: {
+            if (!V->op_vecs[i]) return;
+            double mn = INFINITY;
+            for (int32_t sid = 0; sid < G; sid++) {
+                if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+                double w = V->op_vecs[i][sid];
+                if (!(w > 0.0) || !isfinite(w)) return;
+                if (w < mn) mn = w;
+            }
+            if (!(mn > 0.0) || !isfinite(mn)) return;
+            M->col_min[i] = mn;
+            M->has_col_dep = 1;
+            break;
+        }
+        case SSCM_OP_MUL:
+        case SSCM_OP_POW:
+            if (!(a > 0.0) || !isfinite(a)) return;
+            break;
+        case SSCM_OP_LOG1P:
+        case SSCM_OP_EXPM1:
+        case SSCM_OP_SQRT:
+        case SSCM_OP_ASINH:
+        case SSCM_OP_ABS:
+            break;
+        default:
+            return;
+        }
+    }
+    if (V->c_post != NULL) {
+        double mn = INFINITY;
+        for (int32_t sid = 0; sid < G; sid++) {
+            if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+            double w = fabs(V->c_post_st[sid]);
+            if (!(w > 0.0) || !isfinite(w)) return;
+            if (w < mn) mn = w;
+        }
+        if (!(mn > 0.0) || !isfinite(mn)) return;
+        M->c_post_min = mn;
+        M->has_col_dep = 1;
+    }
+    M->active = 1;
+}
+
+static inline int sscm_row_is_strictly_nonzero_ex(
+    const sscm_view *V, const sscm_mono_info *M, sscm_row_lut *lut, int64_t ro
+) {
+    if (!M || !M->active) return 0;
+    if (V->eval_mode == SSCM_EVAL_RAW) return 1;
+    if (V->r_post && !(V->r_post[ro] != 0.0 && isfinite(V->r_post[ro]))) return 0;
+    for (int32_t i = 0; i < V->nops; i++) {
+        if (V->op_codes[i] == SSCM_OP_ROWMUL && !(V->op_vecs[i][ro] > 0.0 && isfinite(V->op_vecs[i][ro]))) return 0;
+    }
+    if (!M->has_col_dep) {
+        return sscm_lut_eval_row(lut, V, 1u) != 0.0;
+    }
+    /* Evaluate strictly positive monotone lower bound at `x = 1` and `min_sid` column scales */
+    double v = 1.0;
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t code = V->op_codes[i];
+        double a = V->op_args[i];
+        switch (code) {
+        case SSCM_OP_ROWMUL: v *= V->op_vecs[i][ro]; break;
+        case SSCM_OP_COLMUL: v *= M->col_min[i]; break;
+        case SSCM_OP_MUL:    v *= a; break;
+        case SSCM_OP_LOG1P:
+            v = vmath_scalar_log1p_f64(v);
+            if (a == 2.0) v *= SSCM_INV_LN2;
+            else if (a == 10.0) v *= SSCM_INV_LN10;
+            break;
+        case SSCM_OP_EXPM1:
+            if (a == 2.0) v *= SSCM_LN2;
+            else if (a == 10.0) v *= SSCM_LN10;
+            v = vmath_scalar_expm1_f64(v);
+            break;
+        case SSCM_OP_SQRT:   v = sqrt(v); break;
+        case SSCM_OP_ASINH:  v = vmath_scalar_asinh_f64(v); break;
+        case SSCM_OP_POW:    v = vmath_scalar_pow_f64(v, a); break;
+        case SSCM_OP_ABS:    v = fabs(v); break;
+        default: return 0;
+        }
+    }
+    if (V->r_post) v *= fabs(V->r_post[ro]);
+    if (V->c_post) v *= M->c_post_min;
+    double vf = sscm_finish_vt(V, v);
+    return (vf != 0.0) && isfinite(vf);
+}
+
 static inline int sscm_is_pos_monotone_chain(const sscm_view *V) {
     if (V->eval_mode != SSCM_EVAL_LUT16 || V->c_post != NULL) return 0;
     for (int32_t i = 0; i < V->nops; i++) {
