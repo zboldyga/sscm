@@ -283,7 +283,7 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
         sscm_rec Rs[64];
         const uint8_t *bufs[64];
-        sscm_row_lut luts[64];
+        sscm_row_lut luts[64] = {{0}};
         double w1_arr[64];
         uint32_t vv[64];
         uint8_t gpos[64];

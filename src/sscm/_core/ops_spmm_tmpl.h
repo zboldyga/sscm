@@ -197,13 +197,24 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                         }
                         if (!gt1) continue;
                     }
-                    unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&luts[bi], V, gt1, e, vv, gpos, wv_arr);
-                    for (unsigned gi = 0; gi < ng; gi++) {
-                        uint32_t sid = glo + id[gpos[gi]];
-                        SSCM_SCALAR wv = wv_arr[gi];
-                        const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
-                        SSCM_VEC_LOOP
-                        for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                    if (V->eval_mode == SSCM_EVAL_RAW) {
+                        for (; gt1; gt1 &= gt1 - 1ULL) {
+                            unsigned u = (unsigned)ctz64(gt1);
+                            uint32_t sid = glo + id[u];
+                            SSCM_SCALAR wv = (SSCM_SCALAR)vv[u];
+                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                            SSCM_VEC_LOOP
+                            for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                        }
+                    } else {
+                        unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&luts[bi], V, gt1, e, vv, gpos, wv_arr);
+                        for (unsigned gi = 0; gi < ng; gi++) {
+                            uint32_t sid = glo + id[gpos[gi]];
+                            SSCM_SCALAR wv = wv_arr[gi];
+                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                            SSCM_VEC_LOOP
+                            for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                        }
                     }
                 }
             }
@@ -436,7 +447,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
     const int k0 = ctx->k0;
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
     SSCM_SCALAR *SSCM_RESTRICT u_w1 = (SSCM_SCALAR *)u_w1_buf;
-    sscm_row_lut lut;
+    sscm_row_lut lut = {0};
     int64_t lut_ro = -1;
     uint32_t vv[64];
     uint8_t gpos[64];
