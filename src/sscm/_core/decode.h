@@ -234,7 +234,7 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
             p += wl;
         }
         uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]);
-        if (ms == 0u || ms > Us) {
+        if (ms == 0u || ms > Us || ms > St->max_phys_nnz) {
             R->seg_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
@@ -2086,7 +2086,7 @@ SSCM_INLINE const uint8_t *sscm_rec_open_sr(const sscm_store *St, int64_t ps, ui
             p += wl;
         }
         uint32_t Us = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]) << b_shift;
-        if (ms == 0u || ms > Us) {
+        if (ms == 0u || ms > Us || ms > St->max_phys_nnz) {
             R->seg_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;

@@ -394,6 +394,7 @@ static PyObject *CoreStore_info(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     SET_LL("gene_nnz_exact", L->gene_nnz_exact);
     SET_LL("has_row_order", L->has_row_order);
     SET_ULL("max_seg_u", St->max_seg_u);
+    SET_ULL("max_phys_nnz", St->max_phys_nnz);
     SET_LL("b_shift", L->b_shift);
     SET_LL("n_phys_rows", St->n_phys_rows);
 

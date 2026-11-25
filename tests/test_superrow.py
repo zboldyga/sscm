@@ -319,3 +319,52 @@ def test_corrupt_tail_subrow_rejected() -> None:
         decode_store_ref(d, a)
     with pytest.raises(CorruptFormatError):
         sscm.Store(bytes(d), bytes(a), verify_checksum=True, validate_records=True)
+
+
+def test_ultrawide_tile_scratch_and_corrupt_m_cap() -> None:
+    # 1. Ultra-wide + ultra-sparse: N=65_536, G=600_000 with 120_000 active cols and B=64 -> U > 7.5M while max_phys_nnz <= 256
+    N, G = 65_536, 600_000
+    nnz = 120_000
+    rows = np.arange(nnz, dtype=np.int64) % N
+    cols = (np.arange(nnz, dtype=np.int64) * 5) % G
+    vals = np.ones(nnz, dtype=np.uint32)
+    csr = sp.csr_matrix((vals, (rows, cols)), shape=(N, G))
+
+    X = sscm.SSCMMatrix(csr, b_shift=6, S=1, validate=True)
+    info = X.store._info
+    assert info["max_seg_u"] >= 7_000_000
+    assert info["max_phys_nnz"] <= 256
+    assert (X.tocsr() != csr).nnz == 0
+    W = np.ones((G, 2), dtype=np.float32)
+    np.testing.assert_allclose(X @ W, csr @ W, rtol=1e-5)
+    st_b0 = compact_store_subset(X.store, np.arange(256, dtype=np.int64), b_shift=0, validate=True)
+    assert (sscm.SSCMMatrix(st_b0).tocsr() != csr[:256]).nnz == 0
+
+    # 2. Forged Zone-0 ms > max_phys_nnz (<= Us) on wide segment (Us >= 50_000 >> max_phys_nnz <= 2):
+    #    - validate_records() must raise CorruptFormatError
+    #    - even with validate_records=False, all kernels must stay 100% memory-safe (raise or clamp, never overflow!)
+    r_w = np.arange(50_000, dtype=np.int64)
+    c_w = np.arange(50_000, dtype=np.int64)
+    csr_wide_m1 = sp.csr_matrix((np.ones(50_000, dtype=np.uint32), (r_w, c_w)), shape=(50_000, 50_000))
+    for bs in (0, 2):
+        st_ok = encode_csr(csr_wide_m1, b_shift=bs, S=1, validate=True)
+        assert st_ok._info["max_phys_nnz"] <= 4
+        assert st_ok._info["max_seg_u"] >= 50_000
+        d_bad = bytearray(st_ok.framed_data_view())
+        d_bad[64] = 0xFF
+        d_bad[65] = 0xFF
+        d_bad[66] = 0xFF
+        st_unval = sscm.Store(bytes(d_bad), bytes(st_ok.framed_aux_view()), verify_checksum=False, validate_records=False)
+        with pytest.raises(CorruptFormatError):
+            st_unval.validate_records()
+        mat_bad = sscm.SSCMMatrix(st_unval, dtype=np.float32)
+        for fn in (
+            lambda: mat_bad.tocsr(),
+            lambda: mat_bad[:16, :16].toarray(),
+            lambda: mat_bad.mean_var(axis=0),
+            lambda: mat_bad @ np.ones((50_000, 2), dtype=np.float32),
+        ):
+            try:
+                _ = fn()
+            except CorruptFormatError:
+                pass

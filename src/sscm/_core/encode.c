@@ -935,7 +935,7 @@ static int sscm_encode_row_from_sorted_st(
     sscm_bw_t *w,
     uint32_t *ids_buf,   /* [>= nnz] */
     uint32_t *vals_buf,  /* [>= nnz] */
-    uint32_t *tmp_u32,   /* [>= max_seg_u] */
+    uint32_t *tmp_u32,   /* [>= nnz] (only used by Absent-SEF when 2*m > U -> z = U - m < m <= nnz) */
     sscm_enc_stats *st,
     uint32_t *out_rec_bytes
 ) {
@@ -1092,7 +1092,6 @@ typedef struct {
     int data_kind;
     const int64_t *src_rows; /* optional [nrows] row permutation (`NULL` = 0..nrows-1) */
     int64_t block_rows;
-    uint32_t max_seg_u;
     uint8_t **chunk_bufs;
     size_t *chunk_lens;
     sscm_enc_stats *chunk_stats;
@@ -1112,13 +1111,13 @@ static void sscm_enc_csr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
     sscm_bw_t w = {NULL, 0u, 0u, 0};
     sscm_bw_reserve(&w, 32768u);
-    size_t u_cap = (size_t)(ctx->max_seg_u > 256u ? ctx->max_seg_u : 256u);
-    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * u_cap);
     size_t row_cap = (size_t)(G > 0 && G < 4096 ? G : 4096);
+    if (row_cap < 256u) row_cap = 256u;
     uint64_t *kv = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint64_t *kv_tmp = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint32_t *ids_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     uint32_t *vals_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
+    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     if (w.err || !tmp_u32 || !kv || !kv_tmp || !ids_buf || !vals_buf) {
         atomic_claim32(&ctx->err, SSCM_ENOMEM);
         goto cleanup;
@@ -1147,11 +1146,13 @@ static void sscm_enc_csr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             uint64_t *nkvt = (uint64_t *)realloc(kv_tmp, sizeof(uint64_t) * nc);
             uint32_t *nids = (uint32_t *)realloc(ids_buf, sizeof(uint32_t) * nc);
             uint32_t *nvals = (uint32_t *)realloc(vals_buf, sizeof(uint32_t) * nc);
-            if (!nkv || !nkvt || !nids || !nvals) {
+            uint32_t *ntmp = (uint32_t *)realloc(tmp_u32, sizeof(uint32_t) * nc);
+            if (!nkv || !nkvt || !nids || !nvals || !ntmp) {
                 if (nkv) kv = nkv;
                 if (nkvt) kv_tmp = nkvt;
                 if (nids) ids_buf = nids;
                 if (nvals) vals_buf = nvals;
+                if (ntmp) tmp_u32 = ntmp;
                 atomic_claim32(&ctx->err, SSCM_ENOMEM);
                 goto cleanup;
             }
@@ -1159,6 +1160,7 @@ static void sscm_enc_csr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             kv_tmp = nkvt;
             ids_buf = nids;
             vals_buf = nvals;
+            tmp_u32 = ntmp;
             row_cap = nc;
         }
 
@@ -1259,7 +1261,6 @@ typedef struct {
     int data_kind;
     const int64_t *src_rows;
     int64_t block_phys;
-    uint32_t max_seg_u_phys;
     uint8_t **chunk_bufs;
     size_t *chunk_lens;
     sscm_enc_stats *chunk_stats;
@@ -1282,13 +1283,12 @@ static void sscm_enc_csr_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
     sscm_bw_t w = {NULL, 0u, 0u, 0};
     sscm_bw_reserve(&w, 32768u);
-    size_t u_cap = (size_t)(ctx->max_seg_u_phys > 256u ? ctx->max_seg_u_phys : 256u);
-    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * u_cap);
     size_t row_cap = 4096u;
     uint64_t *kv = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint64_t *kv_tmp = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint32_t *ids_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     uint32_t *vals_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
+    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     if (w.err || !tmp_u32 || !kv || !kv_tmp || !ids_buf || !vals_buf) {
         atomic_claim32(&ctx->err, SSCM_ENOMEM);
         goto cleanup;
@@ -1324,11 +1324,13 @@ static void sscm_enc_csr_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             uint64_t *nkvt = (uint64_t *)realloc(kv_tmp, sizeof(uint64_t) * nc);
             uint32_t *nids = (uint32_t *)realloc(ids_buf, sizeof(uint32_t) * nc);
             uint32_t *nvals = (uint32_t *)realloc(vals_buf, sizeof(uint32_t) * nc);
-            if (!nkv || !nkvt || !nids || !nvals) {
+            uint32_t *ntmp = (uint32_t *)realloc(tmp_u32, sizeof(uint32_t) * nc);
+            if (!nkv || !nkvt || !nids || !nvals || !ntmp) {
                 if (nkv) kv = nkv;
                 if (nkvt) kv_tmp = nkvt;
                 if (nids) ids_buf = nids;
                 if (nvals) vals_buf = nvals;
+                if (ntmp) tmp_u32 = ntmp;
                 atomic_claim32(&ctx->err, SSCM_ENOMEM);
                 goto cleanup;
             }
@@ -1336,6 +1338,7 @@ static void sscm_enc_csr_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
             kv_tmp = nkvt;
             ids_buf = nids;
             vals_buf = nvals;
+            tmp_u32 = ntmp;
             row_cap = nc;
         }
 
@@ -1446,12 +1449,7 @@ static int sscm_encode_csr_payload_sr(
     ctx.L = L;
     ctx.Lp = *L;
     ctx.Lp.b_shift = 0u;
-    uint32_t max_u_phys = 0u;
     for (int i = 0; i <= L->S; i++) ctx.Lp.seg_lo[i] = L->seg_lo[i] << b_shift;
-    for (int s = 0; s < L->S; s++) {
-        uint32_t u = (uint32_t)(ctx.Lp.seg_lo[s + 1] - ctx.Lp.seg_lo[s]);
-        if (u > max_u_phys) max_u_phys = u;
-    }
     ctx.nrows = nrows;
     ctx.n_phys = n_phys;
     ctx.nnz_cap = nnz_cap;
@@ -1463,7 +1461,6 @@ static int sscm_encode_csr_payload_sr(
     ctx.data_kind = data_kind;
     ctx.src_rows = src_rows;
     ctx.block_phys = block_phys;
-    ctx.max_seg_u_phys = max_u_phys;
     ctx.out_row_len = out_row_len;
     ctx.out_cell_nnz = out_cell_nnz;
     ctx.out_cell_tot = out_cell_tot;
@@ -1558,12 +1555,6 @@ static int sscm_encode_csr_payload(
     }
     int64_t n_blocks = (nrows + block_rows - 1) / block_rows;
 
-    uint32_t max_u = 0u;
-    for (int s = 0; s < L->S; s++) {
-        uint32_t u = (uint32_t)(L->seg_lo[s + 1] - L->seg_lo[s]);
-        if (u > max_u) max_u = u;
-    }
-
     sscm_enc_csr_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.L = L;
@@ -1577,7 +1568,6 @@ static int sscm_encode_csr_payload(
     ctx.data_kind = data_kind;
     ctx.src_rows = src_rows;
     ctx.block_rows = block_rows;
-    ctx.max_seg_u = max_u;
     ctx.out_row_len = out_row_len;
     ctx.out_cell_nnz = out_cell_nnz;
     ctx.out_cell_tot = out_cell_tot;
@@ -2104,7 +2094,6 @@ typedef struct {
     const int32_t *dup_new_st;      /* [dup_ptr[OldG]] new stored col IDs when duplicate cols exist */
     uint64_t want_mask;
     int64_t block_rows;
-    uint32_t dst_max_u;
     uint8_t **chunk_bufs;
     size_t *chunk_lens;
     uint32_t *out_row_len;
@@ -2112,6 +2101,27 @@ typedef struct {
     uint64_t *out_cell_tot;
     atomic_i32 err;
 } sscm_transcode_ctx;
+
+static int sscm_tr_grow_bufs(
+    size_t need, size_t *row_cap,
+    uint64_t **kv, uint64_t **kv_tmp, uint32_t **ids_buf, uint32_t **vals_buf, uint32_t **tmp_u32
+) {
+    if (need <= *row_cap) return SSCM_OK;
+    size_t nc = need + (need >> 1) + 64u;
+    uint64_t *nkv = (uint64_t *)realloc(*kv, sizeof(uint64_t) * nc);
+    uint64_t *nkvt = (uint64_t *)realloc(*kv_tmp, sizeof(uint64_t) * nc);
+    uint32_t *nids = (uint32_t *)realloc(*ids_buf, sizeof(uint32_t) * nc);
+    uint32_t *nvals = (uint32_t *)realloc(*vals_buf, sizeof(uint32_t) * nc);
+    uint32_t *ntmp = (uint32_t *)realloc(*tmp_u32, sizeof(uint32_t) * nc);
+    if (nkv) *kv = nkv;
+    if (nkvt) *kv_tmp = nkvt;
+    if (nids) *ids_buf = nids;
+    if (nvals) *vals_buf = nvals;
+    if (ntmp) *tmp_u32 = ntmp;
+    if (!nkv || !nkvt || !nids || !nvals || !ntmp) return SSCM_ENOMEM;
+    *row_cap = nc;
+    return SSCM_OK;
+}
 
 static void sscm_transcode_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_transcode_ctx *ctx = (sscm_transcode_ctx *)vctx;
@@ -2125,12 +2135,11 @@ static void sscm_transcode_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_bw_reserve(&w, 32768u);
     size_t row_cap = (size_t)(DstL->G > 0 && DstL->G < 4096 ? DstL->G : 4096);
     if (row_cap < 256u) row_cap = 256u;
-    size_t u_cap = (size_t)(ctx->dst_max_u > 256u ? ctx->dst_max_u : 256u);
     uint64_t *kv = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint64_t *kv_tmp = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint32_t *ids_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     uint32_t *vals_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
-    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * u_cap);
+    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     if (w.err || !kv || !kv_tmp || !ids_buf || !vals_buf || !tmp_u32) {
         atomic_claim32(&ctx->err, SSCM_ENOMEM);
         goto cleanup;
@@ -2163,22 +2172,10 @@ static void sscm_transcode_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 if (ctx->dup_ptr) {
                     int64_t d0 = ctx->dup_ptr[old_sid], d1 = ctx->dup_ptr[old_sid + 1];
                     if (d0 >= d1) continue;
-                    size_t need = (size_t)m_out + (size_t)(d1 - d0);
-                    if (need > row_cap) {
-                        size_t nc = need + (need >> 1) + 64u;
-                        uint64_t *nkv = (uint64_t *)realloc(kv, sizeof(uint64_t) * nc);
-                        uint64_t *nkvt = (uint64_t *)realloc(kv_tmp, sizeof(uint64_t) * nc);
-                        uint32_t *nids = (uint32_t *)realloc(ids_buf, sizeof(uint32_t) * nc);
-                        uint32_t *nvals = (uint32_t *)realloc(vals_buf, sizeof(uint32_t) * nc);
-                        if (!nkv || !nkvt || !nids || !nvals) {
-                            if (nkv) kv = nkv;
-                            if (nkvt) kv_tmp = nkvt;
-                            if (nids) ids_buf = nids;
-                            if (nvals) vals_buf = nvals;
-                            atomic_claim32(&ctx->err, SSCM_ENOMEM);
-                            goto cleanup;
-                        }
-                        kv = nkv; kv_tmp = nkvt; ids_buf = nids; vals_buf = nvals; row_cap = nc;
+                    if (sscm_tr_grow_bufs((size_t)m_out + (size_t)(d1 - d0), &row_cap,
+                                          &kv, &kv_tmp, &ids_buf, &vals_buf, &tmp_u32) != SSCM_OK) {
+                        atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                        goto cleanup;
                     }
                     for (int64_t d = d0; d < d1; d++) {
                         int32_t nst = ctx->dup_new_st[d];
@@ -2190,21 +2187,10 @@ static void sscm_transcode_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 } else {
                     int32_t nst = ctx->new_st_of_old[old_sid];
                     if (nst < 0) continue;
-                    if ((size_t)m_out >= row_cap) {
-                        size_t nc = row_cap * 2u + 64u;
-                        uint64_t *nkv = (uint64_t *)realloc(kv, sizeof(uint64_t) * nc);
-                        uint64_t *nkvt = (uint64_t *)realloc(kv_tmp, sizeof(uint64_t) * nc);
-                        uint32_t *nids = (uint32_t *)realloc(ids_buf, sizeof(uint32_t) * nc);
-                        uint32_t *nvals = (uint32_t *)realloc(vals_buf, sizeof(uint32_t) * nc);
-                        if (!nkv || !nkvt || !nids || !nvals) {
-                            if (nkv) kv = nkv;
-                            if (nkvt) kv_tmp = nkvt;
-                            if (nids) ids_buf = nids;
-                            if (nvals) vals_buf = nvals;
-                            atomic_claim32(&ctx->err, SSCM_ENOMEM);
-                            goto cleanup;
-                        }
-                        kv = nkv; kv_tmp = nkvt; ids_buf = nids; vals_buf = nvals; row_cap = nc;
+                    if (sscm_tr_grow_bufs((size_t)m_out + 1u, &row_cap,
+                                          &kv, &kv_tmp, &ids_buf, &vals_buf, &tmp_u32) != SSCM_OK) {
+                        atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                        goto cleanup;
                     }
                     if (nst <= prev_nst) sorted = 0;
                     prev_nst = nst;
@@ -2257,7 +2243,6 @@ typedef struct {
     const int32_t *dup_new_st;
     uint64_t want_mask;
     int64_t block_phys;
-    uint32_t dst_max_u_phys;
     uint8_t **chunk_bufs;
     size_t *chunk_lens;
     uint32_t *out_row_len;
@@ -2265,25 +2250,6 @@ typedef struct {
     uint64_t *out_cell_tot;
     atomic_i32 err;
 } sscm_transcode_sr_ctx;
-
-static int sscm_tr_grow_bufs(
-    size_t need, size_t *row_cap,
-    uint64_t **kv, uint64_t **kv_tmp, uint32_t **ids_buf, uint32_t **vals_buf
-) {
-    if (need <= *row_cap) return SSCM_OK;
-    size_t nc = need + (need >> 1) + 64u;
-    uint64_t *nkv = (uint64_t *)realloc(*kv, sizeof(uint64_t) * nc);
-    uint64_t *nkvt = (uint64_t *)realloc(*kv_tmp, sizeof(uint64_t) * nc);
-    uint32_t *nids = (uint32_t *)realloc(*ids_buf, sizeof(uint32_t) * nc);
-    uint32_t *nvals = (uint32_t *)realloc(*vals_buf, sizeof(uint32_t) * nc);
-    if (nkv) *kv = nkv;
-    if (nkvt) *kv_tmp = nkvt;
-    if (nids) *ids_buf = nids;
-    if (nvals) *vals_buf = nvals;
-    if (!nkv || !nkvt || !nids || !nvals) return SSCM_ENOMEM;
-    *row_cap = nc;
-    return SSCM_OK;
-}
 
 static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_transcode_sr_ctx *ctx = (sscm_transcode_sr_ctx *)vctx;
@@ -2300,12 +2266,11 @@ static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_bw_t w = {NULL, 0u, 0u, 0};
     sscm_bw_reserve(&w, 32768u);
     size_t row_cap = 4096u;
-    size_t u_cap = (size_t)(ctx->dst_max_u_phys > 256u ? ctx->dst_max_u_phys : 256u);
     uint64_t *kv = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint64_t *kv_tmp = (uint64_t *)malloc(sizeof(uint64_t) * row_cap);
     uint32_t *ids_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     uint32_t *vals_buf = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
-    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * u_cap);
+    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * row_cap);
     sscm_sr_cache cache;
     sscm_sr_cache_init(&cache);
 
@@ -2342,7 +2307,7 @@ static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                             int64_t d0 = ctx->dup_ptr[old_sid], d1 = ctx->dup_ptr[old_sid + 1];
                             if (d0 >= d1) continue;
                             if (sscm_tr_grow_bufs((size_t)m_out + (size_t)(d1 - d0), &row_cap,
-                                                  &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                                                  &kv, &kv_tmp, &ids_buf, &vals_buf, &tmp_u32) != SSCM_OK) {
                                 atomic_claim32(&ctx->err, SSCM_ENOMEM);
                                 goto cleanup;
                             }
@@ -2357,7 +2322,7 @@ static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                             int32_t nst = ctx->new_st_of_old[old_sid];
                             if (nst < 0) continue;
                             if (sscm_tr_grow_bufs((size_t)m_out + 1u, &row_cap,
-                                                  &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                                                  &kv, &kv_tmp, &ids_buf, &vals_buf, &tmp_u32) != SSCM_OK) {
                                 atomic_claim32(&ctx->err, SSCM_ENOMEM);
                                 goto cleanup;
                             }
@@ -2394,7 +2359,7 @@ static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                         int64_t d0 = ctx->dup_ptr[old_sid], d1 = ctx->dup_ptr[old_sid + 1];
                         if (d0 >= d1) continue;
                         if (sscm_tr_grow_bufs((size_t)m_out + (size_t)(d1 - d0), &row_cap,
-                                              &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                                              &kv, &kv_tmp, &ids_buf, &vals_buf, &tmp_u32) != SSCM_OK) {
                             atomic_claim32(&ctx->err, SSCM_ENOMEM);
                             goto cleanup;
                         }
@@ -2409,7 +2374,7 @@ static void sscm_transcode_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                         int32_t nst = ctx->new_st_of_old[old_sid];
                         if (nst < 0) continue;
                         if (sscm_tr_grow_bufs((size_t)m_out + 1u, &row_cap,
-                                              &kv, &kv_tmp, &ids_buf, &vals_buf) != SSCM_OK) {
+                                              &kv, &kv_tmp, &ids_buf, &vals_buf, &tmp_u32) != SSCM_OK) {
                             atomic_claim32(&ctx->err, SSCM_ENOMEM);
                             goto cleanup;
                         }
@@ -2502,12 +2467,7 @@ static int sscm_transcode_rows_sr(
     ctx.DstL = DstL;
     ctx.DstLp = *DstL;
     ctx.DstLp.b_shift = 0u;
-    uint32_t dst_max_u_phys = 0u;
     for (int i = 0; i <= DstL->S; i++) ctx.DstLp.seg_lo[i] = DstL->seg_lo[i] << dst_b;
-    for (int s = 0; s < DstL->S; s++) {
-        uint32_t u = (uint32_t)(ctx.DstLp.seg_lo[s + 1] - ctx.DstLp.seg_lo[s]);
-        if (u > dst_max_u_phys) dst_max_u_phys = u;
-    }
     ctx.st_rows = st_rows;
     ctx.n_out_rows = n_out_rows;
     ctx.n_dst_phys = n_dst_phys;
@@ -2516,7 +2476,6 @@ static int sscm_transcode_rows_sr(
     ctx.dup_new_st = dup_new_st;
     ctx.want_mask = want_mask;
     ctx.block_phys = block_phys;
-    ctx.dst_max_u_phys = dst_max_u_phys;
     ctx.out_row_len = out_row_len;
     ctx.out_cell_nnz = out_cell_nnz;
     ctx.out_cell_tot = out_cell_tot;
@@ -2587,12 +2546,6 @@ static int sscm_transcode_rows(
     }
     int64_t n_blocks = (n_out_rows + block_rows - 1) / block_rows;
 
-    uint32_t dst_max_u = 0u;
-    for (int s = 0; s < DstL->S; s++) {
-        uint32_t u = (uint32_t)(DstL->seg_lo[s + 1] - DstL->seg_lo[s]);
-        if (u > dst_max_u) dst_max_u = u;
-    }
-
     sscm_transcode_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.St = St;
@@ -2604,7 +2557,6 @@ static int sscm_transcode_rows(
     ctx.dup_new_st = dup_new_st;
     ctx.want_mask = want_mask;
     ctx.block_rows = block_rows;
-    ctx.dst_max_u = dst_max_u;
     ctx.out_row_len = out_row_len;
     ctx.out_cell_nnz = out_cell_nnz;
     ctx.out_cell_tot = out_cell_tot;

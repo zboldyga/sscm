@@ -174,7 +174,7 @@ typedef struct {
 
 /* Per-worker-thread scratch carved in O(1) from the persistent 64 MiB `sscm_arena` in `pool.h` */
 typedef struct {
-    uint32_t seg_buf;    /* >= max_seg_u + 128 (0 if unused) */
+    uint32_t seg_buf;    /* >= min(max_phys_nnz, max_seg_u) + 128 (0 if unused) */
     size_t extra_bytes;  /* additional 64-byte-aligned bytes carved into `s->extra` */
 } sscm_scratch_spec;
 
@@ -200,8 +200,11 @@ static inline uint32_t sscm_seg_u(const sscm_store *S, int s) {
 }
 
 static inline uint32_t sscm_seg_buf_len(const sscm_store *S) {
-    uint32_t u = S->max_seg_u + 128u;
-    return u < 256u ? 256u : u;
+    uint32_t bound = (S->max_phys_nnz < S->max_seg_u) ? S->max_phys_nnz : S->max_seg_u;
+    uint64_t u64 = (uint64_t)bound + 128ULL;
+    if (u64 < 256ULL) u64 = 256ULL;
+    if (u64 > 0x7FFFFFFFULL) u64 = 0x7FFFFFFFULL;
+    return (uint32_t)u64;
 }
 
 static inline int64_t sscm_calc_n_phys(int64_t n_rows, unsigned b_shift) {
