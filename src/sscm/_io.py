@@ -52,7 +52,7 @@ from ._transforms import (
     _make_row_vec,
     _ro_f64,
 )
-from ._writer import compact_store_subset, encode_csr_chunks
+from ._writer import _stream_csr_chunks_core, compact_store_subset
 
 ENCODING_TYPE = "sscm_matrix"
 ENCODING_VERSION = "1.0.0"
@@ -514,6 +514,10 @@ def _read_h5_store(grp: Any, *, verify_checksum: bool = True) -> Store:
     try:
         fid_hash = hash(grp.file.id)
         off_id = ds_data.id.get_offset()
+        if off_id is None or int(off_id) <= 0:
+            import h5py
+
+            off_id = int(h5py.h5o.get_info(ds_data.id).addr)
         if off_id is not None and int(off_id) > 0:
             cache_key = (fid_hash, int(off_id))
             ref = _H5_READ_CACHE.get(cache_key)
@@ -2002,11 +2006,11 @@ def read_rows(
 
 
 class _H5CSRChunkIterable:
-    """Repeatable bounded-RAM CSR slice iterable over an open HDF5 `csr_matrix` group."""
+    """Repeatable `O(1 chunk)` CSR slice iterable over an open HDF5 `csr_matrix` group."""
 
     def __init__(
         self,
-        ip_all: np.ndarray,
+        ip_src: Any,
         idx_ds: Any,
         dat_ds: Any,
         n_rows: int,
@@ -2014,7 +2018,7 @@ class _H5CSRChunkIterable:
         chunk_rows: int,
         dtype: np.dtype,
     ) -> None:
-        self._ip = ip_all
+        self._ip = ip_src
         self._idx_ds = idx_ds
         self._dat_ds = dat_ds
         self._n_rows = int(n_rows)
@@ -2026,19 +2030,28 @@ class _H5CSRChunkIterable:
         import scipy.sparse as sp
 
         if self._n_rows == 0:
-            yield sp.csr_matrix((0, self._n_cols), dtype=self._dtype)
+            yield sp.csr_array((0, self._n_cols), dtype=self._dtype)
             return
         for r0 in range(0, self._n_rows, self._chunk_rows):
             r1 = min(r0 + self._chunk_rows, self._n_rows)
-            p0, p1 = int(self._ip[r0]), int(self._ip[r1])
-            sub_ip = self._ip[r0 : r1 + 1] - p0
+            ip_sl = np.asarray(self._ip[r0 : r1 + 1], dtype=np.int64)
+            p0, p1 = int(ip_sl[0]), int(ip_sl[-1])
+            sub_ip = ip_sl - p0
             sub_idx = np.asarray(self._idx_ds[p0:p1])
             sub_dat = np.asarray(self._dat_ds[p0:p1])
-            yield sp.csr_matrix((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, self._n_cols))
+            chunk = sp.csr_array((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, self._n_cols))
+            chunk.indptr = sub_ip
+            chunk.indices = sub_idx
+            chunk.data = sub_dat
+            del ip_sl, sub_ip, sub_idx, sub_dat
+            try:
+                yield chunk
+            finally:
+                del chunk
 
 
 class _H5DenseChunkIterable:
-    """Repeatable bounded-RAM CSR slice iterable over an open HDF5 2D dense dataset."""
+    """Repeatable `O(1 chunk)` CSR slice iterable over an open HDF5 2D dense dataset."""
 
     def __init__(self, ds: Any, n_rows: int, n_cols: int, chunk_rows: int, dtype: np.dtype) -> None:
         self._ds = ds
@@ -2051,11 +2064,156 @@ class _H5DenseChunkIterable:
         import scipy.sparse as sp
 
         if self._n_rows == 0:
-            yield sp.csr_matrix((0, self._n_cols), dtype=self._dtype)
+            yield sp.csr_array((0, self._n_cols), dtype=self._dtype)
             return
         for r0 in range(0, self._n_rows, self._chunk_rows):
             r1 = min(r0 + self._chunk_rows, self._n_rows)
-            yield sp.csr_matrix(np.asarray(self._ds[r0:r1]))
+            chunk = sp.csr_array(np.asarray(self._ds[r0:r1]))
+            try:
+                yield chunk
+            finally:
+                del chunk
+
+
+def _choose_h5_stream_chunk_bytes(est_total_bytes: int) -> int:
+    """Choose unfiltered 1D `uint8` HDF5 chunk byte size for multi-chunk out-of-core `convert_h5ad`.
+
+    Guarantees `>= 2` chunks whenever `d_size >= 4 MiB` (`_PREAD_MIN_BYTES`) so `_h5_parallel.py`
+    engages multithreaded zero-copy `pread` (`_merged` coalesces into `16 MiB` reads), while keeping
+    disk tail slack tiny (`<= 4 KiB` on small files, `<= 1 MiB` below 16 MiB, `<= 4 MiB` on large files).
+    """
+    if est_total_bytes >= (16 << 20):
+        return 4 << 20
+    if est_total_bytes >= (4 << 20):
+        return 1 << 20
+    quarter = max(4096, (est_total_bytes + 3) // 4)
+    return min(1 << 20, max(4096, 1 << (quarter - 1).bit_length()))
+
+
+def _stream_write_h5_sscm_elem(
+    fout: Any,
+    key: str,
+    get_chunks: Any,
+    *,
+    n_cols: int,
+    orig_dt: np.dtype,
+    single_chunk_hint: bool,
+    RG: int,
+    band: int,
+    dense_p: float,
+    tile_rows: int | None,
+    validate: bool,
+) -> None:
+    """Encode `get_chunks` in 2 streaming passes and write `fout[key]` directly in `O(1 chunk)` RAM."""
+    out_dt = np.dtype("float32") if orig_dt == np.dtype("float16") else np.dtype(orig_dt)
+    if key in fout:
+        del fout[key]
+    grp = fout.create_group(key)
+
+    ds_data: Any = None
+    h5_chunk_sz = 0
+    flushed = 0
+    stage: np.ndarray | None = None
+    stage_len = HEADER_BYTES  # leading 64B header slot so all chunk writes stay 100% chunk-aligned!
+    single_pay: bytes | None = None
+
+    def _sink(pay: Any, est_payload: int) -> None:
+        nonlocal ds_data, h5_chunk_sz, flushed, stage, stage_len, single_pay
+        mv = memoryview(pay).cast("B")
+        plen = len(mv)
+        if plen == 0:
+            return
+        if single_chunk_hint and ds_data is None and single_pay is None:
+            single_pay = bytes(mv)
+            return
+        if ds_data is None:
+            est_tot = HEADER_BYTES + max(est_payload, plen + (len(single_pay) if single_pay is not None else 0))
+            h5_chunk_sz = _choose_h5_stream_chunk_bytes(est_tot)
+            stage = np.zeros(h5_chunk_sz, dtype=np.uint8)
+            stage_len = HEADER_BYTES
+            ds_data = grp.create_dataset(
+                "data", shape=(HEADER_BYTES,), maxshape=(None,), chunks=(h5_chunk_sz,), dtype=np.uint8
+            )
+            if single_pay is not None:
+                prev = single_pay
+                single_pay = None
+                _append_aligned(memoryview(prev))
+        _append_aligned(mv)
+
+    def _append_aligned(mv: memoryview) -> None:
+        nonlocal flushed, stage_len
+        assert stage is not None
+        st_mv = memoryview(stage)
+        pos = 0
+        rem = len(mv)
+        if stage_len > 0:
+            need = h5_chunk_sz - stage_len
+            if rem < need:
+                st_mv[stage_len : stage_len + rem] = mv
+                stage_len += rem
+                return
+            st_mv[stage_len:] = mv[:need]
+            new_end = flushed + h5_chunk_sz
+            ds_data.resize((new_end,))
+            ds_data[flushed:new_end] = stage
+            flushed = new_end
+            stage_len = 0
+            pos += need
+            rem -= need
+        full_blocks = (rem // h5_chunk_sz) * h5_chunk_sz
+        if full_blocks > 0:
+            new_end = flushed + full_blocks
+            ds_data.resize((new_end,))
+            ds_data[flushed:new_end] = np.frombuffer(mv[pos : pos + full_blocks], dtype=np.uint8)
+            flushed = new_end
+            pos += full_blocks
+            rem -= full_blocks
+        if rem > 0:
+            st_mv[:rem] = mv[pos:]
+            stage_len = rem
+
+    _, hdr_bytes, aux_bytes, _, shape_out = _stream_csr_chunks_core(
+        get_chunks,
+        n_cols=n_cols,
+        RG=RG,
+        band=band,
+        dense_p=dense_p,
+        tile_rows=tile_rows,
+        validate=validate,
+        payload_sink=_sink,
+    )
+    hdr_mv = memoryview(hdr_bytes).cast("B")
+    aux_mv = memoryview(aux_bytes).cast("B")
+
+    if ds_data is None:
+        # 0 or 1 payload chunk total: write contiguous (`chunks=None`) dataset with zero tail slack!
+        if single_pay is None:
+            grp.create_dataset("data", data=np.frombuffer(hdr_mv, dtype=np.uint8))
+        else:
+            total_len = HEADER_BYTES + len(single_pay)
+            ds_c = grp.create_dataset("data", shape=(total_len,), dtype=np.uint8)
+            ds_c[:HEADER_BYTES] = np.frombuffer(hdr_mv, dtype=np.uint8)
+            ds_c[HEADER_BYTES:] = np.frombuffer(single_pay, dtype=np.uint8)
+            single_pay = None
+    else:
+        if stage is not None and stage_len > 0:
+            new_end = flushed + stage_len
+            ds_data.resize((new_end,))
+            ds_data[flushed:new_end] = stage[:stage_len]
+            flushed = new_end
+        stage = None
+        ds_data[:HEADER_BYTES] = np.frombuffer(hdr_mv, dtype=np.uint8)
+
+    grp.create_dataset("aux", data=np.frombuffer(aux_mv, dtype=np.uint8))
+    grp.attrs["encoding-type"] = ENCODING_TYPE
+    grp.attrs["encoding-version"] = ENCODING_VERSION
+    grp.attrs["shape"] = list(shape_out)
+    grp.attrs["dtype"] = str(out_dt)
+    grp.attrs["transposed"] = False
+
+    p_grp = _create_subgroup(grp, "pipeline")
+    p_grp.attrs["n_pipes"] = 1
+    _write_single_pipeline(p_grp, TransformPipeline(dtype=out_dt))
 
 
 def convert_h5ad(
@@ -2067,16 +2225,19 @@ def convert_h5ad(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
+    tile_rows: int | None = None,
     validate: bool = False,
 ) -> None:
     """Stream-convert an existing `.h5ad` file's raw count `X` (CSR or dense) into `sscm_matrix` format.
 
     Copies metadata groups (`obs`, `var`, `uns`, `obsm`, `varm`, `obsp`, `varp`) directly at the HDF5 level
-    and encodes `X` in bounded `chunk_rows` slices so the full uncompressed CSR is never materialized in RAM.
+    and streams `X` in `O(1 chunk)` total RAM — neither the full uncompressed CSR nor the full compressed
+    `Store` is ever held in memory.
     """
     import shutil
     import h5py
 
+    step = max(1, int(chunk_rows))
     src = Path(src_path)
     dst = Path(dst_path)
     if dst.exists() and not overwrite:
@@ -2104,21 +2265,38 @@ def convert_h5ad(
                     ip_ds = x_obj["indptr"]
                     idx_ds = x_obj["indices"]
                     dat_ds = x_obj["data"]
-                    orig_dt = dat_ds.dtype
-                    ip_all = np.asarray(ip_ds[...], dtype=np.int64)
-                    chunks: _H5CSRChunkIterable | _H5DenseChunkIterable = _H5CSRChunkIterable(
-                        ip_all, idx_ds, dat_ds, N, G, chunk_rows, orig_dt
+                    orig_dt = np.dtype(dat_ds.dtype)
+                    chunks_csr = _H5CSRChunkIterable(ip_ds, idx_ds, dat_ds, N, G, step, orig_dt)
+                    _stream_write_h5_sscm_elem(
+                        fout,
+                        "X",
+                        chunks_csr,
+                        n_cols=G,
+                        orig_dt=orig_dt,
+                        single_chunk_hint=(N <= step),
+                        RG=RG,
+                        band=band,
+                        dense_p=dense_p,
+                        tile_rows=tile_rows,
+                        validate=validate,
                     )
-                    st = encode_csr_chunks(chunks, n_cols=G, RG=RG, band=band, dense_p=dense_p, validate=validate)
-                    mat = SSCMMatrix(st, dtype=orig_dt)
-                    write_elem(fout, "X", mat)
                 elif isinstance(x_obj, h5py.Dataset):
                     N, G = int(x_obj.shape[0]), int(x_obj.shape[1])
-                    orig_dt = x_obj.dtype
-                    chunks = _H5DenseChunkIterable(x_obj, N, G, chunk_rows, orig_dt)
-                    st = encode_csr_chunks(chunks, n_cols=G, RG=RG, band=band, dense_p=dense_p, validate=validate)
-                    mat = SSCMMatrix(st, dtype=orig_dt)
-                    write_elem(fout, "X", mat)
+                    orig_dt = np.dtype(x_obj.dtype)
+                    chunks_dn = _H5DenseChunkIterable(x_obj, N, G, step, orig_dt)
+                    _stream_write_h5_sscm_elem(
+                        fout,
+                        "X",
+                        chunks_dn,
+                        n_cols=G,
+                        orig_dt=orig_dt,
+                        single_chunk_hint=(N <= step),
+                        RG=RG,
+                        band=band,
+                        dense_p=dense_p,
+                        tile_rows=tile_rows,
+                        validate=validate,
+                    )
                 else:
                     fin.copy("X", fout, name="X")
             fout.flush()

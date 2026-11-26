@@ -15,6 +15,7 @@
 static unsigned long sscm_main_tid = 0;
 static PyObject *SscmCorruptError = NULL;
 static PyObject *SscmBytesType = NULL;
+static PyObject *FrameBuilderType = NULL;
 static PyObject *CoreStoreType = NULL;
 static PyObject *CoreViewType = NULL;
 
@@ -2421,6 +2422,222 @@ static PyObject *py_frame_data_chunks(PyObject *Py_UNUSED(self), PyObject *args)
     return SscmBytes_Wrap(out_buf, out_len, out_len + SSCM_PAD, 1);
 }
 
+/* ---------------------------------------------------------------- Incremental `FrameBuilder` (`1x` RAM & Disk Header Streamer) */
+
+typedef struct {
+    PyObject_HEAD
+    uint8_t *buf;
+    size_t payload_len;
+    size_t alloc_cap;
+    sscm_xxh64_state xxh;
+    int hash_only;
+    int finished;
+} FrameBuilderObject;
+
+static void FrameBuilder_dealloc(PyObject *self) {
+    FrameBuilderObject *fb = (FrameBuilderObject *)self;
+    free(fb->buf);
+    fb->buf = NULL;
+    PyTypeObject *tp = Py_TYPE(self);
+    freefunc tp_free = (freefunc)PyType_GetSlot(tp, Py_tp_free);
+    tp_free(self);
+    Py_DECREF(tp);
+}
+
+static PyObject *FrameBuilder_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"reserve_bytes", "hash_only", NULL};
+    unsigned long long reserve_ull = 0ULL;
+    int hash_only = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|Kp", kwlist, &reserve_ull, &hash_only)) {
+        return NULL;
+    }
+    allocfunc tp_alloc = (allocfunc)PyType_GetSlot(subtype, Py_tp_alloc);
+    FrameBuilderObject *fb = (FrameBuilderObject *)tp_alloc(subtype, 0);
+    if (!fb) return NULL;
+    fb->buf = NULL;
+    fb->payload_len = 0u;
+    fb->alloc_cap = 0u;
+    fb->hash_only = hash_only ? 1 : 0;
+    fb->finished = 0;
+    sscm_xxh64_init(&fb->xxh, 0ULL);
+    if (!fb->hash_only && reserve_ull > 0ULL) {
+        if (reserve_ull > (unsigned long long)((~(size_t)0) - SSCM_HEADER_BYTES - SSCM_PAD)) {
+            Py_DECREF(fb);
+            return PyErr_NoMemory();
+        }
+        size_t need = SSCM_HEADER_BYTES + (size_t)reserve_ull + SSCM_PAD;
+        fb->buf = (uint8_t *)malloc(need);
+        if (!fb->buf) {
+            Py_DECREF(fb);
+            return PyErr_NoMemory();
+        }
+        fb->alloc_cap = need;
+    }
+    return (PyObject *)fb;
+}
+
+static Py_ssize_t FrameBuilder_len(PyObject *self) {
+    return (Py_ssize_t)((FrameBuilderObject *)self)->payload_len;
+}
+
+static PyObject *FrameBuilder_reserve(PyObject *self, PyObject *args) {
+    FrameBuilderObject *fb = (FrameBuilderObject *)self;
+    unsigned long long reserve_ull = 0ULL;
+    if (!PyArg_ParseTuple(args, "K", &reserve_ull)) return NULL;
+    if (fb->finished) {
+        PyErr_SetString(PyExc_RuntimeError, "FrameBuilder is already finished");
+        return NULL;
+    }
+    if (fb->hash_only || reserve_ull == 0ULL) Py_RETURN_NONE;
+    if (reserve_ull > (unsigned long long)((~(size_t)0) - SSCM_HEADER_BYTES - SSCM_PAD)) {
+        return PyErr_NoMemory();
+    }
+    size_t need = SSCM_HEADER_BYTES + (size_t)reserve_ull + SSCM_PAD;
+    if (need > fb->alloc_cap) {
+        uint8_t *nb = (uint8_t *)realloc(fb->buf, need);
+        if (!nb) return PyErr_NoMemory();
+        fb->buf = nb;
+        fb->alloc_cap = need;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *FrameBuilder_append(PyObject *self, PyObject *args) {
+    FrameBuilderObject *fb = (FrameBuilderObject *)self;
+    PyObject *chunk_obj = NULL;
+    if (!PyArg_ParseTuple(args, "O", &chunk_obj)) return NULL;
+    if (fb->finished) {
+        PyErr_SetString(PyExc_RuntimeError, "FrameBuilder is already finished");
+        return NULL;
+    }
+    Py_buffer view;
+    if (sscm_get_ro_buf(chunk_obj, &view, 0u, "chunk") != 0) return NULL;
+    size_t clen = (size_t)view.len;
+    if (clen == 0u) {
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+    if (clen > (~(size_t)0) - fb->payload_len - SSCM_HEADER_BYTES - SSCM_PAD) {
+        PyBuffer_Release(&view);
+        return PyErr_NoMemory();
+    }
+    if (!fb->hash_only) {
+        size_t need = SSCM_HEADER_BYTES + fb->payload_len + clen + SSCM_PAD;
+        if (need > fb->alloc_cap) {
+            size_t grow = fb->alloc_cap + (fb->alloc_cap >> 2) + 65536u;
+            if (grow < need) grow = need;
+            uint8_t *nb = (uint8_t *)realloc(fb->buf, grow);
+            if (!nb) {
+                PyBuffer_Release(&view);
+                return PyErr_NoMemory();
+            }
+            fb->buf = nb;
+            fb->alloc_cap = grow;
+        }
+    }
+    const uint8_t *src_p = (const uint8_t *)view.buf;
+    if (clen >= 65536u) {
+        SSCM_BEGIN_NOGIL(ts);
+        if (!fb->hash_only) {
+            memcpy(fb->buf + SSCM_HEADER_BYTES + fb->payload_len, src_p, clen);
+        }
+        sscm_xxh64_update(&fb->xxh, src_p, clen);
+        SSCM_END_NOGIL(ts);
+    } else {
+        if (!fb->hash_only) {
+            memcpy(fb->buf + SSCM_HEADER_BYTES + fb->payload_len, src_p, clen);
+        }
+        sscm_xxh64_update(&fb->xxh, src_p, clen);
+    }
+    fb->payload_len += clen;
+    PyBuffer_Release(&view);
+    Py_RETURN_NONE;
+}
+
+static PyObject *FrameBuilder_finish(PyObject *self, PyObject *args) {
+    FrameBuilderObject *fb = (FrameBuilderObject *)self;
+    PyObject *layout_obj = NULL, *o_src = NULL, *o_st = NULL;
+    unsigned long long n_rows_ull = 0ULL, total_nnz_ull = 0ULL;
+    if (!PyArg_ParseTuple(args, "OOOKK", &layout_obj, &o_src, &o_st, &n_rows_ull, &total_nnz_ull)) {
+        return NULL;
+    }
+    if (fb->finished) {
+        PyErr_SetString(PyExc_RuntimeError, "FrameBuilder is already finished");
+        return NULL;
+    }
+    sscm_layout L;
+    Py_buffer b_src, b_st;
+    int h_src = 0, h_st = 0;
+    if (sscm_parse_layout(layout_obj, o_src, o_st, &L, &b_src, &h_src, &b_st, &h_st) != 0) return NULL;
+    sscm_rel_buf(&b_src, h_src);
+    sscm_rel_buf(&b_st, h_st);
+
+    uint8_t flags = L.pos_mode ? SSCM_FLAG_POS_MODE : 0u;
+    if (L.tile_row_shift > 0u && n_rows_ull > 0ULL && total_nnz_ull > 0ULL) flags |= SSCM_FLAG_ROW_TILES;
+    uint64_t p_xxh = sscm_xxh64_digest(&fb->xxh);
+
+    if (fb->hash_only) {
+        uint8_t *hdr = (uint8_t *)malloc(SSCM_HEADER_BYTES);
+        if (!hdr) return PyErr_NoMemory();
+        sscm_write_stream_header_prehashed(
+            hdr, SSCM_MAGIC_DATA, (uint8_t)L.n_tile_cols, (uint8_t)L.ndense, flags,
+            (uint64_t)n_rows_ull, (uint64_t)L.G, (uint64_t)total_nnz_ull,
+            (uint64_t)fb->payload_len, p_xxh
+        );
+        fb->finished = 1;
+        return SscmBytes_Wrap(hdr, SSCM_HEADER_BYTES, SSCM_HEADER_BYTES, 0);
+    }
+
+    size_t exact_alloc = SSCM_HEADER_BYTES + fb->payload_len + SSCM_PAD;
+    if (!fb->buf) {
+        fb->buf = (uint8_t *)malloc(exact_alloc);
+        if (!fb->buf) return PyErr_NoMemory();
+        fb->alloc_cap = exact_alloc;
+    } else if (fb->alloc_cap > exact_alloc + (1u << 20) || fb->alloc_cap > exact_alloc + (exact_alloc >> 3)) {
+        uint8_t *shrunk = (uint8_t *)realloc(fb->buf, exact_alloc);
+        if (shrunk) {
+            fb->buf = shrunk;
+            fb->alloc_cap = exact_alloc;
+        }
+    }
+    memset(fb->buf + SSCM_HEADER_BYTES + fb->payload_len, 0, SSCM_PAD);
+    sscm_write_stream_header_prehashed(
+        fb->buf, SSCM_MAGIC_DATA, (uint8_t)L.n_tile_cols, (uint8_t)L.ndense, flags,
+        (uint64_t)n_rows_ull, (uint64_t)L.G, (uint64_t)total_nnz_ull,
+        (uint64_t)fb->payload_len, p_xxh
+    );
+    uint8_t *out_ptr = fb->buf;
+    size_t out_cap = fb->alloc_cap;
+    size_t out_len = SSCM_HEADER_BYTES + fb->payload_len;
+    fb->buf = NULL;
+    fb->alloc_cap = 0u;
+    fb->finished = 1;
+    return SscmBytes_Wrap(out_ptr, out_len, out_cap, 1);
+}
+
+static PyMethodDef FrameBuilder_methods[] = {
+    {"reserve", FrameBuilder_reserve, METH_VARARGS, "Pre-reserve payload capacity in bytes."},
+    {"append", FrameBuilder_append, METH_VARARGS, "Append a payload chunk and update streaming xxHash64."},
+    {"finish", FrameBuilder_finish, METH_VARARGS, "Finalize SSCMDAT\\x01 header (and return padded stream or 64B header)."},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyType_Slot FrameBuilder_slots[] = {
+    {Py_tp_new, (void *)FrameBuilder_new},
+    {Py_tp_dealloc, (void *)FrameBuilder_dealloc},
+    {Py_sq_length, (void *)FrameBuilder_len},
+    {Py_tp_methods, (void *)FrameBuilder_methods},
+    {0, NULL}
+};
+
+static PyType_Spec FrameBuilder_spec = {
+    .name = "sscm." SSCM_MOD_NAME ".FrameBuilder",
+    .basicsize = sizeof(FrameBuilderObject),
+    .itemsize = 0,
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = FrameBuilder_slots,
+};
+
 static PyObject *py_build_aux(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *layout_obj = NULL, *o_src = NULL, *o_st = NULL;
     long long n_rows_ll = 0;
@@ -3800,6 +4017,10 @@ static int sscm_mod_exec(PyObject *m) {
         SscmBytesType = PyType_FromSpec(&SscmBytes_spec);
         if (!SscmBytesType) return -1;
     }
+    if (!FrameBuilderType) {
+        FrameBuilderType = PyType_FromSpec(&FrameBuilder_spec);
+        if (!FrameBuilderType) return -1;
+    }
     if (!CoreStoreType) {
         CoreStoreType = PyType_FromSpec(&CoreStore_spec);
         if (!CoreStoreType) return -1;
@@ -3811,6 +4032,7 @@ static int sscm_mod_exec(PyObject *m) {
 
     if (PyModule_AddObjectRef(m, "CorruptFormatError", SscmCorruptError) < 0 ||
         PyModule_AddObjectRef(m, "SscmBytes", SscmBytesType) < 0 ||
+        PyModule_AddObjectRef(m, "FrameBuilder", FrameBuilderType) < 0 ||
         PyModule_AddObjectRef(m, "CoreStore", CoreStoreType) < 0 ||
         PyModule_AddObjectRef(m, "CoreView", CoreViewType) < 0) {
         return -1;
