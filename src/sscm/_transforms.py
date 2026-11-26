@@ -1203,6 +1203,7 @@ class TransformPipeline:
         col_idx: np.ndarray | None = None,
         *,
         force_f64: bool = False,
+        max_value: int | None = None,
     ):
         """Construct a `sscm._lib.CoreView` for Layer 1 (`Diag(r_post) * phi_core(X) * Diag(c_post)`)."""
         vt = M.VT_F64 if (force_f64 or self.offset is not None) else vt_for_dtype(self.dtype)
@@ -1212,7 +1213,7 @@ class TransformPipeline:
             and self.r_post is None
             and self.c_post is None
             and vt == M.VT_F32
-            and int(core_store.info()["max_value"]) <= 16_777_216
+            and (int(core_store.info()["max_value"]) if max_value is None else int(max_value)) <= 16_777_216
         ):
             vt = M.VT_F64
         if nops == 0:

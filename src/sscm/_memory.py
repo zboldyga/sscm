@@ -301,6 +301,15 @@ STACK_ADVICE = "Stack fewer matrices at a time."
 _OFF = "To proceed anyway, disable this guard with sscm.set_decode_limit(None) or SSCM_DECODE_LIMIT=none."
 
 
+def max_decode_bytes_for_bound(upper_bound_bytes: int) -> int:
+    """Return exact decode cap in bytes (`>= 0`) for C pre-allocation checks, or `-1` when unlimited."""
+    limit = get_decode_limit()
+    if limit is None or (limit == "auto" and upper_bound_bytes < _MIN_AUTO_CHECK):
+        return -1
+    cap, _ = _cap(limit)
+    return -1 if cap is None else int(cap)
+
+
 def check(nbytes: int, what: Callable[[], str], advice: str = DECODE_ADVICE) -> None:
     """Raise `SSCMMemoryError` if allocating `nbytes` would exceed the active decode limit."""
     limit = get_decode_limit()

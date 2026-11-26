@@ -65,28 +65,23 @@ def _cpu_pack_tokens(
     rows: np.ndarray,
     max_tokens: int | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """CPU reference / fallback token batch builder (`T4_tok`, `-1` / `0.0f` padded)."""
+    """CPU token batch builder (`T4_tok`, `-1` / `0.0f` padded) via single-pass C packer."""
     sub = mat[rows]
-    csr = sub.tocsr()
-    B = int(csr.shape[0])
-    ip = csr.indptr
-    raw_lens = (ip[1:] - ip[:-1]).astype(np.int32)
+    B = int(sub.shape[0])
     if B == 0:
         return np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.float32), np.empty(0, dtype=np.int32)
-    cap = int(raw_lens.max(initial=0)) if max_tokens is None else int(max_tokens)
-    width = max(cap, 1) if max_tokens is None else max(int(max_tokens), 0)
-    lengths = np.minimum(raw_lens, width).astype(np.int32)
-    tok_ids = np.full((B, width), -1, dtype=np.int32)
-    tok_vals = np.zeros((B, width), dtype=np.float32)
-    if width > 0:
-        idx = csr.indices.astype(np.int32, copy=False)
-        dat = csr.data.astype(np.float32, copy=False)
-        for b in range(B):
-            L = int(lengths[b])
-            if L > 0:
-                s0 = int(ip[b])
-                tok_ids[b, :L] = idx[s0 : s0 + L]
-                tok_vals[b, :L] = dat[s0 : s0 + L]
+    ip, idx, dat = sub._tocsr_raw(indptr_i64=True)
+    if max_tokens is None:
+        cap = int((ip[1:] - ip[:-1]).max(initial=0))
+        width = max(cap, 1)
+    else:
+        width = max(int(max_tokens), 0)
+    tok_ids = np.empty((B, width), dtype=np.int32)
+    tok_vals = np.empty((B, width), dtype=np.float32)
+    lengths = np.empty(B, dtype=np.int32)
+    idx_i32 = np.ascontiguousarray(idx, dtype=np.int32)
+    dat_f32 = np.ascontiguousarray(dat, dtype=np.float32)
+    M.pack_csr_tokens(B, width, ip, idx_i32, dat_f32, tok_ids, tok_vals, lengths)
     return tok_ids, tok_vals, lengths
 
 
@@ -167,21 +162,20 @@ class SSCMDataset:
             arr = self.matrix[rows].toarray()
             out_x = _cupy_or_np_to_torch(arr) if self.as_torch else arr
         elif self.mode == "csr":
-            csr = self.matrix[rows].tocsr()
+            sub = self.matrix[rows]
+            ip, ix, iv = sub._tocsr_raw(indptr_i64=True)
+            ix_i32 = np.ascontiguousarray(ix, dtype=np.int32)
+            iv_c = np.ascontiguousarray(iv)
             if self.as_torch:
                 torch = _import_torch()
                 out_x = torch.sparse_csr_tensor(
-                    torch.from_numpy(np.ascontiguousarray(csr.indptr, dtype=np.int64)),
-                    torch.from_numpy(np.ascontiguousarray(csr.indices, dtype=np.int32)),
-                    torch.from_numpy(np.ascontiguousarray(csr.data)),
-                    size=csr.shape,
+                    torch.from_numpy(ip),
+                    torch.from_numpy(ix_i32),
+                    torch.from_numpy(iv_c),
+                    size=sub.shape,
                 )
             else:
-                out_x = (
-                    np.ascontiguousarray(csr.indptr, dtype=np.int64),
-                    np.ascontiguousarray(csr.indices, dtype=np.int32),
-                    np.ascontiguousarray(csr.data),
-                )
+                out_x = (ip, ix_i32, iv_c)
         elif self.mode == "tokens":
             ids, vals, lens = _cpu_pack_tokens(self.matrix, rows, self.max_tokens)
             if self.as_torch:
@@ -815,10 +809,9 @@ class SSCMDataLoader:
                 stats.h2d_payload_bytes += arr.nbytes if self.device_str.startswith("cuda") else 0
                 raw: Any = arr
             elif self.mode == "csr":
-                csr = mat[rows].tocsr()
-                ip = np.ascontiguousarray(csr.indptr, dtype=np.int64)
-                ix = np.ascontiguousarray(csr.indices, dtype=np.int32)
-                iv = np.ascontiguousarray(csr.data)
+                ip, ix, iv = mat[rows]._tocsr_raw(indptr_i64=True)
+                ix = np.ascontiguousarray(ix, dtype=np.int32)
+                iv = np.ascontiguousarray(iv)
                 if self.device_str.startswith("cuda"):
                     stats.h2d_payload_bytes += ip.nbytes + ix.nbytes + iv.nbytes
                 raw = (ip, ix, iv)

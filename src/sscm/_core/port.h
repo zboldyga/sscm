@@ -165,6 +165,7 @@ typedef CONDITION_VARIABLE sscm_cond;
 #define SSCM_MUTEX_INIT SRWLOCK_INIT
 #define SSCM_COND_INIT CONDITION_VARIABLE_INIT
 static inline void mutex_init(sscm_mutex *m) { InitializeSRWLock(m); }
+static inline void mutex_destroy(sscm_mutex *m) { (void)m; }
 static inline void mutex_lock(sscm_mutex *m) { AcquireSRWLockExclusive(m); }
 static inline void mutex_unlock(sscm_mutex *m) { ReleaseSRWLockExclusive(m); }
 static inline void cond_init(sscm_cond *c) { InitializeConditionVariable(c); }
@@ -194,6 +195,7 @@ typedef pthread_cond_t sscm_cond;
 #define SSCM_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 #define SSCM_COND_INIT PTHREAD_COND_INITIALIZER
 static inline void mutex_init(sscm_mutex *m) { pthread_mutex_init(m, NULL); }
+static inline void mutex_destroy(sscm_mutex *m) { pthread_mutex_destroy(m); }
 static inline void mutex_lock(sscm_mutex *m) { pthread_mutex_lock(m); }
 static inline void mutex_unlock(sscm_mutex *m) { pthread_mutex_unlock(m); }
 static inline void cond_init(sscm_cond *c) { pthread_cond_init(c, NULL); }

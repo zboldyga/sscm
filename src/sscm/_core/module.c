@@ -139,6 +139,7 @@ typedef struct {
     Py_ssize_t len;       /* logical byte length exposed via buffer protocol */
     Py_ssize_t alloc_len; /* allocated bytes (`>= len + SSCM_PAD` when `has_pad == 1`) */
     int has_pad;
+    int writable;
 } SscmBytesObject;
 
 static void SscmBytes_dealloc(PyObject *self) {
@@ -153,7 +154,7 @@ static void SscmBytes_dealloc(PyObject *self) {
 
 static int SscmBytes_getbuffer(PyObject *exporter, Py_buffer *view, int flags) {
     SscmBytesObject *cb = (SscmBytesObject *)exporter;
-    if ((flags & PyBUF_WRITABLE) == PyBUF_WRITABLE) {
+    if (!cb->writable && (flags & PyBUF_WRITABLE) == PyBUF_WRITABLE) {
         PyErr_SetString(PyExc_BufferError, "SscmBytes is read-only");
         return -1;
     }
@@ -163,7 +164,7 @@ static int SscmBytes_getbuffer(PyObject *exporter, Py_buffer *view, int flags) {
     Py_INCREF(exporter);
     view->buf = cb->ptr ? (void *)cb->ptr : (void *)&empty_byte;
     view->len = cb->len;
-    view->readonly = 1;
+    view->readonly = cb->writable ? 0 : 1;
     view->itemsize = 1;
     view->format = (flags & PyBUF_FORMAT) ? fmt_B : NULL;
     view->ndim = 1;
@@ -215,10 +216,124 @@ static PyObject *SscmBytes_Wrap(uint8_t *ptr, size_t len, size_t alloc_len, int 
     cb->len = (Py_ssize_t)len;
     cb->alloc_len = (Py_ssize_t)alloc_len;
     cb->has_pad = has_pad;
+    cb->writable = 0;
     return (PyObject *)cb;
 }
 
-/* ---------------------------------------------------------------- 2. `CoreStore` immutable handle */
+static PyObject *SscmBytes_WrapWritable(uint8_t *ptr, size_t len) {
+    allocfunc tp_alloc = (allocfunc)PyType_GetSlot((PyTypeObject *)SscmBytesType, Py_tp_alloc);
+    SscmBytesObject *cb = (SscmBytesObject *)tp_alloc((PyTypeObject *)SscmBytesType, 0);
+    if (!cb) {
+        free(ptr);
+        return NULL;
+    }
+    cb->ptr = ptr;
+    cb->len = (Py_ssize_t)len;
+    cb->alloc_len = (Py_ssize_t)(len > 0u ? len : 1u);
+    cb->has_pad = 0;
+    cb->writable = 1;
+    return (PyObject *)cb;
+}
+
+/* ---------------------------------------------------------------- 2. `CoreStore` immutable handle & C `sscm_col_map` memo */
+
+#define SSCM_COL_CACHE_SLOTS 4
+#define SSCM_COL_VEC_SLOTS   4
+#define SSCM_COL_CACHE_MAX_G 524288
+#define SSCM_COL_CACHE_MAX_K 131072
+
+/* Thread-safe, refcounted C column-projection descriptor cached directly inside `CoreStoreObject`
+   (eliminating per-batch `O(G)` rebuilds across `X_hvg[b]`, `X[b, hvg]`, and `AnnData[:, hvg][b]`
+   with zero Python global caches or refcount cycles). */
+typedef struct {
+    atomic_i32 refs;
+    uint64_t key_hash;
+    int64_t n_out_cols;
+    uint8_t is_full_cols;
+    uint8_t has_dup_cols;
+    uint8_t is_monotone_cols;
+    uint64_t want_mask;
+    uint8_t tile_col_all[SSCM_MAX_TILE_COLS];
+    int64_t *col_idx_copy;   /* [n_out_cols] when !is_full_cols */
+    int32_t *col_of_stored;  /* [G] when !is_full_cols */
+    int32_t *sid_of_out;     /* [n_out_cols] when !is_full_cols && !has_dup_cols */
+    int64_t *col_dup_ptr;    /* [G + 1] when has_dup_cols */
+    int32_t *col_dup_out;    /* [n_out_cols] when has_dup_cols */
+    sscm_mutex vec_mu;
+    int n_vec_memo;
+    uint64_t vec_hash[SSCM_COL_VEC_SLOTS];
+    double *vec_key_copy[SSCM_COL_VEC_SLOTS]; /* [n_out_cols] */
+    double *vec_st[SSCM_COL_VEC_SLOTS];       /* [G] write-once stored-order vector */
+} sscm_col_map;
+
+static void sscm_col_map_decref(sscm_col_map *cm) {
+    if (!cm) return;
+    if (atomic_add32(&cm->refs, -1) != 1) return;
+    for (int i = 0; i < cm->n_vec_memo; i++) {
+        free(cm->vec_key_copy[i]);
+        free(cm->vec_st[i]);
+    }
+    mutex_destroy(&cm->vec_mu);
+    free(cm->col_idx_copy);
+    free(cm->col_of_stored);
+    free(cm->sid_of_out);
+    free(cm->col_dup_ptr);
+    free(cm->col_dup_out);
+    free(cm);
+}
+
+static const double *sscm_col_map_get_st_vec(
+    sscm_col_map *cm, const sscm_store *St, const double *vin, int64_t G_out, double **out_owned
+) {
+    const int32_t G = St->L.G;
+    size_t g_alloc = (size_t)(G > 0 ? G : 1);
+    size_t k_bytes = (size_t)G_out * sizeof(double);
+
+    if (cm && G <= SSCM_COL_CACHE_MAX_G && G_out > 0 && G_out <= SSCM_COL_CACHE_MAX_K && vin) {
+        uint64_t vh = sscm_xxh64(vin, k_bytes, 0ULL);
+        mutex_lock(&cm->vec_mu);
+        for (int s = 0; s < cm->n_vec_memo; s++) {
+            if (cm->vec_hash[s] == vh && memcmp(cm->vec_key_copy[s], vin, k_bytes) == 0) {
+                const double *hit = cm->vec_st[s];
+                mutex_unlock(&cm->vec_mu);
+                return hit;
+            }
+        }
+        if (cm->n_vec_memo < SSCM_COL_VEC_SLOTS) {
+            double *kcopy = (double *)malloc(k_bytes);
+            double *vst = (double *)calloc(g_alloc, sizeof(double));
+            if (kcopy && vst) {
+                memcpy(kcopy, vin, k_bytes);
+                if (cm->is_full_cols) {
+                    for (int32_t sid = 0; sid < G; sid++) vst[sid] = vin[St->L.src_of_stored[sid]];
+                } else {
+                    for (int64_t co = 0; co < G_out; co++) vst[cm->sid_of_out[co]] = vin[co];
+                }
+                int slot = cm->n_vec_memo++;
+                cm->vec_hash[slot] = vh;
+                cm->vec_key_copy[slot] = kcopy;
+                cm->vec_st[slot] = vst;
+                mutex_unlock(&cm->vec_mu);
+                return vst;
+            }
+            free(kcopy);
+            free(vst);
+        }
+        mutex_unlock(&cm->vec_mu);
+    }
+
+    double *vst = (double *)calloc(g_alloc, sizeof(double));
+    if (!vst) return NULL;
+    if (G > 0 && G_out > 0 && vin) {
+        if (!cm || cm->is_full_cols) {
+            for (int32_t sid = 0; sid < G; sid++) vst[sid] = vin[St->L.src_of_stored[sid]];
+        } else {
+            for (int64_t co = 0; co < G_out; co++) vst[cm->sid_of_out[co]] = vin[co];
+        }
+    }
+    *out_owned = vst;
+    return vst;
+}
 
 typedef struct {
     PyObject_HEAD
@@ -229,10 +344,18 @@ typedef struct {
     int has_pinned_buf;
     uint8_t *owned_data;       /* fallback malloc copy with +SSCM_PAD zero tail */
     size_t framed_data_len;
+    sscm_mutex col_mu;
+    int has_col_mu;
+    sscm_col_map *full_col_map;
+    sscm_col_map *col_cache[SSCM_COL_CACHE_SLOTS];
+    int n_col_cache;
 } CoreStoreObject;
 
 static void CoreStore_dealloc(PyObject *self) {
     CoreStoreObject *so = (CoreStoreObject *)self;
+    sscm_col_map_decref(so->full_col_map);
+    for (int i = 0; i < so->n_col_cache; i++) sscm_col_map_decref(so->col_cache[i]);
+    if (so->has_col_mu) mutex_destroy(&so->col_mu);
     sscm_store_owned_free(&so->ow);
     if (so->has_pinned_buf) PyBuffer_Release(&so->pinned_buf);
     Py_XDECREF(so->pinned_data_obj);
@@ -277,6 +400,10 @@ static PyObject *CoreStore_new(PyTypeObject *subtype, PyObject *args, PyObject *
     so->has_pinned_buf = 0;
     so->owned_data = NULL;
     so->framed_data_len = logical_len;
+    mutex_init(&so->col_mu);
+    so->has_col_mu = 1;
+    so->full_col_map = NULL;
+    so->n_col_cache = 0;
 
     const uint8_t *data_ptr = NULL;
     size_t data_cap = 0u;
@@ -573,6 +700,7 @@ static PyType_Spec CoreStore_spec = {
 typedef struct {
     PyObject_HEAD
     CoreStoreObject *store;
+    sscm_col_map *col_map;
     sscm_view V;
     int64_t *owned_st_rows;
     int32_t *owned_col_of_stored;
@@ -715,11 +843,163 @@ static void CoreView_dealloc(PyObject *self) {
     free(vo->owned_op_args);
     free(vo->owned_op_args2);
     free(vo->owned_c_post_st);
+    sscm_col_map_decref(vo->col_map);
     Py_XDECREF((PyObject *)vo->store);
     PyTypeObject *tp = Py_TYPE(self);
     freefunc tp_free = (freefunc)PyType_GetSlot(tp, Py_tp_free);
     tp_free(self);
     Py_DECREF(tp);
+}
+
+static sscm_col_map *CoreStore_get_or_build_col_map(
+    CoreStoreObject *so, const int64_t *cin, int64_t G_out, int *out_err
+) {
+    const sscm_store *St = &so->St;
+    const int32_t G = St->L.G;
+    const int S = St->L.n_tile_cols;
+    *out_err = 0;
+
+    if (!cin) {
+        mutex_lock(&so->col_mu);
+        if (so->full_col_map) {
+            sscm_col_map *cm = so->full_col_map;
+            atomic_add32(&cm->refs, 1);
+            mutex_unlock(&so->col_mu);
+            return cm;
+        }
+        sscm_col_map *cm = (sscm_col_map *)calloc(1, sizeof(sscm_col_map));
+        if (!cm) { mutex_unlock(&so->col_mu); PyErr_NoMemory(); *out_err = -1; return NULL; }
+        mutex_init(&cm->vec_mu);
+        cm->refs = 2; /* 1 for CoreStore, 1 for caller */
+        cm->n_out_cols = G;
+        cm->is_full_cols = 1;
+        cm->is_monotone_cols = 1;
+        cm->want_mask = (S == 64) ? ~0ULL : ((S > 0) ? ((1ULL << S) - 1ULL) : 0ULL);
+        for (int s = 0; s < S; s++) cm->tile_col_all[s] = 1;
+        so->full_col_map = cm;
+        mutex_unlock(&so->col_mu);
+        return cm;
+    }
+
+    const int cacheable = (G <= SSCM_COL_CACHE_MAX_G && G_out <= SSCM_COL_CACHE_MAX_K);
+    const size_t key_bytes = (size_t)G_out * sizeof(int64_t);
+    uint64_t kh = 0ULL;
+    if (cacheable) {
+        kh = sscm_xxh64(cin, key_bytes, 0ULL);
+        mutex_lock(&so->col_mu);
+        for (int i = 0; i < so->n_col_cache; i++) {
+            sscm_col_map *cand = so->col_cache[i];
+            if (cand->n_out_cols == G_out && cand->key_hash == kh &&
+                (G_out == 0 || memcmp(cand->col_idx_copy, cin, key_bytes) == 0)) {
+                if (i > 0) {
+                    for (int k = i; k > 0; k--) so->col_cache[k] = so->col_cache[k - 1];
+                    so->col_cache[0] = cand;
+                }
+                atomic_add32(&cand->refs, 1);
+                mutex_unlock(&so->col_mu);
+                return cand;
+            }
+        }
+        mutex_unlock(&so->col_mu);
+    }
+
+    int is_identity = (G_out == G);
+    int is_monotone = 1;
+    int64_t prev_src = -1;
+    for (int64_t co = 0; co < G_out; co++) {
+        int64_t src_c = cin[co];
+        if (src_c < 0 || src_c >= G) {
+            PyErr_Format(PyExc_IndexError, "Column index %lld out of bounds for %d columns", (long long)src_c, G);
+            *out_err = -1;
+            return NULL;
+        }
+        if (src_c != co) is_identity = 0;
+        if (src_c <= prev_src) is_monotone = 0;
+        prev_src = src_c;
+    }
+    if (is_identity) return CoreStore_get_or_build_col_map(so, NULL, G, out_err);
+
+    sscm_col_map *cm = (sscm_col_map *)calloc(1, sizeof(sscm_col_map));
+    if (!cm) { PyErr_NoMemory(); *out_err = -1; return NULL; }
+    mutex_init(&cm->vec_mu);
+    cm->refs = 1;
+    cm->key_hash = kh;
+    cm->n_out_cols = G_out;
+    cm->is_full_cols = 0;
+    cm->is_monotone_cols = (uint8_t)is_monotone;
+
+    size_t g_alloc = (size_t)(G > 0 ? G : 1);
+    size_t k_alloc = (size_t)(G_out > 0 ? G_out : 1);
+    cm->col_of_stored = (int32_t *)malloc(sizeof(int32_t) * g_alloc);
+    if (cacheable && G_out > 0) {
+        cm->col_idx_copy = (int64_t *)malloc(key_bytes);
+        if (!cm->col_idx_copy) { sscm_col_map_decref(cm); PyErr_NoMemory(); *out_err = -1; return NULL; }
+        memcpy(cm->col_idx_copy, cin, key_bytes);
+    }
+    if (!cm->col_of_stored) { sscm_col_map_decref(cm); PyErr_NoMemory(); *out_err = -1; return NULL; }
+    for (int32_t sid = 0; sid < G; sid++) cm->col_of_stored[sid] = -1;
+
+    int has_dup = 0;
+    for (int64_t co = 0; co < G_out; co++) {
+        int32_t sid = St->L.stored_of_src[cin[co]];
+        if (cm->col_of_stored[sid] != -1) has_dup = 1;
+        cm->col_of_stored[sid] = (int32_t)co;
+    }
+    if (has_dup) {
+        cm->is_monotone_cols = 0;
+        cm->has_dup_cols = 1;
+        cm->col_dup_ptr = (int64_t *)calloc((size_t)G + 1u, sizeof(int64_t));
+        cm->col_dup_out = (int32_t *)malloc(sizeof(int32_t) * k_alloc);
+        int64_t *cur = (int64_t *)malloc(sizeof(int64_t) * g_alloc);
+        if (!cm->col_dup_ptr || !cm->col_dup_out || !cur) {
+            free(cur);
+            sscm_col_map_decref(cm);
+            PyErr_NoMemory();
+            *out_err = -1;
+            return NULL;
+        }
+        for (int64_t co = 0; co < G_out; co++) cm->col_dup_ptr[St->L.stored_of_src[cin[co]] + 1]++;
+        for (int32_t sid = 0; sid < G; sid++) cm->col_dup_ptr[sid + 1] += cm->col_dup_ptr[sid];
+        memcpy(cur, cm->col_dup_ptr, sizeof(int64_t) * (size_t)G);
+        for (int64_t co = 0; co < G_out; co++) {
+            int32_t sid = St->L.stored_of_src[cin[co]];
+            cm->col_dup_out[cur[sid]++] = (int32_t)co;
+        }
+        free(cur);
+    } else {
+        cm->sid_of_out = (int32_t *)malloc(sizeof(int32_t) * k_alloc);
+        if (!cm->sid_of_out) { sscm_col_map_decref(cm); PyErr_NoMemory(); *out_err = -1; return NULL; }
+        for (int64_t co = 0; co < G_out; co++) cm->sid_of_out[co] = St->L.stored_of_src[cin[co]];
+    }
+
+    uint64_t wmask = 0ULL;
+    for (int s = 0; s < S; s++) {
+        int32_t glo = St->L.tile_col_cuts[s], ghi = St->L.tile_col_cuts[s + 1];
+        int any = 0, all = !has_dup;
+        for (int32_t sid = glo; sid < ghi; sid++) {
+            if (cm->col_of_stored[sid] >= 0) any = 1;
+            else all = 0;
+        }
+        if (any) wmask |= 1ULL << s;
+        cm->tile_col_all[s] = (uint8_t)(any && all);
+    }
+    cm->want_mask = wmask;
+
+    if (cacheable) {
+        mutex_lock(&so->col_mu);
+        atomic_add32(&cm->refs, 1);
+        sscm_col_map *evicted = NULL;
+        if (so->n_col_cache == SSCM_COL_CACHE_SLOTS) {
+            evicted = so->col_cache[SSCM_COL_CACHE_SLOTS - 1];
+        } else {
+            so->n_col_cache++;
+        }
+        for (int k = so->n_col_cache - 1; k > 0; k--) so->col_cache[k] = so->col_cache[k - 1];
+        so->col_cache[0] = cm;
+        mutex_unlock(&so->col_mu);
+        sscm_col_map_decref(evicted);
+    }
+    return cm;
 }
 
 static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds) {
@@ -806,7 +1086,7 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         vo->V.st_rows = vo->owned_st_rows;
     }
 
-    /* 2. Column index mapping (`stored_col -> output_col(s)`, `want_mask`, `tile_col_all`) */
+    /* 2. Column index mapping (`stored_col -> output_col(s)`, `want_mask`, `tile_col_all`, `is_monotone_cols`) */
     const int S = St->L.n_tile_cols;
     if (col_idx_obj == Py_None) {
         if (G_out != G) {
@@ -816,9 +1096,15 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         }
         vo->V.is_full_cols = 1;
         vo->V.has_dup_cols = 0;
+        vo->V.is_monotone_cols = 1;
         vo->V.col_of_stored = NULL;
         vo->V.want_mask = (S == 64) ? ~0ULL : ((S > 0) ? ((1ULL << S) - 1ULL) : 0ULL);
         for (int s = 0; s < S; s++) vo->V.tile_col_all[s] = 1;
+        if (op_codes_obj != Py_None || c_post_obj != Py_None) {
+            int cm_err = 0;
+            vo->col_map = CoreStore_get_or_build_col_map(so, NULL, G, &cm_err);
+            if (cm_err != 0) { Py_DECREF(vo); return NULL; }
+        }
     } else {
         Py_buffer cb;
         int hc = 0;
@@ -826,82 +1112,22 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
             Py_DECREF(vo);
             return NULL;
         }
-        const int64_t *cin = (const int64_t *)cb.buf;
-        int is_identity = (G_out == G);
-        for (int64_t co = 0; co < G_out; co++) {
-            int64_t src_c = cin[co];
-            if (src_c < 0 || src_c >= G) {
-                sscm_rel_buf(&cb, hc);
-                Py_DECREF(vo);
-                PyErr_Format(PyExc_IndexError, "Column index %lld out of bounds for %d columns", (long long)src_c, G);
-                return NULL;
-            }
-            if (src_c != co) is_identity = 0;
+        int cm_err = 0;
+        sscm_col_map *cm = CoreStore_get_or_build_col_map(so, (const int64_t *)cb.buf, G_out, &cm_err);
+        sscm_rel_buf(&cb, hc);
+        if (cm_err != 0) {
+            Py_DECREF(vo);
+            return NULL;
         }
-        if (is_identity) {
-            sscm_rel_buf(&cb, hc);
-            vo->V.is_full_cols = 1;
-            vo->V.has_dup_cols = 0;
-            vo->V.col_of_stored = NULL;
-            vo->V.want_mask = (S == 64) ? ~0ULL : ((S > 0) ? ((1ULL << S) - 1ULL) : 0ULL);
-            for (int s = 0; s < S; s++) vo->V.tile_col_all[s] = 1;
-        } else {
-            size_t g_alloc = (size_t)(G > 0 ? G : 1);
-            vo->owned_col_of_stored = (int32_t *)malloc(sizeof(int32_t) * g_alloc);
-            if (!vo->owned_col_of_stored) {
-                sscm_rel_buf(&cb, hc);
-                Py_DECREF(vo);
-                return PyErr_NoMemory();
-            }
-            for (int32_t sid = 0; sid < G; sid++) vo->owned_col_of_stored[sid] = -1;
-            int has_dup = 0;
-            for (int64_t co = 0; co < G_out; co++) {
-                int32_t sid = St->L.stored_of_src[cin[co]];
-                if (vo->owned_col_of_stored[sid] != -1) has_dup = 1;
-                vo->owned_col_of_stored[sid] = (int32_t)co;
-            }
-            if (has_dup) {
-                vo->owned_col_dup_ptr = (int64_t *)calloc((size_t)G + 1u, sizeof(int64_t));
-                vo->owned_col_dup_out = (int32_t *)malloc(sizeof(int32_t) * (size_t)(G_out > 0 ? G_out : 1));
-                int64_t *cur = (int64_t *)malloc(sizeof(int64_t) * g_alloc);
-                if (!vo->owned_col_dup_ptr || !vo->owned_col_dup_out || !cur) {
-                    free(cur);
-                    sscm_rel_buf(&cb, hc);
-                    Py_DECREF(vo);
-                    return PyErr_NoMemory();
-                }
-                for (int64_t co = 0; co < G_out; co++) {
-                    int32_t sid = St->L.stored_of_src[cin[co]];
-                    vo->owned_col_dup_ptr[sid + 1]++;
-                }
-                for (int32_t sid = 0; sid < G; sid++) vo->owned_col_dup_ptr[sid + 1] += vo->owned_col_dup_ptr[sid];
-                memcpy(cur, vo->owned_col_dup_ptr, sizeof(int64_t) * (size_t)G);
-                for (int64_t co = 0; co < G_out; co++) {
-                    int32_t sid = St->L.stored_of_src[cin[co]];
-                    vo->owned_col_dup_out[cur[sid]++] = (int32_t)co;
-                }
-                free(cur);
-                vo->V.has_dup_cols = 1;
-                vo->V.col_dup_ptr = vo->owned_col_dup_ptr;
-                vo->V.col_dup_out = vo->owned_col_dup_out;
-            }
-            sscm_rel_buf(&cb, hc);
-            vo->V.is_full_cols = 0;
-            vo->V.col_of_stored = vo->owned_col_of_stored;
-
-            uint64_t wmask = 0ULL;
-            for (int s = 0; s < S; s++) {
-                int32_t glo = St->L.tile_col_cuts[s], ghi = St->L.tile_col_cuts[s + 1];
-                int any = 0, all = !has_dup;
-                for (int32_t sid = glo; sid < ghi; sid++) {
-                    if (vo->owned_col_of_stored[sid] >= 0) any = 1;
-                    else all = 0;
-                }
-                if (any) wmask |= 1ULL << s;
-                vo->V.tile_col_all[s] = (uint8_t)(any && all);
-            }
-            vo->V.want_mask = wmask;
-        }
+        vo->col_map = cm;
+        vo->V.is_full_cols = cm->is_full_cols;
+        vo->V.has_dup_cols = cm->has_dup_cols;
+        vo->V.is_monotone_cols = cm->is_monotone_cols;
+        vo->V.col_of_stored = cm->col_of_stored;
+        vo->V.col_dup_ptr = cm->col_dup_ptr;
+        vo->V.col_dup_out = cm->col_dup_out;
+        vo->V.want_mask = cm->want_mask;
+        memcpy(vo->V.tile_col_all, cm->tile_col_all, sizeof(vo->V.tile_col_all));
     }
 
     uint32_t op0_dict_len = 0u;
@@ -982,20 +1208,16 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
                     }
                     const double *vin = (const double *)bv.buf;
                     if (!vo->V.has_dup_cols) {
-                        /* Pre-permute COLMUL vector into stored-column order `[G]` for sequential L1 access! */
-                        double *vst = (double *)calloc((size_t)(G > 0 ? G : 1), sizeof(double));
+                        const double *vst = sscm_col_map_get_st_vec(
+                            vo->col_map, St, vin, G_out, &vo->owned_op_vecs_alloc[i]
+                        );
+                        sscm_rel_buf(&bv, hv);
                         if (!vst) {
-                            sscm_rel_buf(&bv, hv); Py_DECREF(vecs_tup);
+                            Py_DECREF(vecs_tup);
                             sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
                             Py_DECREF(vo);
                             return PyErr_NoMemory();
                         }
-                        for (int32_t sid = 0; sid < G; sid++) {
-                            int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
-                            if (co >= 0) vst[sid] = vin[co];
-                        }
-                        sscm_rel_buf(&bv, hv);
-                        vo->owned_op_vecs_alloc[i] = vst;
                         vo->owned_op_vec_ptrs[i] = vst;
                     } else {
                         static const double zero_col_f64 = 0.0;
@@ -1067,13 +1289,11 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         vo->V.c_post = cptr;
 
         if (!vo->V.has_dup_cols) {
-            vo->owned_c_post_st = (double *)calloc((size_t)(G > 0 ? G : 1), sizeof(double));
-            if (!vo->owned_c_post_st) { Py_DECREF(vo); return PyErr_NoMemory(); }
-            for (int32_t sid = 0; sid < G; sid++) {
-                int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
-                if (co >= 0) vo->owned_c_post_st[sid] = vo->V.c_post[co];
-            }
-            vo->V.c_post_st = vo->owned_c_post_st;
+            const double *cp_st = sscm_col_map_get_st_vec(
+                vo->col_map, St, vo->V.c_post, G_out, &vo->owned_c_post_st
+            );
+            if (!cp_st) { Py_DECREF(vo); return PyErr_NoMemory(); }
+            vo->V.c_post_st = cp_st;
         }
     }
 
@@ -3058,6 +3278,97 @@ done:
     Py_RETURN_NONE;
 }
 
+static PyObject *py_to_csr(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *view_obj = NULL;
+    int nz_only = 0, out_kind = SSCM_OK_F64, nthreads = 1, want_ip64 = 0;
+    long long max_bytes_ll = -1;
+    if (!PyArg_ParseTuple(args, "Opii|pL", &view_obj, &nz_only, &out_kind, &nthreads, &want_ip64, &max_bytes_ll)) {
+        return NULL;
+    }
+    CoreViewObject *vo = NULL;
+    if (sscm_check_view(view_obj, &vo) != 0) return NULL;
+    if (sscm_out_elem_size(out_kind) == 0u) {
+        PyErr_SetString(PyExc_ValueError, "Invalid out_kind");
+        return NULL;
+    }
+
+    int idx_i64 = 0, over_limit = 0;
+    int64_t total_nnz = 0;
+    uint8_t *ip_buf = NULL, *idx_buf = NULL, *dat_buf = NULL;
+    size_t ip_bytes = 0u, idx_bytes = 0u, dat_bytes = 0u;
+    int rc = SSCM_OK;
+
+    SSCM_BEGIN_NOGIL(ts);
+    rc = sscm_to_csr(&vo->store->St, &vo->V, nz_only, out_kind, nthreads, want_ip64, (int64_t)max_bytes_ll,
+                     &idx_i64, &total_nnz, &over_limit,
+                     &ip_buf, &ip_bytes, &idx_buf, &idx_bytes, &dat_buf, &dat_bytes);
+    SSCM_END_NOGIL(ts);
+
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
+    if (over_limit) {
+        Py_INCREF(Py_None);
+        Py_INCREF(Py_None);
+        Py_INCREF(Py_None);
+        return Py_BuildValue("(iLNNN)", idx_i64, (long long)total_nnz, Py_None, Py_None, Py_None);
+    }
+
+    PyObject *sb_ip = SscmBytes_WrapWritable(ip_buf, ip_bytes);
+    PyObject *sb_idx = SscmBytes_WrapWritable(idx_buf, idx_bytes);
+    PyObject *sb_dat = SscmBytes_WrapWritable(dat_buf, dat_bytes);
+    if (!sb_ip || !sb_idx || !sb_dat) {
+        Py_XDECREF(sb_ip);
+        Py_XDECREF(sb_idx);
+        Py_XDECREF(sb_dat);
+        return NULL;
+    }
+    return Py_BuildValue("(iLNNN)", idx_i64, (long long)total_nnz, sb_ip, sb_idx, sb_dat);
+}
+
+static PyObject *py_pack_csr_tokens(PyObject *Py_UNUSED(self), PyObject *args) {
+    long long B_ll = 0, width_ll = 0;
+    PyObject *o_ip = NULL, *o_idx = NULL, *o_dat = NULL, *o_tids = NULL, *o_tvals = NULL, *o_tlens = NULL;
+    if (!PyArg_ParseTuple(args, "LLOOOOOO", &B_ll, &width_ll, &o_ip, &o_idx, &o_dat, &o_tids, &o_tvals, &o_tlens)) {
+        return NULL;
+    }
+    if (B_ll < 0 || width_ll < 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid token batch dimensions");
+        return NULL;
+    }
+    size_t B = (size_t)B_ll, W = (size_t)width_ll;
+    Py_buffer b_ip, b_idx, b_dat, b_tids, b_tvals, b_tlens;
+    int h_ip = 0, h_idx = 0, h_dat = 0, h_tids = 0, h_tvals = 0, h_tlens = 0;
+
+    if (sscm_get_opt_ro_buf(o_ip, &b_ip, &h_ip, (B + 1u) * 8u, "indptr") != 0) goto done;
+    int64_t nnz = ((const int64_t *)b_ip.buf)[B];
+    if (nnz < 0) {
+        PyErr_SetString(PyExc_ValueError, "Negative nnz in indptr");
+        goto done;
+    }
+    if (sscm_get_opt_ro_buf(o_idx, &b_idx, &h_idx, (size_t)nnz * 4u, "indices") != 0 ||
+        sscm_get_opt_ro_buf(o_dat, &b_dat, &h_dat, (size_t)nnz * 4u, "data_f32") != 0 ||
+        sscm_get_opt_rw_buf(o_tids, &b_tids, &h_tids, B * W * 4u, "tok_ids") != 0 ||
+        sscm_get_opt_rw_buf(o_tvals, &b_tvals, &h_tvals, B * W * 4u, "tok_vals") != 0 ||
+        sscm_get_opt_rw_buf(o_tlens, &b_tlens, &h_tlens, B * 4u, "lengths") != 0) {
+        goto done;
+    }
+
+    SSCM_BEGIN_NOGIL(ts);
+    sscm_pack_csr_tokens((int64_t)B, (int64_t)W, (const int64_t *)b_ip.buf,
+                         (const int32_t *)b_idx.buf, (const float *)b_dat.buf,
+                         (int32_t *)b_tids.buf, (float *)b_tvals.buf, (int32_t *)b_tlens.buf);
+    SSCM_END_NOGIL(ts);
+
+done:
+    sscm_rel_buf(&b_ip, h_ip);
+    sscm_rel_buf(&b_idx, h_idx);
+    sscm_rel_buf(&b_dat, h_dat);
+    sscm_rel_buf(&b_tids, h_tids);
+    sscm_rel_buf(&b_tvals, h_tvals);
+    sscm_rel_buf(&b_tlens, h_tlens);
+    if (PyErr_Occurred()) return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyObject *py_to_csc_indptr(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *view_obj = NULL, *o_ip = NULL;
     int nz_only = 0, nthreads = 1;
@@ -3446,8 +3757,10 @@ static PyMethodDef sscm_module_methods[] = {
     {"matmul", py_matmul, METH_VARARGS, "SpMM / SpMV: Y = View @ D."},
     {"matmul_sparse", py_matmul_sparse, METH_VARARGS, "Sparse-RHS SpMM: Y_dense = View @ W_csr."},
     {"rmatmul", py_rmatmul, METH_VARARGS, "Transposed SpMM / SpMV: Z = View.T @ U."},
+    {"to_csr", py_to_csr, METH_VARARGS, "Unified single-pass canonical CSR materializer."},
     {"to_csr_indptr", py_to_csr_indptr, METH_VARARGS, "Compute exact CSR indptr for a CoreView."},
     {"to_csr_fill", py_to_csr_fill, METH_VARARGS, "Populate canonical sorted CSR indices and data."},
+    {"pack_csr_tokens", py_pack_csr_tokens, METH_VARARGS, "Pack CSR batch arrays into padded [B, width] token arrays."},
     {"to_csc_indptr", py_to_csc_indptr, METH_VARARGS, "Compute exact CSC indptr for a CoreView."},
     {"to_csc_fill", py_to_csc_fill, METH_VARARGS, "Populate canonical sorted CSC indices and data."},
     {"to_dense", py_to_dense, METH_VARARGS, "Materialize dense row-major or col-major array."},

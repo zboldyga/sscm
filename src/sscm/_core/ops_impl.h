@@ -217,6 +217,14 @@ static inline int sscm_row_is_strictly_nonzero(const sscm_view *V, sscm_row_lut 
     return sscm_lut_eval_row(lut, V, 1u) != 0.0;
 }
 
+static inline int sscm_tr_share_next(
+    const sscm_store *St, const sscm_view *V, int64_t ro, int64_t r1, int64_t sr
+) {
+    if (ro + 1 >= r1) return 0;
+    int64_t next_tr = sscm_view_stored_row(St, V, ro + 1);
+    return (next_tr >> St->L.tile_row_shift) == (sr >> St->L.tile_row_shift);
+}
+
 /* Forward declarations for Power-of-2 Tile Row (`L.tile_row_shift > 0`) worker kernels in `ops_row_tiles.h` */
 static void sscm_scan_raw_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
@@ -228,7 +236,6 @@ static void sscm_matmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc
 static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_shifted_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_csr_cnt_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_csr_fill_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_csc_win_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 
