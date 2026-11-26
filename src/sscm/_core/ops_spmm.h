@@ -672,7 +672,10 @@ static void sscm_rmm_seg_item(void *vctx, int64_t tid, sscm_scratch *sc) {
         ws_base = (char *)ctx->ws_pool + (size_t)sc->slot * ctx->ws_stride;
     } else {
         ws_heap_raw = (char *)malloc(ctx->ws_stride + 64u);
-        if (!ws_heap_raw) return;
+        if (!ws_heap_raw) {
+            if (sc->job) atomic_claim32(&sc->job->cancel, SSCM_ENOMEM);
+            return;
+        }
         ws_base = (char *)(((uintptr_t)ws_heap_raw + 63u) & ~(uintptr_t)63u);
     }
 
@@ -832,15 +835,14 @@ static int sscm_rmatmul(
         return rc;
     }
 
+    if (St->L.tile_row_shift > 0 && fast_gt1) {
+        return sscm_rmatmul_tr_fast(St, V, U_mat, ldu, ncols, dtype_tag, nt, Z, ldz);
+    }
+
     int n_slots = nt + 2;
     int64_t slot_rows = fast_gt1 ? (int64_t)St->L.G : K_cols;
     if (slot_rows < 1) slot_rows = 1;
     size_t bytes_per_col = (size_t)n_slots * (size_t)slot_rows * elem_sz;
-
-    if (St->L.tile_row_shift > 0 && fast_gt1 && !V->st_rows && !St->row_of_stored &&
-        bytes_per_col * (size_t)ncols > ((size_t)4 << 20)) {
-        return sscm_rmatmul_tr_fast(St, V, U_mat, ldu, ncols, dtype_tag, nt, Z, ldz);
-    }
 
     /* Choose balanced column-panel width `kt_max` so `n_slots * slot_rows * kt_max * elem_sz <= 48 MiB` */
     int kt_cap = (bytes_per_col > 0u) ? (int)(((size_t)48 << 20) / bytes_per_col) : ncols;

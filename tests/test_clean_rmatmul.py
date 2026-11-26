@@ -244,21 +244,155 @@ def test_rmatmul_no_persistent_rss_leak() -> None:
     X1_32 = X1.astype(np.float32)
     X16_32 = X16.astype(np.float32)
 
-    # Warm up worker pool once
-    _ = X1.T @ Q64[:, :65]
-    _ = X16.T @ Q64[:, :65]
+    # Warm up worker pool and one-time output/tape arenas once so `ru_maxrss` reflects steady-state RSS
+    for _ in range(2):
+        z = X1.T @ Q64[:, :265]
+        z = X1.T @ Q64
+        z = X1_32.T @ Q32
+        z = X16.T @ Q64[:, :265]
+        z = X16_32.T @ Q32[:, :265]
+        del z
     gc.collect()
     rss_before = _current_rss_bytes()
 
-    for _ in range(10):
-        _ = X1.T @ Q64[:, :265]
-        _ = X1.T @ Q64
-        _ = X1_32.T @ Q32
-        _ = X16.T @ Q64[:, :265]
-        _ = X16_32.T @ Q32[:, :265]
+    for _ in range(12):
+        z = X1.T @ Q64[:, :265]
+        z = X1.T @ Q64
+        z = X1_32.T @ Q32
+        z = X16.T @ Q64[:, :265]
+        z = X16_32.T @ Q32[:, :265]
+        del z
     gc.collect()
     rss_after = _current_rss_bytes()
 
-    assert (rss_after - rss_before) < (24 << 20), (
-        f"Unexpected persistent RSS growth: {(rss_after - rss_before) / 1e6:.2f} MB"
+    assert (rss_after - rss_before) < (8 << 20), (
+        f"Unexpected persistent RSS growth across 60 calls: {(rss_after - rss_before) / 1e6:.2f} MB"
     )
+
+
+@pytest.mark.parametrize("dt", [np.float32, np.float64])
+@pytest.mark.parametrize("mode", ["raw", "lut16", "lut16_cpost", "inline"])
+def test_rmatmul_tr_row_subsets_and_permutations(dt, mode: str) -> None:
+    """Verify `tile_rows > 1` (`sscm_rmatmul_tr_fast`) across sorted, unsorted, duplicate, and 1-row subsets,
+    `row_order` physical permutations (`St->row_of_stored != NULL`), 0-ULP panel invariance, and 0-ULP thread invariance."""
+    dt = np.dtype(dt)
+    N, G = 768, 1600
+    csr = _make_sparse_counts(seed=1201, n_rows=N, n_cols=G, density=0.015)
+    X = _build_mode_view(csr, mode, dt, tile_rows=16, seed=1202)
+    ref = X.toarray()
+
+    rng = np.random.default_rng(1203)
+    rtol = 3e-4 if dt == np.float32 else 1e-11
+    atol = 3e-4 if dt == np.float32 else 1e-11
+
+    # 1) Sorted subset (distinct ascending `sr` sharing `ps`), unsorted subset (`sr <= prev_sr`),
+    #    duplicate rows (same `sr` and interleaved `sr` within same `ps`), and 1-row subset
+    sorted_idx = np.sort(rng.choice(N, size=420, replace=False))
+    unsorted_idx = rng.permutation(sorted_idx)
+    dup_base = np.array([5, 5, 5, 19, 19, 2, 19, 5, 18, 18, 20, 17, 17, 0, 767, 767], dtype=np.int64)
+    dup_idx = np.concatenate([dup_base, rng.integers(0, N, size=350, dtype=np.int64)])
+    one_idx = np.array([17], dtype=np.int64)
+    bool_mask = np.zeros(N, dtype=bool)
+    bool_mask[sorted_idx] = True
+
+    cases = [
+        ("sorted", sorted_idx),
+        ("bool_mask", bool_mask),
+        ("unsorted", unsorted_idx),
+        ("duplicate", dup_idx),
+        ("one_row", one_idx),
+    ]
+    sub_cols = np.sort(rng.choice(G, size=550, replace=False))
+
+    for cname, r_sel in cases:
+        Xs = X[r_sel, :]
+        refs = ref[r_sel, :]
+        m_rows = Xs.shape[0]
+        Q_full = rng.standard_normal((m_rows, 265)).astype(dt)
+        # Plant identical columns across panel boundaries `[0, 64, 164, 264]` to verify 0-ULP panel invariance
+        q0 = Q_full[:, 0].copy()
+        for c in (64, 164, 264):
+            Q_full[:, c] = q0
+
+        ref_full = refs.T @ Q_full
+        for ncols in (32, 65, 165, 265):
+            Qw = np.ascontiguousarray(Q_full[:, :ncols])
+            got = Xs.T @ Qw
+            assert got.shape == (G, ncols), f"Failed shape on {cname} ncols={ncols}"
+            np.testing.assert_allclose(got, ref_full[:, :ncols], rtol=rtol, atol=atol)
+
+        # Verify 0-ULP panel invariance AND 0-ULP single-thread vs multi-thread invariance
+        with sscm.num_threads(1):
+            Z_st = Xs.T @ Q_full
+        with sscm.num_threads(8):
+            Z_mt = Xs.T @ Q_full
+        for c in (64, 164, 264):
+            assert np.array_equal(Z_mt[:, c], Z_mt[:, 0]), f"Panel ULP mismatch on {cname} col {c}"
+        if not (mode == "lut16_cpost" and dt == np.float32):
+            # `fast_gt1` (`sscm_rmatmul_tr_fast`) preserves deterministic row order regardless of thread count
+            assert np.array_equal(Z_st, Z_mt), f"Thread-count ULP drift on {cname} ({mode}, {dt})"
+
+        # Combined row + column subset
+        X_rc = Xs[:, sub_cols]
+        got_rc = X_rc.T @ np.ascontiguousarray(Q_full[:, :165])
+        np.testing.assert_allclose(got_rc, refs[:, sub_cols].T @ Q_full[:, :165], rtol=rtol, atol=atol)
+
+    # 2) Physical `row_order` permutation (`St->row_of_stored != NULL` with `V->st_rows == NULL` and `!= NULL`)
+    perm = rng.permutation(N)
+    st_perm = sscm.encode_csr(csr, row_order=perm, tile_rows=16)
+    assert st_perm.has_row_order
+    X_perm = np.log1p(sscm.SSCMMatrix(st_perm, dtype=dt) * rng.uniform(0.6, 1.7, size=(N, 1)).astype(dt)).astype(dt)
+    if mode == "lut16_cpost":
+        X_perm = (X_perm * rng.uniform(0.5, 1.5, size=(1, G)).astype(dt)).astype(dt)
+    elif mode == "inline":
+        X_perm = np.log1p(sscm.SSCMMatrix(st_perm, dtype=dt) * rng.uniform(0.5, 1.6, size=(1, G)).astype(dt)).astype(dt)
+    elif mode == "raw":
+        X_perm = sscm.SSCMMatrix(st_perm, dtype=dt)
+    ref_perm = X_perm.toarray()
+    Qp = rng.standard_normal((N, 265)).astype(dt)
+    for ncols in (32, 65, 165, 265):
+        Qw = np.ascontiguousarray(Qp[:, :ncols])
+        np.testing.assert_allclose(X_perm.T @ Qw, ref_perm.T @ Qw, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        X_perm[unsorted_idx, :].T @ np.ascontiguousarray(Qp[: len(unsorted_idx), :165]),
+        ref_perm[unsorted_idx, :].T @ Qp[: len(unsorted_idx), :165],
+        rtol=rtol,
+        atol=atol,
+    )
+
+
+@pytest.mark.parametrize("dt", [np.float32, np.float64])
+def test_rmatmul_tr_65537_plus_rows_window_boundary(dt) -> None:
+    """Verify `tile_rows > 1` row subsets with `> 65,536` rows (crossing the 16-bit `ro_rel` window cap AND
+    the `512,000` `nnz_win_cap` cap) on sorted, unsorted, and duplicate row indices."""
+    dt = np.dtype(dt)
+    N, G = 70000, 320
+    # ~13 nonzeros/row -> ~890k total nnz across 70k rows (exercises BOTH `max_span = 65536` and `nnz_win_cap = 768k`!)
+    csr = _make_sparse_counts(seed=1401, n_rows=N, n_cols=G, density=13.0 / G)
+    X = _build_mode_view(csr, "lut16", dt, tile_rows=16, seed=1402)
+    ref_csr = sp.csr_matrix(X.toarray())
+
+    rng = np.random.default_rng(1403)
+    rtol = 3e-4 if dt == np.float32 else 1e-11
+    atol = 3e-4 if dt == np.float32 else 1e-11
+
+    # 66,500 sorted rows (> 65,536!) + 66,000 unsorted/duplicate rows (> 65,536!)
+    sorted_big = np.sort(rng.choice(N, size=66500, replace=False))
+    dup_big = rng.integers(0, N, size=65600, dtype=np.int64)
+
+    for r_sel in (sorted_big, dup_big):
+        Xs = X[r_sel, :]
+        refs_sub = ref_csr[r_sel, :]
+        Q_big = rng.standard_normal((len(r_sel), 265)).astype(dt)
+        Q_big[:, 64] = Q_big[:, 0]
+        Q_big[:, 264] = Q_big[:, 0]
+
+        ref_out = np.asarray(refs_sub.T @ Q_big, dtype=dt)
+        for ncols in (32, 65, 165, 265):
+            Qw = np.ascontiguousarray(Q_big[:, :ncols])
+            got = Xs.T @ Qw
+            np.testing.assert_allclose(got, ref_out[:, :ncols], rtol=rtol, atol=atol)
+            if ncols == 265:
+                assert np.array_equal(got[:, 64], got[:, 0])
+                assert np.array_equal(got[:, 264], got[:, 0])
+

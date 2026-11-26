@@ -884,5 +884,42 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
     }
 }
 
+static inline void SSCM_SFX(sscm_rmm_tr_acc_panels)(
+    const sscm_store *St, const sscm_view *V,
+    uint32_t glo, uint32_t U, int ncols, int n_panels, int64_t ro_w0,
+    size_t e0, size_t e1, const uint32_t *SSCM_RESTRICT brc, const void *bkt_wv,
+    const void *U_mat, int64_t ldu, void *Z, int64_t ldz,
+    void *ws_base, sscm_scratch *sc
+) {
+    SSCM_SCALAR *SSCM_RESTRICT Zs = (SSCM_SCALAR *)ws_base;
+    const SSCM_SCALAR *SSCM_RESTRICT bwv = (const SSCM_SCALAR *)bkt_wv;
+    for (int p = 0; p < n_panels; p++) {
+        int k0 = (int)(((int64_t)p * ncols) / n_panels);
+        int k1 = (int)(((int64_t)(p + 1) * ncols) / n_panels);
+        int kt = k1 - k0;
+        memset(Zs, 0, (size_t)U * (size_t)kt * sizeof(SSCM_SCALAR));
+        for (size_t e = e0; e < e1; e++) {
+            uint32_t rc = brc[e];
+            int64_t ro = ro_w0 + (int64_t)(rc >> 16);
+            SSCM_SCALAR wv = bwv[e];
+            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)(rc & 0xFFFFu) * (size_t)kt;
+            const SSCM_SCALAR *SSCM_RESTRICT ur = (const SSCM_SCALAR *)U_mat + ro * ldu + k0;
+            SSCM_VEC_LOOP
+            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+            if ((e & 4095u) == 4095u && sscm_job_stop_often(sc)) return;
+        }
+        for (uint32_t id = 0; id < U; id++) {
+            int32_t sid = (int32_t)(glo + id);
+            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+            if (co < 0) continue;
+            SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
+            SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)Z + (int64_t)co * ldz + k0;
+            const SSCM_SCALAR *SSCM_RESTRICT src = Zs + (size_t)id * (size_t)kt;
+            SSCM_VEC_LOOP
+            for (int k = 0; k < kt; k++) dst[k] += src[k] * cm;
+        }
+    }
+}
+
 #undef SSCM_SCALAR
 #undef SSCM_SFX
