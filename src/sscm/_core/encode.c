@@ -2061,9 +2061,13 @@ typedef struct {
     int n_slots;
     uint64_t *slot_gnnz;
     uint64_t *slot_gsum;
+    double *slot_gsumsq;
     uint32_t *slot_max;
     uint64_t *shared_gnnz;
     uint64_t *shared_gsum;
+    double *shared_gsumsq;
+    sscm_mutex sumsq_mu;
+    int has_sumsq_mu;
 } sscm_scan_sub_ctx;
 
 static void sscm_scan_sub_item(void *vctx, int64_t blk, sscm_scratch *sc) {
@@ -2073,6 +2077,15 @@ static void sscm_scan_sub_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int slot = sc->slot;
     uint64_t *gnnz = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gnnz + (size_t)slot * (size_t)G) : NULL;
     uint64_t *gsum = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gsum + (size_t)slot * (size_t)G) : NULL;
+    double *gssq = NULL;
+    if (ctx->shared_gsumsq) {
+        if (ctx->use_slot_hist && slot < ctx->n_slots && ctx->slot_gsumsq) {
+            gssq = ctx->slot_gsumsq + (size_t)slot * (size_t)G;
+        } else if (sc && sc->extra && G > 0) {
+            gssq = (double *)sc->extra;
+            memset(gssq, 0, (size_t)G * sizeof(double));
+        }
+    }
     uint32_t lmax = 0u;
 
     int64_t r0 = blk * ctx->block_rows;
@@ -2100,11 +2113,20 @@ static void sscm_scan_sub_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                     atomic_add64((atomic_i64 *)&ctx->shared_gnnz[sid], 1);
                     atomic_add64((atomic_i64 *)&ctx->shared_gsum[sid], (int64_t)v);
                 }
+                if (gssq) {
+                    double vd = (double)v;
+                    gssq[sid] += vd * vd;
+                }
             }
         }
         if (sscm_job_stop_often(sc)) break;
     }
     if (slot < ctx->n_slots && lmax > ctx->slot_max[slot]) ctx->slot_max[slot] = lmax;
+    if (gssq && !ctx->use_slot_hist && ctx->has_sumsq_mu) {
+        mutex_lock(&ctx->sumsq_mu);
+        for (int32_t g = 0; g < G; g++) ctx->shared_gsumsq[g] += gssq[g];
+        mutex_unlock(&ctx->sumsq_mu);
+    }
 }
 
 static void sscm_scan_sub_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
@@ -2115,6 +2137,15 @@ static void sscm_scan_sub_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int slot = sc->slot;
     uint64_t *gnnz = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gnnz + (size_t)slot * (size_t)G) : NULL;
     uint64_t *gsum = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gsum + (size_t)slot * (size_t)G) : NULL;
+    double *gssq = NULL;
+    if (ctx->shared_gsumsq) {
+        if (ctx->use_slot_hist && slot < ctx->n_slots && ctx->slot_gsumsq) {
+            gssq = ctx->slot_gsumsq + (size_t)slot * (size_t)G;
+        } else if (sc && sc->extra && G > 0) {
+            gssq = (double *)sc->extra;
+            memset(gssq, 0, (size_t)G * sizeof(double));
+        }
+    }
     uint32_t lmax = 0u;
 
     int64_t r0 = blk * ctx->block_rows;
@@ -2143,6 +2174,10 @@ static void sscm_scan_sub_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                         atomic_add64((atomic_i64 *)&ctx->shared_gnnz[sid], 1);
                         atomic_add64((atomic_i64 *)&ctx->shared_gsum[sid], (int64_t)v);
                     }
+                    if (gssq) {
+                        double vd = (double)v;
+                        gssq[sid] += vd * vd;
+                    }
                 }
             }
             if (sscm_job_stop_often(sc)) break;
@@ -2169,12 +2204,21 @@ static void sscm_scan_sub_sr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                     atomic_add64((atomic_i64 *)&ctx->shared_gnnz[sid], 1);
                     atomic_add64((atomic_i64 *)&ctx->shared_gsum[sid], (int64_t)v);
                 }
+                if (gssq) {
+                    double vd = (double)v;
+                    gssq[sid] += vd * vd;
+                }
             }
             if (sscm_job_stop_often(sc)) break;
         }
         sscm_tr_cache_free(&cache);
     }
     if (slot < ctx->n_slots && lmax > ctx->slot_max[slot]) ctx->slot_max[slot] = lmax;
+    if (gssq && !ctx->use_slot_hist && ctx->has_sumsq_mu) {
+        mutex_lock(&ctx->sumsq_mu);
+        for (int32_t g = 0; g < G; g++) ctx->shared_gsumsq[g] += gssq[g];
+        mutex_unlock(&ctx->sumsq_mu);
+    }
 }
 
 static int sscm_scan_store_subset(
@@ -2184,6 +2228,7 @@ static int sscm_scan_store_subset(
     int nthreads,
     uint64_t *out_gnnz_st, /* [OldG], zero-initialized by caller */
     uint64_t *out_gsum_st, /* [OldG], zero-initialized by caller */
+    double *out_gsumsq_st, /* [OldG] or NULL, zero-initialized by caller */
     uint32_t *out_max_val
 ) {
     *out_max_val = 0u;
@@ -2200,7 +2245,8 @@ static int sscm_scan_store_subset(
     int n_slots = nt + 2;
     int32_t G = St->L.G;
     size_t hist_elems = (size_t)n_slots * (size_t)(G > 0 ? G : 1);
-    int use_slot_hist = (G > 0 && hist_elems * sizeof(uint64_t) * 2u <= ((size_t)32 << 20));
+    size_t per_elem_bytes = sizeof(uint64_t) * 2u + (out_gsumsq_st ? sizeof(double) : 0u);
+    int use_slot_hist = (G > 0 && hist_elems * per_elem_bytes <= ((size_t)32 << 20));
 
     sscm_scan_sub_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2214,21 +2260,29 @@ static int sscm_scan_store_subset(
     ctx.n_slots = n_slots;
     ctx.shared_gnnz = out_gnnz_st;
     ctx.shared_gsum = out_gsum_st;
+    ctx.shared_gsumsq = out_gsumsq_st;
     ctx.slot_max = (uint32_t *)calloc((size_t)n_slots, sizeof(uint32_t));
     if (!ctx.slot_max) return SSCM_ENOMEM;
 
+    size_t extra_bytes = 0u;
     if (use_slot_hist) {
         ctx.slot_gnnz = (uint64_t *)calloc(hist_elems, sizeof(uint64_t));
         ctx.slot_gsum = (uint64_t *)calloc(hist_elems, sizeof(uint64_t));
-        if (!ctx.slot_gnnz || !ctx.slot_gsum) {
+        if (out_gsumsq_st) ctx.slot_gsumsq = (double *)calloc(hist_elems, sizeof(double));
+        if (!ctx.slot_gnnz || !ctx.slot_gsum || (out_gsumsq_st && !ctx.slot_gsumsq)) {
             free(ctx.slot_gnnz);
             free(ctx.slot_gsum);
+            free(ctx.slot_gsumsq);
             free(ctx.slot_max);
             return SSCM_ENOMEM;
         }
+    } else if (out_gsumsq_st && G > 0) {
+        mutex_init(&ctx.sumsq_mu);
+        ctx.has_sumsq_mu = 1;
+        extra_bytes = (((size_t)G * sizeof(double)) + 63u) & ~(size_t)63u;
     }
 
-    sscm_scratch_spec spec = {sscm_tile_buf_len(St), 0u};
+    sscm_scratch_spec spec = {sscm_tile_buf_len(St), extra_bytes};
     int rc = sscm_parallel_for(n_blocks, nt, has_row_tiles ? sscm_scan_sub_sr_item : sscm_scan_sub_item, &ctx, &spec);
     if (rc == 0) {
         for (int s = 0; s < n_slots; s++) {
@@ -2240,11 +2294,16 @@ static int sscm_scan_store_subset(
                     out_gnnz_st[g] += gn[g];
                     out_gsum_st[g] += gs[g];
                 }
+                if (out_gsumsq_st && ctx.slot_gsumsq) {
+                    const double *gq = ctx.slot_gsumsq + (size_t)s * (size_t)G;
+                    for (int32_t g = 0; g < G; g++) out_gsumsq_st[g] += gq[g];
+                }
             }
         }
     }
     free(ctx.slot_gnnz);
     free(ctx.slot_gsum);
+    free(ctx.slot_gsumsq);
     free(ctx.slot_max);
     return rc;
 }

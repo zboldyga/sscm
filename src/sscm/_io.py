@@ -696,7 +696,7 @@ def _read_array(grp: Any, name: str, *, row_sel: np.ndarray | slice | None = Non
 
 
 def _write_row_vec(grp: Any, name: str, vec: RowVec) -> None:
-    v = vec if isinstance(vec, DictVec) else _make_row_vec(vec)
+    v = vec.compact() if isinstance(vec, DictVec) and vec.is_view else (vec if isinstance(vec, DictVec) else _make_row_vec(vec))
     if not isinstance(v, DictVec):
         _write_array(grp, name, v)
         return

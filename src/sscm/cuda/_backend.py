@@ -99,24 +99,30 @@ def pack_gpu_pipe_bytes(
     op_vec_ptrs: tuple[int, ...] | list[int] = (),
     op_vec_code_ptrs: tuple[int, ...] | list[int] = (),
     op_vec_kinds: tuple[int, ...] | list[int] = (),
+    op_vec_row_offs: tuple[int, ...] | list[int] = (),
+    op_vec_row_idxs: tuple[int, ...] | list[int] = (),
     r_post_ptr: int = 0,
     r_post_code_ptr: int = 0,
     r_post_kind: int = 0,
+    r_post_row_off: int = 0,
+    r_post_row_idx: int = 0,
     c_post_ptr: int = 0,
     eval_mode: int = 0,
     vt: int = 0,
     per_slot_row: bool = False,
 ) -> np.ndarray:
-    """Pack a 1232-byte `SSCMGpuPipe` struct (`SSCM_MAX_OPS = 32`) into a `uint8[1232]` NumPy buffer."""
+    """Pack a 1760-byte `SSCMGpuPipe` struct (`SSCM_MAX_OPS = 32`) into a `uint8[1760]` NumPy buffer."""
     nops = len(op_codes)
     if nops > 32:
         raise ValueError(f"SSCMGpuPipe supports at most 32 Layer-1 ops, got {nops}")
-    buf = bytearray(1232)
+    buf = bytearray(1760)
     f64_view = np.frombuffer(buf, dtype=np.float64, count=64, offset=0)
     u64_view = np.frombuffer(buf, dtype=np.uint64, count=34, offset=512)
     i32_view = np.frombuffer(buf, dtype=np.int32, count=36, offset=784)
     u64_codes = np.frombuffer(buf, dtype=np.uint64, count=33, offset=928)
     u8_kinds = np.frombuffer(buf, dtype=np.uint8, count=33, offset=1192)
+    i64_roffs = np.frombuffer(buf, dtype=np.int64, count=33, offset=1232)
+    u64_ridxs = np.frombuffer(buf, dtype=np.uint64, count=33, offset=1496)
 
     for i in range(nops):
         f64_view[i] = float(op_args[i])
@@ -127,6 +133,10 @@ def pack_gpu_pipe_bytes(
             u64_codes[i] = int(op_vec_code_ptrs[i])
         if i < len(op_vec_kinds):
             u8_kinds[i] = int(op_vec_kinds[i])
+        if i < len(op_vec_row_offs):
+            i64_roffs[i] = int(op_vec_row_offs[i])
+        if i < len(op_vec_row_idxs):
+            u64_ridxs[i] = int(op_vec_row_idxs[i])
 
     u64_view[32] = int(r_post_ptr)
     u64_view[33] = int(c_post_ptr)
@@ -136,6 +146,8 @@ def pack_gpu_pipe_bytes(
     i32_view[35] = 1 if per_slot_row else 0
     u64_codes[32] = int(r_post_code_ptr)
     u8_kinds[32] = int(r_post_kind)
+    i64_roffs[32] = int(r_post_row_off)
+    u64_ridxs[32] = int(r_post_row_idx)
     return np.frombuffer(bytes(buf), dtype=np.uint8).copy()
 
 

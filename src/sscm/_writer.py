@@ -1088,12 +1088,16 @@ def _compact_store_subset_uncached(
 
     gnnz_old_st = np.zeros(OldG, dtype=np.uint64)
     gsum_old_st = np.zeros(OldG, dtype=np.uint64)
+    gssq_old_st = np.zeros(OldG, dtype=np.float64)
     max_val = int(
-        M.scan_store_subset(store.core, st_rows, M_out, keep_col, want_mask, nt, gnnz_old_st, gsum_old_st)
+        M.scan_store_subset(
+            store.core, st_rows, M_out, keep_col, want_mask, nt, gnnz_old_st, gsum_old_st, gssq_old_st
+        )
     )
 
     new_gnnz = gnnz_old_st[old_st_for_out].astype(np.int64)
     new_gsum = gsum_old_st[old_st_for_out].astype(np.float64)
+    new_gssq = gssq_old_st[old_st_for_out]
 
     # Safe upper bounds on per-row nnz and excess in the subsetted/duplicated view without N-length allocations
     counts_per_old = np.bincount(old_st_for_out, minlength=OldG)
@@ -1115,6 +1119,7 @@ def _compact_store_subset_uncached(
         new_gnnz,
         new_gsum,
         M_out,
+        col_sumsq=new_gssq,
         band=bd,
         RG=rg,
         dense_p=dense_p,
@@ -1412,6 +1417,7 @@ def concat_stores(
     N_u = sum(sh.n_rows for sh in stores)
     union_gnnz = np.zeros(G_u, dtype=np.int64)
     union_gsum = np.zeros(G_u, dtype=np.float64)
+    union_gssq = np.zeros(G_u, dtype=np.float64)
     n_ne_u = 0
     max_row_nnz = 0
     max_val = 0
@@ -1443,16 +1449,19 @@ def concat_stores(
             continue
         gn_st = np.zeros(sh.n_cols, dtype=np.uint64)
         gs_st = np.zeros(sh.n_cols, dtype=np.uint64)
-        mv = int(M.scan_store_subset(sh.core, None, sh.n_rows, keep, want, nt, gn_st, gs_st))
+        gq_st = np.zeros(sh.n_cols, dtype=np.float64)
+        mv = int(M.scan_store_subset(sh.core, None, sh.n_rows, keep, want, nt, gn_st, gs_st, gq_st))
         max_val = max(max_val, mv)
         m = u_of_st >= 0
         union_gnnz[u_of_st[m]] += gn_st[m].astype(np.int64)
         union_gsum[u_of_st[m]] += gs_st[m].astype(np.float64)
+        union_gssq[u_of_st[m]] += gq_st[m]
 
     dst_lay = plan_layout(
         union_gnnz,
         union_gsum,
         N_u,
+        col_sumsq=union_gssq,
         band=band,
         RG=RG,
         dense_p=dense_p,
@@ -1474,6 +1483,7 @@ def concat_stores(
             union_gnnz,
             union_gsum,
             N_u,
+            col_sumsq=union_gssq,
             band=band,
             RG=RG,
             dense_p=dense_p,

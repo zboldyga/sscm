@@ -24,7 +24,7 @@ from ._writer import (
     save_store,
     slice_store_rows,
 )
-from .linalg import PCAResult, pca
+from .linalg import PCAResult, morans_i, pca, spatial_lag, spgemm
 
 __all__ = [
     "__version__",
@@ -41,6 +41,9 @@ __all__ = [
     "PerformanceReport",
     "PCAResult",
     "pca",
+    "spgemm",
+    "spatial_lag",
+    "morans_i",
     "linalg",
     "scverse",
     "cuda",

@@ -374,6 +374,10 @@ static inline void sscm_lut_init(sscm_row_lut *L, const sscm_view *V, int64_t ro
         sscm_lut_init_from_w1_code(L, V, ro, c);
         return;
     }
+    if (SSCM_LIKELY(V->w1_row != NULL)) {
+        sscm_lut_init_with_w1(L, V, ro, V->w1_row[ro]);
+        return;
+    }
     sscm_lut_setup_params(L, V, ro);
     L->lut[0] = 0.0;
     double w1 = sscm_lut_compute_miss(L, V, 1u);

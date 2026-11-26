@@ -233,6 +233,10 @@ static void sscm_topn_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc);
 static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_matmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_spgemm_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_rmatmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_rspgemm_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static void sscm_moran_sp_extract_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static int sscm_rmatmul_tr_fast(
     const sscm_store *St, const sscm_view *V,
