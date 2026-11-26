@@ -359,12 +359,9 @@ def test_wide_tile_rows_planner_width_cap_overhead_and_roundtrip(
     assert st_capped.n_tile_cols >= 2
     assert max(st_capped.tile_cols) <= max(32_768, -(-n_cols // 2))
 
-    # Compare bits/nnz against uncapped (`max_tile_span = n_cols`) layout
+    # Compare bits/nnz against both `max_tile_span = n_cols` and 1-tile (`max_tile_cols = 1`) stores
     gnnz = np.bincount(csr.indices, minlength=n_cols).astype(np.int64)
     gsum = np.bincount(csr.indices, weights=csr.data.astype(np.float64), minlength=n_cols)
-    lay_uncapped = plan_layout(gnnz, gsum, n_rows, tile_rows=tile_rows, max_tile_span=n_cols)
-    # Encode with uncapped layout via `max_tile_span=n_cols`? Note `max_tile_span=n_cols` gives `span_cap = n_cols`!
-    orig_pl = _io_mod.Layout  # keep module clean; encode via temporary plan_layout wrapper
     import sscm._writer as _wr
 
     orig_wr_plan = _wr.plan_layout
@@ -373,11 +370,13 @@ def test_wide_tile_rows_planner_width_cap_overhead_and_roundtrip(
         st_uncapped = sscm.encode_csr(csr, tile_rows=tile_rows)
     finally:
         _wr.plan_layout = orig_wr_plan
-    _ = orig_pl, lay_uncapped
+    st_single = sscm.encode_csr(csr, tile_rows=tile_rows, max_tile_cols=1)
 
     bpn_capped = 8.0 * st_capped.data_bytes / csr.nnz
     bpn_uncapped = 8.0 * st_uncapped.data_bytes / csr.nnz
+    bpn_single = 8.0 * st_single.data_bytes / csr.nnz
     assert bpn_capped - bpn_uncapped < 0.02, f"Expected < 0.02 bits/nnz delta, got {bpn_capped - bpn_uncapped:+.4f}"
+    assert bpn_capped - bpn_single < 0.02, f"Expected < 0.02 bits/nnz vs 1-tile, got {bpn_capped - bpn_single:+.4f}"
 
     # Bit-exact full & selective column roundtrip
     X = sscm.SSCMMatrix(st_capped, dtype=np.uint32)
@@ -386,9 +385,24 @@ def test_wide_tile_rows_planner_width_cap_overhead_and_roundtrip(
     np.testing.assert_array_equal(X[:, markers].tocsc().toarray(), csr[:, markers].toarray())
     np.testing.assert_array_equal(X[:, markers].toarray(), csr[:, markers].toarray())
 
-    # Verify zero change when `Gnz < 32,768` or `tile_rows == 1`
+    # Ultra-sparse guardrail: zero forced splits when Tile Row expected nnz <= _TR_SPLIT_NNZ_FLOOR,
+    # both for transcriptomic (`G = 20k..26k`, e.g. `stereo` / `visiumhd_2um` / `crispr_grna`) AND
+    # supra-transcriptomic (`G = 80,000 > 32,768` at ~3.2 nnz/row, `tile_rows = 64` -> ~205 nnz/Tile-Row)!
     gnnz_small = gnnz[:20_000]
     gsum_small = gsum[:20_000]
     lay_sm_auto = plan_layout(gnnz_small, gsum_small, n_rows, tile_rows=16)
     lay_sm_ref = plan_layout(gnnz_small, gsum_small, n_rows, tile_rows=16, max_tile_span=20_000)
     np.testing.assert_array_equal(lay_sm_auto.tile_col_cuts, lay_sm_ref.tile_col_cuts)
+
+    if tile_rows == 64:
+        g_us = 80_000
+        ranks_us = np.arange(1, g_us + 1, dtype=np.float64)
+        gnnz_us = np.maximum(1, np.rint(520_000.0 * ((ranks_us + 25.0) ** -1.15) / np.sum((ranks_us + 25.0) ** -1.15))).astype(
+            np.int64
+        )
+        # Scale total nnz to ~3.2 nnz/row over 262,144 rows (`m_rec ~ 205 <= 640`)
+        gnnz_us = np.maximum(1, (gnnz_us * (262_144 * 3) // max(1, int(gnnz_us.sum())))).astype(np.int64)
+        gsum_us = (gnnz_us * 1.4).astype(np.float64)
+        lay_us_auto = plan_layout(gnnz_us, gsum_us, 262_144, tile_rows=64)
+        lay_us_ref = plan_layout(gnnz_us, gsum_us, 262_144, tile_rows=64, max_tile_span=g_us)
+        np.testing.assert_array_equal(lay_us_auto.tile_col_cuts, lay_us_ref.tile_col_cuts)
