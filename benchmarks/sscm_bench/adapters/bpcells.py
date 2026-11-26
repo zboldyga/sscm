@@ -579,7 +579,12 @@ class BPCellsAdapter(SystemAdapter):
                 )
 
             rows = params["rows"]
-            is_norm_hvg = op_name in ("subset.cluster_norm_hvg", "subset.perturbation_norm_hvg", "subset.all_obs_norm_hvg")
+            is_norm_hvg = op_name in (
+                "subset.cluster_norm_hvg",
+                "subset.perturbation_norm_hvg",
+                "subset.random_10k_norm_hvg",
+                "subset.all_obs_norm_hvg",
+            )
             cols = bundle.hvg_indices if is_norm_hvg else None
             m_mode: Literal["raw", "norm"] = "norm" if is_norm_hvg else "raw"
             out_d, el, cu, how, _ = br.run_timed(
@@ -796,6 +801,15 @@ class BPCellsAdapter(SystemAdapter):
 
         if op_name == "linalg.spmm_left_all_64":
             out_d, el, cu, how, _ = br.run_timed("rmatmul", {"u": bundle.U_all_64.astype(np.float64), "genes": None})
+            return AdapterCallResult(
+                output=SpMMOutput(result=out_d["z"], orientation="left"),
+                impl_detail=how,
+                override_elapsed_s=el,
+                override_cpu_s=cu,
+            )
+
+        if op_name == "linalg.spmm_left_all_192":
+            out_d, el, cu, how, _ = br.run_timed("rmatmul", {"u": bundle.U_all_192.astype(np.float64), "genes": None})
             return AdapterCallResult(
                 output=SpMMOutput(result=out_d["z"], orientation="left"),
                 impl_detail=how,

@@ -23,20 +23,22 @@ from sscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather  # no
 from sscm_bench.data import DatasetBundle, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle  # noqa: E402
 from sscm_bench.entropy import compute_entropy_floor, measure_archival_containers  # noqa: E402
 from sscm_bench.measure import PeakRSSMonitor  # noqa: E402
-from sscm_bench.registry import FAMILIES, OPERATIONS, filter_operations  # noqa: E402
+from sscm_bench.registry import FAMILIES, OPERATIONS, SUITE_PRESETS, filter_operations  # noqa: E402
 from sscm_bench.report import compile_summary  # noqa: E402
-from sscm_bench.runner import BenchmarkConfig, run_benchmark  # noqa: E402
+from sscm_bench.runner import BenchmarkConfig, evaluate_guardrails, run_benchmark  # noqa: E402
 
-EXPECTED_67_OPERATIONS = {
+EXPECTED_73_OPERATIONS = {
     # storage
     "storage.ingest_chunks",
     "storage.footprint_and_open",
     "storage.materialize_normalized",
+    "storage.convert_h5ad",
     # batch
     "batch.epoch_hvg_256",
     "batch.epoch_all_4096",
     "batch.perturbation_sets",
     "batch.paired_multimodal",
+    "batch.tokens_256",
     # subset
     "subset.sample_block",
     "subset.cluster_raw",
@@ -45,6 +47,7 @@ EXPECTED_67_OPERATIONS = {
     "subset.perturbation_norm_hvg",
     "subset.random_4096",
     "subset.random_1000",
+    "subset.random_10k_norm_hvg",
     "subset.all_perturbations_sweep",
     "subset.all_obs_norm_hvg",
     # gpu_loader & gpu_train
@@ -61,6 +64,7 @@ EXPECTED_67_OPERATIONS = {
     "curation.shuffle_subset_80pct",
     "curation.concat_8_shards_union",
     "curation.sort_by_condition",
+    "curation.view_and_compact_hvg",
     # stats
     "stats.subset_0p1pct_raw",
     "stats.subset_0p1pct_norm",
@@ -74,9 +78,11 @@ EXPECTED_67_OPERATIONS = {
     # linalg
     "linalg.spmm_right_all_64",
     "linalg.spmm_left_all_64",
+    "linalg.spmm_left_all_192",
     "linalg.spmm_left_subset_0p1pct",
     "linalg.spmm_left_subset_cluster",
     "linalg.pca_hvg_50",
+    "linalg.pca_wide_150",
     "linalg.pathway_scores_512",
     "linalg.feature_rollup_sparse",
     "linalg.spatial_morans_i",
@@ -110,10 +116,12 @@ EXPECTED_67_OPERATIONS = {
 
 
 def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.CaptureFixture[str]) -> None:
-    assert set(OPERATIONS.keys()) == EXPECTED_67_OPERATIONS
+    assert set(OPERATIONS.keys()) == EXPECTED_73_OPERATIONS
     for name, spec in OPERATIONS.items():
         assert "." in name
         assert spec.family in FAMILIES
+    for preset_ops in SUITE_PRESETS.values():
+        assert set(preset_ops).issubset(EXPECTED_73_OPERATIONS)
 
     # Glob & tier filtering
     batch_and_pca = filter_operations(ops="batch.*,linalg.pca_hvg_50")
@@ -122,6 +130,7 @@ def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.Capture
         "batch.epoch_all_4096",
         "batch.perturbation_sets",
         "batch.paired_multimodal",
+        "batch.tokens_256",
         "linalg.pca_hvg_50",
     ]
     diag_only = filter_operations(tiers="diagnostic")
@@ -307,26 +316,36 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     bad = [r for r in recs if r["status"] in ("verify_failed", "error", "oom")]
     assert bad == [], f"Unexpected benchmark failures: {bad[:3]}"
 
-    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 58 CPU ops with `verified == True`!
+    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 64 CPU ops with `verified == True`!
     full_systems = [s for s in python_systems if s != "csr-gather"]
     for sys_name in full_systems:
         ok_sys = [r for r in recs if r["system"] == sys_name and r["status"] == "ok"]
-        assert len(ok_sys) == 58, f"Expected 58 ok CPU ops for {sys_name}, got {len(ok_sys)}"
+        assert len(ok_sys) == 64, f"Expected 64 ok CPU ops for {sys_name}, got {len(ok_sys)}"
         assert all(r["verified"] is True for r in ok_sys), f"Unverified op in {sys_name}"
 
-    # `csr-gather` must pass storage(3) + batch(4) + subset(9) + transforms.*_batch_hvg(2) + diagnostic.random_1pct_rows(1) = 19 ops, rest `unsupported`
+    # `csr-gather` must pass storage_lifecycle(3) + batch(5) + subset(10) + transforms.*_batch_hvg(2) + diagnostic.random_1pct_rows(1) = 21 ops
     gather_ok = [r for r in recs if r["system"] == "csr-gather" and r["status"] == "ok"]
-    assert len(gather_ok) == 19
+    assert len(gather_ok) == 21
     assert all(r["verified"] is True for r in gather_ok)
 
-    # Check derived ratios (`ratio_to_csr_mem`, `subset_vs_full_time_ratio`, `right_over_left_symmetry_ratio`, `norm_over_raw_spmm_ratio`, PCA `subspace_min_cosine`)
+    # Check derived ratios, native C11 SpGEMM/Moran's I execution_kind, memory telemetry, and guardrails!
     by_key = {(r["system"], r["operation"]): r for r in recs if r["mode"] == "warm"}
+    for sscm_sys in ("sscm-h5ad", "sscm-zarr"):
+        assert by_key[(sscm_sys, "linalg.feature_rollup_sparse")]["execution_kind"] == "native"
+        assert by_key[(sscm_sys, "linalg.spatial_morans_i")]["execution_kind"] == "native"
+        assert by_key[(sscm_sys, "storage.footprint_and_open")]["guardrail_passed"] is True
+        assert by_key[(sscm_sys, "storage.footprint_and_open")]["metrics"]["sscm_c_heap_bytes"] == 0
+        assert by_key[(sscm_sys, "curation.view_and_compact_hvg")]["guardrail_passed"] is True
+        assert by_key[(sscm_sys, "de.wilcoxon_cluster_vs_rest")]["guardrail_passed"] is True
+        assert "retained_rss_mb" in by_key[(sscm_sys, "linalg.spmm_left_all_192")]
     for sys_name in ("sscm-h5ad", "sscm-zarr", "csr-h5ad", "csc-h5ad"):
         assert by_key[(sys_name, "batch.epoch_hvg_256")]["ratio_to_csr_mem"] > 0.0
         assert by_key[(sys_name, "stats.subset_0p1pct_norm")]["metrics"]["subset_vs_full_time_ratio"] > 0.0
+        assert by_key[(sys_name, "linalg.spmm_left_all_192")]["metrics"]["wide_192_over_64_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["right_over_left_symmetry_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["norm_over_raw_spmm_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.pca_hvg_50")]["metrics"]["subspace_min_cosine"] >= 0.999
+        assert by_key[(sys_name, "linalg.pca_wide_150")]["metrics"]["subspace_min_cosine"] >= 0.999
         assert by_key[(sys_name, "transforms.tfidf_pca_50")]["metrics"]["subspace_min_cosine"] >= 0.999
     for sscm_sys in ("sscm-h5ad", "sscm-zarr"):
         assert by_key[(sscm_sys, "linalg.feature_rollup_sparse")]["execution_kind"] == "native"
@@ -677,3 +696,123 @@ def test_gpu_emu_pipe_cache_token_truncation_and_h5ad_concurrent_read(tmp_path: 
             assert got_batches[0].shape == (32, len(hvg))
         finally:
             ds_h5.close()
+
+
+def test_subcellular_tile_rows_archetype_cohort_presets_and_guardrail_violations(tmp_path: Path) -> None:
+    """Verify 5-modality `make-cohort` (`subcellular` `tile_rows > 1`), `--preset guardrails/quick`,
+    and `evaluate_guardrails` + `compile_summary` pass/fail detection.
+    """
+    cohort_dir = tmp_path / "cohort_mini"
+    assert (
+        bench_cli_main(
+            [
+                "make-cohort",
+                "--out",
+                str(cohort_dir),
+                "--scale",
+                "mini",
+                "--modalities",
+                "atlas,subcellular",
+            ]
+        )
+        == 0
+    )
+    b_sub = DatasetBundle.load(cohort_dir / "subcellular")
+    assert b_sub.modality == "subcellular"
+    assert b_sub.n_obs == 2048 and b_sub.n_vars == 2048
+
+    res_json = tmp_path / "cohort_guardrails.json"
+    assert (
+        bench_cli_main(
+            [
+                "run",
+                "--datasets",
+                str(cohort_dir / "atlas"),
+                str(cohort_dir / "subcellular"),
+                "--systems",
+                "csr-mem,sscm-h5ad",
+                "--preset",
+                "guardrails",
+                "--no-gpu",
+                "--threads",
+                "2",
+                "--out",
+                str(res_json),
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(res_json.read_text(encoding="utf-8"))
+    recs = payload["records"]
+    fp_sub = next(
+        r
+        for r in recs
+        if r["dataset"] == b_sub.name and r["system"] == "sscm-h5ad" and r["operation"] == "storage.footprint_and_open"
+    )
+    assert fp_sub["metrics"]["sscm_tile_rows"] >= 16, f"Expected tile_rows >= 16 on subcellular, got {fp_sub['metrics']}"
+    assert fp_sub["metrics"]["sscm_c_heap_bytes"] == 0
+    assert fp_sub["guardrail_passed"] is True
+
+    md_pass, _ = compile_summary([res_json])
+    assert "**Overall Guardrail Status:** **PASS**" in md_pass
+    assert "tile_rows=" in md_pass
+
+    # Unit-test explicit guardrail failures (`Disk != RAM` inflation, `convert_h5ad` peak CSR blowout,
+    # `wilcoxon` arena leak, and `view_and_compact_hvg` bloated compaction) + report failure rendering!
+    ok_fp, _ = evaluate_guardrails(
+        OPERATIONS["storage.footprint_and_open"],
+        sys_name="sscm-h5ad",
+        mode="warm",
+        n_obs=2048,
+        median_s=0.01,
+        peak_working_mb=0.0,
+        extra_metrics={"sscm_ram_to_disk_ratio": 1.65, "sscm_c_heap_ratio": 0.65},
+    )
+    assert ok_fp is False
+
+    ok_conv, _ = evaluate_guardrails(
+        OPERATIONS["storage.convert_h5ad"],
+        sys_name="sscm-h5ad",
+        mode="warm",
+        n_obs=50_000,
+        median_s=0.5,
+        peak_working_mb=90.0,
+        extra_metrics={"raw_csr_bytes": 64 << 20},
+    )
+    assert ok_conv is False
+
+    ok_wcx, _ = evaluate_guardrails(
+        OPERATIONS["de.wilcoxon_cluster_vs_rest"],
+        sys_name="sscm-h5ad",
+        mode="warm",
+        n_obs=50_000,
+        median_s=0.5,
+        peak_working_mb=50.0,
+        retained_rss_mb=10.0,
+        extra_metrics={"sscm_pool_arena_mb": 160.0},
+    )
+    assert ok_wcx is False
+
+    ok_vc, _ = evaluate_guardrails(
+        OPERATIONS["curation.view_and_compact_hvg"],
+        sys_name="sscm-h5ad",
+        mode="warm",
+        n_obs=2048,
+        median_s=0.05,
+        peak_working_mb=2.0,
+        extra_metrics={"sscm_view_latency_ms": 0.2, "sscm_compacted_to_parent_ratio": 0.85},
+    )
+    assert ok_vc is False
+
+    # Inject a simulated guardrail failure into JSON and verify `compile_summary` flags FAIL prominently
+    bad_payload = dict(payload)
+    bad_recs = [dict(r) for r in recs]
+    bad_recs[0]["guardrail_passed"] = False
+    bad_recs[0]["guardrail_detail"] = "ram/disk=1.650<=1.05"
+    bad_payload["records"] = bad_recs
+    bad_json = tmp_path / "bad_guardrail.json"
+    bad_json.write_text(json.dumps(bad_payload), encoding="utf-8")
+    md_fail, _ = compile_summary([bad_json])
+    assert "**Overall Guardrail Status:** **FAIL**" in md_fail
+    assert "[GUARDRAIL FAIL]" in md_fail
+    assert "Failed Guardrail Detail" in md_fail

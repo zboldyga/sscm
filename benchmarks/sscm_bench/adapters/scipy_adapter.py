@@ -667,6 +667,12 @@ class _SciPyAnnDataBase(SystemAdapter):
             if self.adata_raw is None:
                 self.adata_raw = self._read_adata_container(self._raw_container_path(self.store_dir), self.bundle)
             return
+        if op_name == "curation.view_and_compact_hvg":
+            if self._is_large_scale:
+                self.adata_raw = None
+            if self.adata_norm is None:
+                self.adata_norm = self._read_adata_container(self._norm_container_path(self.store_dir), self.bundle)
+            return
         if op_name.startswith("curation."):
             if self._is_large_scale:
                 self.adata_raw = None
@@ -900,7 +906,133 @@ class _SciPyAnnDataBase(SystemAdapter):
                 deadline_s=deadline_s,
             )
 
+        # ---- storage.convert_h5ad ----
+        if op_name == "storage.convert_h5ad":
+            src_h5ad: Path = params["src_h5ad"]
+            out_dir_cv: Path = params["out_dir"]
+            out_dir_cv.mkdir(parents=True, exist_ok=True)
+            ext_cv = "npy" if self.storage_backend == "mem" else self.storage_backend
+            dst_cv = out_dir_cv / f"converted.{ext_cv}"
+
+            def _iter_src_chunks():
+                with h5py.File(src_h5ad, "r") as fin:
+                    sd = ad.io.sparse_dataset(fin["X"])
+                    for r0 in range(0, bundle.n_obs, 10_000):
+                        yield sp.csr_matrix(sd[r0 : min(bundle.n_obs, r0 + 10_000)])
+
+            t0 = time.perf_counter()
+            if self.sparse_fmt == "csr":
+                mat_cv: sp.csr_matrix | sp.csc_matrix = csr_chunks_to_csr_preallocated(
+                    _iter_src_chunks(), bundle.n_obs, bundle.n_vars, total_nnz_hint=bundle.nnz
+                )
+            else:
+                mat_cv = csr_chunks_to_csc_preallocated(_iter_src_chunks, bundle.n_obs, bundle.n_vars)
+            with h5py.File(src_h5ad, "r") as fin:
+                obs_cv = ad.io.read_elem(fin["obs"])
+                var_cv = ad.io.read_elem(fin["var"])
+            self._write_adata_container(ad.AnnData(X=mat_cv, obs=obs_cv, var=var_cv), dst_cv)
+            el_cv = time.perf_counter() - t0
+            nnz_cv = int(mat_cv.nnz)
+            del mat_cv
+
+            samp_idx = np.linspace(0, bundle.n_obs - 1, min(16, bundle.n_obs), dtype=np.int64)
+            if self.storage_backend == "mem":
+                samp_csr = sp.csr_matrix(self._load_npy_sparse(dst_cv, (bundle.n_obs, bundle.n_vars))[samp_idx])
+            elif self.storage_backend == "h5ad":
+                with h5py.File(dst_cv, "r") as f_chk:
+                    samp_csr = sp.csr_matrix(ad.io.sparse_dataset(f_chk["X"])[samp_idx])
+            else:
+                zg_chk = zarr.open_group(str(dst_cv), mode="r")
+                samp_csr = sp.csr_matrix(ad.io.sparse_dataset(zg_chk["X"])[samp_idx])
+
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_cv,
+                    bytes_written=path_total_bytes(dst_cv),
+                    n_rows=bundle.n_obs,
+                    n_cols=bundle.n_vars,
+                    nnz=nnz_cv,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                ),
+                impl_detail=f"chunked h5ad -> {self.sparse_fmt.upper()} ({self.storage_backend}) + fsync",
+                override_elapsed_s=el_cv,
+                extra_metrics={"raw_csr_bytes": int(params.get("raw_csr_bytes", 0))},
+            )
+
         # ---- batch.* ----
+        if op_name == "batch.tokens_256":
+            batch_rows_tok: list[np.ndarray] = params["batches"]
+
+            def _pack_scipy_tokens(csr_b: sp.csr_matrix) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                B = int(csr_b.shape[0])
+                ip = csr_b.indptr
+                lens = (ip[1:] - ip[:-1]).astype(np.int32)
+                width = max(int(lens.max(initial=0)), 1)
+                t_ids = np.full((B, width), -1, dtype=np.int32)
+                t_vals = np.zeros((B, width), dtype=np.float32)
+                idx32 = csr_b.indices.astype(np.int32, copy=False)
+                dat32 = csr_b.data.astype(np.float32, copy=False)
+                for b_i in range(B):
+                    L = int(lens[b_i])
+                    if L > 0:
+                        s0 = int(ip[b_i])
+                        t_ids[b_i, :L] = idx32[s0 : s0 + L]
+                        t_vals[b_i, :L] = dat32[s0 : s0 + L]
+                return t_ids, t_vals, lens
+
+            sums_tok: list[float] = []
+            samp_tok: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+            t0 = time.perf_counter()
+            partial_tok = False
+            for bi, br in enumerate(batch_rows_tok):
+                if self.gather_only:
+                    sub_c = gather_csr_rows(self._get_loaded_adata("norm").X, br, cols=None, threads=self.threads)
+                else:
+                    sub_c = self._slice_partial_rows(br, mode="norm", cols=None)
+                ids_t, vals_t, lens_t = _pack_scipy_tokens(sub_c)
+                sums_tok.append(float(vals_t.sum(dtype=np.float64)))
+                if bi == 0:
+                    samp_tok = (ids_t, vals_t, lens_t)
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial_tok = True
+                    break
+            consumer_tok = time.perf_counter() - t0
+
+            prod_tok: float | None = None
+            if not self._cold_mode_active and not partial_tok:
+                tp0 = time.perf_counter()
+                for br in batch_rows_tok:
+                    sub_p = (
+                        gather_csr_rows(self._get_loaded_adata("norm").X, br, cols=None, threads=self.threads)
+                        if self.gather_only
+                        else self._slice_partial_rows(br, mode="norm", cols=None)
+                    )
+                    _ = _pack_scipy_tokens(sub_p)
+                prod_tok = time.perf_counter() - tp0
+
+            how_tok = (
+                "C11 pthread CSR gather + NumPy token pad"
+                if self.gather_only
+                else f"{self.storage_backend} {self.sparse_fmt.upper()} slice + NumPy token pad"
+            )
+            return AdapterCallResult(
+                output=BatchStreamOutput(
+                    batch_rows=batch_rows_tok[: len(sums_tok)],
+                    batch_sums=np.array(sums_tok, dtype=np.float64),
+                    sample_batch_idx=0,
+                    sample_batch_csr=None,
+                    sample_tokens=samp_tok,
+                    completed_batches=len(sums_tok),
+                    total_batches=len(batch_rows_tok),
+                    partial=partial_tok,
+                    producer_time_s=prod_tok,
+                ),
+                execution_kind="non_native",
+                impl_detail=how_tok,
+                override_elapsed_s=consumer_tok,
+            )
+
         if op_name == "batch.paired_multimodal":
             batch_rows_p: list[np.ndarray] = params["batches"]
             cols_p = bundle.hvg_indices
@@ -1079,7 +1211,12 @@ class _SciPyAnnDataBase(SystemAdapter):
 
         if op_name.startswith("subset.") or op_name == "diagnostic.random_1pct_rows":
             rows = params["rows"]
-            is_norm_hvg = op_name in ("subset.cluster_norm_hvg", "subset.perturbation_norm_hvg", "subset.all_obs_norm_hvg")
+            is_norm_hvg = op_name in (
+                "subset.cluster_norm_hvg",
+                "subset.perturbation_norm_hvg",
+                "subset.random_10k_norm_hvg",
+                "subset.all_obs_norm_hvg",
+            )
             cols = bundle.hvg_indices if is_norm_hvg else None
             m_mode_s: Literal["raw", "norm"] = "norm" if is_norm_hvg else "raw"
             if op_name == "subset.all_obs_norm_hvg" and not self.gather_only:
@@ -1319,6 +1456,60 @@ class _SciPyAnnDataBase(SystemAdapter):
                 override_elapsed_s=el_s,
             )
 
+        if op_name == "curation.view_and_compact_hvg":
+            rows_vc: np.ndarray = params["rows"]
+            cols_vc = bundle.hvg_indices
+            out_dir_vc: Path = params["out_dir"]
+            out_dir_vc.mkdir(parents=True, exist_ok=True)
+            ext_vc = "npy" if self.storage_backend == "mem" else self.storage_backend
+            dst_vc = out_dir_vc / f"compacted_hvg.{ext_vc}"
+
+            a_nrm = self._get_loaded_adata("norm")
+            t0 = time.perf_counter()
+            t_v0 = time.perf_counter()
+            sub_view = a_nrm[rows_vc, cols_vc]
+            view_ms = (time.perf_counter() - t_v0) * 1e3
+            a_comp = sub_view.copy()
+            if hasattr(a_comp.X, "sort_indices"):
+                a_comp.X.sort_indices()
+            self._write_adata_container(a_comp, dst_vc)
+            el_vc = time.perf_counter() - t0
+
+            parent_ram = int(a_nrm.X.data.nbytes + a_nrm.X.indices.nbytes + a_nrm.X.indptr.nbytes)
+            comp_ram = int(a_comp.X.data.nbytes + a_comp.X.indices.nbytes + a_comp.X.indptr.nbytes)
+            nnz_vc = int(a_comp.X.nnz)
+            del a_comp
+
+            samp_idx = np.linspace(0, len(rows_vc) - 1, min(16, len(rows_vc)), dtype=np.int64)
+            if self.storage_backend == "mem":
+                samp_csr = sp.csr_matrix(self._load_npy_sparse(dst_vc, (len(rows_vc), len(cols_vc)))[samp_idx])
+            elif self.storage_backend == "h5ad":
+                with h5py.File(dst_vc, "r") as f_chk:
+                    samp_csr = sp.csr_matrix(ad.io.sparse_dataset(f_chk["X"])[samp_idx])
+            else:
+                zg_chk = zarr.open_group(str(dst_vc), mode="r")
+                samp_csr = sp.csr_matrix(ad.io.sparse_dataset(zg_chk["X"])[samp_idx])
+
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_vc,
+                    bytes_written=path_total_bytes(dst_vc),
+                    n_rows=len(rows_vc),
+                    n_cols=len(cols_vc),
+                    nnz=nnz_vc,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                    mode="norm",
+                    cols=cols_vc,
+                ),
+                impl_detail=f"AnnData[rows, hvg] ({view_ms:.3f} ms) + .copy() + {self.storage_backend} write + fsync",
+                override_elapsed_s=el_vc,
+                extra_metrics={
+                    "view_latency_ms": view_ms,
+                    "compacted_to_parent_ratio": float(comp_ram) / float(max(parent_ram, 1)),
+                },
+            )
+
         # ---- stats.* ----
         if op_name == "stats.full_qc_raw":
             a_raw = (
@@ -1472,6 +1663,11 @@ class _SciPyAnnDataBase(SystemAdapter):
             z = np.asarray(M_n.T @ bundle.U_all_64.astype(np.float64))
             return AdapterCallResult(output=SpMMOutput(result=z, orientation="left"), impl_detail="AnnData.X.T @ U_64")
 
+        if op_name == "linalg.spmm_left_all_192":
+            M_n = self._get_loaded_adata("norm").X
+            z = np.asarray(M_n.T @ bundle.U_all_192.astype(np.float64))
+            return AdapterCallResult(output=SpMMOutput(result=z, orientation="left"), impl_detail="AnnData.X.T @ U_192")
+
         if op_name in ("linalg.spmm_left_subset_0p1pct", "linalg.spmm_left_subset_cluster"):
             rows_p10 = params["rows"]
             M_n = self._get_loaded_adata("norm").X
@@ -1568,6 +1764,41 @@ class _SciPyAnnDataBase(SystemAdapter):
                     gram_dtype_used=dt_str,
                 ),
                 impl_detail=how_pca,
+            )
+
+        if op_name == "linalg.pca_wide_150":
+            a_nrm = self._get_loaded_adata("norm")
+            wide_cols = bundle.wide_var_indices(10_000)
+            M_wide = a_nrm[:, wide_cols].X
+            N_w, G_w = M_wide.shape
+            k_pca = min(150, N_w - 1, G_w - 1)
+            col_mean = np.asarray(M_wide.sum(axis=0), dtype=np.float64).reshape(-1) / max(N_w, 1)
+            l_sub = min(min(N_w, G_w), k_pca + 15)
+            rng_p = np.random.default_rng(0)
+            omega = rng_p.standard_normal((G_w, l_sub))
+            y_proj = np.asarray(M_wide @ omega, dtype=np.float64) - (col_mean @ omega)[None, :]
+            q_mat, _ = scipy.linalg.qr(y_proj, mode="economic")
+            for _ in range(4):
+                z_proj = np.asarray(M_wide.T @ q_mat, dtype=np.float64) - np.outer(col_mean, q_mat.sum(axis=0))
+                q_z, _ = scipy.linalg.qr(z_proj, mode="economic")
+                y_proj = np.asarray(M_wide @ q_z, dtype=np.float64) - (col_mean @ q_z)[None, :]
+                q_mat, _ = scipy.linalg.qr(y_proj, mode="economic")
+            b_small = (np.asarray(M_wide.T @ q_mat, dtype=np.float64) - np.outer(col_mean, q_mat.sum(axis=0))).T
+            u_hat, svals_all, vt_all = scipy.linalg.svd(b_small, full_matrices=False)
+            u_k = q_mat @ u_hat[:, :k_pca]
+            svals = svals_all[:k_pca]
+            vt = vt_all[:k_pca, :]
+            scores = u_k * svals[None, :]
+            var_pca = (svals * svals) / max(N_w - 1, 1)
+            return AdapterCallResult(
+                output=PCAOutput(
+                    scores=scores,
+                    components=vt,
+                    variance=var_pca,
+                    singular_values=svals,
+                    gram_dtype_used="randomized_f64",
+                ),
+                impl_detail=f"centered randomized SVD ({self.sparse_fmt.upper()}, k={k_pca}, ncols={l_sub}, {G_w} cols)",
             )
 
         # ---- transforms.* ----

@@ -15,7 +15,59 @@ import scipy.sparse as sp
 
 from .entropy import compute_entropy_floor
 
-ModalityType = Literal["screen", "atlas", "atac", "spatial"]
+ModalityType = Literal["screen", "atlas", "atac", "spatial", "subcellular"]
+
+MODALITIES: tuple[ModalityType, ...] = ("atlas", "atac", "screen", "spatial", "subcellular")
+
+_MODALITY_ALIASES: dict[str, ModalityType] = {
+    "screen": "screen",
+    "perturb": "screen",
+    "atlas": "atlas",
+    "scrna": "atlas",
+    "atac": "atac",
+    "scatac": "atac",
+    "spatial": "spatial",
+    "subcellular": "subcellular",
+    "subcellular_wide": "subcellular",
+    "ultrasparse_wide": "subcellular",
+    "visium_hd": "subcellular",
+}
+
+# Canonical `(n_obs, n_vars)` dimensions per scale preset & modality:
+# - `mini`: unit-test / smoke-verification scale (`subcellular` uses 2048x2048 so `choose_tile_rows` -> `tile_rows >= 16`)
+# - `smoke`: fast developer / CI 5-modality regression cohort (~30-60s end-to-end with `--preset quick`)
+# - `quick`: laptop / pre-release multi-modality cohort with wide 65,536-col `tile_rows > 1` subcellular matrix
+COHORT_SCALE_PRESETS: dict[str, dict[ModalityType, tuple[int, int]]] = {
+    "mini": {
+        "atlas": (320, 256),
+        "atac": (320, 512),
+        "screen": (320, 256),
+        "spatial": (384, 128),
+        "subcellular": (2_048, 2_048),
+    },
+    "smoke": {
+        "atlas": (12_000, 4_096),
+        "atac": (10_000, 16_384),
+        "screen": (12_000, 4_096),
+        "spatial": (16_000, 512),
+        "subcellular": (16_384, 50_000),
+    },
+    "quick": {
+        "atlas": (25_000, 8_192),
+        "atac": (20_000, 25_000),
+        "screen": (25_000, 8_192),
+        "spatial": (32_000, 1_000),
+        "subcellular": (32_768, 65_536),
+    },
+}
+
+
+def normalize_modality(modality: str) -> ModalityType:
+    key = str(modality).strip().lower().replace("-", "_")
+    if key not in _MODALITY_ALIASES:
+        valid = ", ".join((*MODALITIES, "ultrasparse_wide", "subcellular_wide"))
+        raise ValueError(f"Unknown modality {modality!r}; expected one of: {valid}")
+    return _MODALITY_ALIASES[key]
 
 
 @dataclass
@@ -42,6 +94,7 @@ class DatasetBundle:
     _rollup_cache: sp.csc_matrix | None = None
     _spatial_graph_cache: sp.csr_matrix | None = None
     _mod2_sf_cache: np.ndarray | None = None
+    _u_all_192_cache: np.ndarray | None = None
 
     @property
     def name(self) -> str:
@@ -240,13 +293,60 @@ class DatasetBundle:
         return W
 
     def wide_var_indices(self, max_features: int = 25_000) -> np.ndarray:
-        """Return sorted top-`min(G, max_features)` variable feature indices for wide TF-IDF LSI."""
+        """Return sorted top-`min(G, max_features)` variable feature indices for wide TF-IDF LSI / PCA."""
         tstats = self.transform_stats()
         wv = tstats.get("wide_var_indices")
         if wv is not None and len(wv) == min(self.n_vars, max_features):
             return wv
         eff = min(self.n_vars, int(max_features))
         return np.sort(np.argsort(tstats["std_g64"], kind="stable")[-eff:]).astype(np.int64)
+
+    @property
+    def U_all_192(self) -> np.ndarray:
+        """Deterministic wide left-projection basis `float32[N, 192]` (`K = 192 > 128` multi-panel regime)."""
+        if self._u_all_192_cache is None:
+            seed_192 = int(self.meta.get("seed", 2026)) + 19_201 + self.n_obs
+            rng = np.random.default_rng(seed_192)
+            self._u_all_192_cache = rng.standard_normal((self.n_obs, 192), dtype=np.float32)
+        return self._u_all_192_cache
+
+    def stage_source_h5ad(self, dst_path: Path, *, chunk_rows: int = 10_000) -> tuple[Path, int]:
+        """Stage an uncompressed CSR `.h5ad` in `O(1 chunk)` memory for `storage.convert_h5ad`."""
+        import anndata as ad
+        import h5py
+
+        raw_csr_bytes = int(self.nnz * 8 + (self.n_obs + 1) * 8)
+        if dst_path.is_file():
+            return dst_path, raw_csr_bytes
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        N, G, nnz = self.n_obs, self.n_vars, self.nnz
+        ip_dt = np.int32 if nnz <= 0x7FFFFFFF else np.int64
+        idx_dt = np.int32 if G <= 0x7FFFFFFF else np.int64
+        with h5py.File(dst_path, "w") as f:
+            f.attrs["encoding-type"] = "anndata"
+            f.attrs["encoding-version"] = "0.1.0"
+            ad.io.write_elem(f, "obs", self.make_obs_df())
+            ad.io.write_elem(f, "var", self.make_var_df())
+            xg = f.create_group("X")
+            xg.attrs["encoding-type"] = "csr_matrix"
+            xg.attrs["encoding-version"] = "0.1.0"
+            xg.attrs["shape"] = np.array([N, G], dtype=np.int64)
+            ds_ip = xg.create_dataset("indptr", shape=(N + 1,), dtype=ip_dt)
+            ds_idx = xg.create_dataset("indices", shape=(nnz,), dtype=idx_dt)
+            ds_dat = xg.create_dataset("data", shape=(nnz,), dtype=np.int32)
+            ds_ip[0] = 0
+            r_pos = 0
+            v_pos = 0
+            for ch in self.iter_csr_chunks(chunk_rows):
+                nr = ch.shape[0]
+                cn = int(ch.nnz)
+                ds_ip[r_pos + 1 : r_pos + nr + 1] = ch.indptr[1 : nr + 1].astype(ip_dt) + v_pos
+                if cn > 0:
+                    ds_idx[v_pos : v_pos + cn] = ch.indices[:cn].astype(idx_dt, copy=False)
+                    ds_dat[v_pos : v_pos + cn] = ch.data[:cn].astype(np.int32, copy=False)
+                r_pos += nr
+                v_pos += cn
+        return dst_path, raw_csr_bytes
 
     @property
     def n_clusters(self) -> int:
@@ -1233,92 +1333,177 @@ def prepare_dataset_bundle(
     )
 
 
-def make_mini_bundle(
-    out_dir: str | os.PathLike[str],
-    *,
-    modality: ModalityType = "screen",
-    n_obs: int = 240,
-    n_vars: int = 120,
-    seed: int = 2026,
-) -> DatasetBundle:
-    """Generate a deterministic, realistic synthetic mini-bundle with orthogonal spectral blocks & biological skew."""
-    rng = np.random.default_rng(seed)
-    N, G = int(n_obs), int(n_vars)
-
-    # Power-law gene abundance profile + 5 orthogonal cell-state modules scaled multiplicatively by cell capture depth
-    gene_share = (np.arange(1, G + 1, dtype=np.float64) ** -0.95)
+def _sample_sparse_modality_csr(
+    rng: np.random.Generator,
+    N: int,
+    G: int,
+    modality: ModalityType,
+    cluster: np.ndarray,
+    n_clusters: int,
+) -> sp.csr_matrix:
+    """Fast `O(nnz)` sparse multinomial-NB sampler for wide / smoke / quick synthetic bundles (zero `N x G` dense RAM)."""
+    gene_share = np.arange(1, G + 1, dtype=np.float64) ** (-0.88 if modality == "subcellular" else -0.95)
     gene_share /= gene_share.sum()
-    profile = np.broadcast_to(gene_share[None, :], (N, G)).copy()
 
-    n_clusters = max(4, min(8, N // 30))
-    cluster = (np.arange(N, dtype=np.int32) * n_clusters) // N
-    amps = [0.06, 0.045, 0.032, 0.022, 0.015]
-    c_step = max(1, G // 6)
-    for m_idx, amp in enumerate(amps):
-        target_cl = m_idx % n_clusters
-        r_mask = cluster == target_cl
-        c0 = m_idx * c_step
-        c1 = min(G, (m_idx + 1) * c_step)
-        if np.any(r_mask) and c1 > c0:
-            profile[np.ix_(r_mask, np.arange(c0, c1))] += amp * rng.uniform(0.8, 1.2, size=(int(r_mask.sum()), c1 - c0))
-    profile /= profile.sum(axis=1, keepdims=True)
+    mean_umi_map = {
+        "subcellular": 4.8,  # ~4-5 nnz/bin -> triggers SSCM `tile_rows >= 16`!
+        "spatial": 28.0,
+        "atac": 95.0,
+        "atlas": 130.0,
+        "screen": 145.0,
+    }
+    sigma_map = {"subcellular": 0.55, "spatial": 0.70, "atac": 0.65, "atlas": 0.85, "screen": 0.80}
+    depths = rng.lognormal(mean=np.log(mean_umi_map[modality]), sigma=sigma_map[modality], size=N)
+    n_draws = np.clip(rng.poisson(depths), 1, max(2, min(G, 4096))).astype(np.int64)
 
-    cell_depth = rng.lognormal(mean=np.log(260.0 if modality != "spatial" else 55.0), sigma=0.90, size=N)
-    rates = cell_depth[:, None] * profile
+    rows_parts: list[np.ndarray] = []
+    cols_parts: list[np.ndarray] = []
+    vals_parts: list[np.ndarray] = []
+    c_step = max(1, G // max(n_clusters + 2, 6))
+    amps = (0.07, 0.055, 0.04, 0.03, 0.02, 0.015)
 
-    # Overdispersed Negative-Binomial (Gamma-Poisson) counts
-    theta = 2.0 if modality != "atac" else 6.0
-    gamma_rate = rng.gamma(shape=theta, scale=rates / theta)
-    counts = rng.poisson(gamma_rate).astype(np.int32)
-    if modality == "atac":
-        counts = np.minimum(counts, 6)
-    elif modality == "spatial":
-        drop = rng.random(counts.shape) < 0.55
-        counts[drop] = 0
+    for cl_id in range(n_clusters):
+        r_cl = np.flatnonzero(cluster == cl_id).astype(np.int32)
+        if len(r_cl) == 0:
+            continue
+        p_cl = gene_share.copy()
+        c0 = (cl_id * c_step) % G
+        c1 = min(G, c0 + c_step)
+        if c1 > c0:
+            amp = amps[cl_id % len(amps)]
+            p_cl[c0:c1] += (amp / max(c1 - c0, 1)) * rng.uniform(0.8, 1.2, size=c1 - c0)
+        p_cl /= p_cl.sum()
 
-    # Ensure High (~50%), Med (~5%), Low (~0.5-2%) sparsity columns exist even on small `N x G`
+        k_cl = n_draws[r_cl]
+        tot_k = int(k_cl.sum())
+        if tot_k == 0:
+            continue
+        rows_parts.append(np.repeat(r_cl, k_cl))
+        cols_parts.append(rng.choice(G, size=tot_k, replace=True, p=p_cl).astype(np.int32))
+        if modality == "atac":
+            vals_parts.append(rng.choice(np.array([1, 2, 2, 3, 4], dtype=np.int32), size=tot_k))
+        elif modality == "subcellular":
+            vals_parts.append(rng.choice(np.array([1, 1, 1, 1, 2, 3], dtype=np.int32), size=tot_k))
+        else:
+            vals_parts.append(rng.geometric(p=0.62, size=tot_k).astype(np.int32))
+
     if G >= 6:
-        for col, target_p in ((G - 3, 0.50), (G - 2, 0.05), (G - 1, max(2.0 / max(N, 1), 0.01))):
+        for col, target_p in ((G - 3, 0.50), (G - 2, 0.05), (G - 1, max(2.0 / max(N, 1), 0.005))):
             m = rng.random(N) < target_p
             if not np.any(m):
                 m[0] = True
-            counts[:, col] = np.where(m, rng.integers(1, 5, size=N, dtype=np.int32), 0)
+            nz_r = np.flatnonzero(m).astype(np.int32)
+            rows_parts.append(nz_r)
+            cols_parts.append(np.full(len(nz_r), col, dtype=np.int32))
+            vals_parts.append(rng.integers(1, 5, size=len(nz_r), dtype=np.int32))
 
-    # Ensure every cell has >= 1 count so normalization exercises nontrivial scaling everywhere
-    empty_rows = np.flatnonzero(counts.sum(axis=1) == 0)
-    if len(empty_rows) > 0:
-        counts[empty_rows, 0] = 1
+    csr = sp.coo_matrix(
+        (np.concatenate(vals_parts), (np.concatenate(rows_parts), np.concatenate(cols_parts))),
+        shape=(N, G),
+        dtype=np.int32,
+    ).tocsr()
+    csr.sum_duplicates()
+    if modality == "atac" and csr.nnz > 0:
+        csr.data = np.minimum(csr.data, 6).astype(np.int32, copy=False)
+    csr.sort_indices()
+    return csr
 
-    # Sample blocks (2-10% per block -> ~12-20 blocks)
+
+def make_mini_bundle(
+    out_dir: str | os.PathLike[str],
+    *,
+    modality: str = "screen",
+    n_obs: int | None = 240,
+    n_vars: int | None = 120,
+    scale: Literal["custom", "mini", "smoke", "quick"] = "custom",
+    seed: int = 2026,
+) -> DatasetBundle:
+    """Generate a deterministic, realistic synthetic bundle (`mini`, `smoke`, `quick`, or custom `n_obs x n_vars`)."""
+    mod: ModalityType = normalize_modality(modality)
+    if scale != "custom":
+        if scale not in COHORT_SCALE_PRESETS:
+            raise ValueError(f"Unknown scale preset {scale!r}; expected one of: custom, {', '.join(COHORT_SCALE_PRESETS)}")
+        N, G = COHORT_SCALE_PRESETS[scale][mod]
+    else:
+        N = 2_048 if (n_obs is None and mod == "subcellular") else int(240 if n_obs is None else n_obs)
+        G = 2_048 if (n_vars is None and mod == "subcellular") else int(120 if n_vars is None else n_vars)
+
+    rng = np.random.default_rng(seed)
+    n_clusters = max(4, min(16 if N >= 5_000 else 8, N // 30))
+    cluster = (np.arange(N, dtype=np.int32) * n_clusters) // max(N, 1)
+
+    if mod == "subcellular" or N * G > 1_000_000:
+        csr_primary = _sample_sparse_modality_csr(rng, N, G, mod, cluster, n_clusters)
+    else:
+        gene_share = np.arange(1, G + 1, dtype=np.float64) ** -0.95
+        gene_share /= gene_share.sum()
+        profile = np.broadcast_to(gene_share[None, :], (N, G)).copy()
+
+        amps = [0.06, 0.045, 0.032, 0.022, 0.015]
+        c_step = max(1, G // 6)
+        for m_idx, amp in enumerate(amps):
+            target_cl = m_idx % n_clusters
+            r_mask = cluster == target_cl
+            c0 = m_idx * c_step
+            c1 = min(G, (m_idx + 1) * c_step)
+            if np.any(r_mask) and c1 > c0:
+                profile[np.ix_(r_mask, np.arange(c0, c1))] += amp * rng.uniform(
+                    0.8, 1.2, size=(int(r_mask.sum()), c1 - c0)
+                )
+        profile /= profile.sum(axis=1, keepdims=True)
+
+        cell_depth = rng.lognormal(mean=np.log(260.0 if mod != "spatial" else 55.0), sigma=0.90, size=N)
+        rates = cell_depth[:, None] * profile
+
+        theta = 2.0 if mod != "atac" else 6.0
+        gamma_rate = rng.gamma(shape=theta, scale=rates / theta)
+        counts = rng.poisson(gamma_rate).astype(np.int32)
+        if mod == "atac":
+            counts = np.minimum(counts, 6)
+        elif mod == "spatial":
+            drop = rng.random(counts.shape) < 0.55
+            counts[drop] = 0
+
+        if G >= 6:
+            for col, target_p in ((G - 3, 0.50), (G - 2, 0.05), (G - 1, max(2.0 / max(N, 1), 0.01))):
+                m = rng.random(N) < target_p
+                if not np.any(m):
+                    m[0] = True
+                counts[:, col] = np.where(m, rng.integers(1, 5, size=N, dtype=np.int32), 0)
+
+        empty_rows = np.flatnonzero(counts.sum(axis=1) == 0)
+        if len(empty_rows) > 0:
+            counts[empty_rows, 0] = 1
+        csr_primary = sp.csr_matrix(counts)
+
     n_blocks = max(10, min(20, N // 12))
-    sample_block = (np.arange(N, dtype=np.int32) * n_blocks) // N
+    sample_block = (np.arange(N, dtype=np.int32) * n_blocks) // max(N, 1)
 
     pert = None
     n_perts = 0
     ctrl_grp = 0
-    if modality == "screen":
-        # Control group `0` holds ~15% of cells, remaining groups hold ~8-16 cells each on mini (`100-300` at 1M)
+    if mod == "screen":
         n_ctrl = max(16, N // 6)
         n_rem = max(N - n_ctrl, 1)
-        n_other_perts = max(4, min(24, n_rem // 10))
+        n_other_perts = max(4, min(64 if N >= 10_000 else 24, n_rem // (120 if N >= 10_000 else 10)))
         n_perts = 1 + n_other_perts
         pert = np.zeros(N, dtype=np.int32)
         pert[n_ctrl:] = 1 + ((np.arange(n_rem, dtype=np.int32) * n_other_perts) // n_rem)
 
-    # Donor x cell-type groups (present on screen/atlas/atac/spatial mini bundles when >= 8 groups)
-    n_donors = max(3, min(6, N // 40))
+    n_donors = max(3, min(8 if N >= 10_000 else 6, N // 40))
     donors = np.arange(N, dtype=np.int32) % n_donors
     donor_ct = donors * n_clusters + cluster
     n_donor_ct = n_donors * n_clusters
 
     n_hvg = min(G, 64 if G < 2000 else 2000)
     n_pw = 64 if N < 2000 else 512
+    tag = scale if scale != "custom" else "mini"
 
-    b_out = write_bundle_from_parts(
+    write_bundle_from_parts(
         out_dir,
-        sp.csr_matrix(counts),
-        name=f"mini_{modality}_{N}x{G}",
-        modality=modality,
+        csr_primary,
+        name=f"{tag}_{mod}_{N}x{G}",
+        modality=mod,
         sample_block=sample_block,
         cluster=cluster,
         n_clusters=n_clusters,
@@ -1333,7 +1518,6 @@ def make_mini_bundle(
         compute_entropy=True,
         seed=seed,
     )
-    # Attach a compact realistic companion modality (e.g. CITE-seq ADT / Velocity unspliced / Multiome partner)
     G2 = max(16, min(64, G // 2))
     rng_m2 = np.random.default_rng(seed + 777)
     m2_rates = rng_m2.lognormal(mean=0.2, sigma=0.8, size=(N, G2))
@@ -1344,6 +1528,24 @@ def make_mini_bundle(
     if len(empty_m2) > 0:
         m2_counts[empty_m2, 0] = 1
     return attach_paired_modality(out_dir, sp.csr_matrix(m2_counts), name_mod2="adt_companion")
+
+
+def make_cohort_bundles(
+    out_root: str | os.PathLike[str],
+    *,
+    scale: Literal["mini", "smoke", "quick"] = "smoke",
+    modalities: tuple[str, ...] | list[str] = MODALITIES,
+    seed: int = 2026,
+) -> list[DatasetBundle]:
+    """Generate a multi-modality benchmark cohort (`atlas`, `atac`, `screen`, `spatial`, `subcellular`)."""
+    root = Path(out_root)
+    root.mkdir(parents=True, exist_ok=True)
+    bundles: list[DatasetBundle] = []
+    for idx, m_raw in enumerate(modalities):
+        mod = normalize_modality(m_raw)
+        b = make_mini_bundle(root / mod, modality=mod, scale=scale, seed=seed + idx * 101)
+        bundles.append(b)
+    return bundles
 
 
 # ---------------------------------------------------------------------------

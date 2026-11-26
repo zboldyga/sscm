@@ -136,8 +136,7 @@ class _SSCMContainerBase(SystemAdapter):
         self.adata_mod2 = None
         self.bundle = bundle
 
-        chunks = list(bundle.iter_csr_chunks(10_000))
-        raw_mat = sscm.from_csr_chunks(chunks, dtype=np.int32)
+        raw_mat = sscm.from_csr_chunks(lambda: bundle.iter_csr_chunks(10_000), dtype=np.int32)
         obs = bundle.make_obs_df()
         var = bundle.make_var_df()
 
@@ -152,7 +151,7 @@ class _SSCMContainerBase(SystemAdapter):
         if bundle.has_paired_modality:
             dst2 = self._mod2_file(store_dir)
             self.mod2_container_path = dst2
-            raw_m2 = sscm.from_csr_chunks(list(bundle.iter_mod2_csr_chunks(10_000)), dtype=np.int32)
+            raw_m2 = sscm.from_csr_chunks(lambda: bundle.iter_mod2_csr_chunks(10_000), dtype=np.int32)
             obs2 = pd.DataFrame(index=obs.index)
             var2 = pd.DataFrame(index=[f"mod2_var_{j}" for j in range(bundle.n_vars_mod2)])
             ad2 = ad.AnnData(X=raw_m2.astype(np.float64), obs=obs2, var=var2, layers={"counts": raw_m2})
@@ -194,6 +193,20 @@ class _SSCMContainerBase(SystemAdapter):
         bpn = 8.0 * sz / max(bundle.nnz, 1)
         l2 = bundle.level2_floor_bits_per_nnz
         ratio = bpn / l2 if l2 > 0 else 0.0
+
+        st_open = self.adata.X.store
+        mb_fn = getattr(st_open, "memory_breakdown", None)
+        if mb_fn is not None:
+            mb = mb_fn()
+            c_heap = int(mb["c_heap_bytes"])
+            st_disk = int(mb["data_bytes"] + mb["aux_bytes"])
+            st_ram = int(mb["total_bytes"])
+        else:
+            c_heap = int(getattr(st_open, "c_heap_bytes", 0))
+            st_disk = int(st_open.nbytes)
+            st_ram = st_disk + c_heap
+        ram_disk_ratio = float(st_ram) / float(max(st_disk, 1))
+
         return AdapterCallResult(
             output=FootprintOpenOutput(
                 raw_bytes=sz,
@@ -204,7 +217,16 @@ class _SSCMContainerBase(SystemAdapter):
                 ratio_to_level2_floor=ratio,
                 open_rss_growth_mb=max(0.0, rss_after - rss_before),
             ),
-            impl_detail=f"ad.read_{self.container_ext} (SSCMMatrix X & layers['counts'] share 1 Store)",
+            impl_detail=f"ad.read_{self.container_ext} (SSCMMatrix X & layers['counts'] share 1 Store, c_heap={c_heap}B)",
+            extra_metrics={
+                "sscm_store_disk_bytes": st_disk,
+                "sscm_c_heap_bytes": c_heap,
+                "sscm_store_ram_bytes": st_ram,
+                "sscm_ram_to_disk_ratio": ram_disk_ratio,
+                "sscm_c_heap_ratio": float(c_heap) / float(max(st_disk, 1)),
+                "sscm_tile_rows": int(st_open.tile_rows),
+                "sscm_n_tile_cols": int(st_open.n_tile_cols),
+            },
         )
 
     # ---- Helpers ----
@@ -287,7 +309,103 @@ class _SSCMContainerBase(SystemAdapter):
                 deadline_s=deadline_s,
             )
 
+        # ---- storage.convert_h5ad ----
+        if op_name == "storage.convert_h5ad":
+            src_h5ad: Path = params["src_h5ad"]
+            out_dir_cv: Path = params["out_dir"]
+            out_dir_cv.mkdir(parents=True, exist_ok=True)
+            dst_cv = out_dir_cv / f"converted.{self.container_ext}"
+
+            t0 = time.perf_counter()
+            if self.container_ext == "h5ad":
+                sscm.convert_h5ad(src_h5ad, dst_cv, chunk_rows=10_000)
+                fsync_tree(dst_cv)
+                how_cv = "sscm.convert_h5ad(chunk_rows=10_000, O(1 chunk) C11 streaming) + fsync"
+            else:
+                def _iter_h5_chunks():
+                    with h5py.File(src_h5ad, "r") as fin:
+                        sd = ad.io.sparse_dataset(fin["X"])
+                        for r0 in range(0, bundle.n_obs, 10_000):
+                            yield sp.csr_matrix(sd[r0 : min(bundle.n_obs, r0 + 10_000)])
+
+                m_cv = sscm.from_csr_chunks(_iter_h5_chunks, dtype=np.int32)
+                with h5py.File(src_h5ad, "r") as fin:
+                    obs_cv = ad.io.read_elem(fin["obs"])
+                    var_cv = ad.io.read_elem(fin["var"])
+                self._write_adata(ad.AnnData(X=m_cv, obs=obs_cv, var=var_cv), dst_cv)
+                how_cv = "chunked h5ad -> sscm.from_csr_chunks -> write_zarr + fsync"
+            el_cv = time.perf_counter() - t0
+
+            samp_idx = np.linspace(0, bundle.n_obs - 1, min(16, bundle.n_obs), dtype=np.int64)
+            samp_csr = sscm.read_rows(dst_cv, samp_idx, elem_path="X").tocsr()
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_cv,
+                    bytes_written=path_total_bytes(dst_cv),
+                    n_rows=bundle.n_obs,
+                    n_cols=bundle.n_vars,
+                    nnz=bundle.nnz,
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                ),
+                impl_detail=how_cv,
+                override_elapsed_s=el_cv,
+                extra_metrics={"raw_csr_bytes": int(params.get("raw_csr_bytes", 0))},
+            )
+
         # ---- batch.* ----
+        if op_name == "batch.tokens_256":
+            from sscm.torch import _cpu_pack_tokens
+
+            batch_rows_tok: list[np.ndarray] = params["batches"]
+            x_tok: sscm.SSCMMatrix | None = self._ensure_adata().X if not self._cold_mode_active else None
+            sums_tok: list[float] = []
+            samp_tok: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+            t0 = time.perf_counter()
+            partial_tok = False
+            for bi, br in enumerate(batch_rows_tok):
+                if self._cold_mode_active:
+                    assert self.container_path is not None
+                    sub_m = sscm.read_rows(self.container_path, br, elem_path="X")
+                    ids_t, vals_t, lens_t = _cpu_pack_tokens(sub_m, np.arange(len(br), dtype=np.int64), None)
+                else:
+                    assert x_tok is not None
+                    ids_t, vals_t, lens_t = _cpu_pack_tokens(x_tok, br, None)
+                sums_tok.append(float(vals_t.sum(dtype=np.float64)))
+                if bi == 0:
+                    samp_tok = (ids_t, vals_t, lens_t)
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial_tok = True
+                    break
+            consumer_tok = time.perf_counter() - t0
+
+            prod_tok: float | None = None
+            if not self._cold_mode_active and not partial_tok and x_tok is not None:
+                tp0 = time.perf_counter()
+                for br in batch_rows_tok:
+                    _ = _cpu_pack_tokens(x_tok, br, None)
+                prod_tok = time.perf_counter() - tp0
+
+            return AdapterCallResult(
+                output=BatchStreamOutput(
+                    batch_rows=batch_rows_tok[: len(sums_tok)],
+                    batch_sums=np.array(sums_tok, dtype=np.float64),
+                    sample_batch_idx=0,
+                    sample_batch_csr=None,
+                    sample_tokens=samp_tok,
+                    completed_batches=len(sums_tok),
+                    total_batches=len(batch_rows_tok),
+                    partial=partial_tok,
+                    producer_time_s=prod_tok,
+                ),
+                impl_detail=(
+                    f"sscm.read_rows({self.container_ext}) + M.pack_csr_tokens"
+                    if self._cold_mode_active
+                    else "sscm.torch._cpu_pack_tokens (single-pass C11 M.pack_csr_tokens)"
+                ),
+                override_elapsed_s=consumer_tok,
+            )
+
         if op_name == "batch.paired_multimodal":
             batch_rows_p: list[np.ndarray] = params["batches"]
             cols_p = bundle.hvg_indices
@@ -446,7 +564,12 @@ class _SSCMContainerBase(SystemAdapter):
 
         if op_name.startswith("subset.") or op_name == "diagnostic.random_1pct_rows":
             rows = params["rows"]
-            is_norm_hvg = op_name in ("subset.cluster_norm_hvg", "subset.perturbation_norm_hvg", "subset.all_obs_norm_hvg")
+            is_norm_hvg = op_name in (
+                "subset.cluster_norm_hvg",
+                "subset.perturbation_norm_hvg",
+                "subset.random_10k_norm_hvg",
+                "subset.all_obs_norm_hvg",
+            )
             cols = bundle.hvg_indices if is_norm_hvg else None
             m_mode: Literal["raw", "norm"] = "norm" if is_norm_hvg else "raw"
             if op_name == "subset.all_obs_norm_hvg":
@@ -556,6 +679,65 @@ class _SSCMContainerBase(SystemAdapter):
                 ),
                 impl_detail=f"AnnData[perm].copy() (1x shared Store memoized) + write_{self.container_ext} + fsync",
                 override_elapsed_s=el_s,
+            )
+
+        if op_name == "curation.view_and_compact_hvg":
+            rows_vc: np.ndarray = params["rows"]
+            cols_vc = bundle.hvg_indices
+            out_dir_vc: Path = params["out_dir"]
+            out_dir_vc.mkdir(parents=True, exist_ok=True)
+            dst_vc = out_dir_vc / f"compacted_hvg.{self.container_ext}"
+
+            a_in = self._ensure_adata()
+            t0 = time.perf_counter()
+            t_v0 = time.perf_counter()
+            sub_view = a_in[rows_vc, cols_vc]
+            view_ms = (time.perf_counter() - t_v0) * 1e3
+            a_comp = sub_view.copy()
+            self._write_adata(a_comp, dst_vc)
+            el_vc = time.perf_counter() - t0
+
+            def _mat_ram_bytes(m: sscm.SSCMMatrix) -> int:
+                tot = int(m.store.nbytes + getattr(m.store, "c_heap_bytes", 0))
+                seen: set[int] = set()
+                for v in (*(op.vec for op in m.pipeline.ops), m.pipeline.r_post, m.pipeline.c_post):
+                    if v is None:
+                        continue
+                    blob = getattr(v, "blob", None)
+                    arr = blob if isinstance(blob, np.ndarray) else (v if isinstance(v, np.ndarray) else None)
+                    if arr is not None:
+                        base = arr.base if isinstance(arr.base, np.ndarray) else arr
+                        if id(base) not in seen:
+                            seen.add(id(base))
+                            tot += int(base.nbytes)
+                return tot
+
+            parent_ram = _mat_ram_bytes(a_in.X)
+            comp_ram = _mat_ram_bytes(a_comp.X)
+            comp_ratio = float(comp_ram) / float(max(parent_ram, 1))
+
+            samp_idx = np.linspace(0, len(rows_vc) - 1, min(16, len(rows_vc)), dtype=np.int64)
+            samp_csr = sscm.read_rows(dst_vc, samp_idx, elem_path="X").tocsr()
+            return AdapterCallResult(
+                output=CurationOutput(
+                    out_path=dst_vc,
+                    bytes_written=path_total_bytes(dst_vc),
+                    n_rows=len(rows_vc),
+                    n_cols=len(cols_vc),
+                    nnz=int(a_comp.X.store.nnz),
+                    verify_sample_rows=samp_idx,
+                    verify_sample_csr=samp_csr,
+                    mode="norm",
+                    cols=cols_vc,
+                ),
+                impl_detail=f"O(1) zero-copy view ({view_ms:.3f} ms) + .copy() compact + write_{self.container_ext} + fsync",
+                override_elapsed_s=el_vc,
+                extra_metrics={
+                    "sscm_view_latency_ms": view_ms,
+                    "sscm_compacted_to_parent_ratio": comp_ratio,
+                    "compacted_ram_bytes": comp_ram,
+                    "parent_ram_bytes": parent_ram,
+                },
             )
 
         # ---- stats.* ----
@@ -675,6 +857,14 @@ class _SSCMContainerBase(SystemAdapter):
                 impl_detail="AnnData.X.T @ U_64 (identical single Store, zero transpose copy)",
             )
 
+        if op_name == "linalg.spmm_left_all_192":
+            a = self._ensure_adata()
+            z = np.asarray(a.X.T @ bundle.U_all_192)
+            return AdapterCallResult(
+                output=SpMMOutput(result=z, orientation="left"),
+                impl_detail="AnnData.X.T @ U_192 (1-decode multi-panel rmatmul, zero transpose copy)",
+            )
+
         if op_name in ("linalg.spmm_left_subset_0p1pct", "linalg.spmm_left_subset_cluster"):
             a = self._ensure_adata()
             rows_p10: np.ndarray = params["rows"]
@@ -705,22 +895,49 @@ class _SSCMContainerBase(SystemAdapter):
             a = self._ensure_adata()
             M_roll = bundle.rollup_matrix()
             x_raw: sscm.SSCMMatrix = a.layers["counts"]
-            res_csr = x_raw.matmul_sparse_csr(M_roll)
+            res_csr = x_raw.matmul_sparse_csr(M_roll, dtype=np.float32)
             return AdapterCallResult(
                 output=SparseMatrixOutput(matrix=res_csr),
                 execution_kind="native",
-                impl_detail="AnnData.layers['counts'].matmul_sparse_csr(M_rollup) (native C11 Gustavson SPA)",
+                impl_detail="AnnData.layers['counts'].matmul_sparse_csr(M_rollup) (native C11 Gustavson SpGEMM)",
             )
 
         if op_name == "linalg.spatial_morans_i":
             a = self._ensure_adata()
             W = bundle.spatial_graph()
-            s0 = float(np.sum(W.data, dtype=np.float64))
-            mi = np.nan_to_num(sscm.linalg.morans_i(a.X.astype(np.float64), W), nan=0.0)
+            s0 = float(W.sum())
+            mi_raw = sscm.linalg.morans_i(a.X, W, row_normalize=False)
+            mi = np.nan_to_num(mi_raw, nan=0.0)
             return AdapterCallResult(
                 output=MoransIOutput(morans_i=mi, s0=s0),
                 execution_kind="native",
-                impl_detail="sscm.linalg.morans_i(AnnData.X, W) (native C11 Tile-Column sparse/slabbed kernel)",
+                impl_detail="sscm.linalg.morans_i(AnnData.X, W_graph) (native C11 Tile-Column slabbed Moran's I)",
+            )
+
+        if op_name == "linalg.pca_wide_150":
+            a = self._ensure_adata()
+            wide_cols = bundle.wide_var_indices(10_000)
+            x_wide: sscm.SSCMMatrix = a[:, wide_cols].X
+            k_pca = min(150, x_wide.shape[0] - 1, x_wide.shape[1] - 1)
+            res_pca = sscm.pca(
+                x_wide,
+                n_components=k_pca,
+                zero_center=True,
+                svd_solver="randomized",
+                n_oversamples=15,
+                n_iter=4,
+                random_state=0,
+                dtype=np.float64,
+            )
+            return AdapterCallResult(
+                output=PCAOutput(
+                    scores=np.asarray(res_pca.X_pca),
+                    components=np.asarray(res_pca.components),
+                    variance=np.asarray(res_pca.variance),
+                    singular_values=np.asarray(res_pca.singular_values),
+                    gram_dtype_used="randomized_f64",
+                ),
+                impl_detail=f"sscm.pca(randomized SVD, k={k_pca}, ncols={k_pca + 15}, {len(wide_cols)} cols)",
             )
 
         if op_name == "linalg.pca_hvg_50":

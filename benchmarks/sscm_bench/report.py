@@ -85,6 +85,33 @@ def compile_summary(
         lines.append(f"- **Library Versions:** {', '.join(ver_items)}")
     lines.append(f"- **PCA Gram Precision (`--pca-gram-dtype`):** `{cfg.get('pca_gram_dtype', 'float64')}`")
     lines.append(f"- **Numerical Oracle (`--verify`):** `{'enabled' if cfg.get('verify', True) else 'disabled'}`")
+    if cfg.get("preset") and cfg.get("preset") != "full":
+        lines.append(f"- **Suite Preset (`--preset`):** `{cfg.get('preset')}`")
+    lines.append("")
+
+    # ---- Section 1.1: Automated Guardrail & Verification Summary ----
+    gp_eval = [r for r in all_records if r.get("guardrail_passed") is not None]
+    gp_failed = [r for r in gp_eval if r.get("guardrail_passed") is False]
+    ver_eval = [r for r in all_records if r.get("verified") is not None]
+    ver_failed = [r for r in ver_eval if r.get("verified") is False]
+    overall_ok = len(gp_failed) == 0 and len(ver_failed) == 0
+
+    lines.append("### 1.1 Automated Guardrail & Oracle Summary")
+    lines.append("")
+    lines.append(
+        f"- **Overall Guardrail Status:** **{'PASS' if overall_ok else 'FAIL'}** "
+        f"(Guardrails: `{len(gp_eval) - len(gp_failed)}/{len(gp_eval)}` passed; "
+        f"Oracle checks: `{len(ver_eval) - len(ver_failed)}/{len(ver_eval)}` passed)"
+    )
+    if gp_failed:
+        lines.append("")
+        lines.append("| Dataset | System | Operation | Mode | Failed Guardrail Detail |")
+        lines.append("|---|---|---|---|---|")
+        for fr in gp_failed:
+            lines.append(
+                f"| `{fr.get('dataset')}` | `{fr.get('system')}` | `{fr.get('operation')}` | "
+                f"`{fr.get('mode')}` | {fr.get('guardrail_detail', 'failed')} |"
+            )
     lines.append("")
 
     # Per-dataset sections
@@ -230,10 +257,14 @@ def compile_summary(
                         diag_parts.append(f"rho={m['pair_randomness_rho']:.3f}")
                     if "subset_vs_full_time_ratio" in m:
                         diag_parts.append(f"prop={m['subset_vs_full_time_ratio']:.3f}")
+                    if "wide_192_over_64_ratio" in m:
+                        diag_parts.append(f"192/64={m['wide_192_over_64_ratio']:.2f}x")
                     if "right_over_left_symmetry_ratio" in m:
                         diag_parts.append(f"R/L={m['right_over_left_symmetry_ratio']:.2f}")
                     if "subspace_min_cosine" in m:
                         diag_parts.append(f"cos={m['subspace_min_cosine']:.5f}")
+                    if "sscm_tile_rows" in m and int(m["sscm_tile_rows"]) > 1:
+                        diag_parts.append(f"tile_rows={int(m['sscm_tile_rows'])}")
                     if "read_amplification" in m:
                         diag_parts.append(f"amp={m['read_amplification']:.2f}x")
                     if "norm_policy" in m:
@@ -253,7 +284,8 @@ def compile_summary(
                     if "sc_pp_scale_hvg_dense_mb" in m:
                         diag_parts.append(f"scale_hvg={m['sc_pp_scale_hvg_dense_mb']:.0f} MB")
                     if r.get("guardrail_detail"):
-                        diag_parts.append(r["guardrail_detail"])
+                        gp_tag = "[GUARDRAIL FAIL] " if r.get("guardrail_passed") is False else ""
+                        diag_parts.append(f"{gp_tag}{r['guardrail_detail']}")
 
                     v_flag = "PASS" if r.get("verified") is True else ("FAIL" if r.get("verified") is False else "—")
                     med_cell = (
@@ -300,11 +332,16 @@ def compile_summary(
                     "capped": r.get("capped"),
                     "ratio_to_csr_mem": r.get("ratio_to_csr_mem"),
                     "peak_working_mb": r.get("peak_working_mb"),
+                    "retained_rss_mb": r.get("retained_rss_mb"),
                     "verified": r.get("verified"),
+                    "guardrail_passed": r.get("guardrail_passed"),
+                    "guardrail_detail": r.get("guardrail_detail", ""),
                     "max_abs_err": r.get("max_abs_err"),
                     "max_rel_err": r.get("max_rel_err"),
                     "bits_per_nnz": m.get("bits_per_nnz"),
                     "ratio_to_level2_floor": m.get("ratio_to_level2_floor"),
+                    "sscm_c_heap_bytes": m.get("sscm_c_heap_bytes"),
+                    "sscm_pool_arena_mb": m.get("sscm_pool_arena_mb"),
                     "producer_time_s": m.get("producer_time_s"),
                     "pair_randomness_rho": m.get("pair_randomness_rho"),
                     "subset_vs_full_time_ratio": m.get("subset_vs_full_time_ratio"),

@@ -188,6 +188,7 @@ class ReferenceOracle:
         self._csr_mod2_norm64: sp.csr_matrix | None = None
         self._csr_mod2_norm32: sp.csr_matrix | None = None
         self._pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
+        self._pca_wide_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
         self._tfidf_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
         self._tfidf_wide_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
         self._norm_hvg_cache: dict[bool, sp.csr_matrix] = {}
@@ -378,6 +379,37 @@ class ReferenceOracle:
         var = (s[:k] ** 2) / max(N - 1, 1)
         return None, s[:k], vt[:k], var
 
+    def _pca_wide_ref(self, holds_norm32: bool, n_comps: int) -> tuple[None, np.ndarray, np.ndarray, np.ndarray]:
+        if holds_norm32 not in self._pca_wide_cache:
+            wide_cols = self.bundle.wide_var_indices(10_000)
+            X_w = self.norm_csr(holds_norm32)[:, wide_cols].tocsr()
+            N, G_w = X_w.shape
+            if N * G_w <= 12_000_000:
+                M = X_w.toarray().astype(np.float64)
+                M -= M.mean(axis=0, keepdims=True)
+                self._pca_wide_cache[holds_norm32] = self._fast_svd_top(M)
+            else:
+                X64 = X_w.astype(np.float64)
+                col_mean = np.asarray(X64.mean(axis=0)).reshape(-1)
+                l_sub = min(min(N, G_w), max(n_comps, 150) + 30)
+                rng = np.random.default_rng(7654321)
+                omega = rng.standard_normal((G_w, l_sub))
+                y = np.asarray(X64 @ omega) - (col_mean @ omega)[None, :]
+                q, _ = scipy.linalg.qr(y, mode="economic")
+                for _ in range(10):
+                    z = np.asarray(X64.T @ q) - np.outer(col_mean, q.sum(axis=0))
+                    qz, _ = scipy.linalg.qr(z, mode="economic")
+                    y = np.asarray(X64 @ qz) - (col_mean @ qz)[None, :]
+                    q, _ = scipy.linalg.qr(y, mode="economic")
+                b_small = (np.asarray(X64.T @ q) - np.outer(col_mean, q.sum(axis=0))).T
+                _, s_all, vt_all = scipy.linalg.svd(b_small, full_matrices=False)
+                self._pca_wide_cache[holds_norm32] = (s_all, vt_all)
+        s, vt = self._pca_wide_cache[holds_norm32]
+        k = min(n_comps, len(s))
+        N = self.bundle.n_obs
+        var = (s[:k] ** 2) / max(N - 1, 1)
+        return None, s, vt, var
+
     def verify(
         self,
         op_name: str,
@@ -404,12 +436,30 @@ class ReferenceOracle:
             ok = output.norm_policy in ("lazy_on_the_fly", "eager_float32_copy") and output.total_bytes_with_norm >= 0
             return VerificationResult(verified=ok, message="ok" if ok else "invalid materialize_normalized output")
 
+        if op_name == "storage.convert_h5ad":
+            assert isinstance(output, CurationOutput)
+            if output.n_rows != b.n_obs or output.n_cols != b.n_vars or output.nnz != b.nnz:
+                return VerificationResult(
+                    verified=False,
+                    message=(
+                        f"convert_h5ad shape/nnz mismatch: got ({output.n_rows}, {output.n_cols}, nnz={output.nnz}) "
+                        f"vs ({b.n_obs}, {b.n_vars}, nnz={b.nnz})"
+                    ),
+                )
+            ma, mr = 0.0, 0.0
+            if output.verify_sample_csr is not None and output.verify_sample_rows is not None:
+                ma, mr = _err_pair(output.verify_sample_csr.toarray(), self.csr_raw[output.verify_sample_rows].toarray())
+                if ma != 0.0:
+                    return VerificationResult(verified=False, max_abs_err=ma, max_rel_err=mr, message="convert_h5ad content mismatch")
+            return VerificationResult(verified=output.out_path.exists() and output.bytes_written > 0, max_abs_err=ma, max_rel_err=mr)
+
         # ---- batch.* ----
         if op_name.startswith("batch."):
             assert isinstance(output, BatchStreamOutput)
             is_raw = op_name == "batch.epoch_all_4096"
             is_paired = op_name == "batch.paired_multimodal"
-            ref_mat = self.csr_raw if is_raw else self.norm_hvg_csr(holds_norm32)
+            is_tokens = op_name == "batch.tokens_256"
+            ref_mat = self.csr_raw if is_raw else (self.norm_csr(holds_norm32) if is_tokens else self.norm_hvg_csr(holds_norm32))
             ref_mod2 = self.mod2_norm_csr(holds_norm32) if is_paired else None
 
             metrics: dict[str, float] = {}
@@ -433,7 +483,7 @@ class ReferenceOracle:
                     if len(np.unique(br)) != len(br):
                         return VerificationResult(verified=False, message="duplicate cell in perturbation set batch")
 
-            # Check batch sums on up to 24 batches + exact CSR on `sample_batch_idx`
+            # Check batch sums on up to 24 batches + exact CSR / token padding on `sample_batch_idx`
             n_done = len(output.batch_sums)
             if n_done == 0:
                 return VerificationResult(verified=False, message="0 batches completed")
@@ -458,6 +508,22 @@ class ReferenceOracle:
                 assert ref_mod2 is not None
                 s_rows = output.batch_rows[output.sample_batch_idx]
                 errs.append(_err_pair(output.sample_batch_mod2_csr.toarray(), ref_mod2[s_rows].toarray()))
+            if is_tokens and output.sample_tokens is not None and 0 <= output.sample_batch_idx < len(output.batch_rows):
+                t_ids, t_vals, t_lens = output.sample_tokens
+                s_rows = output.batch_rows[output.sample_batch_idx]
+                ref_sub = ref_mat[s_rows].tocsr()
+                ref_sub.sort_indices()
+                for r_i in range(min(len(t_lens), 16)):
+                    p0, p1 = int(ref_sub.indptr[r_i]), int(ref_sub.indptr[r_i + 1])
+                    exp_l = min(p1 - p0, t_ids.shape[1])
+                    if int(t_lens[r_i]) != exp_l:
+                        return VerificationResult(verified=False, message=f"token length mismatch at row {r_i}")
+                    if not np.array_equal(t_ids[r_i, :exp_l], ref_sub.indices[p0 : p0 + exp_l]):
+                        return VerificationResult(verified=False, message=f"token col_ids mismatch at row {r_i}")
+                    errs.append(_err_pair(t_vals[r_i, :exp_l], ref_sub.data[p0 : p0 + exp_l]))
+                    if exp_l < t_ids.shape[1]:
+                        if not (np.all(t_ids[r_i, exp_l:] == -1) and np.all(t_vals[r_i, exp_l:] == 0.0)):
+                            return VerificationResult(verified=False, message="invalid token pad values")
 
             ma, mr = _combine_errs(errs)
             tol = 0.0 if is_raw else 2e-5
@@ -557,6 +623,24 @@ class ReferenceOracle:
                 ma, mr = _err_pair(output.verify_sample_csr.toarray(), exp_rows)
                 if ma != 0.0:
                     return VerificationResult(verified=False, max_abs_err=ma, max_rel_err=mr, message="W4 remapped content mismatch")
+            return VerificationResult(verified=output.out_path.exists() and output.bytes_written > 0, max_abs_err=ma, max_rel_err=mr)
+
+        if op_name == "curation.view_and_compact_hvg":
+            assert isinstance(output, CurationOutput)
+            rows_vc: np.ndarray = params["rows"]
+            cols_vc = b.hvg_indices
+            if output.n_rows != len(rows_vc) or output.n_cols != len(cols_vc):
+                return VerificationResult(
+                    verified=False,
+                    message=f"view_and_compact_hvg shape mismatch: ({output.n_rows}, {output.n_cols}) vs ({len(rows_vc)}, {len(cols_vc)})",
+                )
+            ma, mr = 0.0, 0.0
+            if output.verify_sample_csr is not None and output.verify_sample_rows is not None:
+                orig_rows = rows_vc[output.verify_sample_rows]
+                ref_vc = self.norm_hvg_csr(holds_norm32)[orig_rows].toarray()
+                ma, mr = _err_pair(output.verify_sample_csr.toarray(), ref_vc)
+                if not (mr <= 2e-5 or ma <= 1e-5):
+                    return VerificationResult(verified=False, max_abs_err=ma, max_rel_err=mr, message="view_and_compact_hvg value mismatch")
             return VerificationResult(verified=output.out_path.exists() and output.bytes_written > 0, max_abs_err=ma, max_rel_err=mr)
 
         # ---- stats.* ----
@@ -669,6 +753,7 @@ class ReferenceOracle:
         if op_name in (
             "linalg.spmm_right_all_64",
             "linalg.spmm_left_all_64",
+            "linalg.spmm_left_all_192",
             "linalg.spmm_left_subset_0p1pct",
             "linalg.spmm_left_subset_cluster",
             "linalg.spmm_left_hvg_64",
@@ -692,6 +777,11 @@ class ReferenceOracle:
                 got_s, ref_s_m = output.result, ref_z
             elif op_name == "linalg.spmm_left_all_64":
                 U = b.U_all_64.astype(np.float64)
+                cc = self.check_cols
+                ref_z = np.asarray(nrm[:, cc].astype(np.float64).T @ U)
+                got_s, ref_s_m = output.result[cc], ref_z
+            elif op_name == "linalg.spmm_left_all_192":
+                U = b.U_all_192.astype(np.float64)
                 cc = self.check_cols
                 ref_z = np.asarray(nrm[:, cc].astype(np.float64).T @ U)
                 got_s, ref_s_m = output.result[cc], ref_z
@@ -773,6 +863,40 @@ class ReferenceOracle:
                 max_rel_err=max(mr, mr_var),
                 metrics={"subspace_min_cosine": cos_min, "checked_subspace_dim": float(k_sub)},
                 message="ok" if ok else f"PCA mismatch: cos_min={cos_min:.6f}, rel_err={mr:.6e}",
+            )
+
+        if op_name == "linalg.pca_wide_150":
+            assert isinstance(output, PCAOutput)
+            k = output.components.shape[0]
+            _, ref_s_all, ref_vt_all, _ = self._pca_wide_ref(holds_norm32, k)
+            ref_s = ref_s_all[:k]
+            nondeg = int(np.sum(ref_s > 0.05 * max(float(ref_s[0]), 1e-12)))
+            k_sub = max(1, min(k, nondeg))
+            while k_sub > 1 and k_sub < len(ref_s_all):
+                gap = abs(float(ref_s_all[k_sub - 1]) - float(ref_s_all[k_sub])) / max(float(ref_s_all[k_sub - 1]), 1e-12)
+                if gap >= 0.04:
+                    break
+                k_sub -= 1
+            cos_min = _subspace_min_cosine(output.components[:k_sub], ref_vt_all[:k_sub])
+            ma_sig, mr_sig = _err_pair(output.singular_values[:k_sub], ref_s[:k_sub], denom_floor=1e-4)
+            _, mr_all = _err_pair(output.singular_values[:k], ref_s[:k], denom_floor=1e-4)
+            top_gap = (
+                abs(float(ref_s_all[0]) - float(ref_s_all[1])) / max(float(ref_s_all[0]), 1e-12)
+                if len(ref_s_all) >= 2
+                else 1.0
+            )
+            cos_req = 0.999 if (k_sub >= 2 or top_gap >= 0.04) else 0.99
+            ok = cos_min >= cos_req and (mr_sig <= 1.5e-2 or ma_sig <= 5e-3) and mr_all <= 0.12
+            return VerificationResult(
+                verified=ok,
+                max_abs_err=ma_sig,
+                max_rel_err=mr_sig,
+                metrics={
+                    "subspace_min_cosine": cos_min,
+                    "checked_subspace_dim": float(k_sub),
+                    "tail_sval_rel_err": mr_all,
+                },
+                message="ok" if ok else f"Wide PCA-150 mismatch: cos_min={cos_min:.6f}, sig_rel_err={mr_sig:.6e}",
             )
 
         # ---- transforms.* ----

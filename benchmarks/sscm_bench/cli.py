@@ -12,11 +12,13 @@ import numpy as np
 import scipy.sparse as sp
 
 from .adapters import probe_all_systems
-from .data import DatasetBundle, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle
+from .data import MODALITIES, DatasetBundle, make_cohort_bundles, make_mini_bundle, make_sorted_bundle, prepare_dataset_bundle
 from .entropy import compute_entropy_floor, measure_archival_containers
-from .registry import filter_operations
+from .registry import SUITE_PRESETS, filter_operations
 from .report import compile_summary
 from .runner import BenchmarkConfig, run_benchmark
+
+_MODALITY_CHOICES = ["screen", "atlas", "atac", "spatial", "subcellular", "ultrasparse_wide", "subcellular_wide"]
 
 
 def _cmd_list_ops(args: argparse.Namespace) -> int:
@@ -61,6 +63,7 @@ def _cmd_prepare_data(args: argparse.Namespace) -> int:
                     modality=args.modality,
                     n_obs=args.n_obs,
                     n_vars=args.n_vars,
+                    scale=args.scale,
                     seed=args.seed,
                 )
                 b = make_sorted_bundle(base_b.root, args.out, by=args.sort_by, name=args.name)
@@ -70,6 +73,7 @@ def _cmd_prepare_data(args: argparse.Namespace) -> int:
                 modality=args.modality,
                 n_obs=args.n_obs,
                 n_vars=args.n_vars,
+                scale=args.scale,
                 seed=args.seed,
             )
     else:
@@ -104,6 +108,7 @@ def _cmd_make_mini(args: argparse.Namespace) -> int:
         modality=args.modality,
         n_obs=args.n_obs,
         n_vars=args.n_vars,
+        scale=args.scale,
         seed=args.seed,
     )
     ef = b.meta.get("entropy_floor", {})
@@ -111,6 +116,19 @@ def _cmd_make_mini(args: argparse.Namespace) -> int:
         f"Generated mini bundle '{b.name}' at {b.root} "
         f"({b.n_obs:,} x {b.n_vars:,}, nnz={b.nnz:,}, level_2={ef.get('level_2_feature_plus_depth', 0.0):.3f} bits/nnz)"
     )
+    return 0
+
+
+def _cmd_make_cohort(args: argparse.Namespace) -> int:
+    mods = list(MODALITIES) if args.modalities.strip().lower() == "all" else [m.strip() for m in args.modalities.split(",") if m.strip()]
+    bundles = make_cohort_bundles(args.out, scale=args.scale, modalities=mods, seed=args.seed)
+    for b in bundles:
+        ef = b.meta.get("entropy_floor", {})
+        print(
+            f"  [{b.modality:<12}] {b.name:<28} {b.n_obs:>8,} x {b.n_vars:<8,} "
+            f"nnz={b.nnz:>10,}  level_2={ef.get('level_2_feature_plus_depth', 0.0):.3f} BPN"
+        )
+    print(f"Prepared {len(bundles)} '{args.scale}' cohort bundle(s) under {args.out}")
     return 0
 
 
@@ -179,15 +197,20 @@ def _cmd_entropy(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     ds_list = [d.strip() for item in args.datasets for d in item.split(",") if d.strip()]
+    is_fast_preset = args.preset in ("quick", "guardrails")
+    eff_warmup = (0 if is_fast_preset else 1) if args.warm_warmup is None else int(args.warm_warmup)
+    eff_reps = (1 if is_fast_preset else 3) if args.warm_reps is None else int(args.warm_reps)
+
     cfg = BenchmarkConfig(
         dataset_paths=ds_list,
         systems=args.systems,
         tiers=args.tiers,
         ops=args.ops,
+        preset=args.preset,
         modes=args.modes,
         threads=args.threads,
-        warm_warmup=args.warm_warmup,
-        warm_reps=args.warm_reps,
+        warm_warmup=eff_warmup,
+        warm_reps=eff_reps,
         cold_reps=args.cold_reps,
         call_timeout_s=args.call_timeout_s,
         pca_gram_dtype=args.pca_gram_dtype,
@@ -206,7 +229,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     n_ok = sum(1 for r in recs if r["status"] in ("ok", "capped"))
     n_fail = sum(1 for r in recs if r["status"] in ("verify_failed", "error", "oom"))
     n_skip = sum(1 for r in recs if r["status"] in ("skipped", "unsupported"))
-    print(f"Benchmark finished -> {args.out} (ok={n_ok}, skipped/unsupported={n_skip}, failed={n_fail})")
+    gp_fails = [r for r in recs if r.get("guardrail_passed") is False]
+    sscm_gp_fails = [r for r in gp_fails if str(r.get("system", "")).startswith("sscm-")]
+    print(
+        f"Benchmark finished -> {args.out} "
+        f"(ok={n_ok}, skipped/unsupported={n_skip}, failed={n_fail}, guardrail_violations={len(gp_fails)})"
+    )
+    for gfr in gp_fails[:5]:
+        print(f"  [GUARDRAIL FAIL] {gfr['dataset']} | {gfr['system']} | {gfr['operation']}: {gfr.get('guardrail_detail')}")
+    if sscm_gp_fails:
+        return 1
     if n_fail > 0 and args.allow_baseline_failures:
         hard_fail = [
             r
@@ -258,7 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pd.add_argument("--input", default=None, help="Source .h5ad or .npz file path.")
     p_pd.add_argument("--out", required=True, help="Output bundle directory.")
     p_pd.add_argument("--name", default=None, help="Optional dataset identifier.")
-    p_pd.add_argument("--modality", default="screen", choices=["screen", "atlas", "atac", "spatial"])
+    p_pd.add_argument("--modality", default="screen", choices=_MODALITY_CHOICES)
     p_pd.add_argument("--sample-col", default=None, help="obs column for sample/donor/lane blocks.")
     p_pd.add_argument("--cluster-col", default=None, help="obs column for cluster/cell-type labels.")
     p_pd.add_argument("--perturbation-col", default=None, help="obs column for perturbation labels (screen).")
@@ -273,19 +305,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sort cells into contiguous condition blocks by the chosen label.",
     )
     p_pd.add_argument("--make-mini", action="store_true", help="Generate a synthetic deterministic mini-bundle for testing/CI.")
-    p_pd.add_argument("--n-obs", type=int, default=240, help="Number of rows when --make-mini is set.")
-    p_pd.add_argument("--n-vars", type=int, default=120, help="Number of features when --make-mini is set.")
+    p_pd.add_argument("--scale", default="custom", choices=["custom", "mini", "smoke", "quick"], help="Optional scale preset when --make-mini is set.")
+    p_pd.add_argument("--n-obs", type=int, default=240, help="Number of rows when --make-mini is set with --scale=custom.")
+    p_pd.add_argument("--n-vars", type=int, default=120, help="Number of features when --make-mini is set with --scale=custom.")
     p_pd.add_argument("--seed", type=int, default=2026)
     p_pd.set_defaults(func=_cmd_prepare_data)
 
     # make-mini
-    p_mm = sub.add_parser("make-mini", help="Generate deterministic synthetic mini-bundle for fast local testing/CI.")
+    p_mm = sub.add_parser("make-mini", help="Generate deterministic synthetic bundle for fast local testing/CI.")
     p_mm.add_argument("--out", required=True, help="Output bundle directory.")
-    p_mm.add_argument("--modality", default="screen", choices=["screen", "atlas", "atac", "spatial"])
+    p_mm.add_argument("--modality", default="screen", choices=_MODALITY_CHOICES)
+    p_mm.add_argument("--scale", default="custom", choices=["custom", "mini", "smoke", "quick"])
     p_mm.add_argument("--n-obs", type=int, default=240)
     p_mm.add_argument("--n-vars", type=int, default=120)
     p_mm.add_argument("--seed", type=int, default=2026)
     p_mm.set_defaults(func=_cmd_make_mini)
+
+    # make-cohort
+    p_mc = sub.add_parser("make-cohort", help="Generate multi-modality synthetic benchmark cohort (atlas, atac, screen, spatial, subcellular).")
+    p_mc.add_argument("--out", required=True, help="Root output directory for cohort bundles.")
+    p_mc.add_argument("--scale", default="smoke", choices=["mini", "smoke", "quick"], help="Cohort size preset (smoke runs in ~30-60s with --preset quick).")
+    p_mc.add_argument("--modalities", default="all", help="Comma-separated modalities or 'all'.")
+    p_mc.add_argument("--seed", type=int, default=2026)
+    p_mc.set_defaults(func=_cmd_make_cohort)
 
     # entropy
     p_en = sub.add_parser("entropy", help="Compute level_0/1/2 Shannon/NB entropy bounds and container footprints.")
@@ -302,10 +344,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--systems", default="all", help="Comma/glob system list (e.g. 'sscm-*,csr-mem,bpcells-*').")
     p_run.add_argument("--tiers", default=None, help="Comma-separated tier filter (A,B,C,diagnostic).")
     p_run.add_argument("--ops", default=None, help="Comma-separated operation globs (e.g. 'batch.*,linalg.pca_hvg_50').")
+    p_run.add_argument(
+        "--preset",
+        default="full",
+        choices=["full", *SUITE_PRESETS.keys()],
+        help="Suite execution preset ('quick' runs curated high-signal workloads with 0 warmup / 1 rep for ~30-60s feedback).",
+    )
     p_run.add_argument("--modes", default="warm", help="Execution modes: warm, cold, or warm,cold.")
     p_run.add_argument("--threads", type=int, default=min(16, os.cpu_count() or 4))
-    p_run.add_argument("--warm-warmup", type=int, default=1)
-    p_run.add_argument("--warm-reps", type=int, default=3)
+    p_run.add_argument("--warm-warmup", type=int, default=None, help="Untimed warmup reps (defaults to 1 for full, 0 for quick/guardrails).")
+    p_run.add_argument("--warm-reps", type=int, default=None, help="Timed warm reps (defaults to 3 for full, 1 for quick/guardrails).")
     p_run.add_argument("--cold-reps", type=int, default=2)
     p_run.add_argument("--call-timeout-s", type=float, default=60.0)
     p_run.add_argument("--pca-gram-dtype", default="float64", choices=["float32", "float64", "auto"])

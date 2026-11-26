@@ -176,6 +176,22 @@ class PeakRSSMonitor:
         delta = self.peak_bytes - self.baseline_bytes - max(0, int(output_bytes))
         return max(0.0, delta / (1024.0 * 1024.0))
 
+    def retained_working_mb(self, output_bytes: int = 0) -> float:
+        """Post-call retained RSS growth above pre-call baseline net of returned output tensor bytes."""
+        delta = self.post_bytes - self.baseline_bytes - max(0, int(output_bytes))
+        return max(0.0, delta / (1024.0 * 1024.0))
+
+
+def sscm_pool_arena_bytes() -> int | None:
+    """Return exact C11 `SSCM_POOL` worker + spare arena byte capacity when `sscm` is loaded."""
+    try:
+        from sscm._lib import M
+
+        fn = getattr(M, "pool_arena_bytes", None)
+        return int(fn()) if fn is not None else None
+    except Exception:
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Cold Page-Cache Dropping & Physical Disk-Bytes Accounting (Linux `/proc`)

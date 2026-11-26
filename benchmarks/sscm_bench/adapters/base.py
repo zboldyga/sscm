@@ -58,6 +58,7 @@ class BatchStreamOutput:
     producer_time_s: float | None = None
     sample_batch_dense: np.ndarray | None = None
     sample_batch_mod2_csr: sp.csr_matrix | None = None
+    sample_tokens: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 @dataclass
@@ -87,6 +88,8 @@ class CurationOutput:
     nnz: int
     verify_sample_rows: np.ndarray | None = None
     verify_sample_csr: sp.csr_matrix | None = None
+    mode: Literal["raw", "norm"] = "raw"
+    cols: np.ndarray | None = None
 
 
 @dataclass

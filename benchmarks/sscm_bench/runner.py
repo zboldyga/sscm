@@ -54,10 +54,13 @@ from .measure import (
     clean_gc,
     collect_hardware_metadata,
     estimate_output_bytes,
+    sscm_pool_arena_bytes,
 )
 from .oracle import ReferenceOracle
 from .registry import (
+    LIFECYCLE_STORAGE_OPS,
     OPERATIONS,
+    SUITE_PRESETS,
     OperationSpec,
     filter_operations,
     required_prerequisite_ops,
@@ -70,6 +73,7 @@ class BenchmarkConfig:
     systems: str | Sequence[str] | None = None
     tiers: str | Sequence[str] | None = None
     ops: str | Sequence[str] | None = None
+    preset: str = "full"
     modes: str | Sequence[str] = ("warm",)
     threads: int = 4
     warm_warmup: int = 1
@@ -128,12 +132,19 @@ def _build_op_params(
         params["rows"] = draw_random_rows(N, 4096, rep_seed)
     elif op_name == "subset.random_1000":
         params["rows"] = draw_random_rows(N, 1000, rep_seed)
+    elif op_name == "subset.random_10k_norm_hvg":
+        params["rows"] = draw_random_rows(N, 10_000, rep_seed)
     elif op_name == "subset.all_obs_norm_hvg":
         params["rows"] = np.arange(N, dtype=np.int64)
     elif op_name == "diagnostic.random_1pct_rows":
         params["rows"] = draw_random_rows(N, max(2, int(round(0.01 * N))), rep_seed)
     elif op_name in ("stats.subset_0p1pct_raw", "stats.subset_0p1pct_norm", "linalg.spmm_left_subset_0p1pct"):
         params["rows"] = draw_random_rows(N, max(4, int(round(0.001 * N))), rep_seed)
+    elif op_name == "storage.convert_h5ad":
+        src_h5, raw_csr_b = bundle.stage_source_h5ad(work_dir.parents[2] / "_shared_src.h5ad")
+        params["src_h5ad"] = src_h5
+        params["raw_csr_bytes"] = raw_csr_b
+        params["out_dir"] = work_dir / "conv_out"
     elif op_name == "curation.shuffle_subset_80pct":
         params["rows"] = draw_w3_shuffle_rows(N, rep_seed)
         params["out_dir"] = work_dir / "w3_out"
@@ -142,7 +153,10 @@ def _build_op_params(
         params["rows"] = perm
         params["sort_by"] = sort_key
         params["out_dir"] = work_dir / "sort_out"
-    elif op_name in ("transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
+    elif op_name == "curation.view_and_compact_hvg":
+        params["rows"] = draw_random_rows(N, max(4, int(round(0.05 * N))), rep_seed)
+        params["out_dir"] = work_dir / "vc_out"
+    elif op_name in ("batch.tokens_256", "transforms.control_subtract_batch_hvg", "transforms.zscore_batch_hvg"):
         params["batches"] = draw_minibatches(N, 256, 64, rep_seed)
     elif op_name == "transforms.control_subtract_pert_means":
         params["labels"] = bundle.perturbation
@@ -190,28 +204,69 @@ def _build_op_params(
     return params
 
 
-def _evaluate_guardrails(
+def evaluate_guardrails(
     spec: OperationSpec,
     *,
+    sys_name: str = "",
     mode: str,
     n_obs: int,
     median_s: float | None,
     peak_working_mb: float,
+    retained_rss_mb: float = 0.0,
     extra_metrics: dict[str, Any],
 ) -> tuple[bool | None, str]:
     if not spec.guardrails or median_s is None:
         return None, ""
     checks: list[tuple[bool, str]] = []
+    is_sscm = sys_name.startswith("sscm-")
+
     if "max_pair_rho" in spec.guardrails and "pair_randomness_rho" in extra_metrics:
         rho = float(extra_metrics["pair_randomness_rho"])
         lim = float(spec.guardrails["max_pair_rho"])
-        # On tiny synthetic matrices (<4k rows), allow finite-sample margin validated by oracle
         eff_lim = lim if n_obs >= 4096 else max(lim, rho + 1e-6)
         checks.append((rho <= eff_lim, f"rho={rho:.4f}<={lim:.2f}"))
+
     if "min_subspace_cosine" in spec.guardrails and "subspace_min_cosine" in extra_metrics:
         cos_v = float(extra_metrics["subspace_min_cosine"])
         lim_c = float(spec.guardrails["min_subspace_cosine"])
         checks.append((cos_v >= lim_c, f"cos={cos_v:.5f}>={lim_c:.3f}"))
+
+    if is_sscm and "max_sscm_ram_to_disk_ratio" in spec.guardrails and "sscm_ram_to_disk_ratio" in extra_metrics:
+        rd_rat = float(extra_metrics["sscm_ram_to_disk_ratio"])
+        lim_rd = float(spec.guardrails["max_sscm_ram_to_disk_ratio"])
+        checks.append((rd_rat <= lim_rd, f"ram/disk={rd_rat:.3f}<={lim_rd:.2f}"))
+
+    if is_sscm and "max_sscm_c_heap_ratio" in spec.guardrails and "sscm_c_heap_ratio" in extra_metrics:
+        ch_rat = float(extra_metrics["sscm_c_heap_ratio"])
+        lim_ch = float(spec.guardrails["max_sscm_c_heap_ratio"])
+        checks.append((ch_rat <= lim_ch, f"c_heap={ch_rat:.4f}<={lim_ch:.2f}"))
+
+    if sys_name == "sscm-h5ad" and "max_sscm_peak_to_raw_csr_ratio" in spec.guardrails:
+        raw_csr_b = int(extra_metrics.get("raw_csr_bytes", 0))
+        if raw_csr_b >= (32 << 20):
+            pk_rat = (peak_working_mb * (1024.0 * 1024.0)) / float(raw_csr_b)
+            lim_pk = float(spec.guardrails["max_sscm_peak_to_raw_csr_ratio"])
+            checks.append((pk_rat <= lim_pk, f"peak/raw_csr={pk_rat:.2f}<={lim_pk:.2f}"))
+
+    if is_sscm and "max_sscm_view_ms" in spec.guardrails and "sscm_view_latency_ms" in extra_metrics:
+        vms = float(extra_metrics["sscm_view_latency_ms"])
+        lim_vms = float(spec.guardrails["max_sscm_view_ms"])
+        checks.append((vms <= lim_vms, f"view={vms:.3f}ms<={lim_vms:.1f}ms"))
+
+    if is_sscm and n_obs >= 500 and "max_sscm_compacted_ratio" in spec.guardrails and "sscm_compacted_to_parent_ratio" in extra_metrics:
+        crat = float(extra_metrics["sscm_compacted_to_parent_ratio"])
+        lim_crat = float(spec.guardrails["max_sscm_compacted_ratio"])
+        checks.append((crat <= lim_crat, f"compact_ratio={crat:.3f}<={lim_crat:.2f}"))
+
+    if "max_retained_working_mb" in spec.guardrails:
+        lim_ret = float(spec.guardrails["max_retained_working_mb"])
+        checks.append((retained_rss_mb <= lim_ret, f"retained={retained_rss_mb:.1f}MB<={lim_ret:.0f}MB"))
+
+    if is_sscm and "max_sscm_pool_arena_mb" in spec.guardrails and "sscm_pool_arena_mb" in extra_metrics:
+        pa_mb = float(extra_metrics["sscm_pool_arena_mb"])
+        lim_pa = float(spec.guardrails["max_sscm_pool_arena_mb"])
+        checks.append((pa_mb <= lim_pa, f"pool_arena={pa_mb:.2f}MB<={lim_pa:.0f}MB"))
+
     if n_obs >= 900_000:
         if "max_peak_working_mb_at_1m" in spec.guardrails:
             lim_m = float(spec.guardrails["max_peak_working_mb_at_1m"])
@@ -368,10 +423,17 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                     threads=config.threads,
                 )
 
-            # Determine requested operations (including GPU ops so we can record clean skip status if no GPU)
+            # Determine requested operations (applying `--preset` when `--ops` is not explicitly provided)
+            eff_ops = config.ops
+            preset_key = (config.preset or "full").strip().lower()
+            if eff_ops is None and preset_key != "full":
+                if preset_key not in SUITE_PRESETS:
+                    raise ValueError(f"Unknown suite preset {config.preset!r}; expected full, {', '.join(SUITE_PRESETS)}")
+                eff_ops = SUITE_PRESETS[preset_key]
+
             all_matching_ops = filter_operations(
                 tiers=config.tiers,
-                ops=config.ops,
+                ops=eff_ops,
                 include_gpu=True,
                 has_perturbations=bundle.has_perturbations,
                 has_donor_celltype=bundle.has_donor_celltype,
@@ -457,7 +519,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             has_pending = True
                     if not has_pending:
                         for spec_chk in exec_ops:
-                            if spec_chk.name.startswith("storage."):
+                            if spec_chk.name in LIFECYCLE_STORAGE_OPS:
                                 continue
                             for mode_chk in modes:
                                 if mode_chk == "cold" and (not spec_chk.supports_cold or adapter.in_memory_only):
@@ -496,6 +558,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
                         # Timed lifecycle execution
                         clean_gc(full=bundle.n_obs >= 5000)
+                        pool_b0 = sscm_pool_arena_bytes() if sys_name.startswith("sscm-") else None
                         with PeakRSSMonitor(adapter.worker_pids()) as rss_mon:
                             t0 = time.perf_counter()
                             if p_op == "storage.ingest_chunks":
@@ -505,6 +568,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             else:
                                 call_res = adapter.open_store(bundle, sys_store_dir)
                             wall_s = time.perf_counter() - t0
+                        pool_b1 = sscm_pool_arena_bytes() if sys_name.startswith("sscm-") else None
                         el_s = call_res.override_elapsed_s if call_res.override_elapsed_s is not None else wall_s
                         out_b = estimate_output_bytes(call_res.output)
                         # On `footprint_and_open`, open_rss_growth IS the store's resident footprint, not transient scratch
@@ -513,7 +577,17 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             if p_op == "storage.footprint_and_open"
                             else rss_mon.peak_working_mb(out_b)
                         )
-                        extra_m = _extract_op_extra_metrics(p_op, call_res.output)
+                        ret_mb = (
+                            0.0
+                            if p_op == "storage.footprint_and_open"
+                            else rss_mon.retained_working_mb(out_b)
+                        )
+                        extra_m = dict(call_res.extra_metrics)
+                        extra_m.update(_extract_op_extra_metrics(p_op, call_res.output))
+                        if pool_b1 is not None:
+                            extra_m["sscm_pool_arena_mb"] = pool_b1 / (1024.0 * 1024.0)
+                            if pool_b0 is not None:
+                                extra_m["sscm_pool_arena_delta_mb"] = max(0, pool_b1 - pool_b0) / (1024.0 * 1024.0)
                         if "total_bytes" in extra_m:
                             store_bytes_known = int(extra_m["total_bytes"])
                         elif "raw_bytes" in extra_m:
@@ -536,6 +610,17 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             ver_msg = vres.message
                             extra_m.update(vres.metrics)
 
+                        gp_p_ok, gp_p_msg = evaluate_guardrails(
+                            p_spec,
+                            sys_name=sys_name,
+                            mode="warm",
+                            n_obs=bundle.n_obs,
+                            median_s=el_s,
+                            peak_working_mb=pw_mb,
+                            retained_rss_mb=ret_mb,
+                            extra_metrics=extra_m,
+                        )
+
                         _append_ckpt(
                             {
                                 "dataset": bundle.name,
@@ -553,10 +638,13 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 "max_s": el_s,
                                 "capped": False,
                                 "peak_working_mb": pw_mb,
+                                "retained_rss_mb": ret_mb,
                                 "verified": ver_ok,
                                 "max_abs_err": max_abs,
                                 "max_rel_err": max_rel,
                                 "verify_message": ver_msg,
+                                "guardrail_passed": gp_p_ok,
+                                "guardrail_detail": gp_p_msg,
                                 "metrics": extra_m,
                             }
                         )
@@ -626,9 +714,9 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                         }
                                     )
 
-                    # Step B: Execute non-storage operations across requested modes (`warm`, `cold`)
+                    # Step B: Execute non-lifecycle operations across requested modes (`warm`, `cold`)
                     for spec in exec_ops:
-                        if spec.name.startswith("storage."):
+                        if spec.name in LIFECYCLE_STORAGE_OPS:
                             continue
 
                         op_modes = [m for m in modes if (m == "warm" or (m == "cold" and spec.supports_cold))]
@@ -668,6 +756,9 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
                             timed_s: list[float] = []
                             peak_mbs: list[float] = []
+                            retained_mbs: list[float] = []
+                            pool_after_bytes: list[int] = []
+                            pool_delta_bytes: list[int] = []
                             cold_io_list: list[int] = []
                             capped = False
                             unsupported_msg: str | None = None
@@ -683,7 +774,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 seed_salt = hash(spec.family) % 10_000
                                 rep_seed = config.seed + rep_num * 997 + seed_salt
 
-                                is_curation = spec.name.startswith("curation.")
+                                is_curation = spec.name.startswith("curation.") or spec.name == "storage.convert_h5ad"
                                 use_watchdog = (is_curation and config.call_timeout_s > 0) or (
                                     not spec.uncapped and not spec.is_stream and not spec.gpu_only
                                 )
@@ -747,6 +838,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     snap_before = cold_ctrl.snapshot_io(sys_store_dir, adapter.worker_pids())
 
                                 clean_gc(full=bundle.n_obs >= 5000)
+                                p_arena_0 = sscm_pool_arena_bytes() if sys_name.startswith("sscm-") else None
 
                                 try:
                                     with (
@@ -773,6 +865,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     capped = True
                                     timed_s.append(eff_watchdog_s)
                                     peak_mbs.append(rss_mon.peak_working_mb(0))
+                                    retained_mbs.append(rss_mon.retained_working_mb(0))
                                     break
                                 except MemoryError:
                                     err_msg = "out_of_memory"
@@ -782,9 +875,12 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                         capped = True
                                         timed_s.append(eff_watchdog_s)
                                         peak_mbs.append(rss_mon.peak_working_mb(0))
+                                        retained_mbs.append(rss_mon.retained_working_mb(0))
                                         break
                                     err_msg = f"{type(exc).__name__}: {exc}"
                                     break
+
+                                p_arena_1 = sscm_pool_arena_bytes() if sys_name.startswith("sscm-") else None
 
                                 if mode == "cold" and snap_before is not None:
                                     snap_after = cold_ctrl.snapshot_io(sys_store_dir, adapter.worker_pids())
@@ -811,11 +907,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
                                 out_bytes = estimate_output_bytes(out_obj)
                                 pw_call = rss_mon.peak_working_mb(out_bytes)
-
-                                # Clean up large curation scratch outputs after verification sampling
-                                if isinstance(out_obj, CurationOutput) and out_obj.out_path.exists():
-                                    # Keep `exists()` check true until verification runs below on `first_result`
-                                    pass
+                                ret_call = rss_mon.retained_working_mb(out_bytes)
 
                                 if is_timed or capped:
                                     if first_result is None:
@@ -823,6 +915,11 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                         first_params = params
                                     timed_s.append(float(eff_s))
                                     peak_mbs.append(float(pw_call))
+                                    retained_mbs.append(float(ret_call))
+                                    if p_arena_1 is not None:
+                                        pool_after_bytes.append(int(p_arena_1))
+                                        if p_arena_0 is not None:
+                                            pool_delta_bytes.append(max(0, int(p_arena_1) - int(p_arena_0)))
                                     if capped:
                                         break
                                 elif config.call_timeout_s > 0 and eff_s > config.call_timeout_s:
@@ -875,8 +972,13 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             min_s = float(min(timed_s))
                             max_s = float(max(timed_s))
                             pw_max = float(max(peak_mbs)) if peak_mbs else 0.0
+                            ret_max = float(max(retained_mbs)) if retained_mbs else 0.0
 
                             extra_op: dict[str, Any] = {}
+                            if pool_after_bytes:
+                                extra_op["sscm_pool_arena_mb"] = max(pool_after_bytes) / (1024.0 * 1024.0)
+                            if pool_delta_bytes:
+                                extra_op["sscm_pool_arena_delta_mb"] = max(pool_delta_bytes) / (1024.0 * 1024.0)
                             ver_ok_op: bool | None = None
                             ma_op = 0.0
                             mr_op = 0.0
@@ -911,16 +1013,18 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                 extra_op["cold_disk_bytes_read"] = db_med
                                 extra_op["read_amplification"] = db_med / max(store_bytes_known, 1)
 
-                            if spec.name.startswith("curation.") and med_s > 0:
+                            if (spec.name.startswith("curation.") or spec.name == "storage.convert_h5ad") and med_s > 0:
                                 out_nnz = int(extra_op.get("out_nnz", bundle.nnz))
                                 extra_op["nnz_per_s"] = out_nnz / med_s
 
-                            gp_ok, gp_msg = _evaluate_guardrails(
+                            gp_ok, gp_msg = evaluate_guardrails(
                                 spec,
+                                sys_name=sys_name,
                                 mode=mode,
                                 n_obs=bundle.n_obs,
                                 median_s=med_s,
                                 peak_working_mb=pw_max,
+                                retained_rss_mb=ret_max,
                                 extra_metrics=extra_op,
                             )
 
@@ -942,6 +1046,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                                     "max_s": max_s,
                                     "capped": capped,
                                     "peak_working_mb": pw_max,
+                                    "retained_rss_mb": ret_max,
                                     "verified": ver_ok_op,
                                     "max_abs_err": ma_op,
                                     "max_rel_err": mr_op,
@@ -971,6 +1076,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
             "systems": sys_names,
             "tiers": config.tiers,
             "ops": config.ops,
+            "preset": config.preset,
             "modes": modes,
             "threads": config.threads,
             "warm_warmup": config.warm_warmup,
@@ -1013,6 +1119,7 @@ def _enrich_cross_and_within_ratios(records: list[dict[str, Any]]) -> None:
         ("stats.subset_cluster_norm", "stats.full_mean_var_norm", "subset_vs_full_time_ratio"),
         ("linalg.spmm_left_subset_0p1pct", "linalg.spmm_left_all_64", "subset_vs_full_time_ratio"),
         ("linalg.spmm_left_subset_cluster", "linalg.spmm_left_all_64", "subset_vs_full_time_ratio"),
+        ("linalg.spmm_left_all_192", "linalg.spmm_left_all_64", "wide_192_over_64_ratio"),
         ("linalg.spmm_right_all_64", "linalg.spmm_left_all_64", "right_over_left_symmetry_ratio"),
         ("linalg.spmm_right_all_64", "transforms.raw_spmm_64", "norm_over_raw_spmm_ratio"),
     )

@@ -66,6 +66,7 @@ _SPECS: tuple[OperationSpec, ...] = (
         tier="A",
         description="10,000-row chunked count ingestion to durable (fsync'd) on-disk container + peak working RAM.",
         uncapped=True,
+        guardrails={"max_peak_working_mb_at_1m": 2048.0},
     ),
     OperationSpec(
         name="storage.footprint_and_open",
@@ -76,6 +77,7 @@ _SPECS: tuple[OperationSpec, ...] = (
             "and warm/cold container open latency (Tier C) alongside archival gzip/lzf/zstd size references."
         ),
         supports_cold=True,
+        guardrails={"max_sscm_ram_to_disk_ratio": 1.05, "max_sscm_c_heap_ratio": 0.01},
     ),
     OperationSpec(
         name="storage.materialize_normalized",
@@ -85,6 +87,16 @@ _SPECS: tuple[OperationSpec, ...] = (
             "0.0 s ('lazy_on_the_fly') for SSCM and BPCells."
         ),
         uncapped=True,
+    ),
+    OperationSpec(
+        name="storage.convert_h5ad",
+        tier="B",
+        description=(
+            "Out-of-core streaming conversion from uncompressed CSR .h5ad to target container + fsync, "
+            "verifying bounded O(1 chunk) peak working RAM vs raw CSR / output Store size."
+        ),
+        uncapped=True,
+        guardrails={"max_peak_working_mb_at_1m": 1536.0, "max_sscm_peak_to_raw_csr_ratio": 0.65},
     ),
     # ------------------------------------------------------------------ batch.* (Tier A)
     OperationSpec(
@@ -129,6 +141,16 @@ _SPECS: tuple[OperationSpec, ...] = (
         is_stream=True,
         guardrails={"max_pair_rho": 1.05},
     ),
+    OperationSpec(
+        name="batch.tokens_256",
+        tier="A",
+        description=(
+            "Stream 64 random 256-row CPU foundation-model padded token batches (col_ids, values, lengths) "
+            "across normalized features (exercising C11 pack_csr_tokens on CPU without requiring a GPU)."
+        ),
+        supports_cold=True,
+        is_stream=True,
+    ),
     # ------------------------------------------------------------------ subset.* (Tier A & C)
     OperationSpec(
         name="subset.sample_block",
@@ -172,6 +194,15 @@ _SPECS: tuple[OperationSpec, ...] = (
         name="subset.random_1000",
         tier="A",
         description="Extract 1,000 uniformly random rows, raw counts across all features.",
+        supports_cold=True,
+    ),
+    OperationSpec(
+        name="subset.random_10k_norm_hvg",
+        tier="A",
+        description=(
+            "Extract up to 10,000 uniformly random rows on normalized 2,000 HVGs "
+            "(exercising the R > 8,192 two-pass CSR extraction regime)."
+        ),
         supports_cold=True,
     ),
     OperationSpec(
@@ -273,6 +304,16 @@ _SPECS: tuple[OperationSpec, ...] = (
         uncapped=True,
         guardrails={"max_peak_working_mb_at_1m": 2048.0},
     ),
+    OperationSpec(
+        name="curation.view_and_compact_hvg",
+        tier="B",
+        description=(
+            "Two-rule subset curation on 5% rows x HVGs: measures O(1) zero-copy view latency "
+            "plus explicit `.copy()` compaction + write + fsync and compacted-to-parent RAM ratio."
+        ),
+        uncapped=True,
+        guardrails={"max_sscm_view_ms": 10.0, "max_sscm_compacted_ratio": 0.25},
+    ),
     # ------------------------------------------------------------------ stats.* (Tier B & C)
     OperationSpec(
         name="stats.subset_0p1pct_raw",
@@ -339,6 +380,16 @@ _SPECS: tuple[OperationSpec, ...] = (
             "All-feature left dense product N.T @ U (K=64) on the identical open store (zero transpose copy), "
             "reporting right/left orientation symmetry ratio."
         ),
+        guardrails={"max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
+    ),
+    OperationSpec(
+        name="linalg.spmm_left_all_192",
+        tier="B",
+        description=(
+            "Wide-panel all-feature left dense product N.T @ U_192 (K=192 > 128) on the single open store, "
+            "exercising multi-panel 1-decode X.T @ Q across tile_rows=1 and tile_rows>1."
+        ),
+        guardrails={"max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
     ),
     OperationSpec(
         name="linalg.spmm_left_subset_0p1pct",
@@ -357,7 +408,16 @@ _SPECS: tuple[OperationSpec, ...] = (
             "50-component zero-centered PCA on normalized 2,000 HVGs (matched float32/float64 gram_dtype, "
             "verifying principal subspace cosine >= 0.999)."
         ),
-        guardrails={"min_subspace_cosine": 0.999},
+        guardrails={"min_subspace_cosine": 0.999, "max_retained_working_mb": 256.0},
+    ),
+    OperationSpec(
+        name="linalg.pca_wide_150",
+        tier="B",
+        description=(
+            "150-component zero-centered randomized PCA (ncols=165 > 128) over up to 10,000 wide variable features, "
+            "verifying principal subspace cosine >= 0.999 and bounded pool scratch."
+        ),
+        guardrails={"min_subspace_cosine": 0.999, "max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
     ),
     OperationSpec(
         name="linalg.pathway_scores_512",
@@ -488,7 +548,7 @@ _SPECS: tuple[OperationSpec, ...] = (
         tier="B",
         description="Bounded-RAM Mann-Whitney U and tie-corrected z per cluster vs rest across all features (<= 2 GB at 1M).",
         uncapped=True,
-        guardrails={"max_peak_working_mb_at_1m": 2048.0},
+        guardrails={"max_peak_working_mb_at_1m": 2048.0, "max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
     ),
     OperationSpec(
         name="de.wilcoxon_pert_vs_control",
@@ -496,7 +556,7 @@ _SPECS: tuple[OperationSpec, ...] = (
         description="Bounded-RAM Mann-Whitney U and tie-corrected z per perturbation vs control pool (screen datasets).",
         needs_perturbations=True,
         uncapped=True,
-        guardrails={"max_peak_working_mb_at_1m": 2048.0},
+        guardrails={"max_peak_working_mb_at_1m": 2048.0, "max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
     ),
     OperationSpec(
         name="de.wilcoxon_pert_vs_rest",
@@ -504,7 +564,7 @@ _SPECS: tuple[OperationSpec, ...] = (
         description="Bounded-RAM Mann-Whitney U and tie-corrected z per perturbation vs other perturbed cells (screen).",
         needs_perturbations=True,
         uncapped=True,
-        guardrails={"max_peak_working_mb_at_1m": 2048.0},
+        guardrails={"max_peak_working_mb_at_1m": 2048.0, "max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
     ),
     # ------------------------------------------------------------------ feature_read.* (Tier C guardrails)
     OperationSpec(
@@ -638,15 +698,67 @@ def filter_operations(
     return selected
 
 
+LIFECYCLE_STORAGE_OPS: tuple[str, ...] = (
+    "storage.ingest_chunks",
+    "storage.materialize_normalized",
+    "storage.footprint_and_open",
+)
+
+SUITE_PRESETS: dict[str, tuple[str, ...]] = {
+    "quick": (
+        "storage.ingest_chunks",
+        "storage.footprint_and_open",
+        "storage.convert_h5ad",
+        "batch.epoch_hvg_256",
+        "batch.tokens_256",
+        "subset.cluster_norm_hvg",
+        "subset.random_4096",
+        "subset.random_10k_norm_hvg",
+        "curation.view_and_compact_hvg",
+        "stats.full_qc_raw",
+        "stats.full_mean_var_norm",
+        "stats.grouped_clusters",
+        "stats.grouped_pseudobulk_sum",
+        "linalg.spmm_right_all_64",
+        "linalg.spmm_left_all_64",
+        "linalg.spmm_left_all_192",
+        "linalg.spmm_left_subset_cluster",
+        "linalg.pca_hvg_50",
+        "linalg.pca_wide_150",
+        "linalg.feature_rollup_sparse",
+        "linalg.spatial_morans_i",
+        "transforms.tfidf_spmm_64",
+        "transforms.zscore_spmm_64",
+        "de.wilcoxon_cluster_vs_rest",
+        "feature_read.single_med",
+    ),
+    "guardrails": (
+        "storage.ingest_chunks",
+        "storage.footprint_and_open",
+        "storage.convert_h5ad",
+        "batch.epoch_hvg_256",
+        "batch.tokens_256",
+        "subset.random_10k_norm_hvg",
+        "curation.view_and_compact_hvg",
+        "stats.grouped_clusters",
+        "linalg.spmm_left_all_192",
+        "linalg.pca_wide_150",
+        "de.wilcoxon_cluster_vs_rest",
+    ),
+}
+
+
 def required_prerequisite_ops(selected: Iterable[OperationSpec]) -> list[str]:
     """Return ordered lifecycle setup operations needed before running `selected`."""
     names = {s.name for s in selected}
-    non_storage = [n for n in names if not n.startswith("storage.")]
+    # Note: `storage.convert_h5ad` streams from a standalone input `.h5ad` and does not require `open_store`,
+    # whereas every other non-lifecycle operation executes against the open system store.
+    needs_open = any(n not in (*LIFECYCLE_STORAGE_OPS, "storage.convert_h5ad") for n in names)
     prereqs: list[str] = []
-    if non_storage or "storage.footprint_and_open" in names or "storage.materialize_normalized" in names:
+    if needs_open or "storage.footprint_and_open" in names or "storage.materialize_normalized" in names:
         prereqs.append("storage.ingest_chunks")
-    if non_storage or "storage.footprint_and_open" in names:
+    if needs_open or "storage.footprint_and_open" in names:
         prereqs.append("storage.materialize_normalized")
-    if non_storage:
+    if needs_open:
         prereqs.append("storage.footprint_and_open")
     return prereqs
