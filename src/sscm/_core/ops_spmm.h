@@ -4,7 +4,9 @@
 #define SSCM_OPS_SPMM_H
 
 #define SSCM_KMC 64
-#define SSCM_RMM_SEG_CAP 4096u
+#define SSCM_RMM_SEG_CAP 16384u
+#define SSCM_RMM_TAPE_ROWS 4096u
+#define SSCM_RMM_TAPE_NNZ 65536u
 
 typedef struct {
     const sscm_store *St;
@@ -62,11 +64,21 @@ typedef struct {
 } sscm_rmm_task;
 
 typedef struct {
+    uint16_t *act_i;   /* [SSCM_RMM_TAPE_ROWS] */
+    uint32_t *row_eq;  /* [SSCM_RMM_TAPE_ROWS + 1] */
+    uint32_t *row_gt;  /* [SSCM_RMM_TAPE_ROWS + 1] */
+    uint16_t *eq_ids;  /* [SSCM_RMM_TAPE_NNZ] */
+    uint16_t *gt_ids;  /* [SSCM_RMM_TAPE_NNZ] */
+    void *gt_vals;     /* [SSCM_RMM_TAPE_NNZ * elem_sz] */
+} sscm_rmm_tape;
+
+typedef struct {
     const sscm_store *St;
     const sscm_view *V;
     int dtype_tag;
-    int k0;
-    int kt;
+    int ncols;
+    int kt_max;
+    int n_panels;
     int64_t w0;
     const sscm_rec *win_R;
     const uint8_t *const *win_buf;
@@ -77,6 +89,11 @@ typedef struct {
     int64_t ldz;
     const sscm_rmm_task *tasks;
     sscm_mutex *seg_mu;
+    void *ws_pool;
+    int n_ws_slots;
+    size_t ws_stride;
+    size_t u_w1_bytes;
+    size_t zseg_bytes;
 } sscm_rmm_seg_ctx;
 
 static inline uint32_t sscm_seg_ro(const uint8_t *buf, const sscm_rec *R, int s, uint32_t U,
@@ -235,21 +252,29 @@ static int sscm_matmul(
     void *W_st = NULL;
     if (fast_gt1) {
         const int32_t G = St->L.G;
-        W_st = calloc((size_t)(G > 0 ? G : 1) * (size_t)ncols, elem_sz);
+        W_st = malloc((size_t)(G > 0 ? G : 1) * (size_t)ncols * elem_sz);
         if (!W_st) return SSCM_ENOMEM;
-        for (int32_t sid = 0; sid < G; sid++) {
-            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
-            if (co < 0) continue;
-            double cm = V->c_post ? V->c_post_st[sid] : 1.0;
-            if (dtype_tag == SSCM_OK_F32) {
-                float *dst = (float *)W_st + (size_t)sid * (size_t)ncols;
-                const float *src = (const float *)D + (int64_t)co * ldd;
-                float cmf = (float)cm;
-                for (int k = 0; k < ncols; k++) dst[k] = src[k] * cmf;
-            } else {
-                double *dst = (double *)W_st + (size_t)sid * (size_t)ncols;
-                const double *src = (const double *)D + (int64_t)co * ldd;
-                for (int k = 0; k < ncols; k++) dst[k] = src[k] * cm;
+        for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+            int s = ctz64(mk);
+            int32_t s0 = St->L.tile_col_cuts[s], s1 = St->L.tile_col_cuts[s + 1];
+            for (int32_t sid = s0; sid < s1; sid++) {
+                int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                void *dst = (char *)W_st + (size_t)sid * (size_t)ncols * elem_sz;
+                if (co < 0) {
+                    memset(dst, 0, (size_t)ncols * elem_sz);
+                    continue;
+                }
+                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
+                if (dtype_tag == SSCM_OK_F32) {
+                    float *df = (float *)dst;
+                    const float *src = (const float *)D + (int64_t)co * ldd;
+                    float cmf = (float)cm;
+                    for (int k = 0; k < ncols; k++) df[k] = src[k] * cmf;
+                } else {
+                    double *dd = (double *)dst;
+                    const double *src = (const double *)D + (int64_t)co * ldd;
+                    for (int k = 0; k < ncols; k++) dd[k] = src[k] * cm;
+                }
             }
         }
     }
@@ -609,6 +634,22 @@ static void sscm_rmm_open_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     ctx->blk_masks[blk] = m_or;
 }
 
+static inline size_t sscm_rmm_tape_bytes(size_t elem_sz) {
+    return ((SSCM_RMM_TAPE_ROWS * sizeof(uint16_t) + 63u) & ~(size_t)63u) +
+           2u * (((SSCM_RMM_TAPE_ROWS + 1u) * sizeof(uint32_t) + 63u) & ~(size_t)63u) +
+           2u * ((SSCM_RMM_TAPE_NNZ * sizeof(uint16_t) + 63u) & ~(size_t)63u) +
+           ((SSCM_RMM_TAPE_NNZ * elem_sz + 63u) & ~(size_t)63u);
+}
+
+static inline void sscm_rmm_carve_tape(char *p, sscm_rmm_tape *tp) {
+    tp->act_i = (uint16_t *)p;  p += (SSCM_RMM_TAPE_ROWS * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    tp->row_eq = (uint32_t *)p; p += ((SSCM_RMM_TAPE_ROWS + 1u) * sizeof(uint32_t) + 63u) & ~(size_t)63u;
+    tp->row_gt = (uint32_t *)p; p += ((SSCM_RMM_TAPE_ROWS + 1u) * sizeof(uint32_t) + 63u) & ~(size_t)63u;
+    tp->eq_ids = (uint16_t *)p; p += (SSCM_RMM_TAPE_NNZ * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    tp->gt_ids = (uint16_t *)p; p += (SSCM_RMM_TAPE_NNZ * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    tp->gt_vals = (void *)p;
+}
+
 static void sscm_rmm_seg_item(void *vctx, int64_t tid, sscm_scratch *sc) {
     sscm_rmm_seg_ctx *ctx = (sscm_rmm_seg_ctx *)vctx;
     const sscm_store *St = ctx->St;
@@ -618,22 +659,37 @@ static void sscm_rmm_seg_item(void *vctx, int64_t tid, sscm_scratch *sc) {
     const int64_t i0 = tk->i0, i1 = tk->i1;
     if (i0 >= i1) return;
 
-    const int kt = ctx->kt;
     const uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
     const uint32_t U = sscm_tile_cols(St, s);
     const int tile_col_all = V->col_of_stored ? V->tile_col_all[s] : 1;
-    const size_t elem_sz = (ctx->dtype_tag == SSCM_OK_F32) ? 4u : 8u;
     const int use_zseg = (U <= SSCM_RMM_SEG_CAP) && (tk->needs_lock || (uint32_t)(i1 - i0) >= (U >> 3));
 
-    void *u_w1_buf = sc->extra;
-    void *Z_seg = (char *)sc->extra + 512u;
-    if (use_zseg) memset(Z_seg, 0, (size_t)U * (size_t)kt * elem_sz);
+    char *ws_base = NULL;
+    char *ws_heap_raw = NULL;
+    if (!ctx->ws_pool) {
+        ws_base = (char *)sc->extra;
+    } else if (sc->slot < ctx->n_ws_slots) {
+        ws_base = (char *)ctx->ws_pool + (size_t)sc->slot * ctx->ws_stride;
+    } else {
+        ws_heap_raw = (char *)malloc(ctx->ws_stride + 64u);
+        if (!ws_heap_raw) return;
+        ws_base = (char *)(((uintptr_t)ws_heap_raw + 63u) & ~(uintptr_t)63u);
+    }
+
+    void *u_w1_buf = (void *)ws_base;
+    void *Z_seg = (void *)(ws_base + ctx->u_w1_bytes);
+    sscm_rmm_tape tp;
+    memset(&tp, 0, sizeof(tp));
+    if (use_zseg && ctx->n_panels > 1) {
+        sscm_rmm_carve_tape(ws_base + ctx->u_w1_bytes + ctx->zseg_bytes, &tp);
+    }
 
     if (ctx->dtype_tag == SSCM_OK_F32) {
-        sscm_rmm_seg_run_f32(ctx, St, V, tk, glo, U, tile_col_all, use_zseg, u_w1_buf, Z_seg, sc);
+        sscm_rmm_seg_run_f32(ctx, St, V, tk, glo, U, tile_col_all, use_zseg, u_w1_buf, Z_seg, &tp, sc);
     } else {
-        sscm_rmm_seg_run_f64(ctx, St, V, tk, glo, U, tile_col_all, use_zseg, u_w1_buf, Z_seg, sc);
+        sscm_rmm_seg_run_f64(ctx, St, V, tk, glo, U, tile_col_all, use_zseg, u_w1_buf, Z_seg, &tp, sc);
     }
+    free(ws_heap_raw);
 }
 
 static int sscm_rmatmul(
@@ -656,11 +712,40 @@ static int sscm_rmatmul(
     int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
 
     if (!St->L.tile_row_shift && fast_gt1) {
-        /* Windowed single-pass tile-owned `rSpMM`: decodes store 1x for all `ncols <= 64` regardless of `G`! */
+        /* Windowed 1-decode tile-owned `rSpMM` across all `ncols >= 1`:
+           - `n_panels == 1` (`U_buf * ncols * elem_sz <= 2.125 MiB` & `ncols <= 128`): direct L2 `Z_seg` pass.
+           - `n_panels > 1`: fused Panel-0 decode + compact L2 `(eq1, gt1)` sub-block tape replayed across balanced panels. */
         const int64_t W_ROWS = 4096;
         int64_t nw_cap = (M < W_ROWS) ? M : W_ROWS;
-        int kt_max = (ncols <= 64) ? ncols : 64;
         uint32_t U_buf = (St->max_tile_u < SSCM_RMM_SEG_CAP) ? St->max_tile_u : SSCM_RMM_SEG_CAP;
+        if (U_buf < 1u) U_buf = 1u;
+
+        const size_t zseg_single_cap = (size_t)2176 << 10; /* 2.125 MiB (`>= 4096 * 65 * 8`) for 1-pass */
+        const size_t zseg_multi_cap = (size_t)1024 << 10;  /* 1.0 MiB per worker when multi-panel so all cores fit in L2 */
+        int n_panels = 1;
+        if (ncols > 128 || (size_t)U_buf * (size_t)ncols * elem_sz > zseg_single_cap) {
+            int kt_cap = (int)(zseg_multi_cap / ((size_t)U_buf * elem_sz));
+            if (kt_cap < 16) kt_cap = 16;
+            if (kt_cap > 96) kt_cap = 96;
+            n_panels = (ncols + kt_cap - 1) / kt_cap;
+            if (n_panels < 2) n_panels = 2;
+        }
+        int kt_max = (ncols + n_panels - 1) / n_panels;
+
+        size_t u_w1_bytes = (((size_t)ncols * elem_sz) + 63u) & ~(size_t)63u;
+        size_t zseg_bytes = (((size_t)U_buf * (size_t)kt_max * elem_sz) + 63u) & ~(size_t)63u;
+        size_t tape_bytes = (n_panels > 1) ? sscm_rmm_tape_bytes(elem_sz) : 0u;
+        size_t ws_stride = u_w1_bytes + zseg_bytes + tape_bytes;
+
+        int use_pool_extra = (ws_stride <= ((size_t)4 << 20));
+        int n_ws_slots = use_pool_extra ? 0 : (nt + 2);
+        void *ws_pool_raw = NULL;
+        void *ws_pool = NULL;
+        if (!use_pool_extra) {
+            ws_pool_raw = malloc((size_t)n_ws_slots * ws_stride + 64u);
+            if (!ws_pool_raw) return SSCM_ENOMEM;
+            ws_pool = (void *)(((uintptr_t)ws_pool_raw + 63u) & ~(uintptr_t)63u);
+        }
 
         sscm_rec *win_R = (sscm_rec *)malloc(sizeof(sscm_rec) * (size_t)nw_cap);
         const uint8_t **win_buf = (const uint8_t **)malloc(sizeof(const uint8_t *) * (size_t)nw_cap);
@@ -669,7 +754,7 @@ static int sscm_rmatmul(
         if (max_p < 1) max_p = 1;
         sscm_rmm_task *tasks = (sscm_rmm_task *)malloc(sizeof(sscm_rmm_task) * (size_t)(SSCM_MAX_TILE_COLS * max_p));
         if (!win_R || !win_buf || !win_w1 || !tasks) {
-            free(win_R); free((void *)win_buf); free(win_w1); free(tasks);
+            free(ws_pool_raw); free(win_R); free((void *)win_buf); free(win_w1); free(tasks);
             return SSCM_ENOMEM;
         }
 
@@ -679,7 +764,7 @@ static int sscm_rmatmul(
 
         sscm_scratch_spec seg_spec = {
             sscm_tile_buf_len(St),
-            512u + (size_t)U_buf * (size_t)kt_max * elem_sz + 64u
+            use_pool_extra ? (ws_stride + 64u) : 0u
         };
 
         int rc = SSCM_OK;
@@ -728,20 +813,18 @@ static int sscm_rmatmul(
             int nt_seg = ((int64_t)nt < n_tasks) ? nt : (int)n_tasks;
             if (nt_seg < 1) nt_seg = 1;
 
-            for (int k0 = 0; k0 < ncols; k0 += kt_max) {
-                int kt = (ncols - k0 < kt_max) ? (ncols - k0) : kt_max;
-                sscm_rmm_seg_ctx sctx = {
-                    St, V, dtype_tag, k0, kt, w0,
-                    win_R, win_buf, win_w1,
-                    U_mat, ldu, Z, ldz,
-                    tasks, seg_mu
-                };
-                rc = sscm_parallel_for(n_tasks, nt_seg, sscm_rmm_seg_item, &sctx, &seg_spec);
-                if (rc != SSCM_OK) break;
-            }
+            sscm_rmm_seg_ctx sctx = {
+                St, V, dtype_tag, ncols, kt_max, n_panels, w0,
+                win_R, win_buf, win_w1,
+                U_mat, ldu, Z, ldz,
+                tasks, seg_mu,
+                ws_pool, n_ws_slots, ws_stride, u_w1_bytes, zseg_bytes
+            };
+            rc = sscm_parallel_for(n_tasks, nt_seg, sscm_rmm_seg_item, &sctx, &seg_spec);
             if (rc != SSCM_OK) break;
         }
 
+        free(ws_pool_raw);
         free(win_R);
         free((void *)win_buf);
         free(win_w1);
@@ -752,12 +835,19 @@ static int sscm_rmatmul(
     int n_slots = nt + 2;
     int64_t slot_rows = fast_gt1 ? (int64_t)St->L.G : K_cols;
     if (slot_rows < 1) slot_rows = 1;
-
-    /* Choose column-panel width `kt_max` so `n_slots * slot_rows * kt_max * elem_sz <= 48 MiB` */
     size_t bytes_per_col = (size_t)n_slots * (size_t)slot_rows * elem_sz;
-    int kt_max = (bytes_per_col > 0u) ? (int)(((size_t)48 << 20) / bytes_per_col) : ncols;
-    if (kt_max < 1) kt_max = 1;
-    if (kt_max > ncols) kt_max = ncols;
+
+    if (St->L.tile_row_shift > 0 && fast_gt1 && !V->st_rows && !St->row_of_stored &&
+        bytes_per_col * (size_t)ncols > ((size_t)4 << 20)) {
+        return sscm_rmatmul_tr_fast(St, V, U_mat, ldu, ncols, dtype_tag, nt, Z, ldz);
+    }
+
+    /* Choose balanced column-panel width `kt_max` so `n_slots * slot_rows * kt_max * elem_sz <= 48 MiB` */
+    int kt_cap = (bytes_per_col > 0u) ? (int)(((size_t)48 << 20) / bytes_per_col) : ncols;
+    if (kt_cap < 1) kt_cap = 1;
+    if (kt_cap > ncols) kt_cap = ncols;
+    int n_fb_panels = (ncols + kt_cap - 1) / kt_cap;
+    int kt_max = (ncols + n_fb_panels - 1) / n_fb_panels;
 
     void *slot_Z = malloc(bytes_per_col * (size_t)kt_max);
     if (!slot_Z) return SSCM_ENOMEM;
