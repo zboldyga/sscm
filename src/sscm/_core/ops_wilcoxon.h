@@ -9,7 +9,7 @@ typedef struct {
 } sscm_wcx_ent;
 
 static void sscm_wcx_sort(sscm_wcx_ent *a, sscm_wcx_ent *tmp, size_t n) {
-    if (n <= 32u) {
+    if (n <= 48u) {
         for (size_t i = 1u; i < n; i++) {
             sscm_wcx_ent x = a[i];
             size_t j = i;
@@ -19,25 +19,66 @@ static void sscm_wcx_sort(sscm_wcx_ent *a, sscm_wcx_ent *tmp, size_t n) {
         return;
     }
     sscm_wcx_ent *src = a, *dst = tmp;
-    for (int p = 0; p < 8; p++) {
-        unsigned sh = 8u * (unsigned)p;
-        size_t cnt[256] = {0};
-        for (size_t i = 0u; i < n; i++) cnt[(src[i].key >> sh) & 0xFFu]++;
-        /* Skip pass if all entries share the same byte! */
-        int trivial = 0;
-        for (int b = 0; b < 256; b++) {
-            if (cnt[b] == n) { trivial = 1; break; }
+#if SIZE_MAX > 0xFFFFFFFFu
+    if (n <= (size_t)0xFFFFFFFFu)
+#endif
+    {
+        uint32_t cnt[256] = {0};
+        const uint64_t k0 = src[0].key;
+        uint64_t diff = 0ULL;
+        for (size_t i = 0u; i < n; i++) {
+            uint64_t k = src[i].key;
+            diff |= (k ^ k0);
+            cnt[k & 0xFFu]++;
         }
-        if (trivial) continue;
-        size_t off = 0u;
-        for (int b = 0; b < 256; b++) {
-            size_t c = cnt[b];
-            cnt[b] = off;
-            off += c;
+        if (diff == 0ULL) return;
+        if ((diff & 0xFFULL) != 0ULL) {
+            uint32_t off = 0u;
+            for (int b = 0; b < 256; b++) {
+                uint32_t c = cnt[b];
+                cnt[b] = off;
+                off += c;
+            }
+            for (size_t i = 0u; i < n; i++) dst[cnt[src[i].key & 0xFFu]++] = src[i];
+            sscm_wcx_ent *sw = src; src = dst; dst = sw;
         }
-        for (size_t i = 0u; i < n; i++) dst[cnt[(src[i].key >> sh) & 0xFFu]++] = src[i];
-        sscm_wcx_ent *sw = src; src = dst; dst = sw;
+        for (int p = 1; p < 8; p++) {
+            unsigned sh = 8u * (unsigned)p;
+            if (((diff >> sh) & 0xFFULL) == 0ULL) continue;
+            memset(cnt, 0, sizeof(cnt));
+            for (size_t i = 0u; i < n; i++) cnt[(src[i].key >> sh) & 0xFFu]++;
+            uint32_t off = 0u;
+            for (int b = 0; b < 256; b++) {
+                uint32_t c = cnt[b];
+                cnt[b] = off;
+                off += c;
+            }
+            for (size_t i = 0u; i < n; i++) dst[cnt[(src[i].key >> sh) & 0xFFu]++] = src[i];
+            sscm_wcx_ent *sw = src; src = dst; dst = sw;
+        }
     }
+#if SIZE_MAX > 0xFFFFFFFFu
+    else {
+        uint64_t diff = 0ULL;
+        const uint64_t k0 = src[0].key;
+        for (size_t i = 1u; i < n; i++) diff |= (src[i].key ^ k0);
+        if (diff == 0ULL) return;
+        for (int p = 0; p < 8; p++) {
+            unsigned sh = 8u * (unsigned)p;
+            if (((diff >> sh) & 0xFFULL) == 0ULL) continue;
+            size_t cnt[256] = {0};
+            for (size_t i = 0u; i < n; i++) cnt[(src[i].key >> sh) & 0xFFu]++;
+            size_t off = 0u;
+            for (int b = 0; b < 256; b++) {
+                size_t c = cnt[b];
+                cnt[b] = off;
+                off += c;
+            }
+            for (size_t i = 0u; i < n; i++) dst[cnt[(src[i].key >> sh) & 0xFFu]++] = src[i];
+            sscm_wcx_ent *sw = src; src = dst; dst = sw;
+        }
+    }
+#endif
     if (src != a) memcpy(a, src, sizeof(sscm_wcx_ent) * n);
 }
 
@@ -70,6 +111,9 @@ typedef struct {
     int64_t *col_off;        /* [M_win + 1] */
     int64_t *blk_cur;        /* [n_blocks * M_win] */
     sscm_wcx_ent *entries;   /* [col_off[M_win]] */
+    int n_slots;             /* scoped Pass-2 slot count (`nt + 2`) */
+    char **slot_bufs;        /* [n_slots] per-slot Pass-2 scratch owned & freed by `sscm_wilcoxon` */
+    size_t *slot_caps;       /* [n_slots] per-slot byte capacities */
     int pass;                /* 0 = count, 1 = scatter, 2 = rank & score per col */
     double *out_z;           /* [K * G_out] */
     atomic_i32 err;
@@ -298,18 +342,41 @@ static void sscm_wcx_score_col(sscm_wcx_ctx *ctx, int32_t w, sscm_scratch *sc) {
         return;
     }
 
+    const size_t b_tmp = (nnz > 48u) ? (((nnz * sizeof(sscm_wcx_ent)) + 15u) & ~(size_t)15u) : 0u;
+    const size_t b_kd = (((size_t)K * sizeof(double)) + 15u) & ~(size_t)15u;
+    const size_t b_ki64 = (((size_t)K * sizeof(int64_t)) + 15u) & ~(size_t)15u;
+    const size_t b_ki32 = (((size_t)K * sizeof(int32_t)) + 15u) & ~(size_t)15u;
+    const size_t col_need = b_tmp + ((ctx->ref_group < 0) ? (b_kd + b_ki64) : (2u * b_kd + b_ki64 + 2u * b_ki32));
+    const int slot = (sc != NULL) ? sc->slot : -1;
+    char *sbuf = (slot >= 0 && slot < ctx->n_slots && ctx->slot_caps[slot] >= col_need) ? ctx->slot_bufs[slot] : NULL;
+    const int use_slot = (sbuf != NULL);
+
     sscm_wcx_ent *arr = ctx->entries + p0;
-    sscm_wcx_ent *tmp = (sscm_wcx_ent *)malloc(sizeof(sscm_wcx_ent) * nnz);
-    if (!tmp) { atomic_claim32(&ctx->err, SSCM_ENOMEM); return; }
-    sscm_wcx_sort(arr, tmp, nnz);
-    free(tmp);
+    if (nnz > 48u) {
+        sscm_wcx_ent *tmp = use_slot ? (sscm_wcx_ent *)sbuf : (sscm_wcx_ent *)malloc(sizeof(sscm_wcx_ent) * nnz);
+        if (!tmp) { atomic_claim32(&ctx->err, SSCM_ENOMEM); return; }
+        sscm_wcx_sort(arr, tmp, nnz);
+        if (!use_slot) free(tmp);
+    } else {
+        sscm_wcx_sort(arr, NULL, nnz);
+    }
 
     if (ctx->ref_group < 0) {
         /* One-vs-Rest across all `N = ctx->total_ranked_rows` rows */
         const int64_t N = ctx->total_ranked_rows;
-        double *rsum = (double *)calloc((size_t)K, sizeof(double));
-        int64_t *gnnz = (int64_t *)calloc((size_t)K, sizeof(int64_t));
-        if (!rsum || !gnnz) { free(rsum); free(gnnz); atomic_claim32(&ctx->err, SSCM_ENOMEM); return; }
+        double *rsum = NULL;
+        int64_t *gnnz = NULL;
+        if (use_slot) {
+            char *ap = sbuf + b_tmp;
+            rsum = (double *)ap; ap += b_kd;
+            gnnz = (int64_t *)ap;
+            memset(rsum, 0, sizeof(double) * (size_t)K);
+            memset(gnnz, 0, sizeof(int64_t) * (size_t)K);
+        } else {
+            rsum = (double *)calloc((size_t)K, sizeof(double));
+            gnnz = (int64_t *)calloc((size_t)K, sizeof(int64_t));
+            if (!rsum || !gnnz) { free(rsum); free(gnnz); atomic_claim32(&ctx->err, SSCM_ENOMEM); return; }
+        }
 
         size_t n_neg = 0u;
         while (n_neg < nnz && arr[n_neg].key < SSCM_F64_ZERO_KEY) n_neg++;
@@ -375,21 +442,41 @@ static void sscm_wcx_score_col(sscm_wcx_ctx *ctx, int32_t w, sscm_scratch *sc) {
             }
             ctx->out_z[(size_t)g * (size_t)G_out + (size_t)col] = z;
         }
-        free(rsum);
-        free(gnnz);
+        if (!use_slot) {
+            free(rsum);
+            free(gnnz);
+        }
     } else {
         /* Single-pass `O(nnz + K)` exact pairwise Mann-Whitney U against `ref = ctx->ref_group`! */
         const int32_t ref = ctx->ref_group;
         const int64_t n_r = ctx->grp_n[ref];
-        double *U_gr = (double *)calloc((size_t)K, sizeof(double));
-        double *T_gr = (double *)calloc((size_t)K, sizeof(double));
-        int64_t *gnnz = (int64_t *)calloc((size_t)K, sizeof(int64_t));
-        int32_t *run_cnt = (int32_t *)calloc((size_t)K, sizeof(int32_t));
-        int32_t *run_grps = (int32_t *)malloc(sizeof(int32_t) * (size_t)K);
-        if (!U_gr || !T_gr || !gnnz || !run_cnt || !run_grps) {
-            free(U_gr); free(T_gr); free(gnnz); free(run_cnt); free(run_grps);
-            atomic_claim32(&ctx->err, SSCM_ENOMEM);
-            return;
+        double *U_gr = NULL;
+        double *T_gr = NULL;
+        int64_t *gnnz = NULL;
+        int32_t *run_cnt = NULL;
+        int32_t *run_grps = NULL;
+        if (use_slot) {
+            char *ap = sbuf + b_tmp;
+            U_gr = (double *)ap; ap += b_kd;
+            T_gr = (double *)ap; ap += b_kd;
+            gnnz = (int64_t *)ap; ap += b_ki64;
+            run_cnt = (int32_t *)ap; ap += b_ki32;
+            run_grps = (int32_t *)ap;
+            memset(U_gr, 0, sizeof(double) * (size_t)K);
+            memset(T_gr, 0, sizeof(double) * (size_t)K);
+            memset(gnnz, 0, sizeof(int64_t) * (size_t)K);
+            memset(run_cnt, 0, sizeof(int32_t) * (size_t)K);
+        } else {
+            U_gr = (double *)calloc((size_t)K, sizeof(double));
+            T_gr = (double *)calloc((size_t)K, sizeof(double));
+            gnnz = (int64_t *)calloc((size_t)K, sizeof(int64_t));
+            run_cnt = (int32_t *)calloc((size_t)K, sizeof(int32_t));
+            run_grps = (int32_t *)malloc(sizeof(int32_t) * (size_t)K);
+            if (!U_gr || !T_gr || !gnnz || !run_cnt || !run_grps) {
+                free(U_gr); free(T_gr); free(gnnz); free(run_cnt); free(run_grps);
+                atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                return;
+            }
         }
 
         size_t n_neg = 0u;
@@ -486,13 +573,14 @@ static void sscm_wcx_score_col(sscm_wcx_ctx *ctx, int32_t w, sscm_scratch *sc) {
             ctx->out_z[(size_t)g * (size_t)G_out + (size_t)col] = z;
         }
 
-        free(U_gr);
-        free(T_gr);
-        free(gnnz);
-        free(run_cnt);
-        free(run_grps);
+        if (!use_slot) {
+            free(U_gr);
+            free(T_gr);
+            free(gnnz);
+            free(run_cnt);
+            free(run_grps);
+        }
     }
-    (void)sc;
 }
 
 static void sscm_wcx_row_pass_tr(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc);
@@ -554,6 +642,9 @@ static int sscm_wilcoxon(
 
     sscm_wcx_ent *entries = NULL;
     size_t ent_cap = 0u;
+    const int n_slots = nt + 2;
+    char *slot_bufs[SSCM_MAXT + 2] = {0};
+    size_t slot_caps[SSCM_MAXT + 2] = {0};
     const uint64_t MAX_WIN_NNZ = 72000000ULL; /* <= 1.15 GiB `entries` buffer (< 2 GB cap) even at 1M+ cells */
     sscm_mono_info mono;
     sscm_build_mono_info(St, V, &mono);
@@ -617,13 +708,14 @@ static int sscm_wilcoxon(
         sscm_wcx_ctx ctx = {
             St, V, group_id, K, ref_group, tie_correct, N_out, grp_n,
             by_sid, &mono, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
-            blk_cnt, col_off, blk_cur, NULL, 0, out_z, 0
+            blk_cnt, col_off, blk_cur, NULL, n_slots, slot_bufs, slot_caps, 0, out_z, 0
         };
 
         rc = sscm_parallel_for(n_blocks, nt, sscm_wcx_item, &ctx, &spec);
         if (rc != SSCM_OK) break;
 
         col_off[0] = 0;
+        size_t max_col_nnz = 0u;
         for (int32_t w = 0; w < M_win; w++) {
             int64_t s = col_off[w];
             for (int64_t b = 0; b < n_blocks; b++) {
@@ -631,6 +723,8 @@ static int sscm_wilcoxon(
                 s += (int64_t)blk_cnt[(size_t)b * (size_t)M_win + (size_t)w];
             }
             col_off[w + 1] = s;
+            size_t cnnz = (size_t)(s - col_off[w]);
+            if (cnnz > max_col_nnz) max_col_nnz = cnnz;
         }
         size_t tot_nnz = (size_t)col_off[M_win];
         if (tot_nnz == 0u) { c0 += M_win; continue; }
@@ -646,14 +740,41 @@ static int sscm_wilcoxon(
         rc = sscm_parallel_for(n_blocks, nt, sscm_wcx_item, &ctx, &spec);
         if (rc != SSCM_OK) break;
 
+        /* Grow scoped Pass-2 per-slot buffers on demand (`<= 32 MiB`/slot and `<= 256 MiB` total; freed on exit) */
+        int nt_p2 = ((int64_t)nt < (int64_t)M_win) ? nt : (int)M_win;
+        if (nt_p2 < 1) nt_p2 = 1;
+        const size_t b_tmp_max = (max_col_nnz > 48u) ? (((max_col_nnz * sizeof(sscm_wcx_ent)) + 15u) & ~(size_t)15u) : 0u;
+        const size_t b_kd = (((size_t)K * sizeof(double)) + 15u) & ~(size_t)15u;
+        const size_t b_ki64 = (((size_t)K * sizeof(int64_t)) + 15u) & ~(size_t)15u;
+        const size_t b_ki32 = (((size_t)K * sizeof(int32_t)) + 15u) & ~(size_t)15u;
+        const size_t col_aux = (ref_group < 0) ? (b_kd + b_ki64) : (2u * b_kd + b_ki64 + 2u * b_ki32);
+        const size_t need_extra = b_tmp_max + col_aux;
+        size_t max_per_slot = ((size_t)256 << 20) / (size_t)nt_p2;
+        if (max_per_slot > ((size_t)32 << 20)) max_per_slot = ((size_t)32 << 20);
+        size_t target_cap = (need_extra <= max_per_slot) ? need_extra : max_per_slot;
+        if (target_cap > 0u) {
+            for (int s = 0; s < nt_p2; s++) {
+                if (slot_caps[s] < target_cap) {
+                    size_t nc = target_cap + (target_cap >> 3) + 64u;
+                    if (nc > max_per_slot) nc = max_per_slot;
+                    char *nb = (char *)realloc(slot_bufs[s], nc);
+                    if (nb) {
+                        slot_bufs[s] = nb;
+                        slot_caps[s] = nc;
+                    }
+                }
+            }
+        }
+
         ctx.pass = 2;
-        rc = sscm_parallel_for(M_win, nt, sscm_wcx_item, &ctx, NULL);
+        rc = sscm_parallel_for(M_win, nt_p2, sscm_wcx_item, &ctx, NULL);
         int err = atomic_get32(&ctx.err);
         if (rc == 0 && err != 0) rc = err;
         if (rc != SSCM_OK) break;
         c0 += M_win;
     }
 
+    for (int s = 0; s < n_slots; s++) free(slot_bufs[s]);
     free(entries);
     free(grp_n);
     free(blk_cnt);
