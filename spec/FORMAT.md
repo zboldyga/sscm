@@ -173,18 +173,79 @@ Let `b0 = tile_row_byte_off[tr]`, `b1 = tile_row_byte_off[tr+1]`, `rec_bytes = b
 
 Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
 
-- Group attributes:
+### 4.1 Group Attributes & Shared-`Store` Deduplication
+
+- Required group attributes:
   - `encoding-type`: `"sscm_matrix"`
   - `encoding-version`: `"1.0.0"`
-  - `shape`: `[N, G]` (`int64[2]`)
-  - `logical_dtype`: NumPy dtype string (e.g., `"int32"`, `"int64"`, `"uint32"`, `"float32"`, `"float64"`)
-  - Optional `store_ref`: string group path inside the same `.h5ad`/`.zarr` container when multiple `AnnData` layers share one immutable backing `Store` (HDF5 hard-links `data` and `aux` datasets; Zarr references `store_ref`).
-- Datasets / Arrays:
-  - `data`: `uint8[64 + data_payload_bytes]` — written **contiguous and unfiltered** in HDF5 (`chunks=None, compression=None`) for parallel `pread`, and in `16–64 MiB` uncompressed byte chunks in Zarr.
-  - `aux`: `uint8[64 + aux_payload_bytes]` — contiguous unfiltered `uint8`.
-- Optional `transform` subgroup (present iff the matrix carries a lazy 2-layer count transformation `Diag(r_post) * phi_core(X) * Diag(c_post) + Offset`):
-  - `ops_codes` (`int32[n_ops]`), `ops_scalars` (`float64[n_ops]`), and `op_vec_<i>` (`float64` 1D vectors for `ROWMUL`/`COLMUL`).
-  - Optional `r_post` (`float64[N]`), `c_post` (`float64[G]`).
-  - Optional `offset` subgroup:
-    - `kind == "low_rank"`: `u` (`float64[N, r]`), `v` (`float64[G, r]`).
-    - `kind == "group"`: `group_id` (`int32[N]`), `table` (`float64[B, G]`).
+  - `shape`: `[N_out, G_out]` (`int64[2]`, logical matrix shape after optional `transposed`)
+  - `dtype`: NumPy dtype string (e.g., `"int32"`, `"int64"`, `"uint32"`, `"float32"`, `"float64"`, `"bool"`)
+  - `transposed`: `bool` (`false` for canonical row-oriented `N x G`; `true` for a zero-copy `.T` view of logical shape `G x N` backed by an `N x G` `Store`)
+- Shared-`Store` deduplication across sibling groups (e.g., `adata.X` and `adata.layers["counts"]` sharing one immutable `Store`):
+  - **HDF5 (`.h5ad`):** Sibling groups hard-link the `data` and `aux` datasets (`grp["data"] = f[prev_data_path]`, `grp["aux"] = f[prev_aux_path]`), storing `1x` bytes on disk and resolving back to `1x` shared `Store` in RAM via `(file_id, dataset_offset)`.
+  - **Zarr (`.zarr`):** Every group records `sscm_store_uid` (`32`-character hex UUID). The primary group stores `data` and `aux`; sibling groups referencing the same `Store` omit `data` and `aux` and set `sscm_store_ref` to the container-relative path of the primary group (e.g., `"X"` or `"layers/counts"`), resolving to `1x` shared `Store` in RAM via `(store_id, sscm_store_uid)`.
+
+### 4.2 Core Stream Datasets (`data` and `aux`)
+
+- `data`: `uint8[64 + data.payload_bytes]` (`SSCMDAT\x01`, §1.1 & §3) — written **contiguous and unfiltered** in HDF5 (`chunks=None, compression=None`) and in uncompressed 1D `uint8` chunks (`min(L_data, 32 MiB)`, `compressors=()` in Zarr v3 / `compressor=None, filters=None` in Zarr v2) for multithreaded zero-copy local `pread`.
+- `aux`: `uint8[64 + aux.payload_bytes]` (`SSCMAUX\x01`, §1.2 & §2) — unfiltered 1D `uint8` (`min(L_aux, 32 MiB)` in Zarr).
+
+### 4.3 `pipeline` Subgroup (`Diag(r_post) * phi_core(X) * Diag(c_post) + Offset`)
+
+Present on `grp["pipeline"]` to represent the lazy two-layer count transformation (if omitted, defaults to raw identity `TransformPipeline(dtype=grp.attrs["dtype"])`):
+
+1. **Single-pipeline schema (`n_pipes == 1` attribute on `pipeline`):**
+   - Attributes:
+     - `n_pipes`: `1` (`int`)
+     - `dtype`: output NumPy dtype string
+     - `n_ops`: integer count of Layer-1 zero-preserving nonzero operations (`0 <= n_ops <= 32`)
+     - `op_names` (present iff `n_ops > 0`): `list[str]` of length `n_ops`, each in `{"rowmul", "colmul", "mul", "log1p", "expm1", "sqrt", "asinh", "pow", "clip", "gt", "abs", "sign", "floor", "ceil", "rint", "trunc"}`
+     - `has_r_post`: `bool`
+     - `has_c_post`: `bool`
+     - `has_offset`: `bool`
+   - Datasets (when present):
+     - `op_args` (`float64[n_ops]`) and `op_args2` (`float64[n_ops]`), present iff `n_ops > 0`.
+     - `op_vec_<i>` (`0 <= i < n_ops`, present when op `i` carries a 1D scale vector): `float64[G]` when `op_names[i] == "colmul"`, or a row-vector (`SSCMSV01` `uint8` blob or raw `float64[N]`, §4.4) for row-wise ops (`"rowmul"`).
+     - `r_post` (iff `has_r_post == true`): row-vector (`SSCMSV01` `uint8` blob or raw `float64[N]`, §4.4).
+     - `c_post` (iff `has_c_post == true`): `float64[G]`.
+   - Optional `offset` subgroup (iff `has_offset == true`), dispatched by string attribute `offset_kind`:
+     - `offset_kind == "low_rank"`: datasets `u` (`float64[N, r]`) and `v` (`float64[G, r]`), representing `u @ v.T`.
+     - `offset_kind == "group"`: datasets `group_id` (`int32[N]`, `-1` for ungrouped rows) and `table` (`float64[B, G]`), attribute `has_row_scale` (`bool`), and optional row-vector `row_scale` (`SSCMSV01` or `float64[N]`, iff `has_row_scale == true`).
+     - `offset_kind == "composite"`: integer attribute `n_terms` and child subgroups `term_0 .. term_{n_terms - 1}`, each recursively following this `offset` schema.
+
+2. **Multi-pipeline row-concatenation schema (`n_pipes > 1` attribute on `pipeline`):**
+   - Dataset `pipe_of_row`: `int32[N]` mapping each row `0 <= r < N` to pipeline ID `0 <= pid < n_pipes`.
+   - Subgroups `pipe_0 .. pipe_{n_pipes - 1}`: each follows the single-pipeline schema scoped to the `N_pid` rows of pipeline `pid`, plus dataset `formula_rows` (`int64[N_pid]`, strictly ascending global row indices assigned to `pid`).
+
+### 4.4 Succinct Row-Vector Encoding (`SSCMSV01` / `sscm_vec_encoding = "svec_dac_v1"`)
+
+Any per-row scale vector (`op_vec_<i>` for `"rowmul"`, `r_post`, or `offset/row_scale`) is stored either as raw `float64[N]` (when dataset attribute `sscm_vec_encoding` is absent) or as an unfiltered 1D `uint8` dataset with attribute `sscm_vec_encoding = "svec_dac_v1"` containing an `SSCMSV01` Multi-Level SWAR-Popcount Direct-Addressable Code (`DAC`) blob (`src/sscm/_core/svec.h`). All multi-byte fields are little-endian and all section offsets are 8-byte aligned:
+
+| Byte Offset | Type | Field | Description |
+|---|---|---|---|
+| `0..8` | `char[8]` | `magic` | Exact ASCII tag `"SSCMSV01"` (`53 53 43 4D 53 56 30 31`). |
+| `8..16` | `uint64` | `n_rows` | Vector length `N` (`0 <= N <= 2^48`; `N <= 2^32 - 1` when `mode in {2, 3}`). |
+| `16..20` | `uint32` | `n_dict` | Dictionary cardinality `U` (`1 <= U <= 65536`). |
+| `20..21` | `uint8` | `mode` | `0 = CONST`, `1 = FIXED`, `2 = DAC2`, `3 = DAC3`. |
+| `21..22` | `uint8` | `b0` | `0` (`CONST`), `1..16` (`FIXED`), `{1, 2, 4, 8}` (`DAC2`), `{1, 2, 4}` (`DAC3`). |
+| `22..23` | `uint8` | `b1` | `0` (`CONST`/`FIXED`), `1..16` (`DAC2`), `{1, 2, 4, 8}` (`DAC3`). |
+| `23..24` | `uint8` | `b2` | `0` (`CONST`/`FIXED`/`DAC2`), `1..16` (`DAC3`). |
+| `24..32` | `uint64` | `n1` | Level-0 escaped element count (`n1 <= N`; `0` for `CONST`/`FIXED`). |
+| `32..40` | `uint64` | `n2` | Level-1 escaped element count (`n2 <= n1`; `0` unless `mode == 3`). |
+| `40..48` | `uint64` | `l0_off` | Byte offset of `l0` (`MUST` equal `64 + U * 8`). |
+| `48..56` | `uint64` | `rk0_off` | Byte offset of `rk0` (`MUST` equal `l0_off + bw0 * 8`). |
+| `56..64` | `uint64` | `l1_off` | Byte offset of `l1` (`MUST` equal `rk0_off + rkw0 * 8`). |
+
+Let `bw(n, b) = 0` when `n == 0` or `b == 0` else `(n * b + 63) >> 6`, and `rkw(bw) = (bw + 3) >> 2`:
+
+1. **Dictionary (`64 .. l0_off`):** `float64[U]` IEEE-754 little-endian palette (`U * 8` bytes). Out-of-range codes `>= U` clamp to dictionary index `0`.
+2. **Word-Aligned Code & Rank Sections (`l0_off .. total_len - 64`):**
+   - `mode == 0` (`CONST`, `U == 1`): `0` code words (`rk0_off == l1_off == l0_off`); every row `0 <= r < N` evaluates to `dict[0]`.
+   - `mode == 1` (`FIXED`): `l0` stores `bw0 = bw(N, b0)` `uint64` words of LSB-first `b0`-bit codes (`rk0_off == l1_off == l0_off + bw0 * 8`, `total_len == l1_off + 64`).
+   - `mode == 2` (`DAC2`, `esc0 = (1 << b0) - 1`):
+     - `l0` (`bw0 = bw(N, b0)` `uint64` words at `l0_off`): `N` packed `b0`-bit lanes; lane `< esc0` yields `code = lane`, while `lane == esc0` escapes to `l1`.
+     - `rk0` (`rkw0 = rkw(bw0)` `uint64` words at `rk0_off`): 4-word superblock popcount rank directory; entry `wi >> 2` packs the `uint32` cumulative escape count before `wi & ~3` in bits `0..31` and four `uint8` intra-superblock prefix counts for `wi & 3 in 0..3` in bits `32..63`.
+     - `l1` (`bw1 = bw(n1, b1)` `uint64` words at `l1_off`): `n1` LSB-first `b1`-bit codes storing `code - esc0` (`total_len == l1_off + bw1 * 8 + 64`).
+   - `mode == 3` (`DAC3`, `esc0 = (1 << b0) - 1`, `esc1 = (1 << b1) - 1`):
+     - `l0` (`bw0` words at `l0_off`), `rk0` (`rkw0` words at `rk0_off`), `l1` (`bw1 = bw(n1, b1)` `uint64` words of `b1`-bit lanes at `l1_off`), `rk1` (`rkw1 = rkw(bw1)` `uint64` superblock rank words at `rk1_off = l1_off + bw1 * 8`), and `l2` (`bw2 = bw(n2, b2)` `uint64` words at `l2_off = rk1_off + rkw1 * 8` storing `code - esc0 - esc1`, with `total_len == l2_off + bw2 * 8 + 64`).
+3. **Serialized Tail Padding (`total_len - 64 .. total_len`):** Exactly **`64` trailing zero bytes** are stored inside the serialized blob so branchless 32-bit, 64-bit, and SIMD bit-extract loads never read past buffer bounds.

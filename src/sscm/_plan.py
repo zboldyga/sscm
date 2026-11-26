@@ -419,16 +419,22 @@ def _tile_cost_matrix(
     small_rem = (a_idx == 0) & (b_idx == (K_pts - 1)) & (U_2d > 0) & (U_2d < min_u)
     valid = ((U_2d >= u_req) | small_rem) & (U_2d <= max_span)
     mbar_2d = np.maximum(0.0, cp_pts[None, :] - cp_pts[:, None])
-    if enforce_tile_caps and tr_sh == 0:
-        if Gnz >= 16384 and cp_pts[-1] > 0.0 and max_tc >= 8:
-            nnz_cap = cp_pts[-1] * max(0.105, 1.5 / float(max_tc))
-            valid = valid & ((mbar_2d <= nnz_cap) | (b_idx == a_idx + 1))
-        if n_markers >= 64 and max_tc >= 16:
-            valid = valid & ~((pts[:, None] < n_markers) & (pts[None, :] > n_markers))
-        if max_head_u > 0 and n_head > max_head_u and max_tc >= 16:
-            valid = valid & ~((pts[:, None] < n_head) & (pts[None, :] <= n_head) & (U_2d > max_head_u) & (b_idx > a_idx + 1))
-        if n_var_end > n_head and max_tc >= 16:
-            valid = valid & ~((pts[:, None] < n_var_end) & (pts[None, :] > n_var_end))
+    if enforce_tile_caps:
+        if tr_sh == 0:
+            if Gnz >= 16384 and cp_pts[-1] > 0.0 and max_tc >= 8:
+                nnz_cap = cp_pts[-1] * max(0.105, 1.5 / float(max_tc))
+                valid = valid & ((mbar_2d <= nnz_cap) | (b_idx == a_idx + 1))
+            if n_markers >= 64 and max_tc >= 16:
+                valid = valid & ~((pts[:, None] < n_markers) & (pts[None, :] > n_markers))
+            if max_head_u > 0 and n_head > max_head_u and max_tc >= 16:
+                valid = valid & ~((pts[:, None] < n_head) & (pts[None, :] <= n_head) & (U_2d > max_head_u) & (b_idx > a_idx + 1))
+            if n_var_end > n_head and max_tc >= 16:
+                valid = valid & ~((pts[:, None] < n_var_end) & (pts[None, :] > n_var_end))
+        elif max_head_u > 0 and Gnz >= 32768 and max_tc >= 16:
+            min_h0 = min(64, Gnz)
+            has_h0_cand = bool(np.any((pts >= min_h0) & (pts <= max_head_u)))
+            if has_h0_cand:
+                valid = valid & ((a_idx != 0) | ((U_2d >= min_h0) & (U_2d <= max_head_u)))
 
     C_out = np.full((K_pts, K_pts), INF, dtype=np.float64)
     va, vb = np.nonzero(valid)
@@ -750,6 +756,11 @@ def plan_layout(
         max_u_allowed = max(1, (0x7FFFFFFF >> eff_b))
         if max_tile_span is not None:
             span_cap = min(max_u_allowed, max(int(max_tile_span), math.ceil(Gnz / max(1, max_tc // 2))))
+        elif Gnz >= 32768:
+            m_tr_est = float(total_nnz_in) / float(n_ne_rec)
+            k_tr = min(max(1, min(max_tc, 32)), max(2, int(m_tr_est // 1000.0)))
+            min_tr_span = 8192 if m_tr_est >= 4096.0 else (16384 if m_tr_est >= 2048.0 else 32768)
+            span_cap = min(max_u_allowed, max(min_tr_span, math.ceil(Gnz / k_tr)))
         else:
             span_cap = min(max_u_allowed, max(Gnz, 1))
 
@@ -779,11 +790,21 @@ def plan_layout(
         cand.add(n_var_end)
     else:
         n_var_end = 0
-    max_head_u = (
-        min(span_cap, max(band_log, -(-n_head // 8)))
-        if (eff_b == 0 and n_head > 0 and Gnz >= 16384 and max_tc >= 16)
-        else 0
-    )
+    if eff_b == 0:
+        max_head_u = (
+            min(span_cap, max(band_log, -(-n_head // 8)))
+            if (n_head > 0 and Gnz >= 16384 and max_tc >= 16)
+            else 0
+        )
+    elif Gnz >= 32768 and max_tile_span is None and max_tc >= 16:
+        m_tr_head = float(total_nnz_in) / float(n_ne_rec)
+        max_head_u = 256 if m_tr_head >= 2400.0 else (1024 if m_tr_head >= 1800.0 else 0)
+        if max_head_u > 0:
+            for hc in (96, 128, 256, 512, 1024, 2048):
+                if hc < Gnz:
+                    cand.add(hc)
+    else:
+        max_head_u = 0
     step_h = min(max_head_u if max_head_u > 0 else band_log, max(8, n_head // 8)) if n_head > 0 else band_log
     for c_b in range(step_h, n_head + 1, step_h):
         cand.add(c_b)
