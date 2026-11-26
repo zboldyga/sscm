@@ -296,7 +296,7 @@ def encode_csr(
     return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
 
 
-def _encode_csr_chunks_impl(
+def _stream_csr_chunks_core(
     chunks: (
         Sequence[sp.spmatrix | sp.sparray]
         | Iterable[sp.spmatrix | sp.sparray]
@@ -311,229 +311,55 @@ def _encode_csr_chunks_impl(
     pos_mode: int = 0,
     tile_rows: int | None = None,
     validate: bool = False,
-) -> tuple[Store, np.dtype]:
-    """Internal implementation for `encode_csr_chunks` and `from_csr_chunks`, returning `(store, first_dtype)`."""
+    payload_sink: Callable[[Any, int], None] | None = None,
+) -> tuple[Store | None, Any, Any, np.dtype, tuple[int, int]]:
+    """Unified 2-pass CSR chunk encoder (`1x` in-memory `FrameBuilder` or `O(1-chunk)` disk `payload_sink`).
+
+    When `payload_sink is None`, returns `(store, None, None, first_dtype, (N, G))`.
+    When `payload_sink is not None`, streams each encoded payload chunk `pay_k` to
+    `payload_sink(pay_k, est_total_payload_bytes)` and frees `pay_k` immediately without allocating
+    an in-memory `Store`, returning `(None, hdr64_bytes, aux_bytes, first_dtype, (N, G))`.
+    """
     if sp.issparse(chunks) or (isinstance(chunks, np.ndarray) and chunks.ndim <= 2):
         raise TypeError("chunks must be an iterable or zero-arg callable of 2D CSR chunks, not a single matrix")
 
-    chunk_list: list[Any] | tuple[Any, ...] | None
+    chunk_list: list[Any] | tuple[Any, ...] | None = None
     if isinstance(chunks, (list, tuple)):
         chunk_list = chunks
     elif isinstance(chunks, Iterator):
-        # One-shot iterator / generator: materialize once so both passes see all chunks
         chunk_list = list(chunks)
-    elif callable(chunks) or isinstance(chunks, Iterable):
-        chunk_list = None
-    else:
+    elif not (callable(chunks) or isinstance(chunks, Iterable)):
         raise TypeError(
             f"chunks must be an Iterable or zero-arg Callable yielding CSR chunks, got {type(chunks).__name__}"
         )
 
-    if chunk_list is not None:
-        if not chunk_list:
-            if n_cols is None:
-                raise ValueError("n_cols is required when chunks is empty")
-            g_empty = int(n_cols)
-            if g_empty < 0 or g_empty > 0x7FFFFFFF:
-                raise ValueError(f"Invalid n_cols={g_empty}")
-            return (
-                encode_csr(
-                    sp.csr_matrix((0, g_empty), dtype=np.uint32),
-                    RG=RG,
-                    band=band,
-                    dense_p=dense_p,
-                    max_tile_cols=max_tile_cols,
-                    pos_mode=pos_mode,
-                    tile_rows=tile_rows,
-                    validate=validate,
-                ),
-                np.dtype("float32"),
-            )
-        first_dt = (
-            np.dtype(chunk_list[0].dtype)
-            if hasattr(chunk_list[0], "dtype")
-            else np.dtype(np.asarray(chunk_list[0]).dtype)
-        )
-        G = int(chunk_list[0].shape[1]) if n_cols is None else int(n_cols)
-        if G < 0 or G > 0x7FFFFFFF:
-            raise ValueError(f"Invalid number of columns G={G}")
-        for i, c in enumerate(chunk_list):
-            if int(c.shape[1]) != G:
-                raise ValueError(f"Chunk {i} has {c.shape[1]} columns, expected {G}")
-        if len(chunk_list) == 1:
-            return (
-                encode_csr(
-                    chunk_list[0],
-                    RG=RG,
-                    band=band,
-                    dense_p=dense_p,
-                    max_tile_cols=max_tile_cols,
-                    pos_mode=pos_mode,
-                    tile_rows=tile_rows,
-                    validate=validate,
-                ),
-                first_dt,
-            )
-
-        nt = get_num_threads()
-        N_tot = sum(int(c.shape[0]) for c in chunk_list)
-        rnnz_all = np.zeros(N_tot, dtype=np.uint32)
-        ctot_all = np.zeros(N_tot, dtype=np.uint64)
-        gnnz = np.zeros(G, dtype=np.uint64)
-        gsum = np.zeros(G, dtype=np.uint64)
-        gsumsq = np.zeros(G, dtype=np.float64)
-        max_val = 0
-
-        csr_chunks: list[sp.spmatrix | sp.sparray] = []
-        prepped = []
-        cur = 0
-        for c in chunk_list:
-            csr_c = c if (sp.issparse(c) and c.format == "csr") else sp.csr_array(c)
-            nr, _, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
-            if nr > 0:
-                csr_chunks.append(csr_c)
-                prepped.append((nr, ip, ip_i64, idx, idx_i64, dat, dkind))
-                try:
-                    mv = int(
-                        M.scan_csr_chunk(
-                            nr,
-                            G,
-                            ip,
-                            ip_i64,
-                            idx,
-                            idx_i64,
-                            dat,
-                            dkind,
-                            nt,
-                            rnnz_all[cur : cur + nr],
-                            ctot_all[cur : cur + nr],
-                            gnnz,
-                            gsum,
-                            gsumsq,
-                        )
-                    )
-                except ValueError as exc:
-                    msg = str(exc)
-                    if "non-negative" in msg or "non-integer" in msg:
-                        raise NonCountInputError(f"{msg}. {_COUNT_ADVICE}") from None
-                    raise
-                if mv > max_val:
-                    max_val = mv
-            cur += nr
-
-        raw_nnz_sum = int(rnnz_all.sum(dtype=np.uint64))
-        n_ne = int(np.count_nonzero(rnnz_all))
-        max_row_nnz = int(rnnz_all.max(initial=0))
-        max_cell_exc = int((ctot_all - rnnz_all.astype(np.uint64)).max(initial=0))
-        w_rnnz = (
-            float(np.dot(rnnz_all.astype(np.float64), rnnz_all.astype(np.float64))) / float(raw_nnz_sum)
-            if raw_nnz_sum > 0
-            else None
-        )
-        eff_tr = resolve_tile_rows(N_tot, G, raw_nnz_sum, tile_rows, nnz_weighted_row_nnz=w_rnnz)
-        n_ne_tr, max_tr_nnz, max_tr_exc = _tile_row_stats_from_row_arrays(rnnz_all, ctot_all, eff_tr, None)
-        del rnnz_all, ctot_all
-
-        lay = plan_layout(
-            gnnz.astype(np.int64),
-            gsum.astype(np.float64),
-            N_tot,
-            band=band,
-            RG=RG,
-            col_sumsq=gsumsq,
-            dense_p=dense_p,
-            max_tile_cols=max_tile_cols,
-            n_nonempty_rows=n_ne,
-            n_nonempty_tile_rows=n_ne_tr,
-            max_row_nnz=max_row_nnz,
-            max_tile_row_nnz=max_tr_nnz,
-            max_value=max_val,
-            max_cell_excess=max_cell_exc,
-            max_tile_row_excess=max_tr_exc,
-            pos_mode=pos_mode,
-            gene_nnz_exact=True,
-            has_row_order=False,
-            tile_rows=eff_tr,
-        )
-
-        if lay.tile_rows > 1:
-            B = lay.tile_rows
-            if any((nr % B) != 0 for nr, *_ in prepped[:-1]):
-                aligned_prepped = []
-                carry: sp.spmatrix | sp.sparray | None = None
-                for csr_c in csr_chunks:
-                    comb = sp.vstack([carry, csr_c], format="csr") if carry is not None else csr_c
-                    n_c = int(comb.shape[0])
-                    full_n = (n_c // B) * B
-                    if full_n > 0:
-                        sub = comb if full_n == n_c else comb[:full_n]
-                        nr_s, _, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s = _prep_csr_buffers(sub)
-                        aligned_prepped.append((nr_s, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s))
-                    carry = comb[full_n:] if n_c > full_n else None
-                if carry is not None and int(carry.shape[0]) > 0:
-                    nr_s, _, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s = _prep_csr_buffers(carry)
-                    aligned_prepped.append((nr_s, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s))
-                prepped = aligned_prepped
-        del csr_chunks
-
-        Np = lay.n_tile_rows
-        rlen_all = np.zeros(Np, dtype=np.uint32)
-        cnnz_all = np.zeros(Np, dtype=np.uint32)
-        ctot_st = np.zeros(Np, dtype=np.uint64)
-        payloads = []
-        cur_phys = 0
-        for nr, ip, ip_i64, idx, idx_i64, dat, dkind in prepped:
-            if nr == 0:
-                continue
-            nr_tr = ((nr - 1) >> lay.tile_row_shift) + 1
-            pay = M.encode_csr_payload(
-                lay,
-                lay.src_of_stored,
-                lay.stored_of_src,
-                nr,
-                ip,
-                ip_i64,
-                idx,
-                idx_i64,
-                dat,
-                dkind,
-                None,
-                nt,
-                rlen_all[cur_phys : cur_phys + nr_tr],
-                cnnz_all[cur_phys : cur_phys + nr_tr],
-                ctot_st[cur_phys : cur_phys + nr_tr],
-                False,
-            )
-            payloads.append(pay)
-            cur_phys += nr_tr
-
-        total_nnz = int(cnnz_all.sum(dtype=np.uint64))
-        had_dups = total_nnz != raw_nnz_sum
-        if had_dups:
-            lay.gene_nnz_exact = False
-            lay.max_value = max(lay.max_value, int(ctot_st.max(initial=0)))
-
-        framed_data = M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, payloads)
-        del payloads
-        gnnz_st = (
-            np.minimum(gnnz[lay.src_of_stored], N_tot).astype(np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
-        )
-        aux = M.build_aux(
-            lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
-        )
-        return Store(framed_data, aux, verify_checksum=validate, validate_records=validate), first_dt
-
-    # True 2-pass O(single_chunk) streaming path for repeatable Iterable or zero-arg Callable
-    get_iter: Callable[[], Iterable[Any]] = (
-        chunks if callable(chunks) else (lambda: iter(chunks))  # type: ignore[return-value]
-    )
-    nt = get_num_threads()
     G_opt: int | None = None
     if n_cols is not None:
         G_opt = int(n_cols)
         if G_opt < 0 or G_opt > 0x7FFFFFFF:
             raise ValueError(f"Invalid n_cols={G_opt}")
 
+    if payload_sink is None and chunk_list is not None and len(chunk_list) == 1:
+        c0 = chunk_list[0]
+        if sp.issparse(c0) and c0.ndim == 2 and (G_opt is None or int(c0.shape[1]) == G_opt):
+            st0 = encode_csr(
+                c0,
+                RG=RG,
+                band=band,
+                dense_p=dense_p,
+                max_tile_cols=max_tile_cols,
+                pos_mode=pos_mode,
+                tile_rows=tile_rows,
+                validate=validate,
+            )
+            return st0, None, None, np.dtype(c0.dtype), st0.shape
+
+    get_iter: Callable[[], Iterable[Any]] = (
+        (lambda: iter(chunk_list))
+        if chunk_list is not None
+        else (chunks if callable(chunks) else (lambda: iter(chunks)))  # type: ignore[return-value]
+    )
+    nt = get_num_threads()
     gnnz_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
     gsum_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
     gsumsq_s: np.ndarray | None = np.zeros(G_opt, dtype=np.float64) if G_opt is not None else None
@@ -590,73 +416,27 @@ def _encode_csr_chunks_impl(
         idx_chunk += 1
     del it1
 
-    if not chunk_rows:
-        if G_opt is None:
-            raise ValueError("n_cols is required when chunks is empty")
-        it2_empty = iter(get_iter())
-        extra = next(it2_empty, None)
-        del it2_empty
-        if extra is not None:
-            extra = None
-            raise ValueError("Non-deterministic chunks iterable: Pass 2 yielded chunks after empty Pass 1")
-        return (
-            encode_csr(
-                sp.csr_matrix((0, G_opt), dtype=np.uint32),
-                RG=RG,
-                band=band,
-                dense_p=dense_p,
-                max_tile_cols=max_tile_cols,
-                pos_mode=pos_mode,
-                tile_rows=tile_rows,
-                validate=validate,
-            ),
-            np.dtype("float32"),
-        )
-
-    assert G_opt is not None and gnnz_s is not None and gsum_s is not None and gsumsq_s is not None
+    if G_opt is None:
+        raise ValueError("n_cols is required when chunks is empty")
+    if gnnz_s is None:
+        gnnz_s = np.zeros(G_opt, dtype=np.uint64)
+        gsum_s = np.zeros(G_opt, dtype=np.uint64)
+        gsumsq_s = np.zeros(G_opt, dtype=np.float64)
+    assert gsum_s is not None and gsumsq_s is not None
     G = G_opt
     N_tot = sum(chunk_rows)
     out_first_dt = first_dt_s if first_dt_s is not None else np.dtype("float32")
 
-    if N_tot == 0:
-        it2_zero = iter(get_iter())
-        seen_z = 0
-        for c in it2_zero:
-            if seen_z >= len(chunk_rows):
-                c = None
-                raise ValueError(
-                    f"Non-deterministic chunks iterable: Pass 2 yielded more than {len(chunk_rows)} chunks"
-                )
-            csr_z = c if (sp.issparse(c) and c.format == "csr") else sp.csr_array(c)
-            c = None
-            sh_z = (int(csr_z.shape[0]), int(csr_z.shape[1]))
-            csr_z = None
-            if sh_z != (0, G):
-                raise ValueError(
-                    f"Non-deterministic chunks iterable at chunk {seen_z}: Pass 2 shape {sh_z} != Pass 1 shape (0, {G})"
-                )
-            seen_z += 1
-        del it2_zero
-        if seen_z != len(chunk_rows):
-            raise ValueError(
-                f"Non-deterministic chunks iterable: Pass 2 yielded {seen_z} chunks, expected {len(chunk_rows)}"
-            )
-        return (
-            encode_csr(
-                sp.csr_matrix((0, G), dtype=np.uint32),
-                RG=RG,
-                band=band,
-                dense_p=dense_p,
-                max_tile_cols=max_tile_cols,
-                pos_mode=pos_mode,
-                tile_rows=tile_rows,
-                validate=validate,
-            ),
-            out_first_dt,
-        )
-
-    rnnz_all = rnnz_parts[0] if len(rnnz_parts) == 1 else np.concatenate(rnnz_parts)
-    ctot_all = ctot_parts[0] if len(ctot_parts) == 1 else np.concatenate(ctot_parts)
+    rnnz_all = (
+        np.zeros(0, dtype=np.uint32)
+        if not rnnz_parts
+        else (rnnz_parts[0] if len(rnnz_parts) == 1 else np.concatenate(rnnz_parts))
+    )
+    ctot_all = (
+        np.zeros(0, dtype=np.uint64)
+        if not ctot_parts
+        else (ctot_parts[0] if len(ctot_parts) == 1 else np.concatenate(ctot_parts))
+    )
     del rnnz_parts, ctot_parts
 
     raw_nnz_sum = int(rnnz_all.sum(dtype=np.uint64))
@@ -693,21 +473,26 @@ def _encode_csr_chunks_impl(
         has_row_order=False,
         tile_rows=eff_tr,
     )
+    del gsum_s, gsumsq_s
 
     Np = lay.n_tile_rows
     rlen_all = np.zeros(Np, dtype=np.uint32)
     cnnz_all = np.zeros(Np, dtype=np.uint32)
     ctot_st = np.zeros(Np, dtype=np.uint64)
-    payloads = []
+    fb = M.FrameBuilder(0, payload_sink is not None)
     cur_phys = 0
     B = lay.tile_rows
     carry_s: sp.csr_array | None = None
+    reserved = False
 
     def _encode_stream_sub(sub_csr: sp.spmatrix | sp.sparray) -> None:
-        nonlocal cur_phys
+        nonlocal cur_phys, reserved
         nr_s, _, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s = _prep_csr_buffers(sub_csr)
         del sub_csr
         nr_tr = ((nr_s - 1) >> lay.tile_row_shift) + 1
+        rlen_sub = rlen_all[cur_phys : cur_phys + nr_tr]
+        cnnz_sub = cnnz_all[cur_phys : cur_phys + nr_tr]
+        ctot_sub = ctot_st[cur_phys : cur_phys + nr_tr]
         pay = M.encode_csr_payload(
             lay,
             lay.src_of_stored,
@@ -721,12 +506,54 @@ def _encode_csr_chunks_impl(
             dk_s,
             None,
             nt,
-            rlen_all[cur_phys : cur_phys + nr_tr],
-            cnnz_all[cur_phys : cur_phys + nr_tr],
-            ctot_st[cur_phys : cur_phys + nr_tr],
+            rlen_sub,
+            cnnz_sub,
+            ctot_sub,
             False,
         )
-        payloads.append(pay)
+        del ip_s, idx_s, dat_s
+        pay_len = len(pay)
+        sub_nnz = int(cnnz_sub.sum(dtype=np.uint64))
+        est_tot = 0
+        if raw_nnz_sum > 0 and sub_nnz > 0:
+            est_tot = int(pay_len * (raw_nnz_sum / sub_nnz) * 1.06) + 4096
+        elif Np > 0 and nr_tr > 0:
+            est_tot = int(pay_len * (Np / nr_tr) * 1.06) + 4096
+
+        if payload_sink is None:
+            if not reserved and est_tot > pay_len:
+                fb.reserve(est_tot)
+                reserved = True
+            fb.append(pay)
+        else:
+            if validate and pay_len > 0 and sub_nnz > 0:
+                val_lay = Layout(
+                    n_rows=nr_s,
+                    G=G,
+                    tile_col_cuts=lay.tile_col_cuts,
+                    src_of_stored=lay.src_of_stored,
+                    stored_of_src=lay.stored_of_src,
+                    RG=lay.RG,
+                    band=lay.band,
+                    max_value=max(lay.max_value, int(ctot_sub.max(initial=0))),
+                    ndense=lay.ndense,
+                    wm=lay.wm,
+                    wl=lay.wl,
+                    pos_mode=lay.pos_mode,
+                    gene_nnz_exact=False,
+                    has_row_order=False,
+                    tile_rows=B,
+                )
+                v_gnnz = np.minimum(gnnz_s[lay.src_of_stored], np.uint64(nr_s)) if G > 0 else np.zeros(0, dtype=np.uint64)
+                v_fd = M.frame_data_chunks(val_lay, val_lay.src_of_stored, val_lay.stored_of_src, nr_s, sub_nnz, (pay,))
+                v_ax = M.build_aux(
+                    val_lay, val_lay.src_of_stored, val_lay.stored_of_src, nr_s, sub_nnz, rlen_sub, cnnz_sub, ctot_sub, v_gnnz, None
+                )
+                Store(v_fd, v_ax, verify_checksum=True, validate_records=True)
+                del v_fd, v_ax, v_gnnz, val_lay
+            fb.append(pay)
+            payload_sink(pay, max(pay_len, est_tot))
+        del pay
         cur_phys += nr_tr
 
     it2 = iter(get_iter())
@@ -783,20 +610,52 @@ def _encode_csr_chunks_impl(
     carry_s = None
 
     total_nnz = int(cnnz_all.sum(dtype=np.uint64))
-    had_dups = total_nnz != raw_nnz_sum
-    if had_dups:
+    if total_nnz != raw_nnz_sum:
         lay.gene_nnz_exact = False
         lay.max_value = max(lay.max_value, int(ctot_st.max(initial=0)))
 
-    framed_data = M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, payloads)
-    del payloads
-    gnnz_st = (
-        np.minimum(gnnz_s[lay.src_of_stored], N_tot).astype(np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
-    )
+    framed_or_hdr = fb.finish(lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz)
+    del fb
+    gnnz_st = np.minimum(gnnz_s[lay.src_of_stored], N_tot).astype(np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
     aux = M.build_aux(
         lay, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
     )
-    return Store(framed_data, aux, verify_checksum=validate, validate_records=validate), out_first_dt
+    if payload_sink is not None:
+        return None, framed_or_hdr, aux, out_first_dt, (N_tot, G)
+    return Store(framed_or_hdr, aux, verify_checksum=validate, validate_records=validate), None, None, out_first_dt, (N_tot, G)
+
+
+def _encode_csr_chunks_impl(
+    chunks: (
+        Sequence[sp.spmatrix | sp.sparray]
+        | Iterable[sp.spmatrix | sp.sparray]
+        | Callable[[], Iterable[sp.spmatrix | sp.sparray]]
+    ),
+    *,
+    n_cols: int | None = None,
+    RG: int = 2048,
+    band: int = 256,
+    dense_p: float = 0.28,
+    max_tile_cols: int | None = None,
+    pos_mode: int = 0,
+    tile_rows: int | None = None,
+    validate: bool = False,
+) -> tuple[Store, np.dtype]:
+    """Internal implementation for `encode_csr_chunks` and `from_csr_chunks`, returning `(store, first_dtype)`."""
+    st, _, _, first_dt, _ = _stream_csr_chunks_core(
+        chunks,
+        n_cols=n_cols,
+        RG=RG,
+        band=band,
+        dense_p=dense_p,
+        max_tile_cols=max_tile_cols,
+        pos_mode=pos_mode,
+        tile_rows=tile_rows,
+        validate=validate,
+        payload_sink=None,
+    )
+    assert st is not None
+    return st, first_dt
 
 
 def encode_csr_chunks(
@@ -946,11 +805,13 @@ def encode_dense(
     rlen_all = np.zeros(Np, dtype=np.uint32)
     cnnz_all = np.zeros(Np, dtype=np.uint32)
     ctot_st = np.zeros(Np, dtype=np.uint64)
-    payloads = []
+    fb = M.FrameBuilder()
+    reserved = False
     for r0 in range(0, N, step):
         r1 = min(r0 + step, N)
         csr_c = sp.csr_array(a[r0:r1])
         nr, _, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
+        del csr_c
         ps0 = r0 >> lay.tile_row_shift
         ps1 = ps0 + (((nr - 1) >> lay.tile_row_shift) + 1)
         pay = M.encode_csr_payload(
@@ -971,11 +832,23 @@ def encode_dense(
             ctot_st[ps0:ps1],
             False,
         )
-        payloads.append(pay)
+        del ip, idx, dat
+        if not reserved and r1 < N and len(pay) > 0:
+            sub_nnz = int(cnnz_all[ps0:ps1].sum(dtype=np.uint64))
+            est_tot = (
+                int(len(pay) * (raw_nnz_sum / sub_nnz) * 1.06) + 4096
+                if (raw_nnz_sum > 0 and sub_nnz > 0)
+                else int(len(pay) * (N / max(nr, 1)) * 1.06) + 4096
+            )
+            if est_tot > len(pay):
+                fb.reserve(est_tot)
+            reserved = True
+        fb.append(pay)
+        del pay
 
     total_nnz = int(cnnz_all.sum(dtype=np.uint64))
-    framed_data = M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, payloads)
-    del payloads
+    framed_data = fb.finish(lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz)
+    del fb
     gnnz_st = np.ascontiguousarray(gnnz[lay.src_of_stored], dtype=np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
     aux = M.build_aux(
         lay, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None

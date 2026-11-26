@@ -543,3 +543,252 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
 
     with pytest.raises(ValueError, match="Pass 2 yielded more than 1 chunks"):
         sscm.encode_csr_chunks(_more_chunks)
+
+
+def test_frame_builder_streaming_xxh64_all_boundary_splits() -> None:
+    """Verify `M.FrameBuilder` (`hash_only=False` and `True`) across 0..100 KB and tricky 32B stripe boundaries."""
+    rng = np.random.default_rng(20261126)
+    csr = sp.csr_matrix(rng.integers(0, 4, size=(32, 24), dtype=np.uint32))
+    st = sscm.encode_csr(csr)
+    lay = st.layout
+
+    for total_len in (0, 1, 7, 31, 32, 33, 63, 64, 65, 131_079):
+        raw = rng.integers(0, 256, size=total_len, dtype=np.uint8).tobytes()
+        ref = bytes(M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, 32, st.nnz, (raw,) if total_len else ()))
+
+        for step in (1, 7, 31, 32, 65537):
+            if total_len > 256 and step < 31:
+                continue
+            parts = [raw[i : i + step] for i in range(0, total_len, step)]
+            fb = M.FrameBuilder(max(0, total_len // 3), False)
+            fb_hash = M.FrameBuilder(0, True)
+            for p in parts:
+                fb.append(p)
+                fb_hash.append(p)
+            assert len(fb) == total_len
+            assert len(fb_hash) == total_len
+            got = bytes(fb.finish(lay, lay.src_of_stored, lay.stored_of_src, 32, st.nnz))
+            got_hdr = bytes(fb_hash.finish(lay, lay.src_of_stored, lay.stored_of_src, 32, st.nnz))
+            assert got == ref
+            assert len(got_hdr) == 64
+            assert got_hdr == ref[:64]
+
+
+@pytest.mark.parametrize("tile_rows", [1, 16])
+def test_sha256_identity_across_full_chunks_stream_and_convert_h5ad(tmp_path, tile_rows: int) -> None:
+    """Verify exact SHA-256 `data` & `aux` parity across `encode_csr`, `encode_csr_chunks`, and `convert_h5ad`."""
+    import hashlib
+    import h5py
+
+    rng = np.random.default_rng(900 + tile_rows)
+    N, G = 620, 180
+    dense = np.where(rng.random((N, G)) < 0.07, rng.integers(1, 35, size=(N, G), dtype=np.int32), 0).astype(np.int32)
+    dense[100:130, :] = 0  # include all-zero row run
+    full_csr = sp.csr_matrix(dense)
+
+    st_full = sscm.encode_csr(full_csr, tile_rows=tile_rows, validate=True)
+    sha_data = hashlib.sha256(st_full.framed_data_view()).hexdigest()
+    sha_aux = hashlib.sha256(st_full.framed_aux_view()).hexdigest()
+
+    cuts = [0, 113, 250, 250, 471, N]
+    chunk_list = [full_csr[cuts[i] : cuts[i + 1]] for i in range(len(cuts) - 1)]
+    st_list = sscm.encode_csr_chunks(chunk_list, tile_rows=tile_rows, validate=True)
+    st_iter = sscm.encode_csr_chunks(
+        lambda: (full_csr[cuts[i] : cuts[i + 1]].copy() for i in range(len(cuts) - 1)),
+        tile_rows=tile_rows,
+        validate=True,
+    )
+    assert hashlib.sha256(st_list.framed_data_view()).hexdigest() == sha_data
+    assert hashlib.sha256(st_list.framed_aux_view()).hexdigest() == sha_aux
+    assert hashlib.sha256(st_iter.framed_data_view()).hexdigest() == sha_data
+    assert hashlib.sha256(st_iter.framed_aux_view()).hexdigest() == sha_aux
+
+    # Convert from CSR .h5ad (both multi-chunk out-of-core `chunk_rows=113` and single-chunk `chunk_rows=1024`)
+    src_csr_h5 = tmp_path / f"src_csr_{tile_rows}.h5ad"
+    with h5py.File(src_csr_h5, "w") as f:
+        xg = f.create_group("X")
+        xg.attrs["encoding-type"] = "csr_matrix"
+        xg.attrs["encoding-version"] = "0.1.0"
+        xg.attrs["shape"] = [N, G]
+        xg.create_dataset("data", data=full_csr.data)
+        xg.create_dataset("indices", data=full_csr.indices)
+        xg.create_dataset("indptr", data=full_csr.indptr)
+
+    for cr in (113, 1024):
+        dst_h5 = tmp_path / f"dst_csr_{tile_rows}_{cr}.h5ad"
+        sscm.convert_h5ad(src_csr_h5, dst_h5, chunk_rows=cr, tile_rows=tile_rows, validate=True)
+        with h5py.File(dst_h5, "r") as f:
+            assert hashlib.sha256(f["X/data"][:].tobytes()).hexdigest() == sha_data
+            assert hashlib.sha256(f["X/aux"][:].tobytes()).hexdigest() == sha_aux
+            X_loaded = sscm.read_elem(f["X"], verify_checksum=True)
+        np.testing.assert_array_equal(X_loaded.toarray(), dense)
+
+    # Convert from dense .h5ad (`chunk_rows=113`)
+    src_dense_h5 = tmp_path / f"src_dense_{tile_rows}.h5ad"
+    dst_dense_h5 = tmp_path / f"dst_dense_{tile_rows}.h5ad"
+    with h5py.File(src_dense_h5, "w") as f:
+        f.create_dataset("X", data=dense)
+    sscm.convert_h5ad(src_dense_h5, dst_dense_h5, chunk_rows=113, tile_rows=tile_rows, validate=True)
+    with h5py.File(dst_dense_h5, "r") as f:
+        assert hashlib.sha256(f["X/data"][:].tobytes()).hexdigest() == sha_data
+        assert hashlib.sha256(f["X/aux"][:].tobytes()).hexdigest() == sha_aux
+
+
+def test_convert_h5ad_parallel_pread_fast_path_and_selective_rows(tmp_path, monkeypatch) -> None:
+    """Confirm multi-chunk `convert_h5ad` output uses `_h5_parallel` multithreaded `pread` and `read_rows`."""
+    import h5py
+    import sscm._h5_parallel as h5p
+
+    monkeypatch.setattr(h5p, "_MIN_BYTES", 0)
+    monkeypatch.setattr(sscm._io, "_PREAD_MIN_BYTES", 0)
+
+    rng = np.random.default_rng(404)
+    N, G = 1024, 256
+    csr = sp.random(N, G, density=0.14, format="csr", dtype=np.int32, random_state=rng)
+    csr.data[:] = rng.integers(1, 30, size=csr.nnz, dtype=np.int32)
+    csr.sort_indices()
+
+    src_h5 = tmp_path / "in.h5ad"
+    dst_h5 = tmp_path / "out.h5ad"
+    with h5py.File(src_h5, "w") as f:
+        xg = f.create_group("X")
+        xg.attrs["encoding-type"] = "csr_matrix"
+        xg.attrs["encoding-version"] = "0.1.0"
+        xg.attrs["shape"] = [N, G]
+        xg.create_dataset("data", data=csr.data)
+        xg.create_dataset("indices", data=csr.indices)
+        xg.create_dataset("indptr", data=csr.indptr)
+
+    sscm.convert_h5ad(src_h5, dst_h5, chunk_rows=128)
+
+    pread_calls: list[int] = []
+    orig_pieces = h5p._read_pieces_into_view
+
+    def _spy_pieces(handles, pieces, out_u8_view, n_workers):
+        pread_calls.append(len(pieces))
+        return orig_pieces(handles, pieces, out_u8_view, n_workers)
+
+    monkeypatch.setattr(h5p, "_read_pieces_into_view", _spy_pieces)
+    sscm._io._H5_READ_CACHE.clear()
+    with h5py.File(dst_h5, "r") as f:
+        assert f["X/data"].chunks is not None
+        X1 = sscm.read_elem(f["X"])
+        X2 = sscm.read_elem(f["X"])
+        assert X1.store is X2.store  # weakref cache hit via h5o.get_info(ds.id).addr!
+    assert len(pread_calls) >= 1
+    np.testing.assert_array_equal(X1.toarray(), csr.toarray())
+
+    sub = sscm.read_rows(dst_h5, np.array([999, 0, 513, 128, 513], dtype=np.int64))
+    np.testing.assert_array_equal(sub.toarray(), csr[[999, 0, 513, 128, 513]].toarray())
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="POSIX resource RSS check")
+def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None:
+    """Verify `encode_csr_chunks` scales at ~1x compressed Store RAM (down from 2x) and `convert_h5ad` is O(1 chunk)."""
+    import os
+    import subprocess
+    import sys
+    import h5py
+
+    G, k = 2048, 600
+    rng = np.random.default_rng(5150)
+    # Build an 8192-row random count block (~2.5 MB per 1024 rows) and tile 3x vs 12x (~15 MB vs ~60 MB Store)
+    blk_rows = 8192
+    blk_idx = np.empty(blk_rows * k, dtype=np.int32)
+    for sub in range(0, blk_rows, 512):
+        cols = rng.choice(G, size=(512, k), replace=True)
+        # Ensure unique sorted columns per row so compression isn't degenerate
+        cols = (np.sort(rng.integers(0, G - k, size=(512, k)), axis=1) + np.arange(k, dtype=np.int32)).astype(np.int32)
+        blk_idx[sub * k : (sub + 512) * k] = cols.ravel()
+    blk_dat = rng.geometric(p=0.30, size=blk_rows * k).astype(np.int32)
+
+    def _write_src(path, n_blocks: int) -> None:
+        N = n_blocks * blk_rows
+        nnz = N * k
+        with h5py.File(path, "w") as f:
+            xg = f.create_group("X")
+            xg.attrs["encoding-type"] = "csr_matrix"
+            xg.attrs["encoding-version"] = "0.1.0"
+            xg.attrs["shape"] = [N, G]
+            xg.create_dataset("indptr", data=np.arange(0, nnz + 1, k, dtype=np.int64))
+            ds_i = xg.create_dataset("indices", shape=(nnz,), dtype=np.int32)
+            ds_d = xg.create_dataset("data", shape=(nnz,), dtype=np.int32)
+            for b in range(n_blocks):
+                lo, hi = b * blk_rows * k, (b + 1) * blk_rows * k
+                ds_i[lo:hi] = blk_idx
+                ds_d[lo:hi] = blk_dat
+
+    src_small = tmp_path / "rss_small.h5ad"
+    src_large = tmp_path / "rss_large.h5ad"
+    _write_src(src_small, 4)   # 32,768 rows (~17 MB compressed Store, 4 MiB HDF5 chunks)
+    _write_src(src_large, 18)  # 147,456 rows (~77 MB compressed Store, ~707 MB raw CSR)
+
+    sscm_root = str(__import__("pathlib").Path(sscm.__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": sscm_root}
+
+    conv_probe = (
+        "import resource, sys, tracemalloc, h5py, sscm\n"
+        "tracemalloc.start()\n"
+        "rss0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "sscm.convert_h5ad(sys.argv[1], sys.argv[2], chunk_rows=1024, overwrite=True)\n"
+        "_, py_peak = tracemalloc.get_traced_memory()\n"
+        "rss1 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "scale = 1 if sys.platform == 'darwin' else 1024\n"
+        "with h5py.File(sys.argv[2], 'r') as f:\n"
+        "    st_b = int(f['X/data'].shape[0]) + int(f['X/aux'].shape[0])\n"
+        "print(rss0 * scale, rss1 * scale, py_peak, st_b)\n"
+    )
+    _, rss_c1, py_c1, st_c1 = [
+        int(x)
+        for x in subprocess.check_output(
+            [sys.executable, "-c", conv_probe, str(src_small), str(tmp_path / "out_s.h5ad")], env=env, text=True
+        ).split()
+    ]
+    rss0_c2, rss_c2, py_c2, st_c2 = [
+        int(x)
+        for x in subprocess.check_output(
+            [sys.executable, "-c", conv_probe, str(src_large), str(tmp_path / "out_l.h5ad")], env=env, text=True
+        ).split()
+    ]
+    d_store = st_c2 - st_c1
+    assert d_store > (50 << 20)
+    # 1. Traced Python/NumPy peak allocation during `convert_h5ad` is tiny O(1 chunk) (< 0.25x compressed Store)!
+    assert py_c2 < st_c2 * 0.25, f"convert_h5ad py_peak {py_c2} >= 0.25 * st_bytes {st_c2}"
+    # 2. Even including C worker threads & OS allocator magazines, total RSS delta is strictly < 1.0x Store!
+    assert (rss_c2 - rss0_c2) < st_c2, f"convert_h5ad total RSS delta {rss_c2 - rss0_c2} >= st_bytes {st_c2}"
+    conv_growth_ratio = (rss_c2 - rss_c1) / float(d_store)
+    assert conv_growth_ratio < 0.55, f"convert_h5ad RSS grew {conv_growth_ratio:.2f}x with Store size"
+
+    enc_probe = (
+        "import resource, sys, h5py, numpy as np, scipy.sparse as sp, sscm\n"
+        "def gen():\n"
+        "    with h5py.File(sys.argv[1], 'r') as f:\n"
+        "        xg = f['X']\n"
+        "        N, G = [int(x) for x in xg.attrs['shape']]\n"
+        "        ip_ds, idx_ds, dat_ds = xg['indptr'], xg['indices'], xg['data']\n"
+        "        for r0 in range(0, N, 1024):\n"
+        "            r1 = min(r0 + 1024, N)\n"
+        "            ip = np.asarray(ip_ds[r0:r1+1], dtype=np.int64)\n"
+        "            p0, p1 = int(ip[0]), int(ip[-1])\n"
+        "            c = sp.csr_array((np.asarray(dat_ds[p0:p1]), np.asarray(idx_ds[p0:p1]), ip - p0), shape=(r1-r0, G))\n"
+        "            try:\n"
+        "                yield c\n"
+        "            finally:\n"
+        "                del c\n"
+        "st = sscm.encode_csr_chunks(gen)\n"
+        "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "scale = 1 if sys.platform == 'darwin' else 1024\n"
+        "print(rss * scale, st.nbytes)\n"
+    )
+    rss_e1, st_e1 = [
+        int(x)
+        for x in subprocess.check_output([sys.executable, "-c", enc_probe, str(src_small)], env=env, text=True).split()
+    ]
+    rss_e2, st_e2 = [
+        int(x)
+        for x in subprocess.check_output([sys.executable, "-c", enc_probe, str(src_large)], env=env, text=True).split()
+    ]
+    assert st_e2 - st_e1 == d_store
+    # `encode_csr_chunks` marginal RSS growth must be ~1.0x Store size (well below the old 2.0x double-buffering)!
+    enc_growth_ratio = (rss_e2 - rss_e1) / float(d_store)
+    assert enc_growth_ratio < 1.35, f"encode_csr_chunks RSS grew {enc_growth_ratio:.2f}x with Store size (expected ~1.0x)"

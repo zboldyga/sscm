@@ -313,185 +313,150 @@ SSCM_NOINLINE int sscm_scan_csr_row_fallback(
     return 0;
 }
 
-#define SSCM_READ_U32(dat_p, p, v, rc)          \
-    do {                                        \
-        (v) = ((const uint32_t *)(dat_p))[p];   \
-        (rc) = SSCM_OK;                         \
-    } while (0)
-
-#define SSCM_READ_I32(dat_p, p, v, rc)          \
-    do {                                        \
-        int32_t _vi = ((const int32_t *)(dat_p))[p]; \
-        if (SSCM_LIKELY(_vi >= 0)) {            \
-            (v) = (uint32_t)_vi;                \
-            (rc) = SSCM_OK;                     \
-        } else {                                \
-            (v) = 0u;                           \
-            (rc) = SSCM_ENEG;                   \
-        }                                       \
-    } while (0)
-
-#define SSCM_READ_I64(dat_p, p, v, rc)          \
-    do {                                        \
-        int64_t _vl = ((const int64_t *)(dat_p))[p]; \
-        if (SSCM_LIKELY((uint64_t)_vl <= 0xFFFFFFFFULL)) { \
-            (v) = (uint32_t)_vl;                \
-            (rc) = SSCM_OK;                     \
-        } else {                                \
-            (v) = 0u;                           \
-            (rc) = (_vl < 0) ? SSCM_ENEG : SSCM_EOVERFLOW; \
-        }                                       \
-    } while (0)
-
-#define SSCM_READ_F32(dat_p, p, v, rc)          \
-    do {                                        \
-        float _vf = ((const float *)(dat_p))[p];\
-        if (SSCM_LIKELY(_vf >= 0.0f && _vf < 4294967296.0f)) { \
-            uint32_t _vu = (uint32_t)_vf;       \
-            if (SSCM_LIKELY((float)_vu == _vf)) { \
-                (v) = _vu;                      \
-                (rc) = SSCM_OK;                 \
-            } else {                            \
-                (v) = 0u;                       \
-                (rc) = SSCM_ENONINT;            \
-            }                                   \
-        } else {                                \
-            (v) = 0u;                           \
-            (rc) = sscm_read_count_entry((dat_p), SSCM_IN_F32, (p), &(v)); \
-        }                                       \
-    } while (0)
-
-#define SSCM_READ_F64(dat_p, p, v, rc)          \
-    do {                                        \
-        double _vd = ((const double *)(dat_p))[p]; \
-        if (SSCM_LIKELY(_vd >= 0.0 && _vd <= 4294967295.0)) { \
-            uint32_t _vu = (uint32_t)_vd;       \
-            if (SSCM_LIKELY((double)_vu == _vd)) { \
-                (v) = _vu;                      \
-                (rc) = SSCM_OK;                 \
-            } else {                            \
-                (v) = 0u;                       \
-                (rc) = SSCM_ENONINT;            \
-            }                                   \
-        } else {                                \
-            (v) = 0u;                           \
-            (rc) = sscm_read_count_entry((dat_p), SSCM_IN_F64, (p), &(v)); \
-        }                                       \
-    } while (0)
-
-#define SSCM_HIST_SLOT_FULL(c, val)             \
-    do {                                        \
-        gnnz_r[c]++;                            \
-        gsum_r[c] += (val);                     \
-        double _dv = (double)(val);             \
-        gsumsq_r[c] += _dv * _dv;               \
-    } while (0)
-
-#define SSCM_HIST_SHARED_FULL(c, val)           \
-    do {                                        \
-        sscm_scan_atomic_add_u64(&sh_gnnz[c], 1ULL); \
-        sscm_scan_atomic_add_u64(&sh_gsum[c], (uint64_t)(val)); \
-        double _dv = (double)(val);             \
-        loc_gssq_r[c] += _dv * _dv;             \
-    } while (0)
-
-#define SSCM_HIST_GENERIC(c, val)               \
-    do {                                        \
-        if (gnnz_r) {                           \
-            gnnz_r[c]++;                        \
-            if (gsum_r) gsum_r[c] += (val);     \
-            if (gsumsq_r) {                     \
-                double _dv = (double)(val);     \
-                gsumsq_r[c] += _dv * _dv;       \
-            }                                   \
-        } else {                                \
-            if (sh_gnnz) sscm_scan_atomic_add_u64(&sh_gnnz[c], 1ULL); \
-            if (sh_gsum) sscm_scan_atomic_add_u64(&sh_gsum[c], (uint64_t)(val)); \
-            if (loc_gssq_r) {                   \
-                double _dv = (double)(val);     \
-                loc_gssq_r[c] += _dv * _dv;     \
-            }                                   \
-        }                                       \
-    } while (0)
-
-#define SSCM_SCAN_CSR_BLOCK_LOOP(IDX_T, READ_V_OP, HIST_OP)                       \
-    do {                                                                          \
-        const IDX_T *SSCM_RESTRICT idx_p = (const IDX_T *)ctx->indices;           \
-        const void *SSCM_RESTRICT dat_p = ctx->data;                              \
-        for (int64_t r = r0; r < r1; r++) {                                       \
-            int64_t p0 = ip_i64 ? ip64[r] : (int64_t)ip32[r];                     \
-            int64_t p1 = ip_i64 ? ip64[r + 1] : (int64_t)ip32[r + 1];             \
-            if (SSCM_UNLIKELY(p0 < 0 || p1 < p0 || p1 > nnz_cap)) {               \
-                atomic_claim32(&ctx->err, SSCM_EINVAL);                           \
-                goto done;                                                        \
-            }                                                                     \
-            if (p0 == p1) {                                                       \
-                out_rnnz[r] = 0u;                                                 \
-                out_ctot[r] = 0ULL;                                               \
-                continue;                                                         \
-            }                                                                     \
-            int64_t prev_c = -1;                                                  \
-            uint32_t rnnz = 0u;                                                   \
-            uint64_t rtot = 0ULL;                                                 \
-            uint32_t rmax = 0u;                                                   \
-            int fallback_done = 0;                                                \
-            for (int64_t p = p0; p < p1; p++) {                                   \
-                int64_t col = (int64_t)idx_p[p];                                  \
-                if (SSCM_UNLIKELY((uint64_t)col >= uG)) {                         \
-                    sscm_scan_csr_row_fallback(                                   \
-                        ctx, r, p0, p1, p, SSCM_EINVAL,                           \
-                        gnnz_r, gsum_r, gsumsq_r, loc_gssq_r,                     \
-                        &local_max, &kv, &kv_tmp, &kv_cap                         \
-                    );                                                            \
-                    goto done;                                                    \
-                }                                                                 \
-                uint32_t v;                                                       \
-                int rc;                                                           \
-                READ_V_OP(dat_p, p, v, rc);                                       \
-                if (SSCM_UNLIKELY(rc != SSCM_OK)) {                               \
-                    sscm_scan_csr_row_fallback(                                   \
-                        ctx, r, p0, p1, p, rc,                                    \
-                        gnnz_r, gsum_r, gsumsq_r, loc_gssq_r,                     \
-                        &local_max, &kv, &kv_tmp, &kv_cap                         \
-                    );                                                            \
-                    goto done;                                                    \
-                }                                                                 \
-                if (SSCM_UNLIKELY(v == 0u)) continue;                             \
-                if (SSCM_UNLIKELY(col <= prev_c)) {                               \
-                    if (sscm_scan_csr_row_fallback(                               \
-                            ctx, r, p0, p1, p, SSCM_OK,                           \
-                            gnnz_r, gsum_r, gsumsq_r, loc_gssq_r,                 \
-                            &local_max, &kv, &kv_tmp, &kv_cap                     \
-                        ) != 0) {                                                 \
-                        goto done;                                                \
-                    }                                                             \
-                    fallback_done = 1;                                            \
-                    break;                                                        \
-                }                                                                 \
-                prev_c = col;                                                     \
-                rnnz++;                                                           \
-                rtot += v;                                                        \
-                if (v > rmax) rmax = v;                                           \
-                HIST_OP(col, v);                                                  \
-            }                                                                     \
-            if (SSCM_LIKELY(!fallback_done)) {                                    \
-                out_rnnz[r] = rnnz;                                               \
-                out_ctot[r] = rtot;                                               \
-                if (rmax > local_max) local_max = rmax;                           \
-            }                                                                     \
-            if (sscm_job_stop_often(sc)) goto done;                               \
-        }                                                                         \
-    } while (0)
-
-#define SSCM_SCAN_DISPATCH_DTYPE(IDX_T, HIST_OP)                                  \
-    switch (data_kind) {                                                          \
-    case SSCM_IN_U32: SSCM_SCAN_CSR_BLOCK_LOOP(IDX_T, SSCM_READ_U32, HIST_OP); break; \
-    case SSCM_IN_I32: SSCM_SCAN_CSR_BLOCK_LOOP(IDX_T, SSCM_READ_I32, HIST_OP); break; \
-    case SSCM_IN_I64: SSCM_SCAN_CSR_BLOCK_LOOP(IDX_T, SSCM_READ_I64, HIST_OP); break; \
-    case SSCM_IN_F32: SSCM_SCAN_CSR_BLOCK_LOOP(IDX_T, SSCM_READ_F32, HIST_OP); break; \
-    case SSCM_IN_F64: SSCM_SCAN_CSR_BLOCK_LOOP(IDX_T, SSCM_READ_F64, HIST_OP); break; \
-    default:          goto generic_loop;                                          \
+SSCM_INLINE int sscm_scan_fast_read(const void *SSCM_RESTRICT dat_p, int kind, int64_t p, uint32_t *out) {
+    if (kind == SSCM_IN_U32) {
+        *out = ((const uint32_t *)dat_p)[p];
+        return SSCM_OK;
     }
+    if (kind == SSCM_IN_I32) {
+        int32_t vi = ((const int32_t *)dat_p)[p];
+        if (SSCM_LIKELY(vi >= 0)) {
+            *out = (uint32_t)vi;
+            return SSCM_OK;
+        }
+        *out = 0u;
+        return SSCM_ENEG;
+    }
+    if (kind == SSCM_IN_F32) {
+        float vf = ((const float *)dat_p)[p];
+        if (SSCM_LIKELY(vf >= 0.0f && vf < 4294967296.0f)) {
+            uint32_t vu = (uint32_t)vf;
+            if (SSCM_LIKELY((float)vu == vf)) {
+                *out = vu;
+                return SSCM_OK;
+            }
+            *out = 0u;
+            return SSCM_ENONINT;
+        }
+        *out = 0u;
+        return sscm_read_count_entry(dat_p, SSCM_IN_F32, p, out);
+    }
+    double vd = ((const double *)dat_p)[p];
+    if (SSCM_LIKELY(vd >= 0.0 && vd <= 4294967295.0)) {
+        uint32_t vu = (uint32_t)vd;
+        if (SSCM_LIKELY((double)vu == vd)) {
+            *out = vu;
+            return SSCM_OK;
+        }
+        *out = 0u;
+        return SSCM_ENONINT;
+    }
+    *out = 0u;
+    return sscm_read_count_entry(dat_p, SSCM_IN_F64, p, out);
+}
+
+SSCM_INLINE void sscm_scan_csr_loop(
+    sscm_scan_csr_ctx *ctx, sscm_scratch *sc, int64_t r0, int64_t r1,
+    uint64_t *SSCM_RESTRICT gnnz_r, uint64_t *SSCM_RESTRICT gsum_r,
+    double *SSCM_RESTRICT gsumsq_r, double *SSCM_RESTRICT loc_gsumsq,
+    uint32_t *io_local_max, uint64_t **io_kv, uint64_t **io_kv_tmp, size_t *io_kv_cap,
+    const int fast_kind
+) {
+    const uint64_t uG = (uint64_t)(uint32_t)ctx->G;
+    const int64_t nnz_cap = ctx->nnz_cap;
+    const int ip_i64 = ctx->indptr_i64;
+    const int idx_i64 = ctx->indices_i64;
+    const int data_kind = ctx->data_kind;
+    const int64_t *ip64 = (const int64_t *)ctx->indptr;
+    const int32_t *ip32 = (const int32_t *)ctx->indptr;
+    const int32_t *SSCM_RESTRICT idx32 = (const int32_t *)ctx->indices;
+    const void *SSCM_RESTRICT dat_p = ctx->data;
+    uint32_t *out_rnnz = ctx->out_row_nnz;
+    uint64_t *out_ctot = ctx->out_cell_tot;
+    uint32_t local_max = *io_local_max;
+
+    for (int64_t r = r0; r < r1; r++) {
+        int64_t p0 = ip_i64 ? ip64[r] : (int64_t)ip32[r];
+        int64_t p1 = ip_i64 ? ip64[r + 1] : (int64_t)ip32[r + 1];
+        if (SSCM_UNLIKELY(p0 < 0 || p1 < p0 || p1 > nnz_cap)) {
+            atomic_claim32(&ctx->err, SSCM_EINVAL);
+            break;
+        }
+        if (p0 == p1) {
+            out_rnnz[r] = 0u;
+            out_ctot[r] = 0ULL;
+            continue;
+        }
+        int64_t prev_c = -1;
+        uint32_t rnnz = 0u;
+        uint64_t rtot = 0ULL;
+        uint32_t rmax = 0u;
+        int fallback_done = 0;
+        for (int64_t p = p0; p < p1; p++) {
+            int64_t col = (fast_kind >= 0) ? (int64_t)idx32[p] : sscm_csr_col(ctx->indices, idx_i64, p);
+            if (SSCM_UNLIKELY((uint64_t)col >= uG)) {
+                sscm_scan_csr_row_fallback(
+                    ctx, r, p0, p1, p, SSCM_EINVAL,
+                    gnnz_r, gsum_r, gsumsq_r, loc_gsumsq, &local_max, io_kv, io_kv_tmp, io_kv_cap
+                );
+                goto out;
+            }
+            uint32_t v = 0u;
+            int rc = (fast_kind >= 0) ? sscm_scan_fast_read(dat_p, fast_kind, p, &v)
+                                      : sscm_read_count_entry(dat_p, data_kind, p, &v);
+            if (SSCM_UNLIKELY(rc != SSCM_OK)) {
+                sscm_scan_csr_row_fallback(
+                    ctx, r, p0, p1, p, rc,
+                    gnnz_r, gsum_r, gsumsq_r, loc_gsumsq, &local_max, io_kv, io_kv_tmp, io_kv_cap
+                );
+                goto out;
+            }
+            if (SSCM_UNLIKELY(v == 0u)) continue;
+            if (SSCM_UNLIKELY(col <= prev_c)) {
+                if (sscm_scan_csr_row_fallback(
+                        ctx, r, p0, p1, p, SSCM_OK,
+                        gnnz_r, gsum_r, gsumsq_r, loc_gsumsq, &local_max, io_kv, io_kv_tmp, io_kv_cap
+                    ) != 0) {
+                    goto out;
+                }
+                fallback_done = 1;
+                break;
+            }
+            prev_c = col;
+            rnnz++;
+            rtot += v;
+            if (v > rmax) rmax = v;
+            if (fast_kind >= 0) {
+                gnnz_r[col]++;
+                gsum_r[col] += v;
+                double dv = (double)v;
+                gsumsq_r[col] += dv * dv;
+            } else if (gnnz_r) {
+                gnnz_r[col]++;
+                if (gsum_r) gsum_r[col] += v;
+                if (gsumsq_r) {
+                    double dv = (double)v;
+                    gsumsq_r[col] += dv * dv;
+                }
+            } else {
+                if (ctx->shared_gnnz) sscm_scan_atomic_add_u64(&ctx->shared_gnnz[col], 1ULL);
+                if (ctx->shared_gsum) sscm_scan_atomic_add_u64(&ctx->shared_gsum[col], (uint64_t)v);
+                if (loc_gsumsq) {
+                    double dv = (double)v;
+                    loc_gsumsq[col] += dv * dv;
+                }
+            }
+        }
+        if (SSCM_LIKELY(!fallback_done)) {
+            out_rnnz[r] = rnnz;
+            out_ctot[r] = rtot;
+            if (rmax > local_max) local_max = rmax;
+        }
+        if (sscm_job_stop_often(sc)) break;
+    }
+out:
+    *io_local_max = local_max;
+}
 
 static void sscm_scan_csr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_scan_csr_ctx *ctx = (sscm_scan_csr_ctx *)vctx;
@@ -499,71 +464,38 @@ static void sscm_scan_csr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int64_t r0 = blk * ctx->block_rows;
     const int64_t r1 = (r0 + ctx->block_rows < ctx->nrows) ? (r0 + ctx->block_rows) : ctx->nrows;
     const int32_t G = ctx->G;
-    const uint64_t uG = (uint64_t)(uint32_t)G;
-    const int64_t nnz_cap = ctx->nnz_cap;
-    const int ip_i64 = ctx->indptr_i64;
-    const int64_t *ip64 = (const int64_t *)ctx->indptr;
-    const int32_t *ip32 = (const int32_t *)ctx->indptr;
-    const int data_kind = ctx->data_kind;
     const int slot = sc->slot;
 
-    uint64_t *gnnz = (ctx->use_slot_hist && slot < ctx->n_slots)
-                         ? (ctx->slot_gnnz + (size_t)slot * (size_t)G)
-                         : NULL;
-    uint64_t *gsum = (ctx->use_slot_hist && ctx->slot_gsum && slot < ctx->n_slots)
-                         ? (ctx->slot_gsum + (size_t)slot * (size_t)G)
-                         : NULL;
-    double *gsumsq = (ctx->use_slot_hist && ctx->slot_gsumsq && slot < ctx->n_slots)
-                         ? (ctx->slot_gsumsq + (size_t)slot * (size_t)G)
-                         : NULL;
-    double *loc_gsumsq = (!ctx->use_slot_hist && ctx->shared_gsumsq && G > 0)
-                             ? (double *)sc->extra
-                             : NULL;
+    uint64_t *gnnz = (ctx->use_slot_hist && slot < ctx->n_slots) ? (ctx->slot_gnnz + (size_t)slot * (size_t)G) : NULL;
+    uint64_t *gsum = (ctx->use_slot_hist && ctx->slot_gsum && slot < ctx->n_slots) ? (ctx->slot_gsum + (size_t)slot * (size_t)G) : NULL;
+    double *gsumsq = (ctx->use_slot_hist && ctx->slot_gsumsq && slot < ctx->n_slots) ? (ctx->slot_gsumsq + (size_t)slot * (size_t)G) : NULL;
+    double *loc_gsumsq = (!ctx->use_slot_hist && ctx->shared_gsumsq && G > 0) ? (double *)sc->extra : NULL;
     if (loc_gsumsq) memset(loc_gsumsq, 0, sizeof(double) * (size_t)G);
     uint32_t local_max = 0u;
-
-    uint64_t *SSCM_RESTRICT gnnz_r = gnnz;
-    uint64_t *SSCM_RESTRICT gsum_r = gsum;
-    double *SSCM_RESTRICT gsumsq_r = gsumsq;
-    double *SSCM_RESTRICT loc_gssq_r = loc_gsumsq;
-    uint64_t *sh_gnnz = ctx->shared_gnnz;
-    uint64_t *sh_gsum = ctx->shared_gsum;
-    uint32_t *out_rnnz = ctx->out_row_nnz;
-    uint64_t *out_ctot = ctx->out_cell_tot;
-
     uint64_t *kv = NULL, *kv_tmp = NULL;
     size_t kv_cap = 0u;
 
-    /* Fast specialized 1-pass optimistic loops for sorted CSR */
-    if (gnnz_r && gsum_r && gsumsq_r) {
-        if (!ctx->indices_i64) {
-            SSCM_SCAN_DISPATCH_DTYPE(int32_t, SSCM_HIST_SLOT_FULL);
-        } else {
-            SSCM_SCAN_DISPATCH_DTYPE(int64_t, SSCM_HIST_SLOT_FULL);
+    /* Fast specialized 1-pass optimistic path (4 instantiations) for int32 indices + per-thread slot histograms */
+    if (gnnz && gsum && gsumsq && !ctx->indices_i64) {
+        switch (ctx->data_kind) {
+        case SSCM_IN_U32:
+            sscm_scan_csr_loop(ctx, sc, r0, r1, gnnz, gsum, gsumsq, NULL, &local_max, &kv, &kv_tmp, &kv_cap, SSCM_IN_U32);
+            goto done;
+        case SSCM_IN_I32:
+            sscm_scan_csr_loop(ctx, sc, r0, r1, gnnz, gsum, gsumsq, NULL, &local_max, &kv, &kv_tmp, &kv_cap, SSCM_IN_I32);
+            goto done;
+        case SSCM_IN_F32:
+            sscm_scan_csr_loop(ctx, sc, r0, r1, gnnz, gsum, gsumsq, NULL, &local_max, &kv, &kv_tmp, &kv_cap, SSCM_IN_F32);
+            goto done;
+        case SSCM_IN_F64:
+            sscm_scan_csr_loop(ctx, sc, r0, r1, gnnz, gsum, gsumsq, NULL, &local_max, &kv, &kv_tmp, &kv_cap, SSCM_IN_F64);
+            goto done;
+        default:
+            break;
         }
-        goto done;
     }
-    if (!gnnz_r && sh_gnnz && sh_gsum && loc_gssq_r) {
-        if (!ctx->indices_i64) {
-            SSCM_SCAN_DISPATCH_DTYPE(int32_t, SSCM_HIST_SHARED_FULL);
-        } else {
-            SSCM_SCAN_DISPATCH_DTYPE(int64_t, SSCM_HIST_SHARED_FULL);
-        }
-        goto done;
-    }
-
-generic_loop:;
-    #define SSCM_READ_GEN(dat_p, p, v, rc)                                        \
-        do {                                                                      \
-            (v) = 0u;                                                             \
-            (rc) = sscm_read_count_entry((dat_p), data_kind, (p), &(v));          \
-        } while (0)
-    if (!ctx->indices_i64) {
-        SSCM_SCAN_CSR_BLOCK_LOOP(int32_t, SSCM_READ_GEN, SSCM_HIST_GENERIC);
-    } else {
-        SSCM_SCAN_CSR_BLOCK_LOOP(int64_t, SSCM_READ_GEN, SSCM_HIST_GENERIC);
-    }
-    #undef SSCM_READ_GEN
+    /* Single generic 1-pass optimistic instantiation for i64 indices, rare dtypes, optional gsumsq, or atomic shared hist */
+    sscm_scan_csr_loop(ctx, sc, r0, r1, gnnz, gsum, gsumsq, loc_gsumsq, &local_max, &kv, &kv_tmp, &kv_cap, -1);
 
 done:
     if (loc_gsumsq && !atomic_get32(&ctx->err)) {
@@ -575,17 +507,6 @@ done:
     free(kv);
     free(kv_tmp);
 }
-
-#undef SSCM_SCAN_DISPATCH_DTYPE
-#undef SSCM_SCAN_CSR_BLOCK_LOOP
-#undef SSCM_HIST_GENERIC
-#undef SSCM_HIST_SHARED_FULL
-#undef SSCM_HIST_SLOT_FULL
-#undef SSCM_READ_F64
-#undef SSCM_READ_F32
-#undef SSCM_READ_I64
-#undef SSCM_READ_I32
-#undef SSCM_READ_U32
 
 static int sscm_scan_csr_chunk(
     int64_t nrows, int32_t G, int64_t nnz_cap,
@@ -1863,10 +1784,10 @@ static int sscm_encode_csr_payload(
 
 /* ---------------------------------------------------------------- Stream Framing (`SSCMDAT\x01` & `SSCMAUX\x01`) */
 
-static void sscm_write_stream_header(
+static void sscm_write_stream_header_prehashed(
     uint8_t *hdr, const uint8_t magic[8], uint8_t S, uint8_t ndense, uint8_t flags,
     uint64_t n_rows, uint64_t n_cols, uint64_t total_nnz,
-    const uint8_t *payload, uint64_t payload_bytes
+    uint64_t payload_bytes, uint64_t payload_xxh
 ) {
     memset(hdr, 0, SSCM_HEADER_BYTES);
     memcpy(hdr, magic, 8u);
@@ -1883,10 +1804,18 @@ static void sscm_write_stream_header(
     store_u64_le(hdr + 24, n_cols);
     store_u64_le(hdr + 32, total_nnz);
     store_u64_le(hdr + 40, payload_bytes);
-    uint64_t p_xxh = sscm_xxh64(payload, (size_t)payload_bytes, 0ULL);
-    store_u64_le(hdr + 48, p_xxh);
+    store_u64_le(hdr + 48, payload_xxh);
     uint64_t h_xxh = sscm_xxh64(hdr, 56u, 0ULL);
     store_u64_le(hdr + 56, h_xxh);
+}
+
+static void sscm_write_stream_header(
+    uint8_t *hdr, const uint8_t magic[8], uint8_t S, uint8_t ndense, uint8_t flags,
+    uint64_t n_rows, uint64_t n_cols, uint64_t total_nnz,
+    const uint8_t *payload, uint64_t payload_bytes
+) {
+    uint64_t p_xxh = sscm_xxh64(payload, (size_t)payload_bytes, 0ULL);
+    sscm_write_stream_header_prehashed(hdr, magic, S, ndense, flags, n_rows, n_cols, total_nnz, payload_bytes, p_xxh);
 }
 
 /* Allocate a framed `SSCMDAT\x01` buffer (`64 + sum(chunk_lens) + SSCM_PAD` bytes, with `SSCM_PAD` zeroed)
