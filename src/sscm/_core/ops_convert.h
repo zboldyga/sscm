@@ -709,7 +709,7 @@ static int sscm_to_csr_indptr(
         memset(out_indptr, 0, sizeof(int64_t) * ((size_t)N_out + 1u));
         return SSCM_OK;
     }
-    if (!St->L.tile_row_shift && !nz_only && !V->col_of_stored) {
+    if (!St->L.tile_row_shift && (!nz_only || V->all_rows_strictly_nz) && !V->col_of_stored) {
         int64_t acc = 0;
         for (int64_t ro = 0; ro < N_out; ro++) {
             int64_t sr = sscm_view_stored_row(St, V, ro);

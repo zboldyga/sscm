@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import scipy.linalg
 import scipy.linalg.blas as sp_blas
+import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, svds
 
 from . import _memory
@@ -419,3 +420,217 @@ def pca(
         mean=col_mean_exact.astype(out_dt, copy=False) if zero_center else None,
         solver=solver,
     )
+
+
+def spgemm(
+    a: SSCMMatrix | sp.spmatrix | sp.sparray,
+    b: SSCMMatrix | sp.spmatrix | sp.sparray,
+    *,
+    dtype: Any = None,
+) -> sp.csr_matrix:
+    """Compute sparse × sparse product `a @ b` returning canonical sorted `scipy.sparse.csr_matrix`.
+
+    Supports `SSCMMatrix @ spmatrix/sparray` and `spmatrix/sparray @ SSCMMatrix` directly from
+    compressed SSCM tiles via C11 Gustavson sparse accumulators with zero `tocsr()` or dense `[R, K]`
+    materialization.
+    """
+    if isinstance(a, SSCMMatrix) and sp.issparse(b):
+        return a.matmul_sparse_csr(b, dtype=dtype)
+    if sp.issparse(a) and isinstance(b, SSCMMatrix):
+        return b.rmatmul_sparse_csr(a, dtype=dtype)
+    if sp.issparse(a) and sp.issparse(b):
+        res = (a @ b).tocsr()
+        res.sort_indices()
+        return res if dtype is None else res.astype(dtype, copy=False)
+    raise TypeError(
+        f"spgemm expects (SSCMMatrix, scipy.sparse) or (scipy.sparse, SSCMMatrix), got ({type(a)!r}, {type(b)!r})"
+    )
+
+
+def _prepare_spatial_graph(
+    W: sp.spmatrix | sp.sparray,
+    n_obs: int,
+    *,
+    row_normalize: bool = False,
+) -> sp.csr_matrix:
+    if not sp.issparse(W):
+        raise TypeError(f"Expected a scipy.sparse spatial weights matrix W, got {type(W)!r}")
+    if W.shape != (n_obs, n_obs):
+        raise ValueError(f"Spatial weights matrix W shape {W.shape} must match (n_obs, n_obs)=({n_obs}, {n_obs})")
+    w_csr = sp.csr_matrix(W)
+    if not w_csr.has_canonical_format:
+        w_csr = w_csr.copy()
+        w_csr.sum_duplicates()
+    if row_normalize and w_csr.nnz > 0:
+        row_sums = np.asarray(w_csr.sum(axis=1), dtype=np.float64).ravel()
+        inv = np.where(row_sums != 0.0, 1.0 / np.where(row_sums != 0.0, row_sums, 1.0), 0.0)
+        counts = np.diff(w_csr.indptr)
+        w_dat = w_csr.data.astype(np.float64, copy=True) * np.repeat(inv, counts)
+        w_csr = sp.csr_matrix((w_dat, w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
+    return w_csr
+
+
+def spatial_lag(
+    X: SSCMMatrix,
+    W: sp.spmatrix | sp.sparray,
+    *,
+    row_normalize: bool = False,
+    dense: bool = False,
+    dtype: Any = None,
+) -> sp.csr_matrix | np.ndarray:
+    """Compute spatial lag `W @ X` (`[N, G]`) directly on compressed `SSCMMatrix`."""
+    if not isinstance(X, SSCMMatrix):
+        raise TypeError(f"spatial_lag expects X to be an SSCMMatrix, got {type(X)!r}")
+    w_csr = _prepare_spatial_graph(W, X.shape[0], row_normalize=row_normalize)
+    return X.rmatmul_sparse(w_csr, dense=dense, dtype=dtype)
+
+
+def _tile_grouped_col_slabs(X: SSCMMatrix, b_max: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Partition `0..G-1` into slabs `(out_positions, col_selector)` grouped by SSCM Tile Column `s`.
+
+    Grouping by Tile Column guarantees `V->want_mask` has a single bit set (`1ULL << s`) per slab,
+    so every compressed Tile Column is decoded at most once across the full Moran's I pass.
+    """
+    G = X.shape[1]
+    if X._T or G == 0:
+        return [(np.arange(c0, min(c0 + b_max, G), dtype=np.int64), np.arange(c0, min(c0 + b_max, G), dtype=np.int64)) for c0 in range(0, G, b_max)]
+
+    st = X._store
+    cuts = st.tile_col_cuts
+    slabs: list[tuple[np.ndarray, np.ndarray]] = []
+    if X._col_idx is None:
+        sos = st.src_of_stored
+        for s in range(st.n_tile_cols):
+            lo, hi = int(cuts[s]), int(cuts[s + 1])
+            if lo >= hi:
+                continue
+            cols_s = np.ascontiguousarray(sos[lo:hi], dtype=np.int64)
+            for p in range(0, len(cols_s), b_max):
+                sub = cols_s[p : p + b_max]
+                slabs.append((sub, sub))
+        return slabs
+
+    cidx = X._col_idx
+    sids = st.stored_of_src[cidx]
+    tile_ids = np.searchsorted(cuts[1:], sids, side="right")
+    order = np.argsort(tile_ids, kind="mergesort")
+    sorted_t = tile_ids[order]
+    splits = np.flatnonzero(sorted_t[1:] != sorted_t[:-1]) + 1
+    for bucket in np.split(order, splits):
+        if len(bucket) == 0:
+            continue
+        for p in range(0, len(bucket), b_max):
+            pos = np.ascontiguousarray(bucket[p : p + b_max], dtype=np.int64)
+            slabs.append((pos, pos))
+    return slabs
+
+
+def morans_i(
+    X: SSCMMatrix,
+    W: sp.spmatrix | sp.sparray,
+    *,
+    row_normalize: bool = False,
+    slab_cols: int = 256,
+) -> np.ndarray:
+    """Compute exact per-feature spatial Moran's I (`float64[G]`) in L3-resident Tile-Column slabs.
+
+    Computes
+        I_g = (N / S_0) * (sum_{i,j} W_{ij} (X_{ig} - mean_g)(X_{jg} - mean_g)) / sum_i (X_{ig} - mean_g)^2
+    without ever materializing `X.tocsr()`, dense `[N, G]`, or dense `[N, G]` `W @ X`, while strictly
+    honoring `sscm.decode_limit(...)`. Constant features (`den == 0`) return `np.nan`.
+    """
+    if not isinstance(X, SSCMMatrix):
+        raise TypeError(f"sscm.linalg.morans_i expects an SSCMMatrix, got {type(X)!r}")
+    if slab_cols < 1:
+        raise ValueError(f"slab_cols must be >= 1, got {slab_cols}")
+
+    N, G = X.shape
+    w_csr = _prepare_spatial_graph(W, N, row_normalize=row_normalize)
+    if G == 0:
+        return np.empty(0, dtype=np.float64)
+    if N <= 1 or w_csr.nnz == 0:
+        return np.full(G, np.nan, dtype=np.float64)
+
+    s0 = float(np.sum(w_csr.data, dtype=np.float64))
+    if s0 == 0.0 or not np.isfinite(s0):
+        return np.full(G, np.nan, dtype=np.float64)
+
+    use_f32 = bool(X.dtype == np.dtype("float32") and not X.has_offset)
+    slab_dt = np.dtype("float32") if use_f32 else np.dtype("float64")
+    elem_sz = 4 if use_f32 else 8
+    ok_tag = M.OK_F32 if use_f32 else M.OK_F64
+
+    lim = _memory.get_decode_limit()
+    if isinstance(lim, int):
+        _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
+        max_by_lim = max(1, lim // max(N * elem_sz, 1))
+    else:
+        _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
+        max_by_lim = max(1, _memory.chunk_bytes(128 << 20) // max(N * elem_sz, 1))
+    b_max = max(1, min(int(slab_cols), int(max_by_lim), G))
+
+    ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
+    idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
+    dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
+    w_nnz = int(len(dat))
+    nt = get_num_threads()
+
+    num_buf = np.empty(b_max, dtype=np.float64)
+    den_buf = np.empty(b_max, dtype=np.float64)
+    out = np.full(G, np.nan, dtype=np.float64)
+    scale = float(N) / s0
+
+    fast_direct = (not X._T) and (not X.has_offset) and (X._multi is None)
+    rc_sum = (
+        np.ascontiguousarray(
+            np.asarray(w_csr.sum(axis=1), dtype=np.float64).ravel()
+            + np.asarray(w_csr.sum(axis=0), dtype=np.float64).ravel(),
+            dtype=np.float64,
+        )
+        if fast_direct
+        else None
+    )
+    flat_buf: np.ndarray | None = None
+    slabs = _tile_grouped_col_slabs(X, b_max)
+
+    for out_pos, sel_cols in slabs:
+        b = len(out_pos)
+        x_sub = X[:, sel_cols]
+        num_s = num_buf[:b]
+        den_s = den_buf[:b]
+
+        done_sparse = False
+        if fast_direct and rc_sum is not None:
+            sub_cv = x_sub._core_view(force_f64=(not use_f32))
+            done_sparse = bool(
+                M.morans_i_sparse(sub_cv, ip, idx, dat, w_nnz, rc_sum, s0, use_f32, nt, num_s, den_s)
+            )
+        if not done_sparse:
+            if flat_buf is None:
+                flat_buf = np.empty(N * b_max, dtype=slab_dt)
+            slab_view = flat_buf[: N * b].reshape(N, b)
+            if fast_direct:
+                sub_cv = x_sub._core_view(force_f64=(not use_f32))
+                M.to_dense(sub_cv, slab_view, ok_tag, False, nt)
+            else:
+                x_sub.toarray(out=slab_view)
+            M.csr_morans_slab(N, b, ip, idx, dat, w_nnz, slab_view, use_f32, nt, num_s, den_s)
+
+        valid = den_s > 0.0
+        vals = np.full(b, np.nan, dtype=np.float64)
+        vals[valid] = scale * (num_s[valid] / den_s[valid])
+        out[out_pos] = vals
+
+    return out
+
+
+__all__ = [
+    "PCAResult",
+    "GramDtype",
+    "gram_matrix",
+    "as_linear_operator",
+    "pca",
+    "spgemm",
+    "spatial_lag",
+    "morans_i",
+]

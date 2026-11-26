@@ -73,7 +73,9 @@ def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
         start, stop, step = idx.indices(axis_len)
         if start == 0 and stop == axis_len and step == 1:
             return None
-        return np.arange(start, stop, step, dtype=np.int64)
+        out = np.arange(start, stop, step, dtype=np.int64)
+        out.setflags(write=False)
+        return out
 
     arr = np.asarray(idx)
     if arr.dtype == np.bool_:
@@ -84,7 +86,9 @@ def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
         res = np.flatnonzero(arr).astype(np.int64, copy=False)
         if len(res) == axis_len:
             return None
-        return np.ascontiguousarray(res, dtype=np.int64)
+        out = np.ascontiguousarray(res, dtype=np.int64)
+        out.setflags(write=False)
+        return out
 
     if arr.dtype.kind not in ("i", "u"):
         raise IndexError(f"Unsupported index dtype {arr.dtype!r}; expected integer, slice, or boolean mask")
@@ -101,7 +105,28 @@ def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
             raise IndexError(f"Index out of bounds for axis with size {axis_len}")
     if len(flat) == axis_len and np.array_equal(flat, np.arange(axis_len, dtype=np.int64)):
         return None
-    return np.ascontiguousarray(flat, dtype=np.int64)
+    out = np.ascontiguousarray(flat, dtype=np.int64)
+    if out is idx or out is arr:
+        out = out.copy()
+    out.setflags(write=False)
+    return out
+
+
+def _normalize_1d_indexer_with_slice(
+    idx: Any, axis_len: int
+) -> tuple[np.ndarray | None, np.ndarray | slice | None]:
+    """Return `(store_idx_i64, pipe_idx)` preserving step-1 `slice(start, stop, 1)` for zero-copy pipeline slicing."""
+    if isinstance(idx, slice):
+        start, stop, step = idx.indices(axis_len)
+        if step == 1:
+            if start == 0 and stop == axis_len:
+                return None, None
+            hi = max(start, stop)
+            out = np.arange(start, hi, dtype=np.int64)
+            out.setflags(write=False)
+            return out, slice(start, hi, 1)
+    norm = _normalize_1d_indexer(idx, axis_len)
+    return norm, norm
 
 
 class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
@@ -287,9 +312,14 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     def is_raw(self) -> bool:
         return self._multi is None and self._pipe.is_raw
 
+    def _has_pipe_views(self) -> bool:
+        if self._multi is not None:
+            return any(p.is_view for p in self._multi.pipes)
+        return self._pipe.is_view
+
     @property
     def is_view(self) -> bool:
-        return self._row_idx is not None or self._col_idx is not None
+        return self._row_idx is not None or self._col_idx is not None or self._has_pipe_views()
 
     @property
     def T(self) -> SSCMMatrix:
@@ -410,7 +440,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     # ------------------------------------------------------------------
 
     def copy(self) -> SSCMMatrix:
-        """Return an independent `SSCMMatrix`, compacting slice views into a fresh self-owned `Store`."""
+        """Return an independent `SSCMMatrix`, compacting `Store`, `DictVec`, and pipeline views into self-owned buffers."""
         if self._multi is not None:
             base_ridx = np.empty(self._base_rows, dtype=np.int64)
             for p_idx in range(self._multi.n_pipes):
@@ -420,20 +450,26 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             new_f_store = tuple(out_r.copy() for out_r in self._multi.formula_out_rows)
             for a in new_f_store:
                 a.setflags(write=False)
+            comp_pipes = tuple(p.compact() for p in self._multi.pipes)
+            por_c = self._multi.pipe_of_row.copy() if self._multi.pipe_of_row.base is not None else self._multi.pipe_of_row
+            loc_c = self._multi.local_row.copy() if self._multi.local_row.base is not None else self._multi.local_row
+            por_c.setflags(write=False)
+            loc_c.setflags(write=False)
             new_multi = _MultiPipelineState(
-                self._multi.pipes,
-                self._multi.pipe_of_row,
-                self._multi.local_row,
+                comp_pipes,
+                por_c,
+                loc_c,
                 new_f_store,
-                self._multi.formula_out_rows,
+                new_f_store,
             )
-            return SSCMMatrix._from_parts(new_st, self._pipe, transposed=self._T, multi=new_multi)
+            return SSCMMatrix._from_parts(new_st, comp_pipes[0], transposed=self._T, multi=new_multi)
 
-        if not self.is_view and not self._store.has_row_order:
-            return SSCMMatrix._from_parts(self._store, self._pipe, transposed=self._T)
+        comp_pipe = self._pipe.compact()
+        if self._row_idx is None and self._col_idx is None and not self._store.has_row_order:
+            return SSCMMatrix._from_parts(self._store, comp_pipe, transposed=self._T)
 
         new_st = compact_store_subset(self._store, self._row_idx, self._col_idx)
-        return SSCMMatrix._from_parts(new_st, self._pipe, transposed=self._T)
+        return SSCMMatrix._from_parts(new_st, comp_pipe, transposed=self._T)
 
     def chunk_ranges(
         self, axis: int = 0, *, max_nnz: int | None = None, max_rows: int = 8192
@@ -486,30 +522,49 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             "a slice via X.tocsr() if arbitrary element mutation is required."
         )
 
-    def _slice_base(self, r_norm: np.ndarray | None, c_norm: np.ndarray | None) -> SSCMMatrix:
+    def _slice_base(
+        self,
+        r_norm: np.ndarray | None,
+        c_norm: np.ndarray | None,
+        *,
+        r_pipe: np.ndarray | slice | None = None,
+        c_pipe: np.ndarray | slice | None = None,
+    ) -> SSCMMatrix:
         """Apply normalized `(r_norm, c_norm)` indexers (`None` means `:`) to un-transposed `self`."""
         assert not self._T
         if r_norm is None and c_norm is None:
             return self
+        rp_idx = r_norm if r_pipe is None else r_pipe
+        cp_idx = c_norm if c_pipe is None else c_pipe
 
-        new_cidx = (
-            self._col_idx
-            if c_norm is None
-            else (c_norm if self._col_idx is None else np.ascontiguousarray(self._col_idx[c_norm], dtype=np.int64))
-        )
+        if c_norm is None:
+            new_cidx = self._col_idx
+        elif self._col_idx is None:
+            new_cidx = c_norm
+        elif isinstance(cp_idx, slice):
+            new_cidx = self._col_idx[cp_idx]
+            new_cidx.setflags(write=False)
+        else:
+            new_cidx = np.ascontiguousarray(self._col_idx[c_norm], dtype=np.int64)
+            new_cidx.setflags(write=False)
 
         if self._multi is None:
-            new_ridx = (
-                self._row_idx
-                if r_norm is None
-                else (r_norm if self._row_idx is None else np.ascontiguousarray(self._row_idx[r_norm], dtype=np.int64))
-            )
-            new_pipe = self._pipe.slice_pipeline(r_norm, c_norm)
+            if r_norm is None:
+                new_ridx = self._row_idx
+            elif self._row_idx is None:
+                new_ridx = r_norm
+            elif isinstance(rp_idx, slice):
+                new_ridx = self._row_idx[rp_idx]
+                new_ridx.setflags(write=False)
+            else:
+                new_ridx = np.ascontiguousarray(self._row_idx[r_norm], dtype=np.int64)
+                new_ridx.setflags(write=False)
+            new_pipe = self._pipe.slice_pipeline(rp_idx, cp_idx, trusted=True)
             return SSCMMatrix._from_parts(self._store, new_pipe, row_idx=new_ridx, col_idx=new_cidx)
 
         m = self._multi
         if r_norm is None:
-            new_pipes = tuple(p.slice_pipeline(None, c_norm) for p in m.pipes)
+            new_pipes = tuple(p.slice_pipeline(None, cp_idx, trusted=True) for p in m.pipes)
             new_multi = _MultiPipelineState(
                 new_pipes, m.pipe_of_row, m.local_row, m.formula_store_rows, m.formula_out_rows
             )
@@ -518,10 +573,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         n_sel = len(r_norm)
         P = m.n_pipes
         if n_sel == 0:
-            p0 = m.pipes[0].slice_pipeline(np.zeros(0, dtype=np.int64), c_norm)
-            return SSCMMatrix._from_parts(
-                self._store, p0, row_idx=np.zeros(0, dtype=np.int64), col_idx=new_cidx
-            )
+            empty_i64 = np.zeros(0, dtype=np.int64)
+            empty_i64.setflags(write=False)
+            p0 = m.pipes[0].slice_pipeline(slice(0, 0, 1), cp_idx, trusted=True)
+            return SSCMMatrix._from_parts(self._store, p0, row_idx=empty_i64, col_idx=new_cidx)
 
         offsets = np.empty(P + 1, dtype=np.int64)
         grouped_rows = np.empty(n_sel, dtype=np.int64)
@@ -531,9 +586,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         active_pids = [p for p in range(P) if offsets[p + 1] > offsets[p]]
         if len(active_pids) == 1:
             p0 = active_pids[0]
-            loc = m.local_row[r_norm]
+            loc = np.ascontiguousarray(m.local_row[r_norm], dtype=np.int64)
+            loc.setflags(write=False)
             st_r = np.ascontiguousarray(m.formula_store_rows[p0][loc], dtype=np.int64)
-            sliced_pipe = m.pipes[p0].slice_pipeline(loc, c_norm)
+            st_r.setflags(write=False)
+            sliced_pipe = m.pipes[p0].slice_pipeline(loc, cp_idx, trusted=True)
             return SSCMMatrix._from_parts(self._store, sliced_pipe, row_idx=st_r, col_idx=new_cidx)
 
         new_por = np.empty(n_sel, dtype=np.int32)
@@ -547,7 +604,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             cnt = hi - lo
             g_rows = grouped_rows[lo:hi]
             o_pos = orig_pos[lo:hi]
-            loc_sub = m.local_row[g_rows]
+            loc_sub = np.ascontiguousarray(m.local_row[g_rows], dtype=np.int64)
+            loc_sub.setflags(write=False)
             st_sub = np.ascontiguousarray(m.formula_store_rows[old_pid][loc_sub], dtype=np.int64)
             st_sub.setflags(write=False)
             out_sub = np.ascontiguousarray(o_pos, dtype=np.int64)
@@ -555,7 +613,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
             new_por[out_sub] = new_pid
             new_loc[out_sub] = np.arange(cnt, dtype=np.int64)
-            new_pipes_list.append(m.pipes[old_pid].slice_pipeline(loc_sub, c_norm))
+            new_pipes_list.append(m.pipes[old_pid].slice_pipeline(loc_sub, cp_idx, trusted=True))
             new_f_store.append(st_sub)
             new_f_out.append(out_sub)
 
@@ -678,16 +736,16 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             vals = np.asarray(csr_sub[inv_r, inv_c]).reshape(-1)
             return vals.astype(self.dtype, copy=False)
 
-        idx0 = _normalize_1d_indexer(k0, R)
-        idx1 = _normalize_1d_indexer(k1, C)
+        idx0, pipe0 = _normalize_1d_indexer_with_slice(k0, R)
+        idx1, pipe1 = _normalize_1d_indexer_with_slice(k1, C)
         if idx0 is None and idx1 is None:
             return self
 
         base = self._base_matrix()
         if self._T:
-            sliced = base._slice_base(idx1, idx0)
+            sliced = base._slice_base(idx1, idx0, r_pipe=pipe1, c_pipe=pipe0)
             return sliced.T
-        return base._slice_base(idx0, idx1)
+        return base._slice_base(idx0, idx1, r_pipe=pipe0, c_pipe=pipe1)
 
     def reindex(self, indexer: np.ndarray | Sequence[int], axis: int = 1) -> SSCMMatrix:
         """Reorder/subset `axis` (`0` or `1`), inserting all-zero rows/columns wherever `indexer == -1`."""
@@ -1237,7 +1295,9 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         return out[:, 0] if is_1d else out
 
-    def _layer1_matmul_sparse(self, W: sp.spmatrix | sp.sparray) -> np.ndarray:
+    def _layer1_matmul_sparse(
+        self, W: sp.spmatrix | sp.sparray, *, out_dt: np.dtype | None = None
+    ) -> np.ndarray:
         """Compute dense `[R, k]` Layer-1 product `Z @ W_sparse` without materializing `Z`."""
         assert not self._T
         w_csr = W.tocsr()
@@ -1246,9 +1306,13 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         R, C = self._base_rows, self._base_cols
         k = int(w_csr.shape[1])
         d_dt = (
-            np.dtype("float32")
-            if (w_csr.dtype == np.float32 and self.dtype == np.float32 and not self.has_offset)
-            else np.dtype("float64")
+            out_dt
+            if out_dt is not None
+            else (
+                np.dtype("float32")
+                if (w_csr.dtype == np.float32 and self.dtype == np.float32 and not self.has_offset)
+                else np.dtype("float64")
+            )
         )
         out = np.zeros((R, k), dtype=d_dt)
         if R == 0 or C == 0 or k == 0 or w_csr.nnz == 0:
@@ -1272,31 +1336,320 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             M.matmul_sparse(cv, ip, idx, dat, w_nnz, k, tag, nt, out, k)
         return out
 
-    def matmul_sparse(self, other: sp.spmatrix | sp.sparray) -> np.ndarray:
-        """Compute dense `self @ W_sparse` directly from compressed records without materializing `self.tocsr()`."""
+    def _layer1_rmatmul_sparse(
+        self, W: sp.spmatrix | sp.sparray, *, out_dt: np.dtype | None = None
+    ) -> np.ndarray:
+        """Compute dense `[M_w, C]` Layer-1 product `W_sparse @ Z` without materializing `Z`."""
+        assert not self._T
+        w_csr = W.tocsr()
+        if w_csr.shape[1] != self._base_rows:
+            raise ValueError(f"Dimension mismatch in rmatmul_sparse: {w_csr.shape} @ {self.shape}")
+        R, C = self._base_rows, self._base_cols
+        m_rows = int(w_csr.shape[0])
+        d_dt = (
+            out_dt
+            if out_dt is not None
+            else (
+                np.dtype("float32")
+                if (w_csr.dtype == np.float32 and self.dtype == np.float32 and not self.has_offset)
+                else np.dtype("float64")
+            )
+        )
+        out = np.zeros((m_rows, C), dtype=d_dt)
+        if m_rows == 0 or R == 0 or C == 0 or w_csr.nnz == 0:
+            return out
+
+        tag = M.OK_F32 if d_dt == np.dtype("float32") else M.OK_F64
+        nt = get_num_threads()
+
+        if self._multi is not None:
+            for sub, out_r in self._iter_partitions():
+                w_sub = w_csr[:, out_r].tocsr()
+                if w_sub.nnz == 0:
+                    continue
+                ip_s = np.ascontiguousarray(w_sub.indptr, dtype=np.int64)
+                idx_s = np.ascontiguousarray(w_sub.indices, dtype=np.int32)
+                dat_s = np.ascontiguousarray(w_sub.data, dtype=np.float64)
+                y_sub = np.zeros((m_rows, C), dtype=d_dt)
+                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64")))
+                M.rmatmul_sparse(cv, m_rows, ip_s, idx_s, dat_s, int(len(dat_s)), tag, nt, y_sub, C)
+                out += y_sub
+        else:
+            ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
+            idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
+            dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
+            cv = self._core_view(force_f64=(d_dt == np.dtype("float64")))
+            M.rmatmul_sparse(cv, m_rows, ip, idx, dat, int(len(dat)), tag, nt, out, C)
+        return out
+
+    @staticmethod
+    def _assemble_csr_from_c(
+        nrows: int,
+        ncols: int,
+        indptr: np.ndarray,
+        idx_sb: Any,
+        is_i64: int,
+        dat_sb: Any,
+        c_dt: np.dtype,
+    ) -> sp.csr_matrix:
+        nnz = int(indptr[-1]) if len(indptr) > 0 else 0
+        use_i64 = bool(is_i64) or nnz > int(np.iinfo(np.int32).max) or ncols > int(np.iinfo(np.int32).max)
+        ip = indptr if use_i64 else indptr.astype(np.int32)
+        idx_raw_dt = np.dtype("int64") if is_i64 else np.dtype("int32")
+        indices = np.frombuffer(idx_sb, dtype=idx_raw_dt, count=nnz)
+        if use_i64 and not is_i64:
+            indices = indices.astype(np.int64)
+        data = np.frombuffer(dat_sb, dtype=c_dt, count=nnz)
+        csr = sp.csr_matrix((data, indices, ip), shape=(nrows, ncols))
+        csr._has_sorted_indices = True
+        csr._has_canonical_format = True
+        return csr
+
+    def _layer1_matmul_sparse_csr(self, M_sp: sp.spmatrix | sp.sparray, c_dt: np.dtype) -> sp.csr_matrix:
+        """Compute canonical CSR `Z @ M_sparse` directly from compressed SSCM tiles via Gustavson SPA."""
+        assert not self._T and not self.has_offset
+        m_csr = M_sp.tocsr()
+        if m_csr.shape[0] != self._base_cols:
+            raise ValueError(f"Dimension mismatch in matmul_sparse_csr: {self.shape} @ {m_csr.shape}")
+        R, C = self._base_rows, self._base_cols
+        k = int(m_csr.shape[1])
+        if R == 0 or C == 0 or k == 0 or m_csr.nnz == 0:
+            return sp.csr_matrix((R, k), dtype=c_dt)
+
+        ip = np.ascontiguousarray(m_csr.indptr, dtype=np.int64)
+        idx = np.ascontiguousarray(m_csr.indices, dtype=np.int32)
+        dat = np.ascontiguousarray(m_csr.data, dtype=np.float64)
+        m_nnz = int(len(dat))
+        tag = M.OK_F32 if c_dt == np.dtype("float32") else M.OK_F64
+        nt = get_num_threads()
+
+        if self._multi is not None:
+            parts: list[sp.csr_matrix] = []
+            row_order: list[np.ndarray] = []
+            for sub, out_r in self._iter_partitions():
+                nr = len(out_r)
+                out_ip_s = np.zeros(nr + 1, dtype=np.int64)
+                cv = sub._core_view(force_f64=(c_dt == np.dtype("float64")))
+                idx_sb, dat_sb, is_i64 = M.matmul_sparse_csr(cv, ip, idx, dat, m_nnz, k, tag, nt, out_ip_s)
+                parts.append(self._assemble_csr_from_c(nr, k, out_ip_s, idx_sb, is_i64, dat_sb, c_dt))
+                row_order.append(out_r)
+            stacked = sp.vstack(parts, format="csr", dtype=c_dt)
+            perm = np.concatenate(row_order)
+            inv_perm = np.empty_like(perm)
+            inv_perm[perm] = np.arange(R, dtype=np.int64)
+            res = stacked[inv_perm].tocsr()
+            res.sort_indices()
+            return res
+
+        out_ip = np.zeros(R + 1, dtype=np.int64)
+        cv = self._core_view(force_f64=(c_dt == np.dtype("float64")))
+        idx_sb, dat_sb, is_i64 = M.matmul_sparse_csr(cv, ip, idx, dat, m_nnz, k, tag, nt, out_ip)
+        return self._assemble_csr_from_c(R, k, out_ip, idx_sb, is_i64, dat_sb, c_dt)
+
+    def _layer1_rmatmul_sparse_csr(self, W_sp: sp.spmatrix | sp.sparray, c_dt: np.dtype) -> sp.csr_matrix:
+        """Compute canonical CSR `W_sparse @ Z` directly from compressed SSCM tiles via Gustavson SPA."""
+        assert not self._T and not self.has_offset
+        w_csr = W_sp.tocsr()
+        if w_csr.shape[1] != self._base_rows:
+            raise ValueError(f"Dimension mismatch in rmatmul_sparse_csr: {w_csr.shape} @ {self.shape}")
+        R, C = self._base_rows, self._base_cols
+        m_rows = int(w_csr.shape[0])
+        if m_rows == 0 or R == 0 or C == 0 or w_csr.nnz == 0:
+            return sp.csr_matrix((m_rows, C), dtype=c_dt)
+
+        tag = M.OK_F32 if c_dt == np.dtype("float32") else M.OK_F64
+        nt = get_num_threads()
+
+        if self._multi is not None:
+            acc_csr: sp.csr_matrix | None = None
+            for sub, out_r in self._iter_partitions():
+                w_sub = w_csr[:, out_r].tocsr()
+                if w_sub.nnz == 0:
+                    continue
+                ip_s = np.ascontiguousarray(w_sub.indptr, dtype=np.int64)
+                idx_s = np.ascontiguousarray(w_sub.indices, dtype=np.int32)
+                dat_s = np.ascontiguousarray(w_sub.data, dtype=np.float64)
+                out_ip_s = np.zeros(m_rows + 1, dtype=np.int64)
+                cv = sub._core_view(force_f64=(c_dt == np.dtype("float64")))
+                idx_sb, dat_sb, is_i64 = M.rmatmul_sparse_csr(
+                    cv, m_rows, ip_s, idx_s, dat_s, int(len(dat_s)), tag, nt, out_ip_s
+                )
+                part_csr = self._assemble_csr_from_c(m_rows, C, out_ip_s, idx_sb, is_i64, dat_sb, c_dt)
+                acc_csr = part_csr if acc_csr is None else (acc_csr + part_csr).tocsr()
+            if acc_csr is None:
+                return sp.csr_matrix((m_rows, C), dtype=c_dt)
+            acc_csr.sort_indices()
+            return acc_csr.astype(c_dt, copy=False)
+
+        ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
+        idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
+        dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
+        out_ip = np.zeros(m_rows + 1, dtype=np.int64)
+        cv = self._core_view(force_f64=(c_dt == np.dtype("float64")))
+        idx_sb, dat_sb, is_i64 = M.rmatmul_sparse_csr(cv, m_rows, ip, idx, dat, int(len(dat)), tag, nt, out_ip)
+        return self._assemble_csr_from_c(m_rows, C, out_ip, idx_sb, is_i64, dat_sb, c_dt)
+
+    def matmul_sparse_csr(self, other: sp.spmatrix | sp.sparray, *, dtype: Any = None) -> sp.csr_matrix:
+        """Compute sparse `self @ other` -> canonical `scipy.sparse.csr_matrix` with zero `tocsr()` or dense `[R, K]`."""
+        if not sp.issparse(other):
+            raise TypeError(f"matmul_sparse_csr requires a scipy.sparse matrix/array, got {type(other)!r}")
+        if other.shape[0] != self.shape[1]:
+            raise ValueError(f"matmul_sparse_csr shape mismatch: {self.shape} @ {other.shape}")
+        if self.has_offset:
+            raise ValueError(
+                "matmul_sparse_csr requires a sparse (offset-free) SSCMMatrix; "
+                "use X.matmul_sparse(M, dense=True) or X @ M for matrices with an implicit dense Offset."
+            )
+        req_dt = (
+            np.dtype(dtype)
+            if dtype is not None
+            else (
+                np.dtype("float32")
+                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
+                else np.dtype("float64")
+            )
+        )
+        c_dt = np.dtype("float32") if req_dt == np.dtype("float32") else np.dtype("float64")
+        if self._T:
+            base = self._base_matrix()
+            res_t = base._layer1_rmatmul_sparse_csr(other.T, c_dt)
+            res = res_t.T.tocsr()
+            res.sort_indices()
+        else:
+            res = self._layer1_matmul_sparse_csr(other, c_dt)
+        return res if res.dtype == req_dt else res.astype(req_dt)
+
+    def rmatmul_sparse_csr(self, other: sp.spmatrix | sp.sparray, *, dtype: Any = None) -> sp.csr_matrix:
+        """Compute sparse `other @ self` -> canonical `scipy.sparse.csr_matrix` with zero `tocsr()` or dense `[M, C]`."""
+        if not sp.issparse(other):
+            raise TypeError(f"rmatmul_sparse_csr requires a scipy.sparse matrix/array, got {type(other)!r}")
+        if other.shape[1] != self.shape[0]:
+            raise ValueError(f"rmatmul_sparse_csr shape mismatch: {other.shape} @ {self.shape}")
+        if self.has_offset:
+            raise ValueError(
+                "rmatmul_sparse_csr requires a sparse (offset-free) SSCMMatrix; "
+                "use X.rmatmul_sparse(W, dense=True) or W @ X for matrices with an implicit dense Offset."
+            )
+        req_dt = (
+            np.dtype(dtype)
+            if dtype is not None
+            else (
+                np.dtype("float32")
+                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
+                else np.dtype("float64")
+            )
+        )
+        c_dt = np.dtype("float32") if req_dt == np.dtype("float32") else np.dtype("float64")
+        if self._T:
+            base = self._base_matrix()
+            res_t = base._layer1_matmul_sparse_csr(other.T, c_dt)
+            res = res_t.T.tocsr()
+            res.sort_indices()
+        else:
+            res = self._layer1_rmatmul_sparse_csr(other, c_dt)
+        return res if res.dtype == req_dt else res.astype(req_dt)
+
+    def matmul_sparse(
+        self,
+        other: sp.spmatrix | sp.sparray,
+        *,
+        dense: bool = True,
+        dtype: Any = None,
+    ) -> np.ndarray | sp.csr_matrix:
+        """Compute `self @ W_sparse` directly from compressed records without materializing `self.tocsr()`.
+
+        Parameters
+        ----------
+        dense
+            If `True` (default), returns a 2D dense `np.ndarray` (supporting implicit `Offset` terms).
+            If `False`, returns a canonical `scipy.sparse.csr_matrix` via Gustavson SPA (`matmul_sparse_csr`).
+        """
         if not sp.issparse(other):
             return self.__matmul__(other)
+        if not dense:
+            return self.matmul_sparse_csr(other, dtype=dtype)
         if other.shape[0] != self.shape[1]:
             raise ValueError(f"matmul shape mismatch: {self.shape} @ {other.shape}")
         out_dt = (
-            np.dtype("float32")
-            if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
-            else np.dtype("float64")
+            np.dtype(dtype)
+            if dtype is not None
+            else (
+                np.dtype("float32")
+                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
+                else np.dtype("float64")
+            )
         )
+        c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
         if self._T:
-            return self.__matmul__(other.toarray())
-        res = self._layer1_matmul_sparse(other)
+            base = self._base_matrix()
+            res_t = base._layer1_rmatmul_sparse(other.T, out_dt=c_dt)
+            res = np.ascontiguousarray(res_t.T)
+            if base.has_offset:
+                res = res.astype(np.float64, copy=False)
+                other_csr = other.tocsr()
+                for sub, out_r in base._iter_partitions():
+                    if sub._pipe.offset is not None:
+                        res += sub._pipe.offset.rmatmat(other_csr[out_r, :])
+            return res.astype(out_dt, copy=False)
+        res = self._layer1_matmul_sparse(other, out_dt=c_dt)
         if self.has_offset:
-            w_dense = other.toarray().astype(np.float64, copy=False)
             res = res.astype(np.float64, copy=False)
             for sub, out_r in self._iter_partitions():
                 if sub._pipe.offset is not None:
-                    res[out_r, :] += sub._pipe.offset.matmat(w_dense)
+                    res[out_r, :] += sub._pipe.offset.matmat(other)
         return res.astype(out_dt, copy=False)
+
+    def rmatmul_sparse(
+        self,
+        other: sp.spmatrix | sp.sparray,
+        *,
+        dense: bool = True,
+        dtype: Any = None,
+    ) -> np.ndarray | sp.csr_matrix:
+        """Compute `W_sparse @ self` directly from compressed records without materializing `self.tocsr()`."""
+        if not sp.issparse(other):
+            return self.__rmatmul__(other)
+        if not dense:
+            return self.rmatmul_sparse_csr(other, dtype=dtype)
+        if other.shape[1] != self.shape[0]:
+            raise ValueError(f"rmatmul shape mismatch: {other.shape} @ {self.shape}")
+        out_dt = (
+            np.dtype(dtype)
+            if dtype is not None
+            else (
+                np.dtype("float32")
+                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
+                else np.dtype("float64")
+            )
+        )
+        if self._T:
+            base = self._base_matrix()
+            return np.ascontiguousarray(base.matmul_sparse(other.T, dense=True, dtype=out_dt).T)
+        c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
+        res = self._layer1_rmatmul_sparse(other, out_dt=c_dt)
+        if self.has_offset:
+            res = res.astype(np.float64, copy=False)
+            w_csr = other.tocsr()
+            for sub, out_r in self._iter_partitions():
+                if sub._pipe.offset is not None:
+                    res += sub._pipe.offset.rmatmat(w_csr[:, out_r].T).T
+        return res.astype(out_dt, copy=False)
+
+    def morans_i(
+        self,
+        W: sp.spmatrix | sp.sparray,
+        *,
+        row_normalize: bool = False,
+        slab_cols: int = 256,
+    ) -> np.ndarray:
+        """Compute per-feature spatial Moran's I across columns of `self` (`[N, G]`) in bounded column slabs."""
+        from .linalg import morans_i
+
+        return morans_i(self, W, row_normalize=row_normalize, slab_cols=slab_cols)
 
     def __matmul__(self, other) -> np.ndarray:
         if sp.issparse(other):
-            return self.matmul_sparse(other)
+            return self.matmul_sparse(other)  # type: ignore[return-value]
         arr = np.asarray(other)
         if arr.ndim not in (1, 2):
             raise ValueError(f"SSCMMatrix @ other requires a 1D or 2D array, got {arr.ndim}D")
@@ -1333,6 +1686,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return res.astype(out_dt, copy=False)
 
     def __rmatmul__(self, other) -> np.ndarray:
+        if sp.issparse(other):
+            return self.rmatmul_sparse(other)  # type: ignore[return-value]
         arr = np.asarray(other)
         if arr.ndim == 1:
             if len(arr) != self.shape[0]:
@@ -1345,6 +1700,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         raise ValueError(f"other @ SSCMMatrix requires a 1D or 2D array, got {arr.ndim}D")
 
     def dot(self, other) -> np.ndarray:
+        if sp.issparse(other):
+            return self.matmul_sparse(other)  # type: ignore[return-value]
         arr = np.asarray(other)
         if arr.ndim == 0:
             return (self * arr).toarray()
@@ -1403,6 +1760,35 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
 # Alias matching concise `sscm.Matrix` ergonomics alongside `sscm.SSCMMatrix`
 Matrix = SSCMMatrix
+
+
+def _install_scipy_sparse_matmul_hook() -> None:
+    """Allow `scipy.sparse @ SSCMMatrix` to delegate cleanly to `SSCMMatrix.__rmatmul__`.
+
+    SciPy's `_spbase.__matmul__` / `_matmul_dispatch` calls `np.asanyarray(other)` before checking
+    whether `other` is a custom matrix whose `__array__` guards against accidental densification.
+    Returning `NotImplemented` from `_spbase.__matmul__` when `isinstance(other, SSCMMatrix)` lets
+    Python invoke `SSCMMatrix.__rmatmul__` for all sparse formats (`CSR`, `CSC`, `COO`, `BSR`, `DIA`,
+    `LIL`, `DOK`, both `spmatrix` and `sparray`) while keeping `np.asarray(X)` strictly guarded.
+    """
+    try:
+        from scipy.sparse._base import _spbase
+    except Exception:
+        return
+    orig = getattr(_spbase, "__matmul__", None)
+    if orig is None or getattr(orig, "_sscm_wrapped", False):
+        return
+
+    def _sscm_spbase_matmul(self, other):
+        if isinstance(other, SSCMMatrix):
+            return NotImplemented
+        return orig(self, other)
+
+    _sscm_spbase_matmul._sscm_wrapped = True  # type: ignore[attr-defined]
+    _spbase.__matmul__ = _sscm_spbase_matmul  # type: ignore[method-assign]
+
+
+_install_scipy_sparse_matmul_hook()
 
 
 # ---------------------------------------------------------------------------

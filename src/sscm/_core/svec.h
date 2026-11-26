@@ -59,17 +59,17 @@ SSCM_INLINE uint32_t sscm_svec_fixed_get(const uint8_t *base, uint64_t idx, unsi
     return (raw >> (pos & 7u)) & ((1u << k) - 1u);
 }
 
-/* Fast O(1) zero-loop random-access code lookup (`0 <= ro < sv->n_rows`). */
-SSCM_INLINE uint32_t sscm_svec_get(const sscm_svec *sv, int64_t ro) {
+/* Fast O(1) zero-loop random-access code lookup on physical blob index (`0 <= raw_ro < sv->n_rows`). */
+SSCM_INLINE uint32_t sscm_svec_get_raw(const sscm_svec *sv, int64_t raw_ro) {
     uint8_t mode = sv->mode;
     if (mode == SSCM_SVEC_CONST) return 0u;
     if (mode == SSCM_SVEC_FIXED) {
-        uint32_t c = sscm_svec_fixed_get(sv->l0, (uint64_t)ro, sv->b0);
+        uint32_t c = sscm_svec_fixed_get(sv->l0, (uint64_t)raw_ro, sv->b0);
         return SSCM_LIKELY(c < sv->n_dict) ? c : 0u;
     }
 
-    uint64_t wi0 = (uint64_t)ro >> sv->w0_shift;
-    unsigned lane_sh0 = (unsigned)(((uint64_t)ro & ((1ULL << sv->w0_shift) - 1ULL)) << sv->b0_shift);
+    uint64_t wi0 = (uint64_t)raw_ro >> sv->w0_shift;
+    unsigned lane_sh0 = (unsigned)(((uint64_t)raw_ro & ((1ULL << sv->w0_shift) - 1ULL)) << sv->b0_shift);
     uint64_t w0 = load_u64_le(sv->l0 + (wi0 << 3));
     uint32_t v0 = (uint32_t)(w0 >> lane_sh0) & sv->esc0;
     if (SSCM_LIKELY(v0 < sv->esc0)) {
@@ -103,6 +103,13 @@ SSCM_INLINE uint32_t sscm_svec_get(const sscm_svec *sv, int64_t ro) {
     return SSCM_LIKELY(c < sv->n_dict) ? c : 0u;
 }
 
+/* View-aware O(1) random-access code lookup (`ro` in view coordinates). */
+SSCM_INLINE uint32_t sscm_svec_get(const sscm_svec *sv, int64_t ro) {
+    if (sv->mode == SSCM_SVEC_CONST) return 0u;
+    int64_t raw_ro = sv->row_idx ? sv->row_idx[ro] : (ro + sv->row_off);
+    return sscm_svec_get_raw(sv, raw_ro);
+}
+
 SSCM_INLINE uint32_t sscm_svec_dac3_resolve_l1(const sscm_svec *sv, uint64_t idx1) {
     if (SSCM_UNLIKELY(idx1 >= sv->n1)) return 0u;
     uint64_t wi1 = idx1 >> sv->w1_shift;
@@ -122,8 +129,8 @@ SSCM_INLINE uint32_t sscm_svec_dac3_resolve_l1(const sscm_svec *sv, uint64_t idx
 }
 
 /* Fast 64-row block unpacker (`0 <= nb <= 64`):
-   When `(ro0 & 63) == 0`, unpacks whole 64-bit words of `l0` and patches escaped lanes via `ctz64`,
-   reading `rk0` AT MOST ONCE for the first escaped word in the 64-row block! */
+   When `sv->row_idx == NULL` and `((ro0 + sv->row_off) & 63) == 0`, unpacks whole 64-bit words of `l0`
+   and patches escaped lanes via `ctz64`, reading `rk0` AT MOST ONCE for the first escaped word in the 64-row block! */
 SSCM_INLINE void sscm_svec_get_block64(const sscm_svec *sv, int64_t ro0, int nb, uint16_t *out_codes) {
     if (nb <= 0) return;
     uint8_t mode = sv->mode;
@@ -132,6 +139,14 @@ SSCM_INLINE void sscm_svec_get_block64(const sscm_svec *sv, int64_t ro0, int nb,
         memset(out_codes, 0, sizeof(uint16_t) * (size_t)nb);
         return;
     }
+    if (sv->row_idx) {
+        const int64_t *ri = sv->row_idx + ro0;
+        for (int i = 0; i < nb; i++) {
+            out_codes[i] = (uint16_t)sscm_svec_get_raw(sv, ri[i]);
+        }
+        return;
+    }
+    ro0 += sv->row_off;
     if (mode == SSCM_SVEC_FIXED) {
         unsigned k = sv->b0;
         if (k == 8u) {
@@ -164,7 +179,7 @@ SSCM_INLINE void sscm_svec_get_block64(const sscm_svec *sv, int64_t ro0, int nb,
     unsigned w0_sh = sv->w0_shift;
     int lanes_per_w = 1 << w0_sh;
     if (SSCM_UNLIKELY((ro0 & (lanes_per_w - 1)) != 0)) {
-        for (int i = 0; i < nb; i++) out_codes[i] = (uint16_t)sscm_svec_get(sv, ro0 + i);
+        for (int i = 0; i < nb; i++) out_codes[i] = (uint16_t)sscm_svec_get_raw(sv, ro0 + i);
         return;
     }
     uint64_t wi0 = (uint64_t)ro0 >> w0_sh;
@@ -1326,7 +1341,9 @@ SSCM_UNUSED static int sscm_encode_svec_f64(
 
 typedef struct {
     const sscm_svec *sv;
+    const uint8_t *dict_bytes;
     double *out;
+    int64_t view_len;
     int64_t block_rows; /* multiple of 64 */
 } sscm_svec_mat_ctx;
 
@@ -1334,13 +1351,15 @@ SSCM_UNUSED static void sscm_svec_mat_item(void *vctx, int64_t blk, sscm_scratch
     (void)sc;
     const sscm_svec_mat_ctx *ctx = (const sscm_svec_mat_ctx *)vctx;
     const sscm_svec *sv = ctx->sv;
+    const uint8_t *db = ctx->dict_bytes;
     int64_t r0 = blk * ctx->block_rows;
-    int64_t n_rows = (int64_t)sv->n_rows;
+    int64_t n_rows = ctx->view_len;
     int64_t r1 = (r0 + ctx->block_rows < n_rows) ? (r0 + ctx->block_rows) : n_rows;
     double *dst = ctx->out;
 
     if (sv->mode == SSCM_SVEC_CONST) {
-        double v0 = sscm_svec_dict_at(sv, 0u);
+        double v0;
+        memcpy(&v0, db, sizeof(v0));
         for (int64_t r = r0; r < r1; r++) dst[r] = v0;
         return;
     }
@@ -1349,32 +1368,42 @@ SSCM_UNUSED static void sscm_svec_mat_item(void *vctx, int64_t blk, sscm_scratch
         int nb = (int)((r1 - cb < 64) ? (r1 - cb) : 64);
         sscm_svec_get_block64(sv, cb, nb, codes);
         for (int i = 0; i < nb; i++) {
-            dst[cb + i] = sscm_svec_dict_at(sv, codes[i]);
+            double v;
+            memcpy(&v, db + (size_t)codes[i] * 8u, sizeof(v));
+            dst[cb + i] = v;
         }
     }
 }
 
-SSCM_UNUSED static int sscm_svec_to_f64(const sscm_svec *sv, int nthreads, double *out) {
-    int64_t N = (int64_t)sv->n_rows;
-    if (N <= 0) return SSCM_OK;
-    if (N < 65536 || nthreads <= 1) {
-        sscm_svec_mat_ctx ctx = {sv, out, (N + 63) & ~(int64_t)63};
+SSCM_UNUSED static int sscm_svec_view_to_f64(
+    const sscm_svec *sv, const uint8_t *dict_bytes, int64_t view_len, int nthreads, double *out
+) {
+    if (view_len <= 0) return SSCM_OK;
+    const uint8_t *db = dict_bytes ? dict_bytes : sv->dict_bytes;
+    if (view_len < 65536 || nthreads <= 1) {
+        sscm_svec_mat_ctx ctx = {sv, db, out, view_len, (view_len + 63) & ~(int64_t)63};
         sscm_svec_mat_item(&ctx, 0, NULL);
         return SSCM_OK;
     }
     int nt = nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads;
-    int64_t block_rows = (((N + (int64_t)nt * 4 - 1) / ((int64_t)nt * 4)) + 63) & ~(int64_t)63;
+    int64_t block_rows = (((view_len + (int64_t)nt * 4 - 1) / ((int64_t)nt * 4)) + 63) & ~(int64_t)63;
     if (block_rows < 4096) block_rows = 4096;
-    int64_t n_blocks = (N + block_rows - 1) / block_rows;
-    sscm_svec_mat_ctx ctx = {sv, out, block_rows};
+    int64_t n_blocks = (view_len + block_rows - 1) / block_rows;
+    sscm_svec_mat_ctx ctx = {sv, db, out, view_len, block_rows};
     sscm_scratch_spec spec = {0u, 0u};
     return sscm_parallel_for(n_blocks, nt, sscm_svec_mat_item, &ctx, &spec);
 }
 
-/* Hash-free re-encoder from known `(dict_bytes[U*8], U, codes[0..m))` (`m >= 512`):
-   - Prunes unused dictionary codes, frequency-sorts active entries, runs exact cost optimizer.
-   - If `best_total_bytes <= (m * 8 * 3) / 4`, writes new `SSCMSV01` blob (`*out_is_svec = 1`).
-   - Otherwise materializes raw `float64[m]` (`*out_is_svec = 0`). */
+SSCM_UNUSED static int sscm_svec_to_f64(const sscm_svec *sv, int nthreads, double *out) {
+    return sscm_svec_view_to_f64(sv, sv->dict_bytes, (int64_t)sv->n_rows, nthreads, out);
+}
+
+/* Re-encoder from known `(dict_bytes[U*8], U, codes[0..m))` (`m >= 512`):
+   - When `m < U`, counts active codes and remaps in strictly `O(m)` time and `O(m)` space via an
+     open-addressing hash table (never allocating `O(U)` `freq` or `remap` buffers!).
+   - When `m >= U`, uses direct `O(U) <= O(m)` array counting.
+   - If `best_total_bytes <= (m * 8 * 3) / 4`, writes new `SSCMSV01` blob (`*out_is_svec = 1`),
+     else materializes raw `float64[m]` (`*out_is_svec = 0`). */
 SSCM_UNUSED static int sscm_svec_reencode_or_f64_from_codes(
     const uint8_t *dict_bytes, uint32_t U, uint16_t *codes, int64_t m,
     int *out_is_svec, uint8_t **out_buf, size_t *out_len
@@ -1386,6 +1415,102 @@ SSCM_UNUSED static int sscm_svec_reencode_or_f64_from_codes(
     if (m < 512) {
         size_t nb = (size_t)(m > 0 ? m : 0) * 8u;
         uint8_t *fbuf = (uint8_t *)malloc(nb > 0u ? nb : 1u);
+        if (!fbuf) return SSCM_ENOMEM;
+        for (int64_t i = 0; i < m; i++) {
+            uint32_t c = codes[i];
+            uint64_t bits = (c < U) ? load_u64_le(dict_bytes + (size_t)c * 8u) : 0ULL;
+            store_u64_le(fbuf + (size_t)i * 8u, bits);
+        }
+        *out_buf = fbuf;
+        *out_len = nb;
+        return SSCM_OK;
+    }
+
+    if ((uint64_t)m < (uint64_t)U) {
+        /* Strictly O(m) time & O(m) space active-code frequency counter & remapper (`m < U <= 65,536`). */
+        uint32_t cap = 1024u;
+        while ((uint64_t)cap < (uint64_t)m * 2ULL) cap <<= 1;
+        uint32_t mask = cap - 1u;
+        int32_t *ht_slot = (int32_t *)malloc(sizeof(int32_t) * (size_t)cap);
+        sscm_svec_dict_entry *ents = (sscm_svec_dict_entry *)malloc(sizeof(sscm_svec_dict_entry) * (size_t)m);
+        uint16_t *pos_id = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)m);
+        if (!ht_slot || !ents || !pos_id) {
+            free(ht_slot); free(ents); free(pos_id);
+            return SSCM_ENOMEM;
+        }
+        memset(ht_slot, 0xFF, sizeof(int32_t) * (size_t)cap); /* -1 in all slots */
+
+        uint32_t new_U = 0u;
+        for (int64_t i = 0; i < m; i++) {
+            uint32_t c = codes[i];
+            if (c >= U) c = 0u;
+            uint32_t p = ((c * 2654435761u) >> 12) & mask;
+            for (;;) {
+                int32_t id = ht_slot[p];
+                if (id < 0) {
+                    id = (int32_t)new_U++;
+                    ht_slot[p] = id;
+                    /* Pack `(oc << 32) | id` so `sscm_svec_dict_entry_cmp` tie-breaks identically by `oc`! */
+                    ents[id].bits = ((uint64_t)c << 32) | (uint64_t)(uint32_t)id;
+                    ents[id].count = 1ULL;
+                    pos_id[i] = (uint16_t)id;
+                    break;
+                }
+                if ((uint32_t)(ents[id].bits >> 32) == c) {
+                    ents[id].count++;
+                    pos_id[i] = (uint16_t)id;
+                    break;
+                }
+                p = (p + 1u) & mask;
+            }
+        }
+        free(ht_slot);
+
+        if (new_U > 0u && new_U <= 65535u && new_U <= (uint32_t)(m / 2)) {
+            uint64_t *suf = (uint64_t *)malloc(sizeof(uint64_t) * (size_t)(new_U + 1u));
+            uint64_t *new_dict = (uint64_t *)malloc(sizeof(uint64_t) * (size_t)new_U);
+            uint16_t *remap_id = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)new_U);
+            if (!suf || !new_dict || !remap_id) {
+                free(suf); free(new_dict); free(remap_id); free(ents); free(pos_id);
+                return SSCM_ENOMEM;
+            }
+            qsort(ents, (size_t)new_U, sizeof(sscm_svec_dict_entry), sscm_svec_dict_entry_cmp);
+            suf[new_U] = 0ULL;
+            for (uint32_t nc = new_U; nc > 0u; nc--) suf[nc - 1u] = suf[nc] + ents[nc - 1u].count;
+
+            sscm_svec_plan P;
+            sscm_svec_choose_plan((uint64_t)m, new_U, suf, &P);
+            free(suf);
+
+            uint64_t threshold_bytes = ((uint64_t)m * 8ULL * 3ULL) / 4ULL;
+            if (P.lay.total_bytes <= threshold_bytes) {
+                for (uint32_t nc = 0u; nc < new_U; nc++) {
+                    uint32_t oc = (uint32_t)(ents[nc].bits >> 32);
+                    uint32_t orig_id = (uint32_t)ents[nc].bits;
+                    new_dict[nc] = load_u64_le(dict_bytes + (size_t)oc * 8u);
+                    remap_id[orig_id] = (uint16_t)nc;
+                }
+                free(ents);
+                if (P.mode != SSCM_SVEC_CONST) {
+                    for (int64_t i = 0; i < m; i++) {
+                        codes[i] = remap_id[pos_id[i]];
+                    }
+                }
+                free(remap_id);
+                free(pos_id);
+                int rc = sscm_svec_pack_from_u16_codes(new_dict, new_U, codes, (uint64_t)m, &P, out_buf, out_len);
+                free(new_dict);
+                if (rc == SSCM_OK) *out_is_svec = 1;
+                return rc;
+            }
+            free(new_dict);
+            free(remap_id);
+        }
+        free(ents);
+        free(pos_id);
+
+        size_t nb = (size_t)m * 8u;
+        uint8_t *fbuf = (uint8_t *)malloc(nb);
         if (!fbuf) return SSCM_ENOMEM;
         for (int64_t i = 0; i < m; i++) {
             uint32_t c = codes[i];

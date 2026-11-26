@@ -101,10 +101,11 @@ class DictVec(np.lib.mixins.NDArrayOperatorsMixin):
 
     Identical self-contained byte buffer (`self.blob`) in RAM, GPU VRAM, `.h5ad`, and `.zarr`
     (zero pack/unpack conversion on load/save), preserving 0-ULP IEEE-754 `float64` exactness
-    with `O(1)` branch-predicted random access and 64-row SWAR block decoding.
+    with `O(1)` branch-predicted random access, 64-row SWAR block decoding, and `O(1)` zero-copy
+    indexed views (`_row_offset` / `_row_idx`) compacted explicitly on `.compact()` / `X.copy()`.
     """
 
-    __slots__ = ("blob", "dict_vals", "_len", "_mode")
+    __slots__ = ("blob", "dict_vals", "_len", "_mode", "_blob_n_rows", "_row_offset", "_row_idx")
 
     def __init__(self, blob: Any, *, _trusted: bool = False) -> None:
         b = np.ascontiguousarray(blob, dtype=np.uint8)
@@ -127,15 +128,68 @@ class DictVec(np.lib.mixins.NDArrayOperatorsMixin):
         self.dict_vals = dv
         self._len = int(n_rows)
         self._mode = int(mode)
+        self._blob_n_rows = int(n_rows)
+        self._row_offset = 0
+        self._row_idx: np.ndarray | None = None
+
+    @classmethod
+    def _from_view(
+        cls,
+        blob: np.ndarray,
+        dict_vals: np.ndarray,
+        length: int,
+        mode: int,
+        blob_n_rows: int,
+        row_offset: int = 0,
+        row_idx: np.ndarray | None = None,
+    ) -> DictVec:
+        obj = object.__new__(cls)
+        obj.blob = blob
+        obj.dict_vals = dict_vals
+        obj._len = int(length)
+        obj._mode = int(mode)
+        obj._blob_n_rows = int(blob_n_rows)
+        obj._row_offset = int(row_offset)
+        obj._row_idx = row_idx
+        return obj
+
+    @property
+    def is_view(self) -> bool:
+        return (
+            self._row_idx is not None
+            or self._row_offset != 0
+            or self._len != self._blob_n_rows
+            or self.dict_vals.base is not self.blob
+        )
 
     def _with_dict_vals(self, new_dv: np.ndarray) -> DictVec:
         dv = np.ascontiguousarray(new_dv, dtype="<f8")
         if dv.shape != self.dict_vals.shape:
             raise ValueError("Replacement dictionary length mismatch")
+        dv.setflags(write=False)
+        if self.is_view:
+            return DictVec._from_view(
+                self.blob, dv, self._len, self._mode, self._blob_n_rows, self._row_offset, self._row_idx
+            )
         nb = self.blob.copy()
         np.frombuffer(nb, dtype="<f8", count=len(dv), offset=64)[:] = dv
         nb.setflags(write=False)
         return DictVec(nb, _trusted=True)
+
+    def compact(self) -> RowVec:
+        """Physically compact a view-backed `DictVec` into a self-owned `DictVec` or `float64` array."""
+        if not self.is_view:
+            return self
+        dv_arg = None if self.dict_vals.base is self.blob else self.dict_vals
+        if self._len == 0:
+            return _ro_f64(np.empty(0, dtype=np.float64))
+        if self._row_idx is None:
+            is_svec, sb = M.svec_slice_contig(
+                self.blob, int(self._row_offset), int(self._row_offset + self._len), dv_arg
+            )
+        else:
+            is_svec, sb = M.svec_gather(self.blob, self._row_idx, dv_arg)
+        return _from_c_vec_result(is_svec, sb)
 
     @property
     def shape(self) -> tuple[int]:
@@ -155,17 +209,26 @@ class DictVec(np.lib.mixins.NDArrayOperatorsMixin):
 
     @property
     def nbytes(self) -> int:
-        return int(self.blob.nbytes)
+        nb = int(self.blob.nbytes)
+        if self._row_idx is not None:
+            nb += int(self._row_idx.nbytes)
+        if self.dict_vals.base is not self.blob:
+            nb += int(self.dict_vals.nbytes)
+        return nb
 
     def __len__(self) -> int:
         return self._len
 
     def summary_tag(self) -> str:
         mname = _SVEC_MODE_NAMES[self._mode] if 0 <= self._mode < 4 else f"m{self._mode}"
-        return f"svec_{mname}[{self._len}, u={len(self.dict_vals)}, {self.nbytes}B]"
+        vtag = ", view" if self.is_view else ""
+        return f"svec_{mname}[{self._len}, u={len(self.dict_vals)}, {self.nbytes}B{vtag}]"
 
     def to_numpy(self) -> np.ndarray:
-        sb = M.svec_to_f64(self.blob, get_num_threads())
+        if self._len == 0:
+            return _ro_f64(np.empty(0, dtype=np.float64))
+        dv_arg = None if self.dict_vals.base is self.blob else self.dict_vals
+        sb = M.svec_to_f64(self.blob, get_num_threads(), dv_arg, int(self._row_offset), self._row_idx, int(self._len))
         return _ro_f64(np.frombuffer(sb, dtype=np.float64, count=self._len))
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
@@ -180,6 +243,43 @@ class DictVec(np.lib.mixins.NDArrayOperatorsMixin):
         conv = [x.to_numpy() if isinstance(x, DictVec) else x for x in inputs]
         return getattr(ufunc, method)(*conv, **kwargs)
 
+    def _slice_trusted(self, idx: np.ndarray | slice) -> DictVec:
+        """Fast `O(1)` zero-copy slice when `idx` is a step-1 `slice` or validated C-contiguous `int64` 1D array."""
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self._len)
+            if step == 1:
+                m = max(0, stop - start)
+                if start == 0 and m == self._len:
+                    return self
+                if m == 0:
+                    return DictVec._from_view(self.blob, self.dict_vals, 0, self._mode, self._blob_n_rows, 0, None)
+                if self._row_idx is None:
+                    return DictVec._from_view(
+                        self.blob, self.dict_vals, m, self._mode, self._blob_n_rows, self._row_offset + start, None
+                    )
+                sub_ri = self._row_idx[start : start + m]
+                sub_ri.setflags(write=False)
+                return DictVec._from_view(self.blob, self.dict_vals, m, self._mode, self._blob_n_rows, 0, sub_ri)
+            idx = np.arange(start, stop, step, dtype=np.int64)
+
+        m = int(idx.shape[0])
+        if m == 0:
+            return DictVec._from_view(self.blob, self.dict_vals, 0, self._mode, self._blob_n_rows, 0, None)
+        if self._row_idx is None:
+            if self._row_offset == 0:
+                if idx.flags.writeable:
+                    composed = idx.copy()
+                    composed.setflags(write=False)
+                else:
+                    composed = idx
+            else:
+                composed = idx + np.int64(self._row_offset)
+                composed.setflags(write=False)
+        else:
+            composed = np.ascontiguousarray(self._row_idx[idx], dtype=np.int64)
+            composed.setflags(write=False)
+        return DictVec._from_view(self.blob, self.dict_vals, m, self._mode, self._blob_n_rows, 0, composed)
+
     def __getitem__(self, idx: Any) -> Any:
         if isinstance(idx, tuple):
             if len(idx) == 2 and idx[1] is None:
@@ -192,31 +292,38 @@ class DictVec(np.lib.mixins.NDArrayOperatorsMixin):
                 i += self._len
             if i < 0 or i >= self._len:
                 raise IndexError(f"index {idx} is out of bounds for axis 0 with size {self._len}")
-            return float(M.svec_at(self.blob, i))
+            raw_i = int(self._row_idx[i]) if self._row_idx is not None else (self._row_offset + i)
+            dv_arg = None if self.dict_vals.base is self.blob else self.dict_vals
+            return float(M.svec_at(self.blob, raw_i, dv_arg))
         if isinstance(idx, slice):
-            start, stop, step = idx.indices(self._len)
-            if step == 1:
-                if start == 0 and stop == self._len:
-                    return self
-                is_svec, sb = M.svec_slice_contig(self.blob, int(start), int(max(start, stop)))
-                return _from_c_vec_result(is_svec, sb)
-            r_arr = np.arange(start, stop, step, dtype=np.int64)
-            is_svec, sb = M.svec_gather(self.blob, r_arr)
-            return _from_c_vec_result(is_svec, sb)
+            return self._slice_trusted(idx)
         arr_idx = np.asarray(idx)
         if arr_idx.dtype == np.bool_:
             if arr_idx.shape != (self._len,):
                 raise IndexError(f"boolean index did not match indexed array along axis 0; size is {self._len}")
             r_arr = np.ascontiguousarray(np.flatnonzero(arr_idx), dtype=np.int64)
-        elif arr_idx.ndim == 1 and arr_idx.dtype.kind in ("i", "u"):
+            r_arr.setflags(write=False)
+            return self._slice_trusted(r_arr)
+        if arr_idx.ndim == 1 and arr_idx.dtype.kind in ("i", "u"):
             r_arr = np.ascontiguousarray(arr_idx, dtype=np.int64)
-        else:
-            return self.to_numpy()[idx]
-        is_svec, sb = M.svec_gather(self.blob, r_arr)
-        return _from_c_vec_result(is_svec, sb)
+            if len(r_arr) > 0:
+                neg = r_arr < 0
+                if np.any(neg):
+                    r_arr = r_arr.copy()
+                    r_arr[neg] += self._len
+                if int(r_arr.min()) < 0 or int(r_arr.max()) >= self._len:
+                    raise IndexError(f"index out of bounds for axis 0 with size {self._len}")
+            if r_arr is arr_idx:
+                r_arr = r_arr.copy()
+            r_arr.setflags(write=False)
+            return self._slice_trusted(r_arr)
+        return self.to_numpy()[idx]
 
-    def _c_tuple(self) -> tuple[np.ndarray]:
-        return (self.blob,)
+    def _c_tuple(self) -> tuple[Any, ...]:
+        if not self.is_view:
+            return (self.blob,)
+        dv_arg = None if self.dict_vals.base is self.blob else self.dict_vals
+        return (self.blob, dv_arg, int(self._row_offset), self._row_idx)
 
     def __repr__(self) -> str:
         return f"DictVec({self.summary_tag()})"
@@ -236,11 +343,41 @@ def _make_row_vec(v: Any) -> RowVec:
     return a
 
 
-def _slice_row_vec(v: RowVec, row_idx: np.ndarray | slice | None) -> RowVec:
+def _is_ndarray_slice_view(a: np.ndarray) -> bool:
+    return isinstance(a.base, np.ndarray) and a.nbytes < a.base.nbytes
+
+
+def _is_vec_view(v: RowVec | None) -> bool:
+    if v is None:
+        return False
+    if isinstance(v, DictVec):
+        return v.is_view
+    return _is_ndarray_slice_view(v)
+
+
+def _compact_ndarray(a: np.ndarray) -> np.ndarray:
+    if isinstance(a.base, np.ndarray):
+        out = np.ascontiguousarray(a).copy()
+        out.setflags(write=False)
+        return out
+    return a
+
+
+def _compact_row_vec(v: RowVec) -> RowVec:
+    if isinstance(v, DictVec):
+        return v.compact()
+    return _compact_ndarray(v)
+
+
+def _compact_col_vec(v: np.ndarray) -> np.ndarray:
+    return _compact_ndarray(v)
+
+
+def _slice_row_vec(v: RowVec, row_idx: np.ndarray | slice | None, *, trusted: bool = False) -> RowVec:
     if row_idx is None:
         return v
     if isinstance(v, DictVec):
-        return v[row_idx]
+        return v._slice_trusted(row_idx) if trusted else v[row_idx]
     return _ro_f64(v[row_idx])
 
 
@@ -313,13 +450,31 @@ class NonzeroOp:
             else:
                 object.__setattr__(self, "vec", _ro_f64(self.vec))
 
-    def slice_op(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> NonzeroOp:
+    @property
+    def is_view(self) -> bool:
+        return _is_vec_view(self.vec)
+
+    def compact(self) -> NonzeroOp:
+        if self.vec is None:
+            return self
+        if self.code in (OP_ROWMUL, OP_GT):
+            vc = _compact_row_vec(self.vec)
+            return self if vc is self.vec else NonzeroOp(self.code, self.arg, self.arg2, vc)
+        if self.code == OP_COLMUL:
+            assert isinstance(self.vec, np.ndarray)
+            vc_c = _compact_col_vec(self.vec)
+            return self if vc_c is self.vec else NonzeroOp(self.code, self.arg, self.arg2, vc_c)
+        return self
+
+    def slice_op(
+        self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None, *, trusted: bool = False
+    ) -> NonzeroOp:
         if self.vec is None:
             return self
         if self.code in (OP_ROWMUL, OP_GT):
             if row_idx is None:
                 return self
-            return NonzeroOp(self.code, self.arg, self.arg2, _slice_row_vec(self.vec, row_idx))
+            return NonzeroOp(self.code, self.arg, self.arg2, _slice_row_vec(self.vec, row_idx, trusted=trusted))
         if self.code == OP_COLMUL:
             if col_idx is None:
                 return self
@@ -418,18 +573,39 @@ class LowRankOffset:
         cv = np.asarray(c, dtype=np.float64).reshape(-1, 1)
         return LowRankOffset(self.u, self.v * cv)
 
-    def slice(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> LowRankOffset:
+    @property
+    def is_view(self) -> bool:
+        return _is_ndarray_slice_view(self.u) or _is_ndarray_slice_view(self.v)
+
+    def compact(self) -> LowRankOffset:
+        uc = _compact_ndarray(self.u)
+        vc = _compact_ndarray(self.v)
+        if uc is self.u and vc is self.v:
+            return self
+        return LowRankOffset(uc, vc)
+
+    def slice(self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None) -> LowRankOffset:
         u = self.u if row_idx is None else self.u[row_idx]
         v = self.v if col_idx is None else self.v[col_idx]
         return LowRankOffset(u, v)
 
-    def matmat(self, D: np.ndarray) -> np.ndarray:
+    def matmat(self, D: Any) -> np.ndarray:
+        import scipy.sparse as sp
+
+        if sp.issparse(D):
+            vt_d = np.asarray((D.T @ self.v).T, dtype=np.float64)
+            return self.u @ vt_d
         d = np.asarray(D, dtype=np.float64)
         if d.ndim == 1:
             return self.u @ (self.v.T @ d)
         return self.u @ (self.v.T @ d)
 
-    def rmatmat(self, U: np.ndarray) -> np.ndarray:
+    def rmatmat(self, U: Any) -> np.ndarray:
+        import scipy.sparse as sp
+
+        if sp.issparse(U):
+            ut_u = np.asarray((U.T @ self.u).T, dtype=np.float64)
+            return self.v @ ut_u
         u_in = np.asarray(U, dtype=np.float64)
         if u_in.ndim == 1:
             return self.v @ (self.u.T @ u_in)
@@ -567,10 +743,45 @@ class GroupOffset:
         cv = np.asarray(c, dtype=np.float64).reshape(1, -1)
         return GroupOffset(self.group_id, self.table * cv, self.row_scale)
 
-    def slice(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> GroupOffset:
+    @property
+    def is_view(self) -> bool:
+        return (
+            _is_ndarray_slice_view(self.group_id)
+            or _is_ndarray_slice_view(self.table)
+            or _is_vec_view(self.row_scale)
+        )
+
+    def compact(self) -> GroupOffset:
+        gid = _compact_ndarray(self.group_id)
+        tab = _compact_ndarray(self.table)
+        rs = None if self.row_scale is None else _compact_row_vec(self.row_scale)
+        B = tab.shape[0]
+        if B > 0:
+            valid = gid >= 0
+            present = np.zeros(B, dtype=np.bool_)
+            if np.any(valid):
+                present[gid[valid]] = True
+            if not bool(np.all(present)):
+                active = np.flatnonzero(present)
+                remap = np.full(B, -1, dtype=np.int32)
+                remap[active] = np.arange(len(active), dtype=np.int32)
+                gid = np.where(valid, remap[np.maximum(gid, 0)], np.int32(-1)).astype(np.int32)
+                tab = np.ascontiguousarray(tab[active], dtype=np.float64).copy()
+                return GroupOffset(gid, tab, rs)
+        if gid is self.group_id and tab is self.table and rs is self.row_scale:
+            return self
+        return GroupOffset(gid, tab, rs)
+
+    def slice(
+        self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None, *, trusted: bool = False
+    ) -> GroupOffset:
         gid = self.group_id if row_idx is None else self.group_id[row_idx]
         tab = self.table if col_idx is None else self.table[:, col_idx]
-        rs = self.row_scale if (self.row_scale is None or row_idx is None) else _slice_row_vec(self.row_scale, row_idx)
+        rs = (
+            self.row_scale
+            if (self.row_scale is None or row_idx is None)
+            else _slice_row_vec(self.row_scale, row_idx, trusted=trusted)
+        )
         return GroupOffset(gid, tab, rs)
 
     def add_col_vec(self, col_vec: np.ndarray) -> GroupOffset | CompositeOffset:
@@ -598,11 +809,28 @@ class GroupOffset:
             return np.bincount(g_valid, minlength=B)[:B].astype(np.float64)
         return np.bincount(g_valid, weights=weights[valid], minlength=B)[:B].astype(np.float64)
 
-    def matmat(self, D: np.ndarray) -> np.ndarray:
+    def matmat(self, D: Any) -> np.ndarray:
+        import scipy.sparse as sp
+
+        N, _ = self.shape
+        if sp.issparse(D):
+            k = int(D.shape[1])
+            if N == 0 or k == 0 or self.n_groups == 0:
+                return np.zeros((N, k), dtype=np.float64)
+            proj = np.asarray((D.T @ self.table.T).T, dtype=np.float64)
+            valid = self.group_id >= 0
+            if np.all(valid):
+                out = proj[self.group_id]
+            else:
+                out = np.zeros((N, k), dtype=np.float64)
+                out[valid] = proj[self.group_id[valid]]
+            if self.row_scale is not None:
+                out = out * np.asarray(self.row_scale, dtype=np.float64)[:, None]
+            return out
+
         d = np.asarray(D, dtype=np.float64)
         is_1d = d.ndim == 1
         d2 = d.reshape(-1, 1) if is_1d else d
-        N, _ = self.shape
         k = d2.shape[1]
         if N == 0 or k == 0 or self.n_groups == 0:
             out = np.zeros((N, k), dtype=np.float64)
@@ -615,20 +843,37 @@ class GroupOffset:
             out = np.zeros((N, k), dtype=np.float64)
             out[valid] = proj[self.group_id[valid]]
         if self.row_scale is not None:
-            out = out * self.row_scale[:, None]
+            out = out * np.asarray(self.row_scale, dtype=np.float64)[:, None]
         return out[:, 0] if is_1d else out
 
-    def rmatmat(self, U: np.ndarray) -> np.ndarray:
+    def rmatmat(self, U: Any) -> np.ndarray:
+        import scipy.sparse as sp
+
+        N, G = self.shape
+        B = self.n_groups
+        if sp.issparse(U):
+            k = int(U.shape[1])
+            if N == 0 or G == 0 or k == 0 or B == 0:
+                return np.zeros((G, k), dtype=np.float64)
+            valid = self.group_id >= 0
+            if not np.any(valid):
+                return np.zeros((G, k), dtype=np.float64)
+            obs = np.flatnonzero(valid)
+            gv = self.group_id[obs]
+            w = np.ones(len(obs), dtype=np.float64) if self.row_scale is None else np.asarray(self.row_scale, dtype=np.float64)[obs]
+            p_ind = sp.csr_matrix((w, (gv, obs)), shape=(B, N))
+            s_grp_sp = p_ind @ U.tocsr()
+            s_grp = np.asarray(s_grp_sp.toarray(), dtype=np.float64)
+            return self.table.T @ s_grp
+
         u_in = np.asarray(U, dtype=np.float64)
         is_1d = u_in.ndim == 1
         u2 = u_in.reshape(-1, 1) if is_1d else u_in
-        N, G = self.shape
         k = u2.shape[1]
-        B = self.n_groups
         if N == 0 or G == 0 or k == 0 or B == 0:
             out = np.zeros((G, k), dtype=np.float64)
             return out[:, 0] if is_1d else out
-        uw = u2 if self.row_scale is None else (u2 * self.row_scale[:, None])
+        uw = u2 if self.row_scale is None else (u2 * np.asarray(self.row_scale, dtype=np.float64)[:, None])
         valid = self.group_id >= 0
         if not np.any(valid):
             out = np.zeros((G, k), dtype=np.float64)
@@ -757,8 +1002,25 @@ class CompositeOffset:
     def scale_cols(self, c: np.ndarray) -> CompositeOffset:
         return CompositeOffset(tuple(t.scale_cols(c) for t in self.terms))
 
-    def slice(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> CompositeOffset:
-        return CompositeOffset(tuple(t.slice(row_idx, col_idx) for t in self.terms))
+    @property
+    def is_view(self) -> bool:
+        return any(t.is_view for t in self.terms)
+
+    def compact(self) -> CompositeOffset:
+        terms_c = tuple(t.compact() for t in self.terms)
+        if all(tc is t for tc, t in zip(terms_c, self.terms, strict=True)):
+            return self
+        return CompositeOffset(terms_c)
+
+    def slice(
+        self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None, *, trusted: bool = False
+    ) -> CompositeOffset:
+        return CompositeOffset(
+            tuple(
+                t.slice(row_idx, col_idx, trusted=trusted) if isinstance(t, GroupOffset) else t.slice(row_idx, col_idx)
+                for t in self.terms
+            )
+        )
 
     def matmat(self, D: np.ndarray) -> np.ndarray:
         res = self.terms[0].matmat(D)
@@ -1058,14 +1320,52 @@ class TransformPipeline:
     def eval_mode_name(self) -> str:
         return EVAL_MODE_NAMES[self.eval_mode]
 
+    @property
+    def is_view(self) -> bool:
+        return (
+            any(op.is_view for op in self.ops)
+            or _is_vec_view(self.r_post)
+            or (self.c_post is not None and _is_ndarray_slice_view(self.c_post))
+            or (self.offset is not None and self.offset.is_view)
+        )
+
+    def compact(self) -> TransformPipeline:
+        """Physically compact any view-backed `DictVec`s, array slices, or `GroupOffset` tables."""
+        ops_c = tuple(op.compact() for op in self.ops)
+        rp_c = None if self.r_post is None else _compact_row_vec(self.r_post)
+        cp_c = None if self.c_post is None else _compact_col_vec(self.c_post)
+        off_c = None if self.offset is None else self.offset.compact()
+        if (
+            all(oc is o for oc, o in zip(ops_c, self.ops, strict=True))
+            and rp_c is self.r_post
+            and cp_c is self.c_post
+            and off_c is self.offset
+        ):
+            return self
+        return TransformPipeline(ops_c, rp_c, cp_c, off_c, self.dtype)
+
     def with_dtype(self, dtype) -> TransformPipeline:
         return TransformPipeline(self.ops, self.r_post, self.c_post, self.offset, np.dtype(dtype))
 
-    def slice_pipeline(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> TransformPipeline:
-        ops_s = tuple(op.slice_op(row_idx, col_idx) for op in self.ops)
-        rp_s = self.r_post if (self.r_post is None or row_idx is None) else _slice_row_vec(self.r_post, row_idx)
+    def slice_pipeline(
+        self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None, *, trusted: bool = False
+    ) -> TransformPipeline:
+        ops_s = tuple(op.slice_op(row_idx, col_idx, trusted=trusted) for op in self.ops)
+        rp_s = (
+            self.r_post
+            if (self.r_post is None or row_idx is None)
+            else _slice_row_vec(self.r_post, row_idx, trusted=trusted)
+        )
         cp_s = self.c_post if (self.c_post is None or col_idx is None) else _ro_f64(self.c_post[col_idx])
-        off_s = self.offset if self.offset is None else self.offset.slice(row_idx, col_idx)
+        off_s = (
+            None
+            if self.offset is None
+            else (
+                self.offset.slice(row_idx, col_idx, trusted=trusted)
+                if isinstance(self.offset, GroupOffset | CompositeOffset)
+                else self.offset.slice(row_idx, col_idx)
+            )
+        )
         return TransformPipeline(ops_s, rp_s, cp_s, off_s, self.dtype)
 
     def scale_scalar(self, alpha: float, out_dtype: np.dtype) -> TransformPipeline:

@@ -115,6 +115,8 @@ typedef struct {
     uint8_t w1_shift;          /* 6 - b1_shift in {6,5,4,3} for DAC3 */
     uint32_t esc0;             /* (1u << b0) - 1u */
     uint32_t esc1;             /* (1u << b1) - 1u */
+    int64_t row_off;           /* contiguous view start offset in [0, n_rows] when row_idx == NULL */
+    const int64_t *row_idx;    /* [view_len] indirection into [0, n_rows), or NULL when contiguous */
 } sscm_svec;
 
 typedef struct {
@@ -191,7 +193,9 @@ typedef struct {
     const uint8_t *op_vec_kinds;     /* [nops] SSCM_VEC_* (NULL -> all SSCM_VEC_RAW) */
     const void *r_post_codes;        /* `const sscm_svec *` when `r_post_kind == SSCM_VEC_SVEC` */
     uint8_t r_post_kind;             /* SSCM_VEC_* */
+    uint8_t all_rows_strictly_nz;    /* 1 iff monotone positive chain with strictly nonzero row scales on all `n_out_rows` */
     const double *w1_dict;           /* optional [U] precomputed LUT16 `w1` for single dict-coded `op_vecs[0]` */
+    const double *w1_row;            /* optional [n_out_rows] precomputed LUT16 `w1` for small minibatches (`<= 4096` rows) */
 } sscm_view;
 
 /* Optional compression diagnostics accumulated during encoding */
