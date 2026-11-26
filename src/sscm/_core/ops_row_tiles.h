@@ -31,7 +31,7 @@ static void sscm_fill_stats_tr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int64_t ps1 = (ps0 + ctx->block_phys < St->n_tile_rows) ? (ps0 + ctx->block_phys) : St->n_tile_rows;
 
     for (int64_t ps = ps0; ps < ps1; ps++) {
-        if (St->cell_nnz[ps] == 0u) continue;
+        if (sscm_cell_nnz_at(St, ps) == 0u) continue;
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_tr(St, ps, ~0ULL, &R);
         uint32_t l_nnz[64] = {0};
@@ -139,7 +139,7 @@ static void sscm_scan_raw_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             int64_t b_cnt = (St->n_rows - sr_base < B) ? (St->n_rows - sr_base) : B;
             for (int64_t lr = 0; lr < b_cnt; lr++) {
                 int64_t sr = sr_base + lr;
-                int64_t log_r = St->row_of_stored ? St->row_of_stored[sr] : sr;
+                int64_t log_r = sscm_row_of_stored_at(St, sr);
                 ctx->out_row_mask_sum[log_r] = msum[lr];
             }
         }
@@ -206,7 +206,7 @@ static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const uint32_t tr_mask = (uint32_t)B - 1u;
 
     /* Fast direct Tile-Row streaming path when rows are sequential in physical order and no min/max/dups! */
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         !ctx->row_min && !ctx->row_max && !ctx->col_min && !ctx->col_max &&
         ((r0 & (B - 1)) == 0) && (r1 == V->n_out_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
@@ -1165,7 +1165,7 @@ static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc
     const int64_t B_gr = (int64_t)1 << tr_shift;
     const uint32_t tr_mask_gr = (uint32_t)B_gr - 1u;
 
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         ((r0 & (B_gr - 1)) == 0) && (r1 == V->n_out_rows || ((r1 & (B_gr - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -1292,7 +1292,7 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
 
     /* Fast direct L1 Tile Row streaming path when rows are sequential in physical order! */
-    if (ctx->fast_gt1 && !V->st_rows && !St->row_of_stored &&
+    if (ctx->fast_gt1 && !V->st_rows && !St->L.has_row_order &&
         ((r0 & (B - 1)) == 0) && (r1 == St->n_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -1718,7 +1718,7 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
 
     /* Direct Tile Row streaming into `Z_loc[sid, 0..kt)` when physical rows align! */
-    if (ctx->fast_gt1 && !V->st_rows && !St->row_of_stored &&
+    if (ctx->fast_gt1 && !V->st_rows && !St->L.has_row_order &&
         ((r0 & (B - 1)) == 0) && (r1 == St->n_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -2458,7 +2458,7 @@ static void sscm_csc_win_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
        Because `pid = (c_loc << tr_shift) | lr` orders `lr = 0..B-1` ascending within each column `c_loc`,
        iterating Tile Rows `ps` sequentially emits row indices `ro = (ps << tr_shift) + lr` in strictly
        ascending canonical CSC order with zero 64-way bucket sorting and selective value extraction! */
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         ((r0 & (B - 1)) == 0) && (r1 == V->n_out_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -2637,7 +2637,7 @@ static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const uint32_t tr_mask = (uint32_t)B - 1u;
 
     /* Direct Tile-Row streaming for dense materialization (`X.toarray()` and `X[:, markers].toarray()`)! */
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         ((r0 & (B - 1)) == 0) && (r1 == N_out || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);

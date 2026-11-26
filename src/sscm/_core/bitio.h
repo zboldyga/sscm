@@ -182,4 +182,35 @@ static inline uint64_t sscm_sef_bits(uint32_t k, uint32_t U) {
     return (uint64_t)k * (uint64_t)l + (uint64_t)ncp * (uint64_t)pcw + (uint64_t)k + (uint64_t)max_hq;
 }
 
+static inline void sscm_put_sef64(sscm_bw_t *w, const uint32_t *seq, uint32_t k, uint32_t U) {
+    if (k == 0u || k >= U) return;
+    uint32_t Z = U - k;
+    int l = sscm_sef_l(k, U);
+    uint32_t max_hq = (uint32_t)((uint64_t)Z >> l);
+    if (l > 0) {
+        uint32_t lmask = (uint32_t)sscm_lowmask((unsigned)l);
+        for (uint32_t i = 0; i < k; i++) {
+            sscm_put_bits(w, (uint64_t)((seq[i] - i) & lmask), (unsigned)l);
+        }
+    }
+    if (max_hq == 0u) return;
+    uint32_t ncp = (k - 1u) >> 6;
+    unsigned pcw = (k > 64u) ? (unsigned)sscm_bw32(max_hq) : 0u;
+    if (k > 64u && pcw > 0u) {
+        for (uint32_t c = 0; c < ncp; c++) {
+            uint32_t idx = 64u * (c + 1u);
+            sscm_put_bits(w, (uint64_t)((seq[idx] - idx) >> l), pcw);
+        }
+    }
+    uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
+    uint64_t cur = 0ULL;
+    for (uint32_t i = 0; i < k; i++) {
+        uint64_t target = (uint64_t)((seq[i] - i) >> l) + (uint64_t)i;
+        sscm_put_zeros(w, target - cur);
+        sscm_put_bits(w, 1ULL, 1u);
+        cur = target + 1ULL;
+    }
+    if (cur < hlen) sscm_put_zeros(w, hlen - cur);
+}
+
 #endif /* SSCM_BITIO_H */

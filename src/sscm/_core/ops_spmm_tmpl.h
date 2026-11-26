@@ -513,6 +513,17 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
     uint8_t gpos[64];
     SSCM_SCALAR wv_arr[64];
 
+    int32_t tile_sos_buf[SSCM_RMM_SEG_CAP];
+    const int32_t *tile_sos = NULL;
+    if (!V->col_of_stored) {
+        if (St->L.src_of_stored) {
+            tile_sos = St->L.src_of_stored + glo;
+        } else {
+            sscm_sos_decode_tile(St, s, tile_sos_buf);
+            tile_sos = tile_sos_buf;
+        }
+    }
+
     if (use_zseg) {
         SSCM_SCALAR *SSCM_RESTRICT Zs = (SSCM_SCALAR *)Z_seg;
         for (int64_t i = i0; i < i1; i++) {
@@ -696,7 +707,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
         if (tk->needs_lock) mutex_lock(&ctx->seg_mu[s]);
         for (uint32_t id = 0; id < U; id++) {
             int32_t sid = (int32_t)(glo + id);
-            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[id];
             if (co < 0) continue;
             SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
             SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
@@ -725,8 +736,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                     const uint32_t *vc = H.all_ones ? NULL : (sc->vals + o);
                     SSCM_SFX(sscm_spmm_inline_chunk)(V, ro, glo, id, vc, e, wv_arr);
                     for (unsigned j = 0; j < e; j++) {
-                        int32_t sid = (int32_t)(glo + id[j]);
-                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                        uint32_t idj = id[j];
+                        int32_t sid = (int32_t)(glo + idj);
+                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idj];
                         if (co < 0) continue;
                         SSCM_SCALAR wv = wv_arr[j];
                         if (V->c_post) wv *= (SSCM_SCALAR)V->c_post_st[sid];
@@ -745,8 +757,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
 
             if (H.all_ones) {
                 for (uint32_t j = 0; j < m; j++) {
-                    int32_t sid = (int32_t)(glo + sc->ids[j]);
-                    int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                    uint32_t idj = sc->ids[j];
+                    int32_t sid = (int32_t)(glo + idj);
+                    int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idj];
                     if (co < 0) continue;
                     SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
                     SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
@@ -766,8 +779,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                 uint64_t gt1 = sscm_vchunk_gt1(ctx->win_buf[i], &H, m, o, e, &rk, &ov_cur, &next_ov_idx, &next_ov_val, vv);
                 if (gt1 == 0ULL) {
                     for (unsigned j = 0; j < e; j++) {
-                        int32_t sid = (int32_t)(glo + id[j]);
-                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                        uint32_t idj = id[j];
+                        int32_t sid = (int32_t)(glo + idj);
+                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idj];
                         if (co < 0) continue;
                         SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
                         SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
@@ -777,8 +791,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                 } else {
                     uint64_t eq = (~gt1) & sscm_lowmask(e);
                     for (; eq; eq &= eq - 1ULL) {
-                        int32_t sid = (int32_t)(glo + id[(unsigned)ctz64(eq)]);
-                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                        uint32_t idu = id[(unsigned)ctz64(eq)];
+                        int32_t sid = (int32_t)(glo + idu);
+                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idu];
                         if (co < 0) continue;
                         SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
                         SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
@@ -791,8 +806,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                     }
                     unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&lut, V, gt1, e, vv, gpos, wv_arr);
                     for (unsigned gi = 0; gi < ng; gi++) {
-                        int32_t sid = (int32_t)(glo + id[gpos[gi]]);
-                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                        uint32_t idu = id[gpos[gi]];
+                        int32_t sid = (int32_t)(glo + idu);
+                        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idu];
                         if (co < 0) continue;
                         SSCM_SCALAR wv = wv_arr[gi];
                         if (V->c_post) wv *= (SSCM_SCALAR)V->c_post_st[sid];

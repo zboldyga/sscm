@@ -1427,11 +1427,22 @@ def load_store(
                 raise OSError("Unexpected EOF reading data.bin")
             pos += got
 
-    aux_bytes = aux_fn.read_bytes()
+    aux_arr = np.empty(a_size + PAD_BYTES, dtype=np.uint8)
+    aux_arr[a_size:] = 0
+    with open(aux_fn, "rb") as fa:
+        mva = memoryview(aux_arr)[:a_size]
+        pos = 0
+        while pos < a_size:
+            got = fa.readinto(mva[pos:])
+            if not got:
+                raise OSError("Unexpected EOF reading aux.bin")
+            pos += got
+
     return Store(
         data_arr,
-        aux_bytes,
+        aux_arr,
         data_logical_len=d_size,
+        aux_logical_len=a_size,
         verify_checksum=verify_checksum,
         validate_records=validate_records,
     )

@@ -163,11 +163,14 @@ typedef struct {
     uint8_t corrupt;                  /* 1 iff header/bounds invariant violated */
 } sscm_rec;
 
+SSCM_INLINE void sscm_rbo_pair(const sscm_store *St, int64_t r, uint64_t *b0_out, uint64_t *b1_out);
+
 /* Open stored row `r` (`0 <= r < S->n_rows`), skipping Zone-0 parse completely if empty or disjoint
    from `want_mask`. Reads all `n_sp` 1-bit sparse tags in a single 64-bit load and maps each sparse
    tile tag branchlessly via `tbit + (tbit & (2*m > U))`. */
 SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, uint64_t want_mask, sscm_rec *R) {
-    uint64_t b0 = St->tile_row_byte_off[r], b1 = St->tile_row_byte_off[r + 1];
+    uint64_t b0, b1;
+    sscm_rbo_pair(St, r, &b0, &b1);
     const uint8_t *buf = St->data + b0;
     R->corrupt = 0;
     if (b0 >= b1 || St->L.n_tile_cols <= 0) {
@@ -2018,7 +2021,8 @@ static inline uint32_t sscm_tile(const uint8_t *buf, sscm_rec *R, int s, uint32_
 /* Open physical Tile Row `ps` (`0 <= ps < St->n_tile_rows`) where tile `s` has physical universe
    `Us = (tile_col_cuts[s + 1] - tile_col_cuts[s]) << L->tile_row_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
 SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, uint64_t want_mask, sscm_rec *R) {
-    uint64_t b0 = St->tile_row_byte_off[ps], b1 = St->tile_row_byte_off[ps + 1];
+    uint64_t b0, b1;
+    sscm_rbo_pair(St, ps, &b0, &b1);
     const uint8_t *buf = St->data + b0;
     R->corrupt = 0;
     if (b0 >= b1 || St->L.n_tile_cols <= 0) {
@@ -2352,5 +2356,7 @@ static inline int sscm_tr_get_row(
     *out_m = i1 - i0;
     return SSCM_OK;
 }
+
+#include "aux_codec.h"
 
 #endif /* SSCM_DECODE_H */

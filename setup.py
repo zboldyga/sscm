@@ -138,6 +138,7 @@ class BuildExt(build_ext):
 
 
 CORE_HEADERS = (
+    "aux_codec.h",
     "bitio.h",
     "decode.h",
     "encode.c",

@@ -137,9 +137,15 @@ def _read_h5_store(grp: Any, *, verify_checksum: bool = True) -> Store:
     )
 
     data_arr = read_h5_into_padded_u8(ds_data, PAD_BYTES, min_bytes=_PREAD_MIN_BYTES)
-    aux_arr = read_h5_into_padded_u8(ds_aux, 0, min_bytes=_PREAD_MIN_BYTES)
+    aux_arr = read_h5_into_padded_u8(ds_aux, PAD_BYTES, min_bytes=_PREAD_MIN_BYTES)
 
-    st = Store(data_arr, aux_arr, data_logical_len=d_size, verify_checksum=verify_checksum)
+    st = Store(
+        data_arr,
+        aux_arr,
+        data_logical_len=d_size,
+        aux_logical_len=a_size,
+        verify_checksum=verify_checksum,
+    )
     if cache_key is not None:
         _H5_READ_CACHE[cache_key] = weakref.ref(st)
     return st
@@ -192,8 +198,17 @@ def _read_zarr_store(grp: Any, *, verify_checksum: bool = True) -> Store:
             with ThreadPoolExecutor(max_workers=nt) as ex:
                 list(ex.map(_load_span, spans))
 
-    aux_arr = np.asarray(ds_aux[:], dtype=np.uint8)
-    st = Store(data_arr, aux_arr, data_logical_len=d_size, verify_checksum=verify_checksum)
+    aux_arr = np.empty(a_size + PAD_BYTES, dtype=np.uint8)
+    aux_arr[a_size:] = 0
+    if a_size > 0:
+        aux_arr[:a_size] = ds_aux[:]
+    st = Store(
+        data_arr,
+        aux_arr,
+        data_logical_len=d_size,
+        aux_logical_len=a_size,
+        verify_checksum=verify_checksum,
+    )
     if isinstance(uid, str):
         _ZARR_READ_CACHE[(root_id, uid)] = weakref.ref(st)
     return st
@@ -866,14 +881,14 @@ def read_elem(grp: Any, *, verify_checksum: bool = True) -> SSCMMatrix:
 
 
 def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, Any]:
-    """Parse `SSCMAUX\\x01` header & sections using C `M.unpack_u32` so `read_rows` never reads full `data`."""
-    mv = memoryview(aux_bytes)
+    """Parse Unified Succinct `SSCMAUX\\x01` header & sections using C `M.unpack_aux_sections` so `read_rows` never reads full `data`."""
+    mv = memoryview(aux_bytes).cast("B")
     if len(mv) < 544 or bytes(mv[:8]) != b"SSCMAUX\x01":
         raise CorruptFormatError("Invalid SSCMAUX\\x01 stream in read_rows")
 
     vmaj, vmin, end, n_tile_cols, ndense, flags = struct.unpack_from("<HHBBBB", mv, 8)
     n_rows, n_cols, total_nnz, payload_bytes, _, _ = struct.unpack_from("<QQQQQQ", mv, 16)
-    if vmaj != 1 or end != 1 or len(mv) < 64 + payload_bytes:
+    if vmaj != 1 or end != 1 or (flags & ~0x47) != 0 or len(mv) < 64 + payload_bytes:
         raise CorruptFormatError("Corrupt SSCMAUX\\x01 header in read_rows")
     _ = vmin
 
@@ -881,74 +896,37 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     tile_col_cuts_all = struct.unpack_from("<65i", mv, 80)
     wm = np.frombuffer(mv[340 : 340 + n_tile_cols], dtype=np.uint8).copy()
     wl = np.frombuffer(mv[404 : 404 + n_tile_cols], dtype=np.uint8).copy()
-    sec_len = struct.unpack_from("<6Q", mv, 472)
 
     N = int(n_rows)
     G = int(n_cols)
     pos_mode = int((flags & 0x01) != 0)
     gene_nnz_exact = bool((flags & 0x02) != 0)
     has_row_order = bool((flags & 0x04) != 0)
-    row_order_u64 = bool((flags & 0x08) != 0)
-    cell_exc_u64 = bool((flags & 0x10) != 0)
-    gene_nnz_u64 = bool((flags & 0x20) != 0)
     has_row_tiles = bool((flags & 0x40) != 0)
     tr_shift = int(rsv0) if has_row_tiles else 0
     if has_row_tiles and (tr_shift < 1 or tr_shift > 6):
         raise CorruptFormatError(f"Invalid Tile Row shift={tr_shift} in read_rows")
     Np = 0 if N == 0 else (((N - 1) >> tr_shift) + 1)
 
-    sec_mv = []
-    off = 544
-    for slen in sec_len:
-        sec_mv.append(mv[off : off + int(slen)])
-        off += int(slen)
-
-    rlen = np.empty(Np, dtype=np.uint32)
+    rbo = np.zeros(Np + 1, dtype=np.uint64)
     cnnz = np.empty(Np, dtype=np.uint32)
-    if Np > 0:
-        M.unpack_u32(sec_mv[0], Np, rlen)
-        M.unpack_u32(sec_mv[1], Np, cnnz)
-
-    rbo = np.empty(Np + 1, dtype=np.uint64)
-    rbo[0] = 0
-    if Np > 0:
-        np.cumsum(rlen, dtype=np.uint64, out=rbo[1:])
-
-    if cell_exc_u64:
-        cexc = np.frombuffer(sec_mv[2], dtype="<u8").copy() if Np > 0 else np.empty(0, dtype=np.uint64)
-    else:
-        cexc32 = np.empty(Np, dtype=np.uint32)
-        if Np > 0:
-            M.unpack_u32(sec_mv[2], Np, cexc32)
-        cexc = cexc32.astype(np.uint64)
-    ctot = cnnz.astype(np.uint64) + cexc
-
-    if gene_nnz_u64:
-        gnnz_st = np.frombuffer(sec_mv[3], dtype="<u8").copy() if G > 0 else np.empty(0, dtype=np.uint64)
-    else:
-        gn32 = np.empty(G, dtype=np.uint32)
-        if G > 0:
-            M.unpack_u32(sec_mv[3], G, gn32)
-        gnnz_st = gn32.astype(np.uint64)
-
-    src_u32 = np.empty(G, dtype=np.uint32)
-    if G > 0:
-        M.unpack_u32(sec_mv[4], G, src_u32)
-    src_of_stored = src_u32.astype(np.int32)
+    ctot = np.empty(Np, dtype=np.uint64)
+    gnnz_st = np.empty(G, dtype=np.uint64)
+    src_of_stored = np.empty(G, dtype=np.int32)
     stored_of_src = np.empty(G, dtype=np.int32)
-    if G > 0:
-        stored_of_src[src_of_stored] = np.arange(G, dtype=np.int32)
+    stored_of_row = np.empty(N, dtype=np.int64) if (has_row_order and N > 0) else None
 
-    stored_of_row = None
-    if has_row_order and N > 0:
-        if row_order_u64:
-            ros = np.frombuffer(sec_mv[5], dtype="<u8").astype(np.int64)
-        else:
-            ros32 = np.empty(N, dtype=np.uint32)
-            M.unpack_u32(sec_mv[5], N, ros32)
-            ros = ros32.astype(np.int64)
-        stored_of_row = np.empty(N, dtype=np.int64)
-        stored_of_row[ros] = np.arange(N, dtype=np.int64)
+    M.unpack_aux_sections(
+        mv[: 64 + int(payload_bytes)],
+        rbo,
+        cnnz if Np > 0 else None,
+        ctot if Np > 0 else None,
+        gnnz_st if G > 0 else None,
+        src_of_stored if G > 0 else None,
+        stored_of_src if G > 0 else None,
+        stored_of_row,
+    )
+    rlen = (rbo[1:] - rbo[:-1]).astype(np.uint32) if Np > 0 else np.empty(0, dtype=np.uint32)
 
     _ = total_nnz
     return {

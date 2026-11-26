@@ -228,16 +228,27 @@ typedef struct {
     Py_buffer pinned_buf;
     int has_pinned_buf;
     uint8_t *owned_data;       /* fallback malloc copy with +SSCM_PAD zero tail */
+    size_t owned_data_cap;
     size_t framed_data_len;
+    PyObject *pinned_aux_obj;  /* SscmBytes zero-copy pin for SSCMAUX\x01 */
+    Py_buffer pinned_aux_buf;  /* general padded buffer zero-copy pin for SSCMAUX\x01 */
+    int has_pinned_aux_buf;
+    uint8_t *owned_aux;        /* fallback malloc copy with +SSCM_PAD zero tail */
+    size_t owned_aux_cap;
+    size_t framed_aux_len;
 } CoreStoreObject;
 
 static void CoreStore_dealloc(PyObject *self) {
     CoreStoreObject *so = (CoreStoreObject *)self;
     sscm_store_owned_free(&so->ow);
     if (so->has_pinned_buf) PyBuffer_Release(&so->pinned_buf);
+    if (so->has_pinned_aux_buf) PyBuffer_Release(&so->pinned_aux_buf);
     Py_XDECREF(so->pinned_data_obj);
+    Py_XDECREF(so->pinned_aux_obj);
     free(so->owned_data);
+    free(so->owned_aux);
     so->owned_data = NULL;
+    so->owned_aux = NULL;
     PyTypeObject *tp = Py_TYPE(self);
     freefunc tp_free = (freefunc)PyType_GetSlot(tp, Py_tp_free);
     tp_free(self);
@@ -245,43 +256,43 @@ static void CoreStore_dealloc(PyObject *self) {
 }
 
 static PyObject *CoreStore_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"data_buf", "data_logical_len", "aux_buf", "verify_checksum", NULL};
+    static char *kwlist[] = {"data_buf", "data_logical_len", "aux_buf", "verify_checksum", "aux_logical_len", NULL};
     PyObject *data_obj = NULL, *aux_obj = NULL;
     long long data_logical_ll = -1;
     int verify_checksum = 1;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OLOp", kwlist,
-                                     &data_obj, &data_logical_ll, &aux_obj, &verify_checksum)) {
+    long long aux_logical_ll = -1;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "OLOp|L", kwlist,
+                                     &data_obj, &data_logical_ll, &aux_obj, &verify_checksum, &aux_logical_ll)) {
         return NULL;
     }
     if (data_logical_ll < SSCM_HEADER_BYTES) {
         return sscm_raise_rc(SSCM_ECORRUPT, "SSCM data stream shorter than 64-byte header");
     }
-    size_t logical_len = (size_t)data_logical_ll;
-
-    Py_buffer av;
-    if (sscm_get_ro_buf(aux_obj, &av, 0u, "aux_buf") != 0) return NULL;
-    if ((size_t)av.len < SSCM_HEADER_BYTES) {
-        PyBuffer_Release(&av);
+    if (aux_logical_ll >= 0 && aux_logical_ll < SSCM_HEADER_BYTES) {
         return sscm_raise_rc(SSCM_ECORRUPT, "SSCM aux stream shorter than 64-byte header");
     }
+    size_t logical_len = (size_t)data_logical_ll;
 
     allocfunc tp_alloc = (allocfunc)PyType_GetSlot(subtype, Py_tp_alloc);
     CoreStoreObject *so = (CoreStoreObject *)tp_alloc(subtype, 0);
-    if (!so) {
-        PyBuffer_Release(&av);
-        return NULL;
-    }
+    if (!so) return NULL;
     memset(&so->St, 0, sizeof(so->St));
     memset(&so->ow, 0, sizeof(so->ow));
     so->pinned_data_obj = NULL;
     so->has_pinned_buf = 0;
     so->owned_data = NULL;
+    so->owned_data_cap = 0u;
     so->framed_data_len = logical_len;
+    so->pinned_aux_obj = NULL;
+    so->has_pinned_aux_buf = 0;
+    so->owned_aux = NULL;
+    so->owned_aux_cap = 0u;
+    so->framed_aux_len = 0u;
 
     const uint8_t *data_ptr = NULL;
     size_t data_cap = 0u;
 
-    /* Fast path 1: `SscmBytes` created by C encoder with `has_pad == 1` */
+    /* Data Tier 1: `SscmBytes` created by C encoder with `has_pad == 1` */
     if (Py_TYPE(data_obj) == (PyTypeObject *)SscmBytesType) {
         SscmBytesObject *cb = (SscmBytesObject *)data_obj;
         if (cb->has_pad && (size_t)cb->len >= logical_len && (size_t)cb->alloc_len >= logical_len + SSCM_PAD) {
@@ -292,17 +303,15 @@ static PyObject *CoreStore_new(PyTypeObject *subtype, PyObject *args, PyObject *
         }
     }
 
-    /* Fast path 2: Caller buffer (e.g. `_pread_parallel` `uint8[logical_len + 64]`) already has zeroed 64B tail */
+    /* Data Tier 2 & 3: Caller buffer with zeroed 64B tail, else fallback malloc + pad */
     if (!data_ptr) {
         Py_buffer dv;
         if (sscm_get_ro_buf(data_obj, &dv, 0u, "data_buf") != 0) {
-            PyBuffer_Release(&av);
             Py_DECREF(so);
             return NULL;
         }
         if ((size_t)dv.len < logical_len) {
             PyBuffer_Release(&dv);
-            PyBuffer_Release(&av);
             Py_DECREF(so);
             return sscm_raise_rc(SSCM_ECORRUPT, "data_buf shorter than data_logical_len");
         }
@@ -324,10 +333,10 @@ static PyObject *CoreStore_new(PyTypeObject *subtype, PyObject *args, PyObject *
             so->owned_data = (uint8_t *)malloc(data_cap);
             if (!so->owned_data) {
                 PyBuffer_Release(&dv);
-                PyBuffer_Release(&av);
                 Py_DECREF(so);
                 return PyErr_NoMemory();
             }
+            so->owned_data_cap = data_cap;
             memcpy(so->owned_data, dv.buf, logical_len);
             memset(so->owned_data + logical_len, 0, SSCM_PAD);
             PyBuffer_Release(&dv);
@@ -335,12 +344,89 @@ static PyObject *CoreStore_new(PyTypeObject *subtype, PyObject *args, PyObject *
         }
     }
 
+    const uint8_t *aux_ptr = NULL;
+    size_t aux_cap = 0u;
+
+    /* Aux Tier 1: `SscmBytes` created by `py_build_aux` with `has_pad == 1` */
+    if (Py_TYPE(aux_obj) == (PyTypeObject *)SscmBytesType) {
+        SscmBytesObject *cb = (SscmBytesObject *)aux_obj;
+        size_t lim = (aux_logical_ll >= 0) ? (size_t)aux_logical_ll : (size_t)cb->len;
+        if ((size_t)cb->len < lim || lim < SSCM_HEADER_BYTES) {
+            Py_DECREF(so);
+            return sscm_raise_rc(SSCM_ECORRUPT, "SSCM aux stream shorter than expected length");
+        }
+        uint64_t pay = load_u64_le(cb->ptr + 40u);
+        if (pay > lim - SSCM_HEADER_BYTES || (aux_logical_ll >= 0 && SSCM_HEADER_BYTES + (size_t)pay != lim)) {
+            Py_DECREF(so);
+            return sscm_raise_rc(SSCM_ECORRUPT, "SSCM aux stream truncated before payload_bytes");
+        }
+        size_t aux_logical = SSCM_HEADER_BYTES + (size_t)pay;
+        if (cb->has_pad && (((uintptr_t)cb->ptr) & 7u) == 0u &&
+            (size_t)cb->alloc_len >= aux_logical + SSCM_PAD && (size_t)cb->len == aux_logical) {
+            Py_INCREF(aux_obj);
+            so->pinned_aux_obj = aux_obj;
+            so->framed_aux_len = aux_logical;
+            aux_ptr = cb->ptr;
+            aux_cap = (size_t)cb->alloc_len;
+        }
+    }
+
+    /* Aux Tier 2 & 3: Caller buffer (e.g. `_read_h5_store` / `_read_zarr_store` `uint8[aux_len + 64]`) or malloc + pad */
+    if (!aux_ptr) {
+        Py_buffer av;
+        if (sscm_get_ro_buf(aux_obj, &av, 0u, "aux_buf") != 0) {
+            Py_DECREF(so);
+            return NULL;
+        }
+        size_t lim = (aux_logical_ll >= 0) ? (size_t)aux_logical_ll : (size_t)av.len;
+        if ((size_t)av.len < lim || lim < SSCM_HEADER_BYTES) {
+            PyBuffer_Release(&av);
+            Py_DECREF(so);
+            return sscm_raise_rc(SSCM_ECORRUPT, "SSCM aux stream shorter than 64-byte header");
+        }
+        uint64_t pay = load_u64_le((const uint8_t *)av.buf + 40u);
+        if (pay > lim - SSCM_HEADER_BYTES || (aux_logical_ll >= 0 && SSCM_HEADER_BYTES + (size_t)pay != lim)) {
+            PyBuffer_Release(&av);
+            Py_DECREF(so);
+            return sscm_raise_rc(SSCM_ECORRUPT, "SSCM aux stream truncated before payload_bytes");
+        }
+        size_t aux_logical = SSCM_HEADER_BYTES + (size_t)pay;
+        so->framed_aux_len = aux_logical;
+
+        int tail_zero = 0;
+        if ((((uintptr_t)av.buf) & 7u) == 0u && (size_t)av.len >= aux_logical + SSCM_PAD) {
+            const uint8_t *t = (const uint8_t *)av.buf + aux_logical;
+            tail_zero = 1;
+            for (size_t k = 0; k < SSCM_PAD; k++) {
+                if (t[k] != 0u) { tail_zero = 0; break; }
+            }
+        }
+        if (tail_zero) {
+            so->pinned_aux_buf = av;
+            so->has_pinned_aux_buf = 1;
+            aux_ptr = (const uint8_t *)av.buf;
+            aux_cap = (size_t)av.len;
+        } else {
+            aux_cap = aux_logical + SSCM_PAD;
+            so->owned_aux = (uint8_t *)malloc(aux_cap);
+            if (!so->owned_aux) {
+                PyBuffer_Release(&av);
+                Py_DECREF(so);
+                return PyErr_NoMemory();
+            }
+            so->owned_aux_cap = aux_cap;
+            memcpy(so->owned_aux, av.buf, aux_logical);
+            memset(so->owned_aux + aux_logical, 0, SSCM_PAD);
+            PyBuffer_Release(&av);
+            aux_ptr = so->owned_aux;
+        }
+    }
+
     int rc = SSCM_OK;
     SSCM_BEGIN_NOGIL(ts);
-    rc = sscm_open_and_validate_store(data_ptr, data_cap, (const uint8_t *)av.buf, (size_t)av.len,
+    rc = sscm_open_and_validate_store(data_ptr, data_cap, aux_ptr, aux_cap,
                                       verify_checksum, &so->St, &so->ow);
     SSCM_END_NOGIL(ts);
-    PyBuffer_Release(&av);
 
     if (rc != SSCM_OK) {
         Py_DECREF(so);
@@ -398,6 +484,9 @@ static PyObject *CoreStore_info(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     SET_LL("tile_rows", 1 << L->tile_row_shift);
     SET_LL("tile_row_shift", L->tile_row_shift);
     SET_LL("n_tile_rows", St->n_tile_rows);
+    SET_ULL("aux_bytes", so->framed_aux_len);
+    SET_ULL("c_heap_bytes", so->owned_data_cap + so->owned_aux_cap + so->ow.heap_bytes);
+    SET_LL("sos_mode", St->sos_sec.mode);
 
     #undef SET_LL
     #undef SET_ULL
@@ -479,9 +568,18 @@ static PyObject *CoreStore_fill_metadata(PyObject *self, PyObject *args) {
     if (sscm_get_opt_rw_buf(o_ros, &b_ros, &h_ros, N * 8u, "row_of_stored") != 0) goto done;
     if (sscm_get_opt_rw_buf(o_sor, &b_sor, &h_sor, N * 8u, "stored_of_row") != 0) goto done;
 
-    if (h_rbo) memcpy(b_rbo.buf, St->tile_row_byte_off, (Np + 1u) * 8u);
-    if (h_cnnz && !want_log_cnnz && Np > 0u) memcpy(b_cnnz.buf, St->cell_nnz, Np * 4u);
-    if (h_ctot && !want_log_ctot && Np > 0u) memcpy(b_ctot.buf, St->cell_total, Np * 8u);
+    if (h_rbo) sscm_rbo_unpack_all(St, (uint64_t *)b_rbo.buf);
+    if (h_cnnz && !want_log_cnnz && Np > 0u) sscm_pfor64_unpack_u32(&St->cnnz_pfor, (uint32_t *)b_cnnz.buf);
+    if (h_ctot && !want_log_ctot && Np > 0u) {
+        uint64_t *ct = (uint64_t *)b_ctot.buf;
+        sscm_pfor64_unpack_u64(&St->cexc_pfor, ct);
+        if (h_cnnz && !want_log_cnnz) {
+            const uint32_t *cn = (const uint32_t *)b_cnnz.buf;
+            for (size_t r = 0; r < Np; r++) ct[r] += (uint64_t)cn[r];
+        } else {
+            for (size_t r = 0; r < Np; r++) ct[r] += (uint64_t)sscm_cell_nnz_at(St, (int64_t)r);
+        }
+    }
     if (want_log_cnnz || want_log_ctot) {
         SSCM_BEGIN_NOGIL(ts);
         rc = sscm_fill_row_stats_tr(St, nthreads,
@@ -490,16 +588,39 @@ static PyObject *CoreStore_fill_metadata(PyObject *self, PyObject *args) {
         SSCM_END_NOGIL(ts);
         if (rc != SSCM_OK) goto done;
     }
-    if (h_gnnz && G > 0u) memcpy(b_gnnz.buf, St->gene_nnz_st, G * 8u);
-    if (h_src && G > 0u) memcpy(b_src.buf, St->L.src_of_stored, G * 4u);
-    if (h_st && G > 0u) memcpy(b_st.buf, St->L.stored_of_src, G * 4u);
+    if (h_gnnz && G > 0u) sscm_pfor64_unpack_u64(&St->gnnz_pfor, (uint64_t *)b_gnnz.buf);
+    if ((h_src || h_st) && G > 0u) {
+        if (h_src) {
+            int32_t *src_out = (int32_t *)b_src.buf;
+            sscm_sos_decode_range(St, (int32_t)G, nthreads, src_out);
+            if (h_st) {
+                int32_t *st_out = (int32_t *)b_st.buf;
+                for (size_t sid = 0; sid < G; sid++) st_out[src_out[sid]] = (int32_t)sid;
+            }
+        } else {
+            int32_t *st_out = (int32_t *)b_st.buf;
+            sscm_sos_iter it;
+            sscm_sos_iter_init(&it, St, (int32_t)G);
+            const int32_t *chunk;
+            int32_t sid0, cnt;
+            while (sscm_sos_iter_next(&it, &chunk, &sid0, &cnt)) {
+                for (int32_t i = 0; i < cnt; i++) st_out[chunk[i]] = sid0 + i;
+            }
+        }
+    }
     if (h_ros && N > 0u) {
-        if (St->row_of_stored) memcpy(b_ros.buf, St->row_of_stored, N * 8u);
+        if (St->L.has_row_order) sscm_pfor64_unpack_u64(&St->rord_pfor, (uint64_t *)b_ros.buf);
         else for (size_t i = 0; i < N; i++) ((int64_t *)b_ros.buf)[i] = (int64_t)i;
     }
     if (h_sor && N > 0u) {
-        if (St->stored_of_row) memcpy(b_sor.buf, St->stored_of_row, N * 8u);
-        else for (size_t i = 0; i < N; i++) ((int64_t *)b_sor.buf)[i] = (int64_t)i;
+        int64_t *sor_out = (int64_t *)b_sor.buf;
+        if (St->stored_of_row_u32) {
+            for (size_t i = 0; i < N; i++) sor_out[i] = (int64_t)St->stored_of_row_u32[i];
+        } else if (St->stored_of_row_i64) {
+            memcpy(sor_out, St->stored_of_row_i64, N * 8u);
+        } else {
+            for (size_t i = 0; i < N; i++) sor_out[i] = (int64_t)i;
+        }
     }
 
 done:
@@ -526,6 +647,15 @@ static PyObject *CoreStore_framed_data_bytes(PyObject *self, PyObject *Py_UNUSED
     return PyBytes_FromStringAndSize((const char *)base, (Py_ssize_t)so->framed_data_len);
 }
 
+static PyObject *CoreStore_framed_aux_bytes(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    CoreStoreObject *so = (CoreStoreObject *)self;
+    if (so->pinned_aux_obj && Py_TYPE(so->pinned_aux_obj) == (PyTypeObject *)SscmBytesType) {
+        Py_INCREF(so->pinned_aux_obj);
+        return so->pinned_aux_obj;
+    }
+    return PyBytes_FromStringAndSize((const char *)so->St.aux, (Py_ssize_t)so->framed_aux_len);
+}
+
 static PyObject *CoreStore_validate_records(PyObject *self, PyObject *args) {
     CoreStoreObject *so = (CoreStoreObject *)self;
     int nthreads = 1;
@@ -549,6 +679,7 @@ static PyMethodDef CoreStore_methods[] = {
     {"info", CoreStore_info, METH_NOARGS, "Return layout and summary dictionary."},
     {"fill_metadata", CoreStore_fill_metadata, METH_VARARGS, "Copy requested metadata arrays into writable buffers."},
     {"framed_data_bytes", CoreStore_framed_data_bytes, METH_NOARGS, "Return framed SSCMDAT\\x01 bytes."},
+    {"framed_aux_bytes", CoreStore_framed_aux_bytes, METH_NOARGS, "Return framed SSCMAUX\\x01 bytes."},
     {"validate_records", CoreStore_validate_records, METH_VARARGS, "Parallel deep bitstream verification of all cell records."},
     {NULL, NULL, 0, NULL}
 };
@@ -799,7 +930,7 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
                 PyErr_Format(PyExc_IndexError, "Row index %lld out of bounds for %lld rows", (long long)lr, (long long)N);
                 return NULL;
             }
-            vo->owned_st_rows[i] = St->stored_of_row ? St->stored_of_row[lr] : lr;
+            vo->owned_st_rows[i] = sscm_stored_of_row_at(St, lr);
         }
         sscm_rel_buf(&rb, hr);
         vo->V.is_full_rows = 0;
@@ -853,39 +984,19 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
                 Py_DECREF(vo);
                 return PyErr_NoMemory();
             }
-            for (int32_t sid = 0; sid < G; sid++) vo->owned_col_of_stored[sid] = -1;
             int has_dup = 0;
-            for (int64_t co = 0; co < G_out; co++) {
-                int32_t sid = St->L.stored_of_src[cin[co]];
-                if (vo->owned_col_of_stored[sid] != -1) has_dup = 1;
-                vo->owned_col_of_stored[sid] = (int32_t)co;
+            int inv_rc = sscm_sos_invert_subset(St, cin, G_out, vo->owned_col_of_stored,
+                                                &has_dup, &vo->owned_col_dup_ptr, &vo->owned_col_dup_out);
+            sscm_rel_buf(&cb, hc);
+            if (inv_rc != SSCM_OK) {
+                Py_DECREF(vo);
+                return PyErr_NoMemory();
             }
             if (has_dup) {
-                vo->owned_col_dup_ptr = (int64_t *)calloc((size_t)G + 1u, sizeof(int64_t));
-                vo->owned_col_dup_out = (int32_t *)malloc(sizeof(int32_t) * (size_t)(G_out > 0 ? G_out : 1));
-                int64_t *cur = (int64_t *)malloc(sizeof(int64_t) * g_alloc);
-                if (!vo->owned_col_dup_ptr || !vo->owned_col_dup_out || !cur) {
-                    free(cur);
-                    sscm_rel_buf(&cb, hc);
-                    Py_DECREF(vo);
-                    return PyErr_NoMemory();
-                }
-                for (int64_t co = 0; co < G_out; co++) {
-                    int32_t sid = St->L.stored_of_src[cin[co]];
-                    vo->owned_col_dup_ptr[sid + 1]++;
-                }
-                for (int32_t sid = 0; sid < G; sid++) vo->owned_col_dup_ptr[sid + 1] += vo->owned_col_dup_ptr[sid];
-                memcpy(cur, vo->owned_col_dup_ptr, sizeof(int64_t) * (size_t)G);
-                for (int64_t co = 0; co < G_out; co++) {
-                    int32_t sid = St->L.stored_of_src[cin[co]];
-                    vo->owned_col_dup_out[cur[sid]++] = (int32_t)co;
-                }
-                free(cur);
                 vo->V.has_dup_cols = 1;
                 vo->V.col_dup_ptr = vo->owned_col_dup_ptr;
                 vo->V.col_dup_out = vo->owned_col_dup_out;
             }
-            sscm_rel_buf(&cb, hc);
             vo->V.is_full_cols = 0;
             vo->V.col_of_stored = vo->owned_col_of_stored;
 
@@ -990,9 +1101,19 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
                             Py_DECREF(vo);
                             return PyErr_NoMemory();
                         }
-                        for (int32_t sid = 0; sid < G; sid++) {
-                            int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
-                            if (co >= 0) vst[sid] = vin[co];
+                        if (vo->V.col_of_stored) {
+                            for (int32_t sid = 0; sid < G; sid++) {
+                                int32_t co = vo->V.col_of_stored[sid];
+                                if (co >= 0) vst[sid] = vin[co];
+                            }
+                        } else {
+                            sscm_sos_iter it;
+                            sscm_sos_iter_init(&it, St, G);
+                            const int32_t *chunk;
+                            int32_t sid0, cnt;
+                            while (sscm_sos_iter_next(&it, &chunk, &sid0, &cnt)) {
+                                for (int32_t k = 0; k < cnt; k++) vst[sid0 + k] = vin[chunk[k]];
+                            }
                         }
                         sscm_rel_buf(&bv, hv);
                         vo->owned_op_vecs_alloc[i] = vst;
@@ -1069,9 +1190,19 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         if (!vo->V.has_dup_cols) {
             vo->owned_c_post_st = (double *)calloc((size_t)(G > 0 ? G : 1), sizeof(double));
             if (!vo->owned_c_post_st) { Py_DECREF(vo); return PyErr_NoMemory(); }
-            for (int32_t sid = 0; sid < G; sid++) {
-                int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
-                if (co >= 0) vo->owned_c_post_st[sid] = vo->V.c_post[co];
+            if (vo->V.col_of_stored) {
+                for (int32_t sid = 0; sid < G; sid++) {
+                    int32_t co = vo->V.col_of_stored[sid];
+                    if (co >= 0) vo->owned_c_post_st[sid] = vo->V.c_post[co];
+                }
+            } else {
+                sscm_sos_iter it;
+                sscm_sos_iter_init(&it, St, G);
+                const int32_t *chunk;
+                int32_t sid0, cnt;
+                while (sscm_sos_iter_next(&it, &chunk, &sid0, &cnt)) {
+                    for (int32_t k = 0; k < cnt; k++) vo->owned_c_post_st[sid0 + k] = vo->V.c_post[chunk[k]];
+                }
             }
             vo->V.c_post_st = vo->owned_c_post_st;
         }
@@ -2242,7 +2373,186 @@ done:
     sscm_rel_buf(&b_st, h_st);
     if (PyErr_Occurred()) return NULL;
     if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
-    return SscmBytes_Wrap(out_aux, out_aux_len, out_aux_len, 0);
+    return SscmBytes_Wrap(out_aux, out_aux_len, out_aux_len + SSCM_PAD, 1);
+}
+
+static PyObject *py_unpack_aux_sections(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *aux_obj = NULL;
+    PyObject *o_rbo = NULL, *o_cnnz = NULL, *o_ctot = NULL, *o_gnnz = NULL;
+    PyObject *o_src = NULL, *o_st = NULL, *o_sor = Py_None;
+    if (!PyArg_ParseTuple(args, "OOOOOOOO",
+                          &aux_obj, &o_rbo, &o_cnnz, &o_ctot, &o_gnnz, &o_src, &o_st, &o_sor)) {
+        return NULL;
+    }
+
+    Py_buffer av;
+    if (sscm_get_ro_buf(aux_obj, &av, 0u, "aux_buf") != 0) return NULL;
+    sscm_parsed_hdr ah;
+    int rc = sscm_parse_header((const uint8_t *)av.buf, (size_t)av.len, SSCM_MAGIC_AUX, SSCM_AUX_FLAG_MASK, 1, &ah);
+    if (rc != SSCM_OK || ah.payload_bytes < SSCM_AUX_TABLE_BYTES || (ah.payload_bytes & 7ULL) != 0ULL) {
+        PyBuffer_Release(&av);
+        return sscm_raise_rc(SSCM_ECORRUPT, "Invalid SSCMAUX\\x01 stream in read_rows");
+    }
+
+    size_t aux_logical = SSCM_HEADER_BYTES + (size_t)ah.payload_bytes;
+    uint8_t *owned_pad = (uint8_t *)calloc(aux_logical + SSCM_PAD, 1u);
+    if (!owned_pad) {
+        PyBuffer_Release(&av);
+        return PyErr_NoMemory();
+    }
+    memcpy(owned_pad, av.buf, aux_logical);
+    PyBuffer_Release(&av);
+
+    const uint8_t *atab = owned_pad + SSCM_HEADER_BYTES;
+    uint32_t RG = load_u32_le(atab + 0u);
+    uint32_t band = load_u32_le(atab + 4u);
+    uint32_t max_value = load_u32_le(atab + 8u);
+    uint32_t rsv0 = load_u32_le(atab + 12u);
+    int has_row_tiles = (ah.flags & SSCM_FLAG_ROW_TILES) != 0u;
+    int has_row_order = (ah.flags & SSCM_FLAG_HAS_ROW_ORDER) != 0u;
+    if (RG < 1u || band < 1u) {
+        free(owned_pad);
+        return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+    }
+    uint8_t tr_shift = 0u;
+    if (has_row_tiles) {
+        if (rsv0 < 1u || rsv0 > SSCM_MAX_TILE_ROW_SHIFT || ah.n_rows == 0ULL || ah.total_nnz == 0ULL) {
+            free(owned_pad);
+            return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+        }
+        tr_shift = (uint8_t)rsv0;
+    } else if (rsv0 != 0u) {
+        free(owned_pad);
+        return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+    }
+
+    int64_t N = (int64_t)ah.n_rows;
+    int32_t G = (int32_t)ah.n_cols;
+    int S = (int)ah.n_tile_cols;
+    int64_t Np = sscm_calc_n_tile_rows(N, tr_shift);
+
+    int32_t cuts_all[65];
+    for (int i = 0; i < 65; i++) cuts_all[i] = (int32_t)load_u32_le(atab + 16u + 4u * (size_t)i);
+    if (cuts_all[0] != 0 || cuts_all[S] > G) {
+        free(owned_pad);
+        return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+    }
+    for (int s = 0; s < S; s++) {
+        if (cuts_all[s + 1] <= cuts_all[s]) { free(owned_pad); return sscm_raise_rc(SSCM_ECORRUPT, NULL); }
+    }
+
+    uint64_t sec_len[6];
+    uint64_t sec_sum = SSCM_AUX_TABLE_BYTES;
+    for (int i = 0; i < 6; i++) {
+        sec_len[i] = load_u64_le(atab + 408u + 8u * (size_t)i);
+        if ((sec_len[i] & 7ULL) != 0ULL || sec_len[i] > ah.payload_bytes - sec_sum) {
+            free(owned_pad);
+            return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+        }
+        sec_sum += sec_len[i];
+    }
+    if (sec_sum != ah.payload_bytes) {
+        free(owned_pad);
+        return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+    }
+
+    const uint8_t *sec_ptr[6];
+    size_t off = SSCM_AUX_SEC_OFFSET;
+    for (int i = 0; i < 6; i++) {
+        sec_ptr[i] = owned_pad + off;
+        off += (size_t)sec_len[i];
+    }
+
+    sscm_store St;
+    memset(&St, 0, sizeof(St));
+    St.L.G = G;
+    St.L.n_tile_cols = S;
+    St.L.ndense = (int)ah.ndense;
+    St.L.RG = (int32_t)RG;
+    St.L.band = (int32_t)band;
+    St.L.max_value = max_value;
+    St.L.has_row_order = (uint8_t)has_row_order;
+    St.L.tile_row_shift = tr_shift;
+    memcpy(St.L.tile_col_cuts, cuts_all, sizeof(cuts_all));
+    St.n_rows = N;
+    St.n_tile_rows = Np;
+    St.n_cols = G;
+    St.total_nnz = ah.total_nnz;
+
+    uint64_t exp_pay = (Np > 0 && sec_len[0] >= 16u) ? load_u64_le(sec_ptr[0] + 8u) : 0ULL;
+    St.payload_bytes = exp_pay;
+    uint64_t max_possible_tr_nnz = ((uint64_t)(uint32_t)cuts_all[S]) << tr_shift;
+
+    if (sscm_lfor64_init(&St.rbo, sec_ptr[0], (size_t)sec_len[0], Np, exp_pay, 1) != SSCM_OK ||
+        sscm_pfor64_init(&St.cnnz_pfor, sec_ptr[1], (size_t)sec_len[1], Np,
+                         max_possible_tr_nnz > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : max_possible_tr_nnz, 1) != SSCM_OK ||
+        sscm_pfor64_init(&St.cexc_pfor, sec_ptr[2], (size_t)sec_len[2], Np, ~0ULL, 1) != SSCM_OK ||
+        sscm_pfor64_init(&St.gnnz_pfor, sec_ptr[3], (size_t)sec_len[3], G,
+                         ((ah.flags & SSCM_FLAG_GENE_NNZ_EXACT) != 0u) ? (uint64_t)N : ~0ULL, 1) != SSCM_OK ||
+        sscm_sos_init(&St.sos_sec, sec_ptr[4], (size_t)sec_len[4], G, S, cuts_all, 1) != SSCM_OK ||
+        (has_row_order
+             ? (sscm_pfor64_init(&St.rord_pfor, sec_ptr[5], (size_t)sec_len[5], N, N > 0 ? (uint64_t)(N - 1) : 0ULL, 1) != SSCM_OK)
+             : (sec_len[5] != 0ULL))) {
+        free(owned_pad);
+        return sscm_raise_rc(SSCM_ECORRUPT, NULL);
+    }
+
+    Py_buffer b_rbo, b_cnnz, b_ctot, b_gnnz, b_src, b_st, b_sor;
+    int h_rbo = 0, h_cnnz = 0, h_ctot = 0, h_gnnz = 0, h_src = 0, h_st = 0, h_sor = 0;
+    if (sscm_get_opt_rw_buf(o_rbo, &b_rbo, &h_rbo, ((size_t)Np + 1u) * 8u, "rbo") != 0 ||
+        sscm_get_opt_rw_buf(o_cnnz, &b_cnnz, &h_cnnz, (size_t)Np * 4u, "cnnz") != 0 ||
+        sscm_get_opt_rw_buf(o_ctot, &b_ctot, &h_ctot, (size_t)Np * 8u, "ctot") != 0 ||
+        sscm_get_opt_rw_buf(o_gnnz, &b_gnnz, &h_gnnz, (size_t)G * 8u, "gnnz") != 0 ||
+        sscm_get_opt_rw_buf(o_src, &b_src, &h_src, (size_t)G * 4u, "src_of_stored") != 0 ||
+        sscm_get_opt_rw_buf(o_st, &b_st, &h_st, (size_t)G * 4u, "stored_of_src") != 0 ||
+        sscm_get_opt_rw_buf(o_sor, &b_sor, &h_sor, (size_t)N * 8u, "stored_of_row") != 0) {
+        goto unpack_done;
+    }
+
+    if (h_rbo) sscm_rbo_unpack_all(&St, (uint64_t *)b_rbo.buf);
+    if (h_cnnz && Np > 0) sscm_pfor64_unpack_u32(&St.cnnz_pfor, (uint32_t *)b_cnnz.buf);
+    if (h_ctot && Np > 0) {
+        uint64_t *ct = (uint64_t *)b_ctot.buf;
+        sscm_pfor64_unpack_u64(&St.cexc_pfor, ct);
+        for (int64_t r = 0; r < Np; r++) {
+            uint32_t cn = h_cnnz ? ((const uint32_t *)b_cnnz.buf)[r] : sscm_cell_nnz_at(&St, r);
+            ct[r] += (uint64_t)cn;
+        }
+    }
+    if (h_gnnz && G > 0) sscm_pfor64_unpack_u64(&St.gnnz_pfor, (uint64_t *)b_gnnz.buf);
+    if (h_src && G > 0) {
+        int32_t *src_out = (int32_t *)b_src.buf;
+        sscm_sos_decode_range(&St, G, 1, src_out);
+        if (h_st) {
+            int32_t *st_out = (int32_t *)b_st.buf;
+            for (int32_t sid = 0; sid < G; sid++) st_out[src_out[sid]] = sid;
+        }
+    }
+    if (h_sor && has_row_order && N > 0) {
+        int64_t *sor = (int64_t *)b_sor.buf;
+        for (int64_t r = 0; r < N; r++) sor[r] = -1;
+        for (int64_t r = 0; r < N; r++) {
+            uint64_t lr = sscm_pfor64_get(&St.rord_pfor, r);
+            if (lr >= (uint64_t)N || sor[lr] != -1) {
+                rc = SSCM_ECORRUPT;
+                goto unpack_done;
+            }
+            sor[lr] = r;
+        }
+    }
+
+unpack_done:
+    sscm_rel_buf(&b_rbo, h_rbo);
+    sscm_rel_buf(&b_cnnz, h_cnnz);
+    sscm_rel_buf(&b_ctot, h_ctot);
+    sscm_rel_buf(&b_gnnz, h_gnnz);
+    sscm_rel_buf(&b_src, h_src);
+    sscm_rel_buf(&b_st, h_st);
+    sscm_rel_buf(&b_sor, h_sor);
+    free(owned_pad);
+    if (PyErr_Occurred()) return NULL;
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
+    Py_RETURN_NONE;
 }
 
 static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args) {
@@ -2270,6 +2580,7 @@ static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args
 
     Py_buffer b_spay, b_soff, b_srows, b_doff;
     int h_spay = 0, h_soff = 0, h_srows = 0, h_doff = 0;
+    const sscm_store *src_St = NULL;
     const uint8_t *src_data = NULL;
     const uint64_t *src_off = NULL;
     uint64_t src_pay_len = 0ULL;
@@ -2281,8 +2592,8 @@ static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args
             PyErr_SetString(PyExc_ValueError, "shuffle_frame_rows requires a tr_shift == 0 source store");
             goto done;
         }
+        src_St = &so->St;
         src_data = so->St.data;
-        src_off = so->St.tile_row_byte_off;
         src_pay_len = so->St.payload_bytes;
         n_src_rows = so->St.n_rows;
     } else {
@@ -2321,7 +2632,13 @@ static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args
             PyErr_SetString(PyExc_IndexError, "src_rows out of bounds");
             goto done;
         }
-        uint64_t sb0 = src_off[sr], sb1 = src_off[sr + 1];
+        uint64_t sb0, sb1;
+        if (src_St) {
+            sscm_rbo_pair(src_St, sr, &sb0, &sb1);
+        } else {
+            sb0 = src_off[sr];
+            sb1 = src_off[sr + 1];
+        }
         uint64_t db0 = doff[ro], db1 = doff[ro + 1];
         if (sb1 < sb0 || sb1 > src_pay_len || db1 < db0 || (db1 - db0) != (sb1 - sb0)) {
             PyErr_SetString(PyExc_ValueError, "Inconsistent src_off / dst_off in shuffle_frame_rows");
@@ -2343,7 +2660,7 @@ static PyObject *py_shuffle_frame_rows(PyObject *Py_UNUSED(self), PyObject *args
 
     int rc = SSCM_OK;
     SSCM_BEGIN_NOGIL(ts);
-    rc = sscm_shuffle_copy(src_data, src_off, srows, n_out, buf + SSCM_HEADER_BYTES, doff, nthreads);
+    rc = sscm_shuffle_copy(src_St, src_data, src_off, srows, n_out, buf + SSCM_HEADER_BYTES, doff, nthreads);
     if (rc == SSCM_OK) {
         memset(buf + SSCM_HEADER_BYTES + payload_bytes, 0, SSCM_PAD);
         uint8_t flags = L.pos_mode ? SSCM_FLAG_POS_MODE : 0u;
@@ -3312,9 +3629,9 @@ static void sscm_pack_batch_item(void *vctx, int64_t blk, sscm_scratch *Py_UNUSE
     int64_t i1 = i0 + ctx->block < ctx->n ? (i0 + ctx->block) : ctx->n;
     for (int64_t i = i0; i < i1; i++) {
         int64_t r = ctx->rows[i];
-        int64_t sr = St->stored_of_row ? St->stored_of_row[r] : r;
-        uint64_t s0 = St->tile_row_byte_off[sr];
-        uint64_t s1 = St->tile_row_byte_off[sr + 1];
+        int64_t sr = sscm_stored_of_row_at(St, r);
+        uint64_t s0, s1;
+        sscm_rbo_pair(St, sr, &s0, &s1);
         if (s1 > s0) {
             memcpy(ctx->dst + ctx->dst_off[i], St->data + s0, (size_t)(s1 - s0));
         }
@@ -3368,11 +3685,12 @@ static PyObject *py_pack_batch_records(PyObject *Py_UNUSED(self), PyObject *args
             PyErr_Format(PyExc_IndexError, "Row index %lld out of bounds for %lld rows", (long long)r, (long long)N);
             goto done;
         }
-        int64_t sr = St->stored_of_row ? St->stored_of_row[r] : r;
-        uint64_t len = St->tile_row_byte_off[sr + 1] - St->tile_row_byte_off[sr];
-        cur += len;
+        int64_t sr = sscm_stored_of_row_at(St, r);
+        uint64_t s0, s1;
+        sscm_rbo_pair(St, sr, &s0, &s1);
+        cur += (s1 - s0);
         rbo[i + 1u] = cur;
-        cnnz[i] = St->cell_nnz[sr];
+        cnnz[i] = sscm_cell_nnz_at(St, sr);
     }
 
     uint64_t aligned = (cur + 7ULL) & ~7ULL;
@@ -3435,6 +3753,7 @@ static PyMethodDef sscm_module_methods[] = {
     {"encode_csr_payload", py_encode_csr_payload, METH_VARARGS, "Encode CSR rows into SSCM record payload bytes."},
     {"frame_data_chunks", py_frame_data_chunks, METH_VARARGS, "Frame payload chunk(s) into a padded SSCMDAT\\x01 stream."},
     {"build_aux", py_build_aux, METH_VARARGS, "Build complete SSCMAUX\\x01 metadata stream."},
+    {"unpack_aux_sections", py_unpack_aux_sections, METH_VARARGS, "Validate and unpack SSCMAUX\\x01 sections for selective row reads."},
     {"shuffle_frame_rows", py_shuffle_frame_rows, METH_VARARGS, "Gather compressed rows in parallel into a framed SSCMDAT\\x01 stream."},
     {"scan_store_subset", py_scan_store_subset, METH_VARARGS, "Scan compressed Store subset for column stats and max_value."},
     {"transcode_rows", py_transcode_rows, METH_VARARGS, "Transcode compressed rows/cols directly into a new framed SSCMDAT\\x01 stream."},
