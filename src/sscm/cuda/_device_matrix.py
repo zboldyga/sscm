@@ -28,6 +28,7 @@ from .._transforms import (
     OP_GT,
     OP_ROWMUL,
     CompositeOffset,
+    DictVec,
     GroupOffset,
     LowRankOffset,
     OffsetTerm,
@@ -177,27 +178,36 @@ def _prepare_pipe_struct(
     op_args: list[float] = []
     op_args2: list[float] = []
     op_ptrs: list[int] = []
+    op_code_ptrs: list[int] = []
+    op_kinds: list[int] = []
 
-    def _map_col_vec(v: np.ndarray) -> Any:
+    def _map_col_vec(v: Any) -> Any:
         # `pipe` column vectors have length `col_map.ncol` (already sliced to view cols if view was sliced).
+        v_arr = np.asarray(v, dtype=np.float64)
         if col_map.has_dup:
-            arr = np.ascontiguousarray(v, dtype=np.float64)
+            arr = np.ascontiguousarray(v_arr, dtype=np.float64)
         elif col_map.col_idx_h is None:
-            arr = np.ascontiguousarray(v[src_of_stored_h], dtype=np.float64)
+            arr = np.ascontiguousarray(v_arr[src_of_stored_h], dtype=np.float64)
         else:
             G = len(src_of_stored_h)
             full_src = np.zeros(G, dtype=np.float64)
-            full_src[col_map.col_idx_h] = v
+            full_src[col_map.col_idx_h] = v_arr
             arr = np.ascontiguousarray(full_src[src_of_stored_h], dtype=np.float64)
         dev_v = backend.asarray(arr, dtype=np.float64)
         keepalive.append(dev_v)
         return dev_v
 
-    def _map_row_vec(v: np.ndarray) -> Any:
-        arr = np.ascontiguousarray(v[row_sel_h] if row_sel_h is not None else v, dtype=np.float64)
+    def _map_row_vec(v: Any) -> tuple[int, int, int]:
+        sub_v = v[row_sel_h] if row_sel_h is not None else v
+        if isinstance(sub_v, DictVec):
+            dev_b = backend.asarray(sub_v.blob, dtype=np.uint8)
+            keepalive.append(dev_b)
+            bptr = backend.ptr(dev_b)
+            return bptr + 64, bptr, 1
+        arr = np.ascontiguousarray(sub_v, dtype=np.float64)
         dev_v = backend.asarray(arr, dtype=np.float64)
         keepalive.append(dev_v)
-        return dev_v
+        return backend.ptr(dev_v), 0, 0
 
     for op in pipe.ops:
         op_codes.append(int(op.code))
@@ -205,17 +215,24 @@ def _prepare_pipe_struct(
         op_args2.append(float(op.arg2))
         if op.vec is None:
             op_ptrs.append(0)
+            op_code_ptrs.append(0)
+            op_kinds.append(0)
         elif op.code == OP_COLMUL:
             dv = _map_col_vec(op.vec)
             op_ptrs.append(backend.ptr(dv))
+            op_code_ptrs.append(0)
+            op_kinds.append(0)
         else:
-            dv = _map_row_vec(op.vec)
-            op_ptrs.append(backend.ptr(dv))
+            p_val, p_cod, k_val = _map_row_vec(op.vec)
+            op_ptrs.append(p_val)
+            op_code_ptrs.append(p_cod)
+            op_kinds.append(k_val)
 
     rp_ptr = 0
+    rp_code_ptr = 0
+    rp_kind = 0
     if pipe.r_post is not None:
-        drp = _map_row_vec(pipe.r_post)
-        rp_ptr = backend.ptr(drp)
+        rp_ptr, rp_code_ptr, rp_kind = _map_row_vec(pipe.r_post)
 
     cp_ptr = 0
     if pipe.c_post is not None:
@@ -227,7 +244,11 @@ def _prepare_pipe_struct(
         op_args=op_args,
         op_args2=op_args2,
         op_vec_ptrs=op_ptrs,
+        op_vec_code_ptrs=op_code_ptrs,
+        op_vec_kinds=op_kinds,
         r_post_ptr=rp_ptr,
+        r_post_code_ptr=rp_code_ptr,
+        r_post_kind=rp_kind,
         c_post_ptr=cp_ptr,
         eval_mode=eval_mode,
         vt=vt,

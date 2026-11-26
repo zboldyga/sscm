@@ -19,6 +19,7 @@ from ._transforms import (
     OP_COLMUL,
     OP_NAMES,
     CompositeOffset,
+    DictVec,
     GroupOffset,
     LowRankOffset,
     TransformPipeline,
@@ -219,11 +220,19 @@ def _build_diagnostics(mat: Any) -> str:
         for op in p.ops:
             nm = OP_NAMES.get(op.code, f"op{op.code}")
             if op.vec is not None:
-                op_tokens.append(f"{nm}(vec[{len(op.vec)}])")
+                if isinstance(op.vec, DictVec):
+                    op_tokens.append(f"{nm}({op.vec.summary_tag()})")
+                else:
+                    op_tokens.append(f"{nm}(vec[{len(op.vec)}])")
             else:
                 op_tokens.append(nm)
         ops_str = " -> ".join(op_tokens) if op_tokens else "identity"
-        rp_str = "None" if p.r_post is None else f"float64[{len(p.r_post)}]"
+        if p.r_post is None:
+            rp_str = "None"
+        elif isinstance(p.r_post, DictVec):
+            rp_str = p.r_post.summary_tag()
+        else:
+            rp_str = f"float64[{len(p.r_post)}]"
         cp_str = "None" if p.c_post is None else f"float64[{len(p.c_post)}]"
         if p.offset is None:
             off_str = "None"

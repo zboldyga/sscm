@@ -586,6 +586,10 @@ static void sscm_rmm_open_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     int64_t i1 = (i0 + 64 < ctx->nw) ? (i0 + 64) : ctx->nw;
     uint64_t m_or = 0ULL;
     sscm_row_lut lut = {0};
+    uint16_t blk_codes[64];
+    if (V->w1_dict && V->eval_mode == SSCM_EVAL_LUT16) {
+        sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ctx->w0 + i0, (int)(i1 - i0), blk_codes);
+    }
 
     for (int64_t i = i0; i < i1; i++) {
         int64_t ro = ctx->w0 + i;
@@ -595,6 +599,8 @@ static void sscm_rmm_open_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         m_or |= mk;
         if (!mk || V->eval_mode != SSCM_EVAL_LUT16) {
             ctx->win_w1[i] = 1.0;
+        } else if (SSCM_LIKELY(V->w1_dict != NULL)) {
+            ctx->win_w1[i] = V->w1_dict[blk_codes[i - i0]];
         } else {
             sscm_lut_init(&lut, V, ro);
             ctx->win_w1[i] = lut.w1;

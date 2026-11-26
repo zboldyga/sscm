@@ -138,9 +138,15 @@ static inline int sscm_row_is_strictly_nonzero_ex(
 ) {
     if (!M || !M->active) return 0;
     if (V->eval_mode == SSCM_EVAL_RAW) return 1;
-    if (V->r_post && !(V->r_post[ro] != 0.0 && isfinite(V->r_post[ro]))) return 0;
+    if (V->r_post) {
+        double rp = sscm_rpost_at(V, ro);
+        if (!(rp != 0.0 && isfinite(rp))) return 0;
+    }
     for (int32_t i = 0; i < V->nops; i++) {
-        if (V->op_codes[i] == SSCM_OP_ROWMUL && !(V->op_vecs[i][ro] > 0.0 && isfinite(V->op_vecs[i][ro]))) return 0;
+        if (V->op_codes[i] == SSCM_OP_ROWMUL) {
+            double rv = sscm_op_rvec_at(V, i, ro);
+            if (!(rv > 0.0 && isfinite(rv))) return 0;
+        }
     }
     if (!M->has_col_dep) {
         return sscm_lut_eval_row(lut, V, 1u) != 0.0;
@@ -151,7 +157,7 @@ static inline int sscm_row_is_strictly_nonzero_ex(
         int32_t code = V->op_codes[i];
         double a = V->op_args[i];
         switch (code) {
-        case SSCM_OP_ROWMUL: v *= V->op_vecs[i][ro]; break;
+        case SSCM_OP_ROWMUL: v *= sscm_op_rvec_at(V, i, ro); break;
         case SSCM_OP_COLMUL: v *= M->col_min[i]; break;
         case SSCM_OP_MUL:    v *= a; break;
         case SSCM_OP_LOG1P:
@@ -171,7 +177,7 @@ static inline int sscm_row_is_strictly_nonzero_ex(
         default: return 0;
         }
     }
-    if (V->r_post) v *= fabs(V->r_post[ro]);
+    if (V->r_post) v *= fabs(sscm_rpost_at(V, ro));
     if (V->c_post) v *= M->c_post_min;
     double vf = sscm_finish_vt(V, v);
     return (vf != 0.0) && isfinite(vf);
@@ -204,9 +210,9 @@ static inline int sscm_is_pos_monotone_chain(const sscm_view *V) {
 }
 
 static inline int sscm_row_is_strictly_nonzero(const sscm_view *V, sscm_row_lut *lut, int64_t ro) {
-    if (V->r_post && !(V->r_post[ro] != 0.0)) return 0;
+    if (V->r_post && !(sscm_rpost_at(V, ro) != 0.0)) return 0;
     for (int32_t i = 0; i < V->nops; i++) {
-        if (V->op_codes[i] == SSCM_OP_ROWMUL && !(V->op_vecs[i][ro] > 0.0)) return 0;
+        if (V->op_codes[i] == SSCM_OP_ROWMUL && !(sscm_op_rvec_at(V, i, ro) > 0.0)) return 0;
     }
     return sscm_lut_eval_row(lut, V, 1u) != 0.0;
 }

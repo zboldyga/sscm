@@ -40,11 +40,15 @@ from ._transforms import (
     NAME_TO_OP,
     OP_NAMES,
     CompositeOffset,
+    DictVec,
     GroupOffset,
     LowRankOffset,
     NonzeroOp,
     OffsetTerm,
+    RowVec,
     TransformPipeline,
+    _make_row_vec,
+    _ro_f64,
 )
 from ._writer import compact_store_subset, encode_csr_chunks
 
@@ -200,6 +204,10 @@ def _read_zarr_store(grp: Any, *, verify_checksum: bool = True) -> Store:
 # ---------------------------------------------------------------------------
 
 
+_DICT_VEC_ENCODING = "svec_dac_v1"
+_DICT_VEC_MAGIC = b"SSCMSV01"
+
+
 def _write_array(grp: Any, name: str, arr: np.ndarray) -> None:
     a = np.ascontiguousarray(arr)
     if name in grp:
@@ -219,8 +227,338 @@ def _write_array(grp: Any, name: str, arr: np.ndarray) -> None:
         grp.create_dataset(name, data=a)
 
 
-def _read_array(grp: Any, name: str) -> np.ndarray:
-    return np.asarray(grp[name][...])
+def _read_array(grp: Any, name: str, *, row_sel: np.ndarray | slice | None = None) -> np.ndarray:
+    ds = grp[name]
+    if row_sel is None or len(ds.shape) == 0:
+        return np.asarray(ds[...])
+    if isinstance(row_sel, slice):
+        return np.asarray(ds[row_sel])
+
+    r_arr = np.asarray(row_sel, dtype=np.int64)
+    m_out = len(r_arr)
+    n_tot = int(ds.shape[0])
+    if m_out == 0:
+        return np.zeros((0, *ds.shape[1:]), dtype=ds.dtype)
+    if n_tot <= 4096 or m_out * 16 >= n_tot:
+        return np.asarray(ds[...])[r_arr]
+
+    # Coalesce nearby row indices (`gap <= 512`) so selective `read_rows` never reads an entire N-row array!
+    u_idx, inv_idx = np.unique(r_arr, return_inverse=True)
+    spans: list[tuple[int, int, int, int]] = []
+    cur_lo = int(u_idx[0])
+    cur_hi = cur_lo + 1
+    u_lo = 0
+    for ui in range(1, len(u_idx)):
+        ri = int(u_idx[ui])
+        if ri - cur_hi <= 512:
+            cur_hi = ri + 1
+        else:
+            spans.append((cur_lo, cur_hi, u_lo, ui))
+            cur_lo, cur_hi, u_lo = ri, ri + 1, ui
+    spans.append((cur_lo, cur_hi, u_lo, len(u_idx)))
+
+    u_vals = np.empty((len(u_idx), *ds.shape[1:]), dtype=ds.dtype)
+    for slo, shi, ulo, uhi in spans:
+        blk = np.asarray(ds[slo:shi])
+        u_vals[ulo:uhi] = blk[u_idx[ulo:uhi] - slo]
+    return u_vals[inv_idx]
+
+
+def _write_row_vec(grp: Any, name: str, vec: RowVec) -> None:
+    v = vec if isinstance(vec, DictVec) else _make_row_vec(vec)
+    if not isinstance(v, DictVec):
+        _write_array(grp, name, v)
+        return
+
+    # Unified succinct representation: write `v.blob` directly with ZERO CPU packing!
+    if _is_zarr_group(grp):
+        _zarr_create_u8_1d(grp, name, memoryview(v.blob), chunk_len=_ZARR_CHUNK_BYTES)
+        grp[name].attrs["sscm_vec_encoding"] = _DICT_VEC_ENCODING
+    else:
+        if name in grp:
+            del grp[name]
+        ds = grp.create_dataset(name, data=v.blob)
+        ds.attrs["sscm_vec_encoding"] = _DICT_VEC_ENCODING
+
+
+def _swar_esc_mask_np(w: np.ndarray, b_sh: int) -> np.ndarray:
+    if b_sh == 0:
+        return w
+    if b_sh == 1:
+        return w & (w >> np.uint64(1)) & np.uint64(0x5555555555555555)
+    if b_sh == 2:
+        t = w & (w >> np.uint64(1))
+        return t & (t >> np.uint64(2)) & np.uint64(0x1111111111111111)
+    t = w & (w >> np.uint64(1))
+    t = t & (t >> np.uint64(2))
+    return t & (t >> np.uint64(4)) & np.uint64(0x0101010101010101)
+
+
+def _popcount64_np(x: np.ndarray) -> np.ndarray:
+    v = x - ((x >> np.uint64(1)) & np.uint64(0x5555555555555555))
+    v = (v & np.uint64(0x3333333333333333)) + ((v >> np.uint64(2)) & np.uint64(0x3333333333333333))
+    v = (v + (v >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
+    return ((v * np.uint64(0x0101010101010101)) >> np.uint64(56)).astype(np.uint64)
+
+
+def _read_bytes_at_offsets(
+    ds: Any, is_zarr: bool, prefix: np.ndarray, byte_offs: np.ndarray, elem_width: int, max_gap_bytes: int
+) -> np.ndarray:
+    """Coalesce sorted byte intervals `[off, off + elem_width)` (`elem_width` in `{4, 8}`) and return `<u4`/`<u8`."""
+    dt = "<u4" if elem_width == 4 else "<u8"
+    if len(byte_offs) == 0:
+        return np.empty(0, dtype=dt)
+    u_off, inv = np.unique(byte_offs.astype(np.int64), return_inverse=True)
+    probe_n = len(prefix)
+    if int(u_off[-1]) + elem_width <= probe_n:
+        pmv = memoryview(prefix)
+        out_u = np.array([int.from_bytes(pmv[int(o) : int(o) + elem_width], "little") for o in u_off], dtype=dt)
+        return out_u[inv]
+
+    spans: list[tuple[int, int, int, int]] = []
+    cur_lo = int(u_off[0])
+    cur_hi = cur_lo + elem_width
+    u_lo = 0
+    for ui in range(1, len(u_off)):
+        o_i = int(u_off[ui])
+        e_i = o_i + elem_width
+        if o_i - cur_hi <= max_gap_bytes and (e_i - cur_lo) <= _PREAD_PIECE_BYTES:
+            cur_hi = e_i
+        else:
+            spans.append((cur_lo, cur_hi, u_lo, ui))
+            cur_lo, cur_hi, u_lo = o_i, e_i, ui
+    spans.append((cur_lo, cur_hi, u_lo, len(u_off)))
+
+    h5_bufs = None if is_zarr else read_h5_coalesced_spans(ds, [(blo, bhi) for blo, bhi, _, _ in spans])
+    s_bufs: list[bytes | np.ndarray] = (
+        list(h5_bufs) if h5_bufs is not None else [np.asarray(ds[blo:bhi], dtype=np.uint8) for blo, bhi, _, _ in spans]
+    )
+    out_u = np.empty(len(u_off), dtype=dt)
+    for si, (blo, _, ulo, uhi) in enumerate(spans):
+        bmv = memoryview(s_bufs[si])
+        local_offs = u_off[ulo:uhi] - blo
+        for k_i, lo_k in enumerate(local_offs):
+            out_u[ulo + k_i] = int.from_bytes(bmv[int(lo_k) : int(lo_k) + elem_width], "little")
+    return out_u[inv]
+
+
+def _read_fixed_codes(
+    ds: Any, is_zarr: bool, prefix: np.ndarray, sec_off: int, idx: np.ndarray, k: int, max_gap_bytes: int
+) -> np.ndarray:
+    if len(idx) == 0:
+        return np.empty(0, dtype=np.uint32)
+    pos = idx.astype(np.uint64) * np.uint64(k)
+    boff = np.int64(sec_off) + (pos >> np.uint64(3)).astype(np.int64)
+    raw32 = _read_bytes_at_offsets(ds, is_zarr, prefix, boff, 4, max_gap_bytes)
+    sh = (pos & np.uint64(7)).astype(np.uint32)
+    return (raw32 >> sh) & np.uint32((1 << k) - 1)
+
+
+def _read_row_vec(
+    grp: Any, name: str, *, row_sel: np.ndarray | slice | None = None, max_gap_bytes: int = 65536
+) -> RowVec:
+    ds = grp[name]
+    if str(ds.attrs.get("sscm_vec_encoding", "")) != _DICT_VEC_ENCODING:
+        arr = _read_array(grp, name, row_sel=row_sel)
+        return _make_row_vec(arr) if row_sel is None else _ro_f64(arr)
+
+    total_len = int(ds.shape[0])
+    if total_len < 136:
+        raise CorruptFormatError(f"Truncated SSCMSV01 dataset ({total_len} bytes)")
+
+    is_zarr = _is_zarr_group(grp)
+    nt = get_num_threads()
+
+    if row_sel is None or total_len <= 131072:
+        if is_zarr:
+            chunk_len = int(ds.chunks[0]) if getattr(ds, "chunks", None) else _ZARR_CHUNK_BYTES
+            chunk_len = max(chunk_len, 64 << 10)
+            z_spans = [(lo, min(lo + chunk_len, total_len)) for lo in range(0, total_len, chunk_len)]
+            z_nt = min(16, nt, len(z_spans))
+            if z_nt <= 1:
+                blob = np.asarray(ds[:], dtype=np.uint8)
+            else:
+                blob = np.empty(total_len, dtype=np.uint8)
+
+                def _load_z(sp_pair: tuple[int, int]) -> None:
+                    lo, hi = sp_pair
+                    blob[lo:hi] = ds[lo:hi]
+
+                with ThreadPoolExecutor(max_workers=z_nt) as ex:
+                    list(ex.map(_load_z, z_spans))
+        else:
+            blob = read_h5_into_padded_u8(ds, 0, min_bytes=_PREAD_MIN_BYTES)
+
+        M.svec_validate(blob)
+        dv = DictVec(blob, _trusted=True)
+        return dv if row_sel is None else dv[row_sel]
+
+    # Selective row read on large (>128 KB) SSCMSV01 blob: fetch header + dict + touched O(1) bit/rank spans only!
+    probe_n = min(total_len, 8192)
+    prefix = np.empty(probe_n, dtype=np.uint8)
+    if not is_zarr and read_h5_contiguous_slice_into(ds, 0, probe_n, prefix, min_bytes=0):
+        pass
+    else:
+        prefix[:] = ds[:probe_n]
+
+    hdr = memoryview(prefix)[:64]
+    if bytes(hdr[:8]) != _DICT_VEC_MAGIC:
+        raise CorruptFormatError("Invalid SSCMSV01 header magic")
+    N = int.from_bytes(hdr[8:16], "little")
+    U = int.from_bytes(hdr[16:20], "little")
+    mode = int(hdr[20])
+    b0 = int(hdr[21])
+    b1 = int(hdr[22])
+    b2 = int(hdr[23])
+    n1 = int.from_bytes(hdr[24:32], "little")
+    n2 = int.from_bytes(hdr[32:40], "little")
+    l0_off = int.from_bytes(hdr[40:48], "little")
+    rk0_off = int.from_bytes(hdr[48:56], "little")
+    l1_off = int.from_bytes(hdr[56:64], "little")
+    if N > (1 << 48) or U < 1 or U > 65536 or l0_off != 64 + U * 8:
+        raise CorruptFormatError("Corrupt SSCMSV01 header layout")
+
+    if mode == 0:
+        if U != 1 or b0 != 0 or b1 != 0 or b2 != 0 or n1 != 0 or n2 != 0:
+            raise CorruptFormatError("Corrupt SSCMSV01 CONST header")
+        exp_rk0, exp_l1, exp_tot = l0_off, l0_off, l0_off + 64
+    elif mode == 1:
+        if not (1 <= b0 <= 16) or b1 != 0 or b2 != 0 or n1 != 0 or n2 != 0:
+            raise CorruptFormatError("Corrupt SSCMSV01 FIXED header")
+        bw0 = 0 if N == 0 else ((N * b0 + 63) >> 6)
+        exp_rk0 = l0_off + bw0 * 8
+        exp_l1 = exp_rk0
+        exp_tot = exp_l1 + 64
+    elif mode == 2:
+        if b0 not in (1, 2, 4, 8) or not (1 <= b1 <= 16) or b2 != 0 or n1 > N or n2 != 0 or N > 0xFFFFFFFF:
+            raise CorruptFormatError("Corrupt SSCMSV01 DAC2 header")
+        bw0 = 0 if N == 0 else ((N * b0 + 63) >> 6)
+        rkw0 = (bw0 + 3) >> 2
+        bw1 = 0 if n1 == 0 else ((n1 * b1 + 63) >> 6)
+        exp_rk0 = l0_off + bw0 * 8
+        exp_l1 = exp_rk0 + rkw0 * 8
+        exp_tot = exp_l1 + bw1 * 8 + 64
+    elif mode == 3:
+        if (
+            b0 not in (1, 2, 4)
+            or b1 not in (1, 2, 4, 8)
+            or not (1 <= b2 <= 16)
+            or n1 > N
+            or n2 > n1
+            or N > 0xFFFFFFFF
+        ):
+            raise CorruptFormatError("Corrupt SSCMSV01 DAC3 header")
+        bw0 = 0 if N == 0 else ((N * b0 + 63) >> 6)
+        rkw0 = (bw0 + 3) >> 2
+        bw1 = 0 if n1 == 0 else ((n1 * b1 + 63) >> 6)
+        rkw1 = (bw1 + 3) >> 2
+        bw2 = 0 if n2 == 0 else ((n2 * b2 + 63) >> 6)
+        exp_rk0 = l0_off + bw0 * 8
+        exp_l1 = exp_rk0 + rkw0 * 8
+        exp_tot = exp_l1 + bw1 * 8 + rkw1 * 8 + bw2 * 8 + 64
+    else:
+        raise CorruptFormatError(f"Unknown SSCMSV01 mode={mode}")
+
+    if rk0_off != exp_rk0 or l1_off != exp_l1 or total_len != exp_tot:
+        raise CorruptFormatError("Corrupt SSCMSV01 section offsets or length")
+
+    if isinstance(row_sel, slice):
+        s_start, s_stop, s_step = row_sel.indices(N)
+        r_arr = np.arange(s_start, s_stop, s_step, dtype=np.int64)
+    else:
+        r_arr = np.asarray(row_sel, dtype=np.int64)
+        if len(r_arr) > 0:
+            r_arr = np.where(r_arr < 0, r_arr + N, r_arr)
+            if int(r_arr.min()) < 0 or int(r_arr.max()) >= N:
+                raise IndexError("row_sel index out of bounds for SSCMSV01 vector")
+    m_out = len(r_arr)
+    if m_out == 0:
+        return _ro_f64(np.zeros(0, dtype=np.float64))
+
+    if l0_off <= probe_n:
+        dict_bytes = prefix[64:l0_off]
+    else:
+        dict_bytes = np.empty(U * 8, dtype=np.uint8)
+        got = probe_n - 64
+        dict_bytes[:got] = prefix[64:probe_n]
+        if not is_zarr and read_h5_contiguous_slice_into(ds, probe_n, l0_off, dict_bytes[got:], min_bytes=0):
+            pass
+        else:
+            dict_bytes[got:] = ds[probe_n:l0_off]
+
+    if mode == 0:
+        codes_u16 = np.zeros(m_out, dtype=np.uint16)
+    elif mode == 1:
+        codes_u16 = _read_fixed_codes(ds, is_zarr, prefix, l0_off, r_arr, b0, max_gap_bytes).astype(np.uint16)
+    else:
+        b0_sh = {1: 0, 2: 1, 4: 2, 8: 3}[b0]
+        w0_sh = 6 - b0_sh
+        esc0 = np.uint64((1 << b0) - 1)
+        ru = r_arr.astype(np.uint64)
+        wi0 = ru >> np.uint64(w0_sh)
+        lane_sh0 = (ru & np.uint64((1 << w0_sh) - 1)) << np.uint64(b0_sh)
+        w0 = _read_bytes_at_offsets(ds, is_zarr, prefix, np.int64(l0_off) + (wi0 << np.uint64(3)).astype(np.int64), 8, max_gap_bytes)
+        v0 = (w0 >> lane_sh0) & esc0
+        codes_u32 = v0.astype(np.uint32)
+
+        esc_pos0 = np.flatnonzero(v0 == esc0)
+        if len(esc_pos0) > 0:
+            wi0_e = wi0[esc_pos0]
+            w0_e = w0[esc_pos0]
+            lsh0_e = lane_sh0[esc_pos0]
+            rke0 = _read_bytes_at_offsets(
+                ds, is_zarr, prefix, np.int64(rk0_off) + ((wi0_e >> np.uint64(2)) << np.uint64(3)).astype(np.int64), 8, max_gap_bytes
+            )
+            sub_sh0 = np.uint64(32) + ((wi0_e & np.uint64(3)) << np.uint64(3))
+            base0 = (rke0 & np.uint64(0xFFFFFFFF)) + ((rke0 >> sub_sh0) & np.uint64(0xFF))
+            low_m0 = (np.uint64(1) << lsh0_e) - np.uint64(1)
+            idx1 = base0 + _popcount64_np(_swar_esc_mask_np(w0_e, b0_sh) & low_m0)
+            if int(idx1.max()) >= n1:
+                raise CorruptFormatError("Corrupt SSCMSV01 Level-1 escape index")
+
+            if mode == 2:
+                c1 = np.uint32(esc0) + _read_fixed_codes(ds, is_zarr, prefix, l1_off, idx1, b1, max_gap_bytes)
+                codes_u32[esc_pos0] = c1
+            else:
+                b1_sh = {1: 0, 2: 1, 4: 2, 8: 3}[b1]
+                w1_sh = 6 - b1_sh
+                esc1 = np.uint64((1 << b1) - 1)
+                bw1 = 0 if n1 == 0 else ((n1 * b1 + 63) >> 6)
+                rkw1 = (bw1 + 3) >> 2
+                rk1_off = l1_off + bw1 * 8
+                l2_off = rk1_off + rkw1 * 8
+
+                wi1 = idx1 >> np.uint64(w1_sh)
+                lane_sh1 = (idx1 & np.uint64((1 << w1_sh) - 1)) << np.uint64(b1_sh)
+                w1 = _read_bytes_at_offsets(
+                    ds, is_zarr, prefix, np.int64(l1_off) + (wi1 << np.uint64(3)).astype(np.int64), 8, max_gap_bytes
+                )
+                v1 = (w1 >> lane_sh1) & esc1
+                c1 = np.uint32(esc0) + v1.astype(np.uint32)
+
+                esc_pos1 = np.flatnonzero(v1 == esc1)
+                if len(esc_pos1) > 0:
+                    wi1_e = wi1[esc_pos1]
+                    w1_e = w1[esc_pos1]
+                    lsh1_e = lane_sh1[esc_pos1]
+                    rke1 = _read_bytes_at_offsets(
+                        ds, is_zarr, prefix, np.int64(rk1_off) + ((wi1_e >> np.uint64(2)) << np.uint64(3)).astype(np.int64), 8, max_gap_bytes
+                    )
+                    sub_sh1 = np.uint64(32) + ((wi1_e & np.uint64(3)) << np.uint64(3))
+                    base1 = (rke1 & np.uint64(0xFFFFFFFF)) + ((rke1 >> sub_sh1) & np.uint64(0xFF))
+                    low_m1 = (np.uint64(1) << lsh1_e) - np.uint64(1)
+                    idx2 = base1 + _popcount64_np(_swar_esc_mask_np(w1_e, b1_sh) & low_m1)
+                    if len(idx2) > 0 and int(idx2.max()) >= n2:
+                        raise CorruptFormatError("Corrupt SSCMSV01 Level-2 escape index")
+                    c2 = np.uint32(esc0 + esc1) + _read_fixed_codes(ds, is_zarr, prefix, l2_off, idx2, b2, max_gap_bytes)
+                    c1[esc_pos1] = c2
+                codes_u32[esc_pos0] = c1
+        codes_u16 = np.where(codes_u32 < U, codes_u32, 0).astype(np.uint16)
+
+    is_svec, sb = M.svec_wrap_codes(dict_bytes, int(U), np.ascontiguousarray(codes_u16, dtype=np.uint16))
+    if is_svec:
+        return DictVec(np.frombuffer(sb, dtype=np.uint8), _trusted=True)
+    return _ro_f64(np.frombuffer(sb, dtype=np.float64))
 
 
 def _create_subgroup(grp: Any, name: str) -> Any:
@@ -240,7 +578,7 @@ def _write_offset(grp: Any, off: OffsetTerm) -> None:
         _write_array(grp, "table", off.table)
         grp.attrs["has_row_scale"] = bool(off.row_scale is not None)
         if off.row_scale is not None:
-            _write_array(grp, "row_scale", off.row_scale)
+            _write_row_vec(grp, "row_scale", off.row_scale)
     else:
         grp.attrs["offset_kind"] = "composite"
         grp.attrs["n_terms"] = int(len(off.terms))
@@ -249,18 +587,22 @@ def _write_offset(grp: Any, off: OffsetTerm) -> None:
             _write_offset(sub, t)
 
 
-def _read_offset(grp: Any) -> OffsetTerm:
+def _read_offset(grp: Any, *, row_sel: np.ndarray | slice | None = None, max_gap_bytes: int = 65536) -> OffsetTerm:
     kind = str(grp.attrs["offset_kind"])
     if kind == "low_rank":
-        return LowRankOffset(_read_array(grp, "u"), _read_array(grp, "v"))
+        return LowRankOffset(_read_array(grp, "u", row_sel=row_sel), _read_array(grp, "v"))
     if kind == "group":
-        gid = _read_array(grp, "group_id")
+        gid = _read_array(grp, "group_id", row_sel=row_sel)
         tab = _read_array(grp, "table")
-        rs = _read_array(grp, "row_scale") if bool(grp.attrs.get("has_row_scale", False)) else None
+        rs = (
+            _read_row_vec(grp, "row_scale", row_sel=row_sel, max_gap_bytes=max_gap_bytes)
+            if bool(grp.attrs.get("has_row_scale", False))
+            else None
+        )
         return GroupOffset(gid, tab, rs)
     if kind == "composite":
         n_terms = int(grp.attrs["n_terms"])
-        terms = tuple(_read_offset(grp[f"term_{i}"]) for i in range(n_terms))
+        terms = tuple(_read_offset(grp[f"term_{i}"], row_sel=row_sel, max_gap_bytes=max_gap_bytes) for i in range(n_terms))
         return CompositeOffset(terms)  # type: ignore[arg-type]
     raise CorruptFormatError(f"Unknown serialized SSCM offset_kind={kind!r}")
 
@@ -275,11 +617,14 @@ def _write_single_pipeline(grp: Any, pipe: TransformPipeline) -> None:
         _write_array(grp, "op_args2", np.array([op.arg2 for op in pipe.ops], dtype=np.float64))
         for i, op in enumerate(pipe.ops):
             if op.vec is not None:
-                _write_array(grp, f"op_vec_{i}", op.vec)
+                if op.code == M.OP_COLMUL:
+                    _write_array(grp, f"op_vec_{i}", np.asarray(op.vec, dtype=np.float64))
+                else:
+                    _write_row_vec(grp, f"op_vec_{i}", op.vec)
 
     grp.attrs["has_r_post"] = bool(pipe.r_post is not None)
     if pipe.r_post is not None:
-        _write_array(grp, "r_post", pipe.r_post)
+        _write_row_vec(grp, "r_post", pipe.r_post)
 
     grp.attrs["has_c_post"] = bool(pipe.c_post is not None)
     if pipe.c_post is not None:
@@ -291,7 +636,9 @@ def _write_single_pipeline(grp: Any, pipe: TransformPipeline) -> None:
         _write_offset(off_grp, pipe.offset)
 
 
-def _read_single_pipeline(grp: Any, *, row_sel: np.ndarray | slice | None = None) -> TransformPipeline:
+def _read_single_pipeline(
+    grp: Any, *, row_sel: np.ndarray | slice | None = None, max_gap_bytes: int = 65536
+) -> TransformPipeline:
     dt = np.dtype(str(grp.attrs["dtype"]))
     n_ops = int(grp.attrs.get("n_ops", 0))
     ops: list[NonzeroOp] = []
@@ -305,26 +652,27 @@ def _read_single_pipeline(grp: Any, *, row_sel: np.ndarray | slice | None = None
                 raise CorruptFormatError(f"Unknown serialized SSCM op name {nm!r}")
             code = NAME_TO_OP[nm]
             vec_key = f"op_vec_{i}"
-            vec = None
+            vec: RowVec | None = None
             if vec_key in grp:
-                vec = _read_array(grp, vec_key)
-                if row_sel is not None and code != M.OP_COLMUL:
-                    vec = vec[row_sel]
+                if code == M.OP_COLMUL:
+                    vec = _read_array(grp, vec_key)
+                else:
+                    vec = _read_row_vec(grp, vec_key, row_sel=row_sel, max_gap_bytes=max_gap_bytes)
             ops.append(NonzeroOp(code, float(op_args[i]), float(op_args2[i]), vec))
 
-    r_post = None
-    if bool(grp.attrs.get("has_r_post", False)):
-        r_post = _read_array(grp, "r_post")
-        if row_sel is not None:
-            r_post = r_post[row_sel]
+    r_post = (
+        _read_row_vec(grp, "r_post", row_sel=row_sel, max_gap_bytes=max_gap_bytes)
+        if bool(grp.attrs.get("has_r_post", False))
+        else None
+    )
 
     c_post = _read_array(grp, "c_post") if bool(grp.attrs.get("has_c_post", False)) else None
 
-    offset = None
-    if bool(grp.attrs.get("has_offset", False)):
-        offset = _read_offset(grp["offset"])
-        if row_sel is not None:
-            offset = offset.slice(row_sel, None)
+    offset = (
+        _read_offset(grp["offset"], row_sel=row_sel, max_gap_bytes=max_gap_bytes)
+        if bool(grp.attrs.get("has_offset", False))
+        else None
+    )
 
     return TransformPipeline(tuple(ops), r_post, c_post, offset, dt)
 
@@ -1162,36 +1510,36 @@ def read_rows(
     p_grp = grp["pipeline"]
     n_pipes = int(p_grp.attrs.get("n_pipes", 1))
     if n_pipes == 1:
-        pipe = _read_single_pipeline(p_grp, row_sel=row_sel_obj)
+        pipe = _read_single_pipeline(p_grp, row_sel=row_sel_obj, max_gap_bytes=max_gap_bytes)
         return SSCMMatrix._from_parts(sub_store, pipe)
 
-    # Multi-pipeline selective row slicing
+    # Multi-pipeline selective row slicing (reads ONLY active pipelines and their touched row blocks!)
     por_full = _read_array(p_grp, "pipe_of_row").astype(np.int32, copy=False)
-    full_pipes = []
-    f_rows_full = []
-    loc_full = np.empty(len(por_full), dtype=np.int64)
-    for pid in range(n_pipes):
-        sub_p = p_grp[f"pipe_{pid}"]
-        full_pipes.append(_read_single_pipeline(sub_p))
-        fr = _read_array(sub_p, "formula_rows").astype(np.int64, copy=False)
-        loc_full[fr] = np.arange(len(fr), dtype=np.int64)
-        f_rows_full.append(fr)
-
-    # Slice the multi-pipeline metadata to `r_norm` while keeping `sub_store` (`0..M_out-1`)!
-    offsets = np.empty(n_pipes + 1, dtype=np.int64)
-    grouped_rows = np.empty(M_out, dtype=np.int64)
-    orig_pos = np.empty(M_out, dtype=np.int64)
     if M_out == 0:
-        return SSCMMatrix._from_parts(sub_store, full_pipes[0].slice_pipeline(np.zeros(0, dtype=np.int64), None))
+        p0_empty = _read_single_pipeline(
+            p_grp["pipe_0"], row_sel=np.zeros(0, dtype=np.int64), max_gap_bytes=max_gap_bytes
+        )
+        return SSCMMatrix._from_parts(sub_store, p0_empty)
 
     if r_norm is None:
         assert isinstance(row_sel_obj, slice)
         r_norm = np.arange(row_sel_obj.start, row_sel_obj.stop, dtype=np.int64)
+
+    offsets = np.empty(n_pipes + 1, dtype=np.int64)
+    grouped_rows = np.empty(M_out, dtype=np.int64)
+    orig_pos = np.empty(M_out, dtype=np.int64)
     M.bucket_rows_by_pipe(por_full, r_norm, n_pipes, offsets, grouped_rows, orig_pos)
     active = [p for p in range(n_pipes) if offsets[p + 1] > offsets[p]]
+
+    def _map_local_rows(pid: int, rows_in_full: np.ndarray) -> np.ndarray:
+        fr = _read_array(p_grp[f"pipe_{pid}"], "formula_rows").astype(np.int64, copy=False)
+        return np.searchsorted(fr, rows_in_full).astype(np.int64, copy=False)
+
     if len(active) == 1:
         p0 = active[0]
-        return SSCMMatrix._from_parts(sub_store, full_pipes[p0].slice_pipeline(loc_full[r_norm], None))
+        loc_sel = _map_local_rows(p0, r_norm)
+        pipe_s = _read_single_pipeline(p_grp[f"pipe_{p0}"], row_sel=loc_sel, max_gap_bytes=max_gap_bytes)
+        return SSCMMatrix._from_parts(sub_store, pipe_s)
 
     new_por = np.empty(M_out, dtype=np.int32)
     new_loc = np.empty(M_out, dtype=np.int64)
@@ -1204,7 +1552,8 @@ def read_rows(
         o_p.setflags(write=False)
         new_por[o_p] = new_pid
         new_loc[o_p] = np.arange(hi - lo, dtype=np.int64)
-        new_pipes.append(full_pipes[old_pid].slice_pipeline(loc_full[g_r], None))
+        loc_sel = _map_local_rows(old_pid, g_r)
+        new_pipes.append(_read_single_pipeline(p_grp[f"pipe_{old_pid}"], row_sel=loc_sel, max_gap_bytes=max_gap_bytes))
         new_f_rows.append(o_p)
     new_por.setflags(write=False)
     new_loc.setflags(write=False)

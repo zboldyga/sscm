@@ -137,19 +137,24 @@ SSCM_DEV sscm_lane_mask_t sscm_lane_lt_mask(int lane) {
 #define SSCM_LN2      0.693147180559945309417232121458176568
 #define SSCM_LN10     2.302585092994045684017991454684364208
 
-/* Fixed 928-byte POD pipeline descriptor matching `SSCM_MAX_OPS = 32` across CPU & GPU. */
+/* Fixed 1232-byte POD pipeline descriptor matching `SSCM_MAX_OPS = 32` across CPU & GPU. */
 #define SSCM_GPU_MAX_OPS 32
 struct SSCMGpuPipe {
-    double op_args[SSCM_GPU_MAX_OPS];   /*   0..255 */
-    double op_args2[SSCM_GPU_MAX_OPS];  /* 256..511 */
-    u64    op_vecs[SSCM_GPU_MAX_OPS];   /* 512..767 : `const double*` pointers (0 if NULL) */
-    u64    r_post;                      /* 768..775 : `const double*` pointer (0 if NULL) */
-    u64    c_post_st;                   /* 776..783 : `const double*` pointer (stored col when !has_dup, else out col) */
-    i32    op_codes[SSCM_GPU_MAX_OPS];  /* 784..911 */
-    i32    nops;                        /* 912..915 */
-    i32    eval_mode;                   /* 916..919 */
-    i32    vt;                          /* 920..923 */
-    i32    per_slot_row;                /* 924..927 : 1 -> index row vectors by `slot`, 0 -> index by `row` */
+    double op_args[SSCM_GPU_MAX_OPS];      /*    0..255  */
+    double op_args2[SSCM_GPU_MAX_OPS];     /*  256..511  */
+    u64    op_vecs[SSCM_GPU_MAX_OPS];      /*  512..767  : `const double*` raw vec or dict[U] (0 if NULL) */
+    u64    r_post;                         /*  768..775  : `const double*` raw vec or dict[U] (0 if NULL) */
+    u64    c_post_st;                      /*  776..783  : `const double*` (stored col when !has_dup, else out col) */
+    i32    op_codes[SSCM_GPU_MAX_OPS];     /*  784..911  */
+    i32    nops;                           /*  912..915  */
+    i32    eval_mode;                      /*  916..919  */
+    i32    vt;                             /*  920..923  */
+    i32    per_slot_row;                   /*  924..927  : 1 -> index row vectors by `slot`, 0 -> index by `row` */
+    u64    op_vec_codes[SSCM_GPU_MAX_OPS]; /*  928..1183 : `const u8*` / `const u16*` codes ptr when kind != 0 */
+    u64    r_post_codes;                   /* 1184..1191 : `const u8*` / `const u16*` codes ptr when r_post_kind != 0 */
+    u8     op_vec_kinds[SSCM_GPU_MAX_OPS]; /* 1192..1223 : 0=raw f64, 1=u8 dict, 2=u16 dict */
+    u8     r_post_kind;                    /* 1224       : 0=raw f64, 1=u8 dict, 2=u16 dict */
+    u8     _pad[7];                        /* 1225..1231 : 8-byte struct alignment */
 };
 
 /* ============================================================================
@@ -312,6 +317,117 @@ SSCM_DEV double gpu_finish_vt(i32 vt, double v) {
     return (v == 0.0) ? 0.0 : v;
 }
 
+SSCM_DEV u64 gpu_load_u64_le(const u8* p) {
+    u64 v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+SSCM_DEV u32 gpu_load_u32_le(const u8* p) {
+    u32 v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+SSCM_DEV u16 gpu_load_u16_le(const u8* p) {
+    u16 v;
+    memcpy(&v, p, 2);
+    return v;
+}
+
+SSCM_DEV u64 gpu_swar_esc_mask(u64 w, unsigned b_sh) {
+    if (b_sh == 0u) return w;
+    if (b_sh == 1u) return w & (w >> 1) & 0x5555555555555555ULL;
+    if (b_sh == 2u) {
+        u64 t = w & (w >> 1);
+        return t & (t >> 2) & 0x1111111111111111ULL;
+    }
+    u64 t = w & (w >> 1);
+    t &= (t >> 2);
+    return t & (t >> 4) & 0x0101010101010101ULL;
+}
+
+SSCM_DEV u32 gpu_svec_fixed_get(const u8* base, u64 idx, unsigned k) {
+    if (k == 8u) return (u32)base[idx];
+    if (k == 16u) return (u32)gpu_load_u16_le(base + (idx << 1));
+    u64 pos = idx * (u64)k;
+    u32 raw = gpu_load_u32_le(base + (pos >> 3));
+    return (raw >> (pos & 7u)) & ((1u << k) - 1u);
+}
+
+SSCM_DEV u32 gpu_svec_get(const u8* __restrict__ blob, i64 ro) {
+    const u32 n_dict = gpu_load_u32_le(blob + 16u);
+    const u8 mode = blob[20u];
+    if (mode == 0u) return 0u;
+    const u8 b0 = blob[21u];
+    const u64 l0_off = gpu_load_u64_le(blob + 40u);
+    const u8* l0 = blob + l0_off;
+    if (mode == 1u) {
+        u32 c = gpu_svec_fixed_get(l0, (u64)ro, b0);
+        return (c < n_dict) ? c : 0u;
+    }
+    const unsigned b0_sh = (b0 == 1u) ? 0u : ((b0 == 2u) ? 1u : ((b0 == 4u) ? 2u : 3u));
+    const unsigned w0_sh = 6u - b0_sh;
+    const u32 esc0 = (1u << b0) - 1u;
+    const u64 wi0 = (u64)ro >> w0_sh;
+    const unsigned lane_sh0 = (unsigned)(((u64)ro & ((1ull << w0_sh) - 1ull)) << b0_sh);
+    const u64 w0 = gpu_load_u64_le(l0 + (wi0 << 3));
+    const u32 v0 = (u32)(w0 >> lane_sh0) & esc0;
+    if (v0 < esc0) return (v0 < n_dict) ? v0 : 0u;
+
+    const u8 b1 = blob[22u];
+    const u64 n1 = gpu_load_u64_le(blob + 24u);
+    const u64 rk0_off = gpu_load_u64_le(blob + 48u);
+    const u64 l1_off = gpu_load_u64_le(blob + 56u);
+    const u64 rke0 = gpu_load_u64_le(blob + rk0_off + ((wi0 >> 2) << 3));
+    const u32 base0 = (u32)rke0 + ((u32)(rke0 >> (32u + ((wi0 & 3ull) << 3))) & 0xFFu);
+    const u64 idx1 = (u64)(base0 + (u32)__popcll(gpu_swar_esc_mask(w0, b0_sh) & ((1ull << lane_sh0) - 1ull)));
+    if (idx1 >= n1) return 0u;
+
+    const u8* l1 = blob + l1_off;
+    if (mode == 2u) {
+        u32 c = esc0 + gpu_svec_fixed_get(l1, idx1, b1);
+        return (c < n_dict) ? c : 0u;
+    }
+    const u8 b2 = blob[23u];
+    const u64 n2 = gpu_load_u64_le(blob + 32u);
+    const unsigned b1_sh = (b1 == 1u) ? 0u : ((b1 == 2u) ? 1u : ((b1 == 4u) ? 2u : 3u));
+    const unsigned w1_sh = 6u - b1_sh;
+    const u32 esc1 = (1u << b1) - 1u;
+    const u64 wi1 = idx1 >> w1_sh;
+    const unsigned lane_sh1 = (unsigned)((idx1 & ((1ull << w1_sh) - 1ull)) << b1_sh);
+    const u64 w1 = gpu_load_u64_le(l1 + (wi1 << 3));
+    const u32 v1 = (u32)(w1 >> lane_sh1) & esc1;
+    if (v1 < esc1) {
+        u32 c = esc0 + v1;
+        return (c < n_dict) ? c : 0u;
+    }
+    const u64 bw1 = (n1 == 0ull) ? 0ull : ((n1 * (u64)b1 + 63ull) >> 6);
+    const u64 rkw1 = (bw1 + 3ull) >> 2;
+    const u64 rk1_off = l1_off + bw1 * 8ull;
+    const u64 l2_off = rk1_off + rkw1 * 8ull;
+    const u64 rke1 = gpu_load_u64_le(blob + rk1_off + ((wi1 >> 2) << 3));
+    const u32 base1 = (u32)rke1 + ((u32)(rke1 >> (32u + ((wi1 & 3ull) << 3))) & 0xFFu);
+    const u64 idx2 = (u64)(base1 + (u32)__popcll(gpu_swar_esc_mask(w1, b1_sh) & ((1ull << lane_sh1) - 1ull)));
+    if (idx2 >= n2) return 0u;
+    u32 c = esc0 + esc1 + gpu_svec_fixed_get(blob + l2_off, idx2, b2);
+    return (c < n_dict) ? c : 0u;
+}
+
+SSCM_DEV double gpu_op_rvec_at(const SSCMGpuPipe* __restrict__ P, i32 i, i64 r_idx) {
+    const double* p = reinterpret_cast<const double*>(P->op_vecs[i]);
+    const u8 k = P->op_vec_kinds[i];
+    if (k == 0u) return p[r_idx];
+    return p[gpu_svec_get(reinterpret_cast<const u8*>(P->op_vec_codes[i]), r_idx)];
+}
+
+SSCM_DEV double gpu_rpost_at(const SSCMGpuPipe* __restrict__ P, i64 r_idx) {
+    const double* p = reinterpret_cast<const double*>(P->r_post);
+    const u8 k = P->r_post_kind;
+    if (k == 0u) return p[r_idx];
+    return p[gpu_svec_get(reinterpret_cast<const u8*>(P->r_post_codes), r_idx)];
+}
+
 SSCM_DEV double gpu_eval_core_only(
     const SSCMGpuPipe* __restrict__ P, i64 r_idx, i32 co, i32 sid, bool has_dup, u32 x
 ) {
@@ -323,7 +439,7 @@ SSCM_DEV double gpu_eval_core_only(
         const double* vec = reinterpret_cast<const double*>(P->op_vecs[i]);
         switch (code) {
         case SSCM_OP_ROWMUL:
-            if (vec) v *= vec[r_idx];
+            if (vec) v *= gpu_op_rvec_at(P, i, r_idx);
             break;
         case SSCM_OP_COLMUL:
             if (vec) v *= has_dup ? vec[co] : vec[sid];
@@ -357,7 +473,7 @@ SSCM_DEV double gpu_eval_core_only(
             break;
         }
         case SSCM_OP_GT: {
-            const double thr = vec ? vec[r_idx] : a;
+            const double thr = vec ? gpu_op_rvec_at(P, i, r_idx) : a;
             v = (v > thr) ? 1.0 : 0.0;
             break;
         }
@@ -389,8 +505,7 @@ SSCM_DEV double gpu_eval_core_only(
 SSCM_DEV double gpu_eval_row_scalar(const SSCMGpuPipe* __restrict__ P, i64 r_idx, u32 x) {
     double v = gpu_eval_core_only(P, r_idx, 0, 0, false, x);
     if (P->r_post) {
-        const double* rp = reinterpret_cast<const double*>(P->r_post);
-        v *= rp[r_idx];
+        v *= gpu_rpost_at(P, r_idx);
     }
     if (!P->c_post_st) {
         v = gpu_finish_vt(P->vt, v);
@@ -416,8 +531,7 @@ SSCM_DEV double gpu_eval_entry(
     }
     double v = gpu_eval_core_only(P, r_idx, co, sid, has_dup, x);
     if (P->r_post) {
-        const double* rp = reinterpret_cast<const double*>(P->r_post);
-        v *= rp[r_idx];
+        v *= gpu_rpost_at(P, r_idx);
     }
     if (P->c_post_st) {
         const double* cp = reinterpret_cast<const double*>(P->c_post_st);

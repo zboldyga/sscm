@@ -16,13 +16,15 @@ Every lazy transformation on a `SSCMMatrix` is maintained in canonical normal fo
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Union
+from typing import Any, TypeAlias
 
 import numpy as np
 
 from ._lib import M
+from ._threads import get_num_threads
 
 OP_ROWMUL = M.OP_ROWMUL
 OP_COLMUL = M.OP_COLMUL
@@ -79,20 +81,220 @@ def vt_for_dtype(dt: np.dtype) -> int:
     return M.VT_F64
 
 
-def _ro_f64(v: np.ndarray) -> np.ndarray:
+def _ro_f64(v: Any) -> np.ndarray:
     a = np.ascontiguousarray(v, dtype=np.float64)
     a.setflags(write=False)
     return a
 
 
-def _safe_mul_vec(a: np.ndarray, b: np.ndarray) -> np.ndarray | None:
+_SVEC_MODE_NAMES = ("const", "fixed", "dac2", "dac3")
+
+
+def _from_c_vec_result(is_svec: int, sb: Any) -> RowVec:
+    if is_svec:
+        return DictVec(np.frombuffer(sb, dtype=np.uint8), _trusted=True)
+    return _ro_f64(np.frombuffer(sb, dtype=np.float64))
+
+
+class DictVec(np.lib.mixins.NDArrayOperatorsMixin):
+    """Unified succinct 1D `float64` vector (`SSCMSV01` Multi-Level SWAR-Popcount DAC).
+
+    Identical self-contained byte buffer (`self.blob`) in RAM, GPU VRAM, `.h5ad`, and `.zarr`
+    (zero pack/unpack conversion on load/save), preserving 0-ULP IEEE-754 `float64` exactness
+    with `O(1)` branch-predicted random access and 64-row SWAR block decoding.
+    """
+
+    __slots__ = ("blob", "dict_vals", "_len", "_mode")
+
+    def __init__(self, blob: Any, *, _trusted: bool = False) -> None:
+        b = np.ascontiguousarray(blob, dtype=np.uint8)
+        if b.ndim != 1:
+            raise ValueError(f"DictVec blob must be 1D uint8, got shape={b.shape}")
+        if (b.ctypes.data & 7) != 0:
+            b = b.copy()
+        if _trusted:
+            if len(b) < 136:
+                raise ValueError(f"Truncated DictVec blob ({len(b)} bytes)")
+            n_rows = int.from_bytes(memoryview(b)[8:16], "little")
+            n_dict = int.from_bytes(memoryview(b)[16:20], "little")
+            mode = int(b[20])
+        else:
+            n_rows, n_dict, mode = M.svec_validate(b)
+        b.setflags(write=False)
+        dv = np.frombuffer(b, dtype="<f8", count=int(n_dict), offset=64)
+        dv.setflags(write=False)
+        self.blob = b
+        self.dict_vals = dv
+        self._len = int(n_rows)
+        self._mode = int(mode)
+
+    def _with_dict_vals(self, new_dv: np.ndarray) -> DictVec:
+        dv = np.ascontiguousarray(new_dv, dtype="<f8")
+        if dv.shape != self.dict_vals.shape:
+            raise ValueError("Replacement dictionary length mismatch")
+        nb = self.blob.copy()
+        np.frombuffer(nb, dtype="<f8", count=len(dv), offset=64)[:] = dv
+        nb.setflags(write=False)
+        return DictVec(nb, _trusted=True)
+
+    @property
+    def shape(self) -> tuple[int]:
+        return (self._len,)
+
+    @property
+    def ndim(self) -> int:
+        return 1
+
+    @property
+    def size(self) -> int:
+        return self._len
+
+    @property
+    def dtype(self) -> np.dtype:
+        return np.dtype("float64")
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.blob.nbytes)
+
+    def __len__(self) -> int:
+        return self._len
+
+    def summary_tag(self) -> str:
+        mname = _SVEC_MODE_NAMES[self._mode] if 0 <= self._mode < 4 else f"m{self._mode}"
+        return f"svec_{mname}[{self._len}, u={len(self.dict_vals)}, {self.nbytes}B]"
+
+    def to_numpy(self) -> np.ndarray:
+        sb = M.svec_to_f64(self.blob, get_num_threads())
+        return _ro_f64(np.frombuffer(sb, dtype=np.float64, count=self._len))
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        arr = self.to_numpy()
+        if dtype is not None:
+            arr = arr.astype(dtype, copy=bool(copy))
+        elif copy:
+            arr = arr.copy()
+        return arr
+
+    def __array_ufunc__(self, ufunc: np.ufunc, method: str, *inputs: Any, **kwargs: Any) -> Any:
+        conv = [x.to_numpy() if isinstance(x, DictVec) else x for x in inputs]
+        return getattr(ufunc, method)(*conv, **kwargs)
+
+    def __getitem__(self, idx: Any) -> Any:
+        if isinstance(idx, tuple):
+            if len(idx) == 2 and idx[1] is None:
+                sub = self[idx[0]]
+                return np.asarray(sub, dtype=np.float64)[:, None]
+            return self.to_numpy()[idx]
+        if isinstance(idx, int | np.integer) and not isinstance(idx, bool):
+            i = int(idx)
+            if i < 0:
+                i += self._len
+            if i < 0 or i >= self._len:
+                raise IndexError(f"index {idx} is out of bounds for axis 0 with size {self._len}")
+            return float(M.svec_at(self.blob, i))
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self._len)
+            if step == 1:
+                if start == 0 and stop == self._len:
+                    return self
+                is_svec, sb = M.svec_slice_contig(self.blob, int(start), int(max(start, stop)))
+                return _from_c_vec_result(is_svec, sb)
+            r_arr = np.arange(start, stop, step, dtype=np.int64)
+            is_svec, sb = M.svec_gather(self.blob, r_arr)
+            return _from_c_vec_result(is_svec, sb)
+        arr_idx = np.asarray(idx)
+        if arr_idx.dtype == np.bool_:
+            if arr_idx.shape != (self._len,):
+                raise IndexError(f"boolean index did not match indexed array along axis 0; size is {self._len}")
+            r_arr = np.ascontiguousarray(np.flatnonzero(arr_idx), dtype=np.int64)
+        elif arr_idx.ndim == 1 and arr_idx.dtype.kind in ("i", "u"):
+            r_arr = np.ascontiguousarray(arr_idx, dtype=np.int64)
+        else:
+            return self.to_numpy()[idx]
+        is_svec, sb = M.svec_gather(self.blob, r_arr)
+        return _from_c_vec_result(is_svec, sb)
+
+    def _c_tuple(self) -> tuple[np.ndarray]:
+        return (self.blob,)
+
+    def __repr__(self) -> str:
+        return f"DictVec({self.summary_tag()})"
+
+
+RowVec: TypeAlias = np.ndarray | DictVec
+
+
+def _make_row_vec(v: Any) -> RowVec:
+    if isinstance(v, DictVec):
+        return v
+    a = _ro_f64(v)
+    if a.ndim == 1 and len(a) >= 512:
+        sb = M.encode_dict_f64(a, get_num_threads())
+        if sb is not None:
+            return DictVec(np.frombuffer(sb, dtype=np.uint8), _trusted=True)
+    return a
+
+
+def _slice_row_vec(v: RowVec, row_idx: np.ndarray | slice | None) -> RowVec:
+    if row_idx is None:
+        return v
+    if isinstance(v, DictVec):
+        return v[row_idx]
+    return _ro_f64(v[row_idx])
+
+
+def _vec_all_finite(v: RowVec) -> bool:
+    if isinstance(v, DictVec):
+        if len(v) == 0:
+            return True
+        return bool(np.all(np.isfinite(v.dict_vals)))
+    return bool(np.all(np.isfinite(v)))
+
+
+def _vec_all_nonneg_finite(v: RowVec) -> bool:
+    if isinstance(v, DictVec):
+        if len(v) == 0:
+            return True
+        return bool(np.all((v.dict_vals >= 0.0) & np.isfinite(v.dict_vals)))
+    return bool(np.all((v >= 0.0) & np.isfinite(v)))
+
+
+def _vec_all_pos_finite(v: RowVec) -> bool:
+    if isinstance(v, DictVec):
+        if len(v) == 0:
+            return True
+        return bool(np.all((v.dict_vals > 0.0) & np.isfinite(v.dict_vals)))
+    return bool(np.all((v > 0.0) & np.isfinite(v)))
+
+
+def _scale_vec_scalar(v: RowVec, alpha: float) -> RowVec | None:
+    if not (math.isfinite(alpha) and _vec_all_finite(v)):
+        return None
+    if isinstance(v, DictVec):
+        if len(v) == 0:
+            return _ro_f64(np.empty(0, dtype=np.float64))
+        if alpha == 0.0:
+            return _make_row_vec(np.zeros(len(v), dtype=np.float64))
+        d_prod = v.dict_vals * alpha
+        if bool(np.all(np.isfinite(d_prod))):
+            return v._with_dict_vals(d_prod)
+        full_prod = v.to_numpy() * alpha
+        return _make_row_vec(full_prod) if bool(np.all(np.isfinite(full_prod))) else None
+    prod = v * alpha
+    return _ro_f64(prod) if bool(np.all(np.isfinite(prod))) else None
+
+
+def _safe_mul_vec(a: RowVec, b: RowVec, *, as_row: bool = False) -> RowVec | None:
     """Return `a * b` iff both inputs and their product are finite everywhere (preserving IEEE-754 edge cases)."""
-    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+    if not (_vec_all_finite(a) and _vec_all_finite(b)):
         return None
-    prod = a * b
-    if not np.all(np.isfinite(prod)):
+    aa = a.to_numpy() if isinstance(a, DictVec) else a
+    bb = b.to_numpy() if isinstance(b, DictVec) else b
+    prod = aa * bb
+    if not bool(np.all(np.isfinite(prod))):
         return None
-    return _ro_f64(prod)
+    return _make_row_vec(prod) if as_row else _ro_f64(prod)
 
 
 @dataclass(frozen=True)
@@ -102,11 +304,14 @@ class NonzeroOp:
     code: int
     arg: float = 0.0
     arg2: float = 0.0
-    vec: np.ndarray | None = None
+    vec: RowVec | None = None
 
     def __post_init__(self) -> None:
         if self.vec is not None:
-            object.__setattr__(self, "vec", _ro_f64(self.vec))
+            if self.code in (OP_ROWMUL, OP_GT):
+                object.__setattr__(self, "vec", _make_row_vec(self.vec))
+            else:
+                object.__setattr__(self, "vec", _ro_f64(self.vec))
 
     def slice_op(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> NonzeroOp:
         if self.vec is None:
@@ -114,11 +319,11 @@ class NonzeroOp:
         if self.code in (OP_ROWMUL, OP_GT):
             if row_idx is None:
                 return self
-            return NonzeroOp(self.code, self.arg, self.arg2, _ro_f64(self.vec[row_idx]))
+            return NonzeroOp(self.code, self.arg, self.arg2, _slice_row_vec(self.vec, row_idx))
         if self.code == OP_COLMUL:
             if col_idx is None:
                 return self
-            return NonzeroOp(self.code, self.arg, self.arg2, _ro_f64(self.vec[col_idx]))
+            return NonzeroOp(self.code, self.arg, self.arg2, _ro_f64(np.asarray(self.vec, dtype=np.float64)[col_idx]))
         return self
 
 
@@ -130,7 +335,7 @@ def _ops_guarantee_nonneg_finite(ops: Sequence[NonzeroOp]) -> bool:
                 return False
         elif op.code in (OP_ROWMUL, OP_COLMUL):
             assert op.vec is not None
-            if not bool(np.all((op.vec >= 0.0) & np.isfinite(op.vec))):
+            if not _vec_all_nonneg_finite(op.vec):
                 return False
         elif op.code == OP_CLIP:
             if not (op.arg >= 0.0 and math.isfinite(op.arg) and op.arg2 >= 0.0):
@@ -139,9 +344,6 @@ def _ops_guarantee_nonneg_finite(ops: Sequence[NonzeroOp]) -> bool:
             if not (math.isfinite(op.arg) and 0.0 < op.arg <= 16.0):
                 return False
     return True
-
-
-import math  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +516,7 @@ class GroupOffset:
 
     group_id: np.ndarray  # int32 [N], values in -1 .. B-1
     table: np.ndarray  # float64 [B, G]
-    row_scale: np.ndarray | None = None  # optional float64 [N]
+    row_scale: RowVec | None = None  # optional float64 [N] (or DictVec)
 
     def __post_init__(self) -> None:
         gid = np.ascontiguousarray(self.group_id, dtype=np.int32)
@@ -332,7 +534,7 @@ class GroupOffset:
         object.__setattr__(self, "group_id", gid)
         object.__setattr__(self, "table", tab)
         if self.row_scale is not None:
-            rs = _ro_f64(self.row_scale)
+            rs = self.row_scale if isinstance(self.row_scale, DictVec) else _make_row_vec(np.asarray(self.row_scale, dtype=np.float64).reshape(-1))
             if rs.ndim != 1 or len(rs) != len(gid):
                 raise ValueError("GroupOffset row_scale length mismatch")
             object.__setattr__(self, "row_scale", rs)
@@ -352,9 +554,13 @@ class GroupOffset:
     def scale_scalar(self, alpha: float) -> GroupOffset:
         return GroupOffset(self.group_id, self.table * float(alpha), self.row_scale)
 
-    def scale_rows(self, r: np.ndarray) -> GroupOffset:
-        rv = _ro_f64(np.asarray(r, dtype=np.float64).reshape(-1))
-        rs = rv if self.row_scale is None else _ro_f64(self.row_scale * rv)
+    def scale_rows(self, r: RowVec) -> GroupOffset:
+        rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
+        if self.row_scale is None:
+            rs: RowVec = rv
+        else:
+            m = _safe_mul_vec(self.row_scale, rv, as_row=True)
+            rs = m if m is not None else _make_row_vec(np.asarray(self.row_scale, dtype=np.float64) * np.asarray(rv, dtype=np.float64))
         return GroupOffset(self.group_id, self.table, rs)
 
     def scale_cols(self, c: np.ndarray) -> GroupOffset:
@@ -364,7 +570,7 @@ class GroupOffset:
     def slice(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> GroupOffset:
         gid = self.group_id if row_idx is None else self.group_id[row_idx]
         tab = self.table if col_idx is None else self.table[:, col_idx]
-        rs = self.row_scale if (self.row_scale is None or row_idx is None) else self.row_scale[row_idx]
+        rs = self.row_scale if (self.row_scale is None or row_idx is None) else _slice_row_vec(self.row_scale, row_idx)
         return GroupOffset(gid, tab, rs)
 
     def add_col_vec(self, col_vec: np.ndarray) -> GroupOffset | CompositeOffset:
@@ -460,11 +666,12 @@ class GroupOffset:
         if N == 0 or G == 0 or B == 0:
             z = np.zeros(G, dtype=np.float64)
             return z, z
-        rs2 = None if self.row_scale is None else (self.row_scale * self.row_scale)
+        rs_f64 = None if self.row_scale is None else np.asarray(self.row_scale, dtype=np.float64)
+        rs2 = None if rs_f64 is None else (rs_f64 * rs_f64)
         w2 = self._bucket_weights(rs2)
         o2 = w2 @ (self.table * self.table)
         assert z_group_sum_fn is not None
-        grp_sum = z_group_sum_fn(self.group_id, B, self.row_scale)  # [B, G]
+        grp_sum = z_group_sum_fn(self.group_id, B, rs_f64)  # [B, G]
         cross = (grp_sum * self.table).sum(axis=0)
         return o2, cross
 
@@ -477,8 +684,9 @@ class GroupOffset:
         ts2 = (self.table * self.table).sum(axis=1)
         valid = self.group_id >= 0
         o2 = np.where(valid, ts2[np.maximum(self.group_id, 0)], 0.0)
-        if self.row_scale is not None:
-            o2 = o2 * (self.row_scale * self.row_scale)
+        rs_f64 = None if self.row_scale is None else np.asarray(self.row_scale, dtype=np.float64)
+        if rs_f64 is not None:
+            o2 = o2 * (rs_f64 * rs_f64)
         # Compute `sum_g Z[i, g] * table[group_id[i], g]` via `Z @ table.T` (`[N, B]`) when B <= 64,
         # or chunked over groups if B > 64 so memory stays bounded!
         cross = np.zeros(N, dtype=np.float64)
@@ -490,8 +698,8 @@ class GroupOffset:
             if np.any(in_win):
                 rows_w = np.flatnonzero(in_win)
                 cross[rows_w] = zt[rows_w, self.group_id[rows_w] - b0]
-        if self.row_scale is not None:
-            cross *= self.row_scale
+        if rs_f64 is not None:
+            cross *= rs_f64
         return o2, cross
 
     def gram_terms(self, z_rmatmul_fn, z_group_sum_fn=None) -> np.ndarray:
@@ -501,9 +709,10 @@ class GroupOffset:
         if N == 0 or G == 0 or B == 0:
             return np.zeros((G, G), dtype=np.float64)
         assert z_group_sum_fn is not None
-        grp_sum = z_group_sum_fn(self.group_id, B, self.row_scale)  # [B, G]
+        rs_f64 = None if self.row_scale is None else np.asarray(self.row_scale, dtype=np.float64)
+        grp_sum = z_group_sum_fn(self.group_id, B, rs_f64)  # [B, G]
         ot_z = self.table.T @ grp_sum  # [G, G]
-        rs2 = None if self.row_scale is None else (self.row_scale * self.row_scale)
+        rs2 = None if rs_f64 is None else (rs_f64 * rs_f64)
         w2 = self._bucket_weights(rs2)
         ot_o = (self.table * w2[:, None]).T @ self.table
         return ot_z + ot_z.T + ot_o
@@ -521,7 +730,7 @@ class GroupOffset:
             out = np.zeros((nr, G), dtype=np.float64)
             out[valid] = self.table[gid[valid]]
         if self.row_scale is not None:
-            out *= self.row_scale[r0:r1, None]
+            out *= np.asarray(self.row_scale[r0:r1], dtype=np.float64)[:, None]
         return out
 
 
@@ -662,7 +871,7 @@ class CompositeOffset:
         return gram
 
 
-OffsetTerm = Union[LowRankOffset, GroupOffset, CompositeOffset]
+OffsetTerm: TypeAlias = LowRankOffset | GroupOffset | CompositeOffset
 
 
 def add_offsets(a: OffsetTerm | None, b: OffsetTerm | None) -> OffsetTerm | None:
@@ -694,9 +903,9 @@ def add_offsets(a: OffsetTerm | None, b: OffsetTerm | None) -> OffsetTerm | None
 
 def canonicalize_ops(
     ops: Sequence[NonzeroOp],
-    r_post: np.ndarray | None,
+    r_post: RowVec | None,
     c_post: np.ndarray | None,
-) -> tuple[tuple[NonzeroOp, ...], np.ndarray | None, np.ndarray | None]:
+) -> tuple[tuple[NonzeroOp, ...], RowVec | None, np.ndarray | None]:
     """Fold adjacent guarded ops and hoist trailing row/column scales out of `phi_core`."""
     folded: list[NonzeroOp] = []
     for op in ops:
@@ -710,13 +919,13 @@ def canonicalize_ops(
                     continue
             elif prev.code == OP_ROWMUL and op.code == OP_ROWMUL:
                 assert prev.vec is not None and op.vec is not None
-                m = _safe_mul_vec(prev.vec, op.vec)
+                m = _safe_mul_vec(prev.vec, op.vec, as_row=True)
                 if m is not None:
                     folded[-1] = NonzeroOp(OP_ROWMUL, vec=m)
                     continue
             elif prev.code == OP_COLMUL and op.code == OP_COLMUL:
                 assert prev.vec is not None and op.vec is not None
-                m = _safe_mul_vec(prev.vec, op.vec)
+                m = _safe_mul_vec(prev.vec, op.vec, as_row=False)
                 if m is not None:
                     folded[-1] = NonzeroOp(OP_COLMUL, vec=m)
                     continue
@@ -736,7 +945,7 @@ def canonicalize_ops(
                 continue
         folded.append(op)
 
-    rp = _ro_f64(r_post) if r_post is not None else None
+    rp = _make_row_vec(r_post) if r_post is not None else None
     cp = _ro_f64(c_post) if c_post is not None else None
 
     # Hoist trailing ROWMUL / COLMUL out of `phi_core` into `r_post` / `c_post`
@@ -748,7 +957,7 @@ def canonicalize_ops(
                 rp = tail.vec
                 folded.pop()
             else:
-                m = _safe_mul_vec(tail.vec, rp)
+                m = _safe_mul_vec(tail.vec, rp, as_row=True)
                 if m is not None:
                     rp = m
                     folded.pop()
@@ -757,26 +966,28 @@ def canonicalize_ops(
         elif tail.code == OP_COLMUL:
             assert tail.vec is not None
             if cp is None:
-                cp = tail.vec
+                cp = _ro_f64(tail.vec)
                 folded.pop()
             else:
-                m = _safe_mul_vec(tail.vec, cp)
+                m = _safe_mul_vec(tail.vec, cp, as_row=False)
                 if m is not None:
+                    assert isinstance(m, np.ndarray)
                     cp = m
                     folded.pop()
                 else:
                     break
         elif tail.code == OP_MUL and math.isfinite(tail.arg):
-            if rp is not None and np.all(np.isfinite(rp)):
-                prod = rp * tail.arg
-                if np.all(np.isfinite(prod)):
-                    rp = _ro_f64(prod)
+            if rp is not None:
+                prod_r = _scale_vec_scalar(rp, tail.arg)
+                if prod_r is not None:
+                    rp = prod_r
                     folded.pop()
                     continue
-            if cp is not None and np.all(np.isfinite(cp)):
-                prod = cp * tail.arg
-                if np.all(np.isfinite(prod)):
-                    cp = _ro_f64(prod)
+            if cp is not None:
+                prod_c = _scale_vec_scalar(cp, tail.arg)
+                if prod_c is not None:
+                    assert isinstance(prod_c, np.ndarray)
+                    cp = prod_c
                     folded.pop()
                     continue
             break
@@ -791,7 +1002,7 @@ class TransformPipeline:
     """Immutable canonicalized 2-layer transformation `Diag(r_post) * phi_core(X) * Diag(c_post) + offset`."""
 
     ops: tuple[NonzeroOp, ...] = ()
-    r_post: np.ndarray | None = None
+    r_post: RowVec | None = None
     c_post: np.ndarray | None = None
     offset: OffsetTerm | None = None
     dtype: np.dtype = np.dtype("int64")
@@ -799,7 +1010,7 @@ class TransformPipeline:
     def __post_init__(self) -> None:
         object.__setattr__(self, "dtype", np.dtype(self.dtype))
         if self.r_post is not None:
-            object.__setattr__(self, "r_post", _ro_f64(self.r_post))
+            object.__setattr__(self, "r_post", _make_row_vec(self.r_post))
         if self.c_post is not None:
             object.__setattr__(self, "c_post", _ro_f64(self.c_post))
 
@@ -852,7 +1063,7 @@ class TransformPipeline:
 
     def slice_pipeline(self, row_idx: np.ndarray | None, col_idx: np.ndarray | None) -> TransformPipeline:
         ops_s = tuple(op.slice_op(row_idx, col_idx) for op in self.ops)
-        rp_s = self.r_post if (self.r_post is None or row_idx is None) else _ro_f64(self.r_post[row_idx])
+        rp_s = self.r_post if (self.r_post is None or row_idx is None) else _slice_row_vec(self.r_post, row_idx)
         cp_s = self.c_post if (self.c_post is None or col_idx is None) else _ro_f64(self.c_post[col_idx])
         off_s = self.offset if self.offset is None else self.offset.slice(row_idx, col_idx)
         return TransformPipeline(ops_s, rp_s, cp_s, off_s, self.dtype)
@@ -862,14 +1073,15 @@ class TransformPipeline:
         off_new = None if self.offset is None else self.offset.scale_scalar(a)
         if a == 1.0:
             return TransformPipeline(self.ops, self.r_post, self.c_post, off_new, out_dtype)
-        if self.r_post is not None and math.isfinite(a) and np.all(np.isfinite(self.r_post)):
-            prod = self.r_post * a
-            if np.all(np.isfinite(prod)):
-                return TransformPipeline(self.ops, _ro_f64(prod), self.c_post, off_new, out_dtype)
-        if self.c_post is not None and math.isfinite(a) and np.all(np.isfinite(self.c_post)):
-            prod = self.c_post * a
-            if np.all(np.isfinite(prod)):
-                return TransformPipeline(self.ops, self.r_post, _ro_f64(prod), off_new, out_dtype)
+        if self.r_post is not None:
+            prod_r = _scale_vec_scalar(self.r_post, a)
+            if prod_r is not None:
+                return TransformPipeline(self.ops, prod_r, self.c_post, off_new, out_dtype)
+        if self.c_post is not None:
+            prod_c = _scale_vec_scalar(self.c_post, a)
+            if prod_c is not None:
+                assert isinstance(prod_c, np.ndarray)
+                return TransformPipeline(self.ops, self.r_post, prod_c, off_new, out_dtype)
         # Push r_post / c_post into ops if needed, append OP_MUL, and canonicalize
         seq = list(self.ops)
         if self.r_post is not None:
@@ -880,12 +1092,12 @@ class TransformPipeline:
         ops_c, rp_c, cp_c = canonicalize_ops(seq, None, None)
         return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
 
-    def scale_rows(self, r: np.ndarray, out_dtype: np.dtype) -> TransformPipeline:
-        rv = _ro_f64(np.asarray(r, dtype=np.float64).reshape(-1))
+    def scale_rows(self, r: RowVec, out_dtype: np.dtype) -> TransformPipeline:
+        rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
         off_new = None if self.offset is None else self.offset.scale_rows(rv)
         if self.r_post is None:
             return TransformPipeline(self.ops, rv, self.c_post, off_new, out_dtype)
-        m = _safe_mul_vec(self.r_post, rv)
+        m = _safe_mul_vec(self.r_post, rv, as_row=True)
         if m is not None:
             return TransformPipeline(self.ops, m, self.c_post, off_new, out_dtype)
         seq = list(self.ops)
@@ -902,8 +1114,9 @@ class TransformPipeline:
         off_new = None if self.offset is None else self.offset.scale_cols(cv)
         if self.c_post is None:
             return TransformPipeline(self.ops, self.r_post, cv, off_new, out_dtype)
-        m = _safe_mul_vec(self.c_post, cv)
+        m = _safe_mul_vec(self.c_post, cv, as_row=False)
         if m is not None:
+            assert isinstance(m, np.ndarray)
             return TransformPipeline(self.ops, self.r_post, m, off_new, out_dtype)
         seq = list(self.ops)
         if self.r_post is not None:
@@ -930,17 +1143,24 @@ class TransformPipeline:
             if (
                 op.code in (OP_SQRT, OP_POW)
                 and _ops_guarantee_nonneg_finite(seq)
-                and bool(np.all((rp > 0.0) & np.isfinite(rp)))
+                and _vec_all_pos_finite(rp)
             ):
                 p = 0.5 if op.code == OP_SQRT else op.arg
-                rp_pow = np.sqrt(rp) if op.code == OP_SQRT else np.power(rp, p)
-                if bool(np.all((rp_pow > 0.0) & np.isfinite(rp_pow))):
-                    rp = _ro_f64(rp_pow)
+                if isinstance(rp, DictVec):
+                    d_pow = np.sqrt(rp.dict_vals) if op.code == OP_SQRT else np.power(rp.dict_vals, p)
+                    cand_rp: RowVec = rp._with_dict_vals(_ro_f64(d_pow))
+                else:
+                    cand_rp = _ro_f64(np.sqrt(rp) if op.code == OP_SQRT else np.power(rp, p))
+                if _vec_all_pos_finite(cand_rp):
+                    rp = cand_rp
                 else:
                     seq.append(NonzeroOp(OP_ROWMUL, vec=rp))
                     rp = None
-            elif op.code == OP_ABS and bool(np.all(np.isfinite(rp))):
-                rp = _ro_f64(np.abs(rp))
+            elif op.code == OP_ABS and _vec_all_finite(rp):
+                if isinstance(rp, DictVec):
+                    rp = rp._with_dict_vals(_ro_f64(np.abs(rp.dict_vals)))
+                else:
+                    rp = _ro_f64(np.abs(rp))
             else:
                 seq.append(NonzeroOp(OP_ROWMUL, vec=rp))
                 rp = None
@@ -999,12 +1219,13 @@ class TransformPipeline:
             op_codes = None
             op_args = None
             op_args2 = None
-            op_vecs = None
+            op_vecs: tuple[Any, ...] | None = None
         else:
             op_codes = np.array([op.code for op in self.ops], dtype=np.int32)
             op_args = np.array([op.arg for op in self.ops], dtype=np.float64)
             op_args2 = np.array([op.arg2 for op in self.ops], dtype=np.float64)
-            op_vecs = tuple(op.vec for op in self.ops)
+            op_vecs = tuple(op.vec._c_tuple() if isinstance(op.vec, DictVec) else op.vec for op in self.ops)
+        rp_arg = self.r_post._c_tuple() if isinstance(self.r_post, DictVec) else self.r_post
         return M.CoreView(
             core_store,
             int(n_out_rows),
@@ -1016,7 +1237,7 @@ class TransformPipeline:
             op_args,
             op_args2,
             op_vecs,
-            self.r_post,
+            rp_arg,
             self.c_post,
         )
 
@@ -1147,7 +1368,7 @@ def _merge_section_offsets(
                     sub_gid[valid] = remap[o.group_id[valid]]
                 gid_out[cur : cur + nr] = sub_gid
                 if rs_out is not None and o.row_scale is not None:
-                    rs_out[cur : cur + nr] = o.row_scale
+                    rs_out[cur : cur + nr] = np.asarray(o.row_scale, dtype=np.float64)
             cur += nr
 
         if not table_rows:
@@ -1251,18 +1472,20 @@ def coalesce_stacked_pipelines(
         for op_idx in range(nops):
             op0 = p0.ops[op_idx]
             if op0.code == OP_ROWMUL or (op0.code == OP_GT and op0.vec is not None):
-                vecs = [sp.ops[op_idx].vec for sp in sub_pipes]
-                cat_vec = np.concatenate(vecs) if any(len(v) > 0 for v in vecs if v is not None) else np.zeros(0)
-                merged_ops.append(NonzeroOp(op0.code, op0.arg, op0.arg2, _ro_f64(cat_vec)))
+                vecs = [np.asarray(sp.ops[op_idx].vec, dtype=np.float64) for sp in sub_pipes if sp.ops[op_idx].vec is not None]
+                cat_vec = np.concatenate(vecs) if any(len(v) > 0 for v in vecs) else np.zeros(0, dtype=np.float64)
+                merged_ops.append(NonzeroOp(op0.code, op0.arg, op0.arg2, _make_row_vec(cat_vec)))
             else:
                 merged_ops.append(op0)
 
         if any(sp.r_post is not None for sp in sub_pipes):
             rp_parts = [
-                sp.r_post if sp.r_post is not None else np.ones(nr, dtype=np.float64)
+                np.asarray(sp.r_post, dtype=np.float64) if sp.r_post is not None else np.ones(nr, dtype=np.float64)
                 for sp, nr in zip(sub_pipes, sub_counts, strict=True)
             ]
-            rp_merged = _ro_f64(np.concatenate(rp_parts)) if sum(sub_counts) > 0 else _ro_f64(np.zeros(0))
+            rp_merged: RowVec | None = (
+                _make_row_vec(np.concatenate(rp_parts)) if sum(sub_counts) > 0 else _ro_f64(np.zeros(0))
+            )
         else:
             rp_merged = None
 

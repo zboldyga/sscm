@@ -293,6 +293,10 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
         for (int64_t cb0 = r0; cb0 < r1; cb0 += 64) {
             int nb = (int)((r1 - cb0 < 64) ? (r1 - cb0) : 64);
             uint64_t any_mask = 0ULL;
+            uint16_t blk_codes[64];
+            if (V->w1_dict && !is_raw_mv && !is_inline) {
+                sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], cb0, nb, blk_codes);
+            }
             for (int bi = 0; bi < nb; bi++) {
                 int64_t ro = cb0 + bi;
                 int64_t sr = sscm_view_stored_row(St, V, ro);
@@ -302,7 +306,11 @@ static void sscm_reduce_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 if (is_raw_mv) {
                     w1_arr[bi] = 1.0;
                 } else if (rmk && !is_inline) {
-                    sscm_lut_init(&luts[bi], V, ro);
+                    if (SSCM_LIKELY(V->w1_dict != NULL)) {
+                        sscm_lut_init_from_w1_code(&luts[bi], V, ro, blk_codes[bi]);
+                    } else {
+                        sscm_lut_init(&luts[bi], V, ro);
+                    }
                     w1_arr[bi] = luts[bi].w1;
                 } else {
                     w1_arr[bi] = 0.0;

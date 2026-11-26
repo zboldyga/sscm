@@ -152,6 +152,7 @@ CORE_HEADERS = (
     "ops_wilcoxon.h",
     "pool.h",
     "port.h",
+    "svec.h",
     "val_eval.h",
     "validate.c",
     "vmath.h",

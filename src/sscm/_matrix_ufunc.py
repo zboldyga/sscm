@@ -25,6 +25,7 @@ from ._transforms import (
     OP_SQRT,
     OP_TRUNC,
     CompositeOffset,
+    DictVec,
     GroupOffset,
     LowRankOffset,
     NonzeroOp,
@@ -129,11 +130,19 @@ class SSCMUfuncMixin:
         res = base._map_pipes(lambda p, _: p.scale_scalar(float(alpha), out_dtype))
         return res.T if self._T else res
 
-    def _scale_axis_vec(self: Any, vec: np.ndarray, axis_of_vec: int, out_dtype: np.dtype) -> Any:
+    def _scale_axis_vec(self: Any, vec: Any, axis_of_vec: int, out_dtype: np.dtype) -> Any:
         """Multiply along `axis_of_vec` (`0` = per-row `[R]`, `1` = per-col `[C]` in `self.shape`)."""
         base_ax = (1 - axis_of_vec) if self._T else axis_of_vec
         base = self._base_matrix()
-        v = np.asarray(vec, dtype=np.float64).reshape(-1)
+        if isinstance(vec, DictVec):
+            if base_ax == 0:
+                if len(vec) != base._base_rows:
+                    raise ValueError(f"Row scale vector length {len(vec)} != {base._base_rows}")
+                res = base._map_pipes(lambda p, sub_v: p.scale_rows(sub_v, out_dtype), row_vec=vec)
+                return res.T if self._T else res
+            v = vec.to_numpy()
+        else:
+            v = np.asarray(vec, dtype=np.float64).reshape(-1)
         if base_ax == 0:
             if len(v) != base._base_rows:
                 raise ValueError(f"Row scale vector length {len(v)} != {base._base_rows}")

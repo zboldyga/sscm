@@ -112,8 +112,15 @@ static inline uint32_t load_u32_le(const void *p) {
     return v;
 }
 
+static inline uint16_t load_u16_le(const void *p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
 static inline void store_u64_le(void *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void store_u32_le(void *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void store_u16_le(void *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
 
 /* ---------------------------------------------------------------- atomics (sequentially consistent) */
 

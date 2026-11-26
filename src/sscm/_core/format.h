@@ -80,8 +80,42 @@
 #define SSCM_VT_INT  2
 #define SSCM_VT_BOOL 3
 
+/* Row-scale vector storage kinds in `sscm_view` */
+#define SSCM_VEC_RAW     0u
+#define SSCM_VEC_SVEC    1u
+
+/* Succinct Direct-Addressable Scale Vector (`SSCMSV01`) modes */
+#define SSCM_SVEC_CONST  0u
+#define SSCM_SVEC_FIXED  1u
+#define SSCM_SVEC_DAC2   2u
+#define SSCM_SVEC_DAC3   3u
+
 static const uint8_t SSCM_MAGIC_DATA[8] = {'S', 'S', 'C', 'M', 'D', 'A', 'T', 0x01};
 static const uint8_t SSCM_MAGIC_AUX[8]  = {'S', 'S', 'C', 'M', 'A', 'U', 'X', 0x01};
+static const uint8_t SSCM_MAGIC_SVEC[8] = {'S', 'S', 'C', 'M', 'S', 'V', '0', '1'};
+
+typedef struct {
+    const uint8_t *dict_bytes; /* [n_dict * 8] IEEE-754 float64 LE palette (`blob + 64`) */
+    const uint8_t *l0;         /* Level 0 packed words (`blob + l0_off`, followed by >= 64B zero pad) */
+    const uint8_t *rk0;        /* Level 0 4-word superblock rank directory (`blob + rk0_off`) */
+    const uint8_t *l1;         /* Level 1 packed words (`blob + l1_off`, followed by >= 64B zero pad) */
+    const uint8_t *rk1;        /* Level 1 4-word superblock rank directory (`blob + rk1_off`) */
+    const uint8_t *l2;         /* Level 2 packed words (`blob + l2_off`, followed by >= 64B zero pad) */
+    uint64_t n_rows;           /* N */
+    uint64_t n1;               /* escaped items from Level 0 */
+    uint64_t n2;               /* escaped items from Level 1 */
+    uint32_t n_dict;           /* U in 1..65536 */
+    uint8_t mode;              /* SSCM_SVEC_{CONST,FIXED,DAC2,DAC3} */
+    uint8_t b0;                /* 0 (CONST), 1..16 (FIXED), {1,2,4,8} (DAC2), {1,2,4} (DAC3) */
+    uint8_t b1;                /* 0 (CONST/FIXED), 1..16 (DAC2), {1,2,4,8} (DAC3) */
+    uint8_t b2;                /* 0 (CONST/FIXED/DAC2), 1..16 (DAC3) */
+    uint8_t b0_shift;          /* log2(b0) in {0,1,2,3} for DAC2/DAC3 */
+    uint8_t w0_shift;          /* 6 - b0_shift in {6,5,4,3} (lanes_per_u64 = 1 << w0_shift) */
+    uint8_t b1_shift;          /* log2(b1) in {0,1,2,3} for DAC3 */
+    uint8_t w1_shift;          /* 6 - b1_shift in {6,5,4,3} for DAC3 */
+    uint32_t esc0;             /* (1u << b0) - 1u */
+    uint32_t esc1;             /* (1u << b1) - 1u */
+} sscm_svec;
 
 typedef struct {
     int32_t G;
@@ -149,9 +183,15 @@ typedef struct {
     const double *op_args2;       /* [nops] secondary scalar parameter (e.g. clip hi) */
     const double *const *op_vecs; /* [nops] per-op vector: [n_out_rows] for row ops, [G] (stored order!) for col ops when !has_dup_cols else [n_out_cols] */
 
-    const double *r_post;         /* [n_out_rows] post-core row scale, or NULL */
+    const double *r_post;         /* [n_out_rows] post-core row scale (or dict[n_dict] when r_post_kind != 0), or NULL */
     const double *c_post;         /* [n_out_cols] post-core col scale (logical output order), or NULL */
     const double *c_post_st;      /* [G] post-core col scale in stored-column order (when !has_dup_cols && c_post != NULL), else NULL */
+
+    const void *const *op_vec_codes; /* [nops] `const sscm_svec *` when `op_vec_kinds[i] == SSCM_VEC_SVEC` */
+    const uint8_t *op_vec_kinds;     /* [nops] SSCM_VEC_* (NULL -> all SSCM_VEC_RAW) */
+    const void *r_post_codes;        /* `const sscm_svec *` when `r_post_kind == SSCM_VEC_SVEC` */
+    uint8_t r_post_kind;             /* SSCM_VEC_* */
+    const double *w1_dict;           /* optional [U] precomputed LUT16 `w1` for single dict-coded `op_vecs[0]` */
 } sscm_view;
 
 /* Optional compression diagnostics accumulated during encoding */

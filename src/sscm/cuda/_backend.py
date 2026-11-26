@@ -97,26 +97,36 @@ def pack_gpu_pipe_bytes(
     op_args: tuple[float, ...] | list[float] = (),
     op_args2: tuple[float, ...] | list[float] = (),
     op_vec_ptrs: tuple[int, ...] | list[int] = (),
+    op_vec_code_ptrs: tuple[int, ...] | list[int] = (),
+    op_vec_kinds: tuple[int, ...] | list[int] = (),
     r_post_ptr: int = 0,
+    r_post_code_ptr: int = 0,
+    r_post_kind: int = 0,
     c_post_ptr: int = 0,
     eval_mode: int = 0,
     vt: int = 0,
     per_slot_row: bool = False,
 ) -> np.ndarray:
-    """Pack a 928-byte `SSCMGpuPipe` struct (`SSCM_MAX_OPS = 32`) into a `uint8[928]` NumPy buffer."""
+    """Pack a 1232-byte `SSCMGpuPipe` struct (`SSCM_MAX_OPS = 32`) into a `uint8[1232]` NumPy buffer."""
     nops = len(op_codes)
     if nops > 32:
         raise ValueError(f"SSCMGpuPipe supports at most 32 Layer-1 ops, got {nops}")
-    buf = bytearray(928)
+    buf = bytearray(1232)
     f64_view = np.frombuffer(buf, dtype=np.float64, count=64, offset=0)
     u64_view = np.frombuffer(buf, dtype=np.uint64, count=34, offset=512)
     i32_view = np.frombuffer(buf, dtype=np.int32, count=36, offset=784)
+    u64_codes = np.frombuffer(buf, dtype=np.uint64, count=33, offset=928)
+    u8_kinds = np.frombuffer(buf, dtype=np.uint8, count=33, offset=1192)
 
     for i in range(nops):
         f64_view[i] = float(op_args[i])
         f64_view[32 + i] = float(op_args2[i])
         u64_view[i] = int(op_vec_ptrs[i])
         i32_view[i] = int(op_codes[i])
+        if i < len(op_vec_code_ptrs):
+            u64_codes[i] = int(op_vec_code_ptrs[i])
+        if i < len(op_vec_kinds):
+            u8_kinds[i] = int(op_vec_kinds[i])
 
     u64_view[32] = int(r_post_ptr)
     u64_view[33] = int(c_post_ptr)
@@ -124,6 +134,8 @@ def pack_gpu_pipe_bytes(
     i32_view[33] = int(eval_mode)
     i32_view[34] = int(vt)
     i32_view[35] = 1 if per_slot_row else 0
+    u64_codes[32] = int(r_post_code_ptr)
+    u8_kinds[32] = int(r_post_kind)
     return np.frombuffer(bytes(buf), dtype=np.uint8).copy()
 
 

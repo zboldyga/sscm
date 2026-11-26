@@ -224,6 +224,10 @@ static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             sscm_rec R;
             const uint8_t *buf = sscm_rec_open_tr(St, ps, V->want_mask, &R);
             uint64_t mk = R.tile_mask & V->want_mask;
+            uint16_t tr_codes[64];
+            if (mk && need_vals && V->w1_dict) {
+                sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ro_base, (int)b_cnt, tr_codes);
+            }
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
                 uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
@@ -273,11 +277,7 @@ static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                         if (is_raw) {
                             v = (double)rx;
                         } else {
-                            if (!((lut_ready >> lr) & 1ULL)) {
-                                sscm_lut_init(&luts[lr], V, ro_base + (int64_t)lr);
-                                lut_ready |= (1ULL << lr);
-                            }
-                            v = (rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx);
+                            v = sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
                         }
                         if (want_row) {
                             rsum_tr[lr] += v;
@@ -1192,6 +1192,10 @@ static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc
             if (!mk) continue;
 
             uint64_t lut_ready = 0ULL;
+            uint16_t tr_codes[64];
+            if (V->w1_dict) {
+                sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ro_base, (int)b_cnt, tr_codes);
+            }
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
                 uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
@@ -1216,12 +1220,15 @@ static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc
                     double v;
                     if (is_raw) v = (double)rx;
                     else if (V->eval_mode == SSCM_EVAL_LUT16) {
-                        if (!((lut_ready >> lr) & 1ULL)) {
-                            sscm_lut_init(&luts[lr], V, ro);
-                            lut_ready |= (1ULL << lr);
+                        if (!V->c_post) {
+                            v = sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
+                        } else {
+                            if (!((lut_ready >> lr) & 1ULL)) {
+                                sscm_lut_init(&luts[lr], V, ro);
+                                lut_ready |= (1ULL << lr);
+                            }
+                            v = sscm_eval_entry(V, &luts[lr], ro, V->col_of_stored ? co : St->L.src_of_stored[sid], sid, rx);
                         }
-                        v = (!V->c_post) ? ((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx))
-                                         : sscm_eval_entry(V, &luts[lr], ro, V->col_of_stored ? co : St->L.src_of_stored[sid], sid, rx);
                     } else {
                         v = sscm_eval_entry(V, &luts[0], ro, V->col_of_stored ? co : St->L.src_of_stored[sid], sid, rx);
                     }
@@ -1309,6 +1316,10 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             if (!mk) continue;
 
             uint64_t lut_ready = 0ULL;
+            uint16_t tr_codes[64];
+            if (V->w1_dict) {
+                sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ro_base, (int)b_cnt, tr_codes);
+            }
 
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
@@ -1336,11 +1347,7 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                             if (is_raw) {
                                 vf = (float)rx;
                             } else {
-                                if (!((lut_ready >> lr) & 1ULL)) {
-                                    sscm_lut_init(&luts[lr], V, ro);
-                                    lut_ready |= (1ULL << lr);
-                                }
-                                vf = (float)((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx));
+                                vf = (float)sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
                             }
                             float *SSCM_RESTRICT yr = (float *)ctx->Y + ro * ctx->ldy;
                             const float *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
@@ -1361,11 +1368,7 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                             if (is_raw) {
                                 vd = (double)rx;
                             } else {
-                                if (!((lut_ready >> lr) & 1ULL)) {
-                                    sscm_lut_init(&luts[lr], V, ro);
-                                    lut_ready |= (1ULL << lr);
-                                }
-                                vd = (rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx);
+                                vd = sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
                             }
                             double *SSCM_RESTRICT yr = (double *)ctx->Y + ro * ctx->ldy;
                             const double *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
@@ -1731,6 +1734,10 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             int64_t ro_base = ps << tr_shift;
             int64_t b_cnt = (r1 - ro_base < B) ? (r1 - ro_base) : B;
             uint64_t lut_ready = 0ULL;
+            uint16_t tr_codes[64];
+            if (V->w1_dict) {
+                sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ro_base, (int)b_cnt, tr_codes);
+            }
 
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
@@ -1757,11 +1764,7 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                             if (is_raw) {
                                 vf = (float)rx;
                             } else {
-                                if (!((lut_ready >> lr) & 1ULL)) {
-                                    sscm_lut_init(&luts[lr], V, ro_base + (int64_t)lr);
-                                    lut_ready |= (1ULL << lr);
-                                }
-                                vf = (float)((rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx));
+                                vf = (float)sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
                             }
                             float *SSCM_RESTRICT zr = Zf + (size_t)sid * (size_t)kt;
                             const float *SSCM_RESTRICT ur = (const float *)ctx->U_mat + (ro_base + (int64_t)lr) * ctx->ldu + k0;
@@ -1781,11 +1784,7 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                             if (is_raw) {
                                 vd = (double)rx;
                             } else {
-                                if (!((lut_ready >> lr) & 1ULL)) {
-                                    sscm_lut_init(&luts[lr], V, ro_base + (int64_t)lr);
-                                    lut_ready |= (1ULL << lr);
-                                }
-                                vd = (rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx);
+                                vd = sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
                             }
                             double *SSCM_RESTRICT zr = Zd + (size_t)sid * (size_t)kt;
                             const double *SSCM_RESTRICT ur = (const double *)ctx->U_mat + (ro_base + (int64_t)lr) * ctx->ldu + k0;
@@ -2653,6 +2652,10 @@ static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             if (!mk) continue;
 
             uint64_t lut_ready = 0ULL;
+            uint16_t tr_codes[64];
+            if (V->w1_dict) {
+                sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ro_base, (int)b_cnt, tr_codes);
+            }
             for (; mk; mk &= mk - 1ULL) {
                 int s = ctz64(mk);
                 uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
@@ -2693,11 +2696,8 @@ static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                             uint32_t pid = sc->ids[j];
                             uint32_t lr = pid & tr_mask;
                             if ((int64_t)lr >= b_cnt) continue;
-                            if (SSCM_UNLIKELY(!((lut_ready >> lr) & 1ULL))) {
-                                sscm_lut_init(&luts[lr], V, ro_base + (int64_t)lr);
-                                lut_ready |= (1ULL << lr);
-                            }
-                            out_base[(int64_t)lr * G_out + sos[pid >> tr_shift]] = luts[lr].w1_f32;
+                            float vf = (float)sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, 1u);
+                            out_base[(int64_t)lr * G_out + sos[pid >> tr_shift]] = vf;
                         }
                     } else {
                         uint64_t need_lr[64] = {0};
@@ -2742,11 +2742,7 @@ static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                         if (is_raw) {
                             sscm_write_u32(ctx->out, out_kind, dst, rx);
                         } else {
-                            if (!((lut_ready >> lr) & 1ULL)) {
-                                sscm_lut_init(&luts[lr], V, ro);
-                                lut_ready |= (1ULL << lr);
-                            }
-                            double vd = (rx == 1u) ? luts[lr].w1 : sscm_lut_eval_row(&luts[lr], V, rx);
+                            double vd = sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
                             sscm_write_val(ctx->out, out_kind, dst, vd);
                         }
                     }

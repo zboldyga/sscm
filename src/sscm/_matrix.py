@@ -50,6 +50,7 @@ from ._transforms import (
     NonzeroOp,
     OffsetTerm,
     TransformPipeline,
+    _make_row_vec,
     _ro_f64,
     coalesce_stacked_pipelines,
 )
@@ -791,10 +792,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         mapped_rows = np.where(valid_mask, idx, M_rows).astype(np.int64)
         final_store = compact_store_subset(ext_store, mapped_rows, None)
 
-        def _pad_row_vec(v: np.ndarray, fill: float = 0.0) -> np.ndarray:
+        def _pad_row_vec(v: Any, fill: float = 0.0) -> Any:
             out = np.full(out_len, fill, dtype=np.float64)
-            out[valid_mask] = v[valid_vals]
-            return _ro_f64(out)
+            out[valid_mask] = np.asarray(v, dtype=np.float64)[valid_vals]
+            return _make_row_vec(out)
 
         def _pad_offset_rows(off: OffsetTerm | None) -> OffsetTerm | None:
             if off is None:
@@ -840,11 +841,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             sub_valid = sub_idx >= 0
             loc_in_p = np.where(sub_valid, m.local_row[np.maximum(sub_idx, 0)], 0)
 
-            def _gather_p_vec(v: np.ndarray, *, _sv=sub_valid, _lp=loc_in_p, _n=len(out_r)) -> np.ndarray:
+            def _gather_p_vec(v: Any, *, _sv=sub_valid, _lp=loc_in_p, _n=len(out_r)) -> Any:
                 arr = np.zeros(_n, dtype=np.float64)
                 if len(v) > 0 and np.any(_sv):
-                    arr[_sv] = v[_lp[_sv]]
-                return _ro_f64(arr)
+                    arr[_sv] = np.asarray(v, dtype=np.float64)[_lp[_sv]]
+                return _make_row_vec(arr)
 
             ops_p = tuple(
                 NonzeroOp(op.code, op.arg, op.arg2, _gather_p_vec(op.vec))

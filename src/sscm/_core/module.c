@@ -581,27 +581,139 @@ typedef struct {
     int32_t *owned_op_codes;
     double *owned_op_args;
     double *owned_op_args2;
-    double **owned_op_vecs;
-    double *owned_r_post;
-    double *owned_c_post;
+    const double **owned_op_vec_ptrs;
+    double **owned_op_vecs_alloc;
+    const void **owned_op_vec_codes;
+    uint8_t *owned_op_vec_kinds;
+    sscm_svec *owned_op_svecs;
+    sscm_svec owned_r_post_svec;
+    double *owned_r_post_dict;
+    double *owned_w1_dict;
     double *owned_c_post_st;
+    Py_buffer *pinned_bufs;
+    int32_t n_pinned_bufs;
+    int32_t cap_pinned_bufs;
 } CoreViewObject;
+
+static int CoreView_pin_buf(CoreViewObject *vo, Py_buffer *src) {
+    if (vo->n_pinned_bufs == vo->cap_pinned_bufs) {
+        int32_t new_cap = vo->cap_pinned_bufs ? (vo->cap_pinned_bufs * 2) : 8;
+        Py_buffer *nb = (Py_buffer *)realloc(vo->pinned_bufs, sizeof(Py_buffer) * (size_t)new_cap);
+        if (!nb) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        vo->pinned_bufs = nb;
+        vo->cap_pinned_bufs = new_cap;
+    }
+    vo->pinned_bufs[vo->n_pinned_bufs++] = *src;
+    memset(src, 0, sizeof(*src));
+    return 0;
+}
+
+static int CoreView_parse_row_vec(
+    CoreViewObject *vo, PyObject *obj, int64_t N_out, sscm_svec *sv_slot, double **aligned_dict_slot,
+    const double **out_ptr, const void **out_codes, uint8_t *out_kind, uint32_t *out_dict_len, const char *name
+) {
+    static const double zero_f64 = 0.0;
+    if (out_dict_len) *out_dict_len = 0u;
+
+    if (PyTuple_Check(obj) && PyTuple_Size(obj) == 1) {
+        PyObject *blob_obj = PyTuple_GetItem(obj, 0);
+        Py_buffer bb;
+        if (sscm_get_ro_buf(blob_obj, &bb, 136u, "svec_blob") != 0) return -1;
+        if (sscm_svec_init(sv_slot, (const uint8_t *)bb.buf, (size_t)bb.len, 0) != SSCM_OK) {
+            PyBuffer_Release(&bb);
+            PyErr_SetString(PyExc_ValueError, "Invalid or corrupt SSCMSV01 blob in CoreView");
+            return -1;
+        }
+        if ((int64_t)sv_slot->n_rows != N_out) {
+            PyBuffer_Release(&bb);
+            PyErr_Format(PyExc_ValueError, "%s length mismatch (%llu != %lld)",
+                         name, (unsigned long long)sv_slot->n_rows, (long long)N_out);
+            return -1;
+        }
+        const double *dptr = NULL;
+        if (SSCM_LIKELY(((uintptr_t)sv_slot->dict_bytes & 7u) == 0u)) {
+            dptr = (const double *)sv_slot->dict_bytes;
+        } else {
+            double *dcopy = (double *)malloc(sizeof(double) * (size_t)sv_slot->n_dict);
+            if (!dcopy) {
+                PyBuffer_Release(&bb);
+                PyErr_NoMemory();
+                return -1;
+            }
+            memcpy(dcopy, sv_slot->dict_bytes, sizeof(double) * (size_t)sv_slot->n_dict);
+            *aligned_dict_slot = dcopy;
+            dptr = dcopy;
+        }
+        if (CoreView_pin_buf(vo, &bb) != 0) {
+            PyBuffer_Release(&bb);
+            return -1;
+        }
+        *out_ptr = dptr;
+        *out_codes = (const void *)sv_slot;
+        *out_kind = SSCM_VEC_SVEC;
+        if (out_dict_len) *out_dict_len = sv_slot->n_dict;
+        return 0;
+    }
+
+    Py_buffer bv;
+    int hv = 0;
+    if (sscm_get_opt_ro_buf(obj, &bv, &hv, (size_t)N_out * 8u, name) != 0) return -1;
+    const double *vptr = &zero_f64;
+    if (N_out > 0 && bv.buf) {
+        if (SSCM_LIKELY(((uintptr_t)bv.buf & 7u) == 0u)) {
+            vptr = (const double *)bv.buf;
+        } else {
+            double *vcopy = (double *)malloc((size_t)N_out * 8u);
+            if (!vcopy) {
+                sscm_rel_buf(&bv, hv);
+                PyErr_NoMemory();
+                return -1;
+            }
+            memcpy(vcopy, bv.buf, (size_t)N_out * 8u);
+            sscm_rel_buf(&bv, hv);
+            *aligned_dict_slot = vcopy;
+            *out_ptr = vcopy;
+            *out_codes = NULL;
+            *out_kind = SSCM_VEC_RAW;
+            return 0;
+        }
+    }
+    if (hv && CoreView_pin_buf(vo, &bv) != 0) {
+        sscm_rel_buf(&bv, hv);
+        return -1;
+    }
+    *out_ptr = vptr;
+    *out_codes = NULL;
+    *out_kind = SSCM_VEC_RAW;
+    return 0;
+}
 
 static void CoreView_dealloc(PyObject *self) {
     CoreViewObject *vo = (CoreViewObject *)self;
+    for (int32_t i = 0; i < vo->n_pinned_bufs; i++) {
+        PyBuffer_Release(&vo->pinned_bufs[i]);
+    }
+    free(vo->pinned_bufs);
     free(vo->owned_st_rows);
     free(vo->owned_col_of_stored);
     free(vo->owned_col_dup_ptr);
     free(vo->owned_col_dup_out);
-    if (vo->owned_op_vecs) {
-        for (int32_t i = 0; i < vo->V.nops; i++) free(vo->owned_op_vecs[i]);
-        free(vo->owned_op_vecs);
+    if (vo->owned_op_vecs_alloc) {
+        for (int32_t i = 0; i < vo->V.nops; i++) free(vo->owned_op_vecs_alloc[i]);
+        free(vo->owned_op_vecs_alloc);
     }
+    free((void *)vo->owned_op_vec_ptrs);
+    free((void *)vo->owned_op_vec_codes);
+    free(vo->owned_op_vec_kinds);
+    free(vo->owned_op_svecs);
+    free(vo->owned_r_post_dict);
+    free(vo->owned_w1_dict);
     free(vo->owned_op_codes);
     free(vo->owned_op_args);
     free(vo->owned_op_args2);
-    free(vo->owned_r_post);
-    free(vo->owned_c_post);
     free(vo->owned_c_post_st);
     Py_XDECREF((PyObject *)vo->store);
     PyTypeObject *tp = Py_TYPE(self);
@@ -792,6 +904,7 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         }
     }
 
+    uint32_t op0_dict_len = 0u;
     /* 3. Zero-preserving `phi_core` pipeline (`op_codes`, `op_args`, `op_args2`, `op_vecs`) */
     if (op_codes_obj != Py_None) {
         Py_buffer bc, ba1, ba2;
@@ -826,8 +939,14 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
             vo->owned_op_codes = (int32_t *)malloc((size_t)nops * 4u);
             vo->owned_op_args = (double *)calloc((size_t)nops, 8u);
             vo->owned_op_args2 = (double *)calloc((size_t)nops, 8u);
-            vo->owned_op_vecs = (double **)calloc((size_t)nops, sizeof(double *));
-            if (!vo->owned_op_codes || !vo->owned_op_args || !vo->owned_op_args2 || !vo->owned_op_vecs) {
+            vo->owned_op_vec_ptrs = (const double **)calloc((size_t)nops, sizeof(const double *));
+            vo->owned_op_vecs_alloc = (double **)calloc((size_t)nops, sizeof(double *));
+            vo->owned_op_vec_codes = (const void **)calloc((size_t)nops, sizeof(const void *));
+            vo->owned_op_vec_kinds = (uint8_t *)calloc((size_t)nops, sizeof(uint8_t));
+            vo->owned_op_svecs = (sscm_svec *)calloc((size_t)nops, sizeof(sscm_svec));
+            if (!vo->owned_op_codes || !vo->owned_op_args || !vo->owned_op_args2 ||
+                !vo->owned_op_vec_ptrs || !vo->owned_op_vecs_alloc ||
+                !vo->owned_op_vec_codes || !vo->owned_op_vec_kinds || !vo->owned_op_svecs) {
                 Py_DECREF(vecs_tup);
                 sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
                 Py_DECREF(vo);
@@ -851,49 +970,66 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
                     }
                     continue;
                 }
-                Py_buffer bv;
-                int hv = 0;
-                size_t exp_len = (code == SSCM_OP_COLMUL) ? ((size_t)G_out * 8u) : ((size_t)N_out * 8u);
-                if (sscm_get_opt_ro_buf(vitem, &bv, &hv, exp_len, "op_vec") != 0) {
-                    Py_DECREF(vecs_tup);
-                    sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
-                    Py_DECREF(vo);
-                    return NULL;
-                }
-                const double *vin = (const double *)bv.buf;
-                if (code == SSCM_OP_COLMUL && !vo->V.has_dup_cols) {
-                    /* Pre-permute COLMUL vector into stored-column order `[G]` for sequential L1 access! */
-                    double *vst = (double *)calloc((size_t)(G > 0 ? G : 1), sizeof(double));
-                    if (!vst) {
-                        sscm_rel_buf(&bv, hv); Py_DECREF(vecs_tup);
+                if (code == SSCM_OP_COLMUL) {
+                    Py_buffer bv;
+                    int hv = 0;
+                    size_t exp_len = (size_t)G_out * 8u;
+                    if (sscm_get_opt_ro_buf(vitem, &bv, &hv, exp_len, "op_vec") != 0) {
+                        Py_DECREF(vecs_tup);
                         sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
                         Py_DECREF(vo);
-                        return PyErr_NoMemory();
+                        return NULL;
                     }
-                    for (int32_t sid = 0; sid < G; sid++) {
-                        int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
-                        if (co >= 0) vst[sid] = vin[co];
+                    const double *vin = (const double *)bv.buf;
+                    if (!vo->V.has_dup_cols) {
+                        /* Pre-permute COLMUL vector into stored-column order `[G]` for sequential L1 access! */
+                        double *vst = (double *)calloc((size_t)(G > 0 ? G : 1), sizeof(double));
+                        if (!vst) {
+                            sscm_rel_buf(&bv, hv); Py_DECREF(vecs_tup);
+                            sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
+                            Py_DECREF(vo);
+                            return PyErr_NoMemory();
+                        }
+                        for (int32_t sid = 0; sid < G; sid++) {
+                            int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
+                            if (co >= 0) vst[sid] = vin[co];
+                        }
+                        sscm_rel_buf(&bv, hv);
+                        vo->owned_op_vecs_alloc[i] = vst;
+                        vo->owned_op_vec_ptrs[i] = vst;
+                    } else {
+                        static const double zero_col_f64 = 0.0;
+                        const double *cptr = (G_out > 0 && bv.buf) ? vin : &zero_col_f64;
+                        if (hv && CoreView_pin_buf(vo, &bv) != 0) {
+                            sscm_rel_buf(&bv, hv); Py_DECREF(vecs_tup);
+                            sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
+                            Py_DECREF(vo);
+                            return NULL;
+                        }
+                        vo->owned_op_vec_ptrs[i] = cptr;
                     }
-                    vo->owned_op_vecs[i] = vst;
                 } else {
-                    size_t alloc_b = exp_len > 0u ? exp_len : 8u;
-                    double *vcpy = (double *)malloc(alloc_b);
-                    if (!vcpy) {
-                        sscm_rel_buf(&bv, hv); Py_DECREF(vecs_tup);
+                    if (CoreView_parse_row_vec(
+                            vo, vitem, N_out, &vo->owned_op_svecs[i], &vo->owned_op_vecs_alloc[i],
+                            &vo->owned_op_vec_ptrs[i],
+                            &vo->owned_op_vec_codes[i],
+                            &vo->owned_op_vec_kinds[i],
+                            (i == 0) ? &op0_dict_len : NULL,
+                            "op_vec") != 0) {
+                        Py_DECREF(vecs_tup);
                         sscm_rel_buf(&bc, hc); sscm_rel_buf(&ba1, ha1); sscm_rel_buf(&ba2, ha2);
                         Py_DECREF(vo);
-                        return PyErr_NoMemory();
+                        return NULL;
                     }
-                    if (exp_len > 0u) memcpy(vcpy, vin, exp_len);
-                    vo->owned_op_vecs[i] = vcpy;
                 }
-                sscm_rel_buf(&bv, hv);
             }
             Py_DECREF(vecs_tup);
             vo->V.op_codes = vo->owned_op_codes;
             vo->V.op_args = vo->owned_op_args;
             vo->V.op_args2 = vo->owned_op_args2;
-            vo->V.op_vecs = (const double *const *)vo->owned_op_vecs;
+            vo->V.op_vecs = vo->owned_op_vec_ptrs;
+            vo->V.op_vec_codes = vo->owned_op_vec_codes;
+            vo->V.op_vec_kinds = vo->owned_op_vec_kinds;
         }
         sscm_rel_buf(&bc, hc);
         sscm_rel_buf(&ba1, ha1);
@@ -902,44 +1038,75 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
 
     /* 4. Post-core outer scales (`r_post`, `c_post` + pre-permuted `c_post_st`) */
     if (r_post_obj != Py_None) {
-        Py_buffer br;
-        int hr = 0;
-        if (sscm_get_opt_ro_buf(r_post_obj, &br, &hr, (size_t)N_out * 8u, "r_post") != 0) {
+        if (CoreView_parse_row_vec(
+                vo, r_post_obj, N_out, &vo->owned_r_post_svec, &vo->owned_r_post_dict,
+                &vo->V.r_post,
+                &vo->V.r_post_codes,
+                &vo->V.r_post_kind,
+                NULL,
+                "r_post") != 0) {
             Py_DECREF(vo);
             return NULL;
         }
-        vo->owned_r_post = (double *)malloc((size_t)(N_out > 0 ? N_out : 1) * 8u);
-        if (!vo->owned_r_post) { sscm_rel_buf(&br, hr); Py_DECREF(vo); return PyErr_NoMemory(); }
-        if (N_out > 0) memcpy(vo->owned_r_post, br.buf, (size_t)N_out * 8u);
-        sscm_rel_buf(&br, hr);
-        vo->V.r_post = vo->owned_r_post;
     }
 
     if (c_post_obj != Py_None) {
+        static const double zero_cpost_f64 = 0.0;
         Py_buffer bc;
         int hc = 0;
         if (sscm_get_opt_ro_buf(c_post_obj, &bc, &hc, (size_t)G_out * 8u, "c_post") != 0) {
             Py_DECREF(vo);
             return NULL;
         }
-        vo->owned_c_post = (double *)malloc((size_t)(G_out > 0 ? G_out : 1) * 8u);
-        if (!vo->owned_c_post) { sscm_rel_buf(&bc, hc); Py_DECREF(vo); return PyErr_NoMemory(); }
-        if (G_out > 0) memcpy(vo->owned_c_post, bc.buf, (size_t)G_out * 8u);
-        sscm_rel_buf(&bc, hc);
-        vo->V.c_post = vo->owned_c_post;
+        const double *cptr = (G_out > 0 && bc.buf) ? (const double *)bc.buf : &zero_cpost_f64;
+        if (hc && CoreView_pin_buf(vo, &bc) != 0) {
+            sscm_rel_buf(&bc, hc);
+            Py_DECREF(vo);
+            return NULL;
+        }
+        vo->V.c_post = cptr;
 
         if (!vo->V.has_dup_cols) {
             vo->owned_c_post_st = (double *)calloc((size_t)(G > 0 ? G : 1), sizeof(double));
             if (!vo->owned_c_post_st) { Py_DECREF(vo); return PyErr_NoMemory(); }
             for (int32_t sid = 0; sid < G; sid++) {
                 int32_t co = vo->V.col_of_stored ? vo->V.col_of_stored[sid] : St->L.src_of_stored[sid];
-                if (co >= 0) vo->owned_c_post_st[sid] = vo->owned_c_post[co];
+                if (co >= 0) vo->owned_c_post_st[sid] = vo->V.c_post[co];
             }
             vo->V.c_post_st = vo->owned_c_post_st;
         }
     }
 
     sscm_init_view_eval(&vo->V);
+
+    /* Precompute 0-ULP `w1_dict[0..U)` for LUT16 views with a single dict-coded `op_vecs[0]`,
+       eliminating per-row scalar `log1p`/`phi(1)` calls across all LUT16 kernels! */
+    if (vo->V.eval_mode == SSCM_EVAL_LUT16 && !vo->V.r_post && !vo->V.c_post &&
+        vo->V.nops >= 1 && vo->V.op_vec_kinds && vo->V.op_vec_kinds[0] != SSCM_VEC_RAW &&
+        op0_dict_len > 0u && N_out >= (int64_t)op0_dict_len) {
+        int other_rvec = 0;
+        for (int32_t i = 1; i < vo->V.nops; i++) {
+            if (vo->V.op_vecs[i] != NULL) { other_rvec = 1; break; }
+        }
+        if (!other_rvec) {
+            vo->owned_w1_dict = (double *)malloc(sizeof(double) * (size_t)op0_dict_len);
+            if (!vo->owned_w1_dict) {
+                Py_DECREF(vo);
+                return PyErr_NoMemory();
+            }
+            sscm_view tmpV = vo->V;
+            tmpV.op_vec_kinds = NULL;
+            tmpV.op_vec_codes = NULL;
+            tmpV.w1_dict = NULL;
+            sscm_row_lut tmpL;
+            for (uint32_t c = 0u; c < op0_dict_len; c++) {
+                sscm_lut_setup_params(&tmpL, &tmpV, (int64_t)c);
+                vo->owned_w1_dict[c] = sscm_lut_compute_miss(&tmpL, &tmpV, 1u);
+            }
+            vo->V.w1_dict = vo->owned_w1_dict;
+        }
+    }
+
     return (PyObject *)vo;
 }
 
@@ -1471,6 +1638,294 @@ static PyObject *py_unpack_u32(PyObject *Py_UNUSED(self), PyObject *args) {
     sscm_rel_buf(&b_out, h_out);
     if (rc != SSCM_OK) return sscm_raise_rc(rc, "Corrupt FOR-256 metadata section");
     Py_RETURN_NONE;
+}
+
+/* ---------------- Unified Succinct Scale Vector (`SSCMSV01`) Python Bindings ---------------- */
+
+static PyObject *py_encode_dict_f64(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_in = NULL;
+    int nthreads = 1;
+    if (!PyArg_ParseTuple(args, "O|i", &o_in, &nthreads)) return NULL;
+
+    Py_buffer b_in;
+    if (sscm_get_ro_buf(o_in, &b_in, 0u, "arr_f64") != 0) return NULL;
+    if ((b_in.len % 8) != 0) {
+        PyBuffer_Release(&b_in);
+        PyErr_SetString(PyExc_ValueError, "arr_f64 byte length must be a multiple of 8");
+        return NULL;
+    }
+    int64_t N = (int64_t)(b_in.len / 8);
+    if (N < 512) {
+        PyBuffer_Release(&b_in);
+        Py_RETURN_NONE;
+    }
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0u;
+    int rc = SSCM_OK;
+    SSCM_BEGIN_NOGIL(ts);
+    rc = sscm_encode_svec_f64((const uint8_t *)b_in.buf, N, nthreads, &blob, &blob_len);
+    SSCM_END_NOGIL(ts);
+    PyBuffer_Release(&b_in);
+
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
+    if (!blob) Py_RETURN_NONE;
+    return SscmBytes_Wrap(blob, blob_len, blob_len, 0);
+}
+
+static PyObject *py_svec_validate(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_blob = NULL;
+    if (!PyArg_ParseTuple(args, "O", &o_blob)) return NULL;
+    Py_buffer bb;
+    if (sscm_get_ro_buf(o_blob, &bb, 0u, "svec_blob") != 0) return NULL;
+    sscm_svec sv;
+    int rc = SSCM_OK;
+    SSCM_BEGIN_NOGIL(ts);
+    rc = sscm_svec_init(&sv, (const uint8_t *)bb.buf, (size_t)bb.len, 1);
+    SSCM_END_NOGIL(ts);
+    PyBuffer_Release(&bb);
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, "Corrupt SSCMSV01 succinct scale vector");
+    return Py_BuildValue("(KII)", (unsigned long long)sv.n_rows, (unsigned int)sv.n_dict, (unsigned int)sv.mode);
+}
+
+static PyObject *py_svec_to_f64(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_blob = NULL;
+    int nthreads = 1;
+    if (!PyArg_ParseTuple(args, "O|i", &o_blob, &nthreads)) return NULL;
+    Py_buffer bb;
+    if (sscm_get_ro_buf(o_blob, &bb, 136u, "svec_blob") != 0) return NULL;
+    sscm_svec sv;
+    if (sscm_svec_init(&sv, (const uint8_t *)bb.buf, (size_t)bb.len, 0) != SSCM_OK) {
+        PyBuffer_Release(&bb);
+        return sscm_raise_rc(SSCM_ECORRUPT, "Corrupt SSCMSV01 succinct scale vector");
+    }
+    size_t out_bytes = (size_t)sv.n_rows * 8u;
+    uint8_t *out = (uint8_t *)malloc(out_bytes > 0u ? out_bytes : 1u);
+    if (!out) {
+        PyBuffer_Release(&bb);
+        return PyErr_NoMemory();
+    }
+    int rc = SSCM_OK;
+    SSCM_BEGIN_NOGIL(ts);
+    rc = sscm_svec_to_f64(&sv, nthreads, (double *)out);
+    SSCM_END_NOGIL(ts);
+    PyBuffer_Release(&bb);
+    if (rc != SSCM_OK) {
+        free(out);
+        return sscm_raise_rc(rc, NULL);
+    }
+    return SscmBytes_Wrap(out, out_bytes, out_bytes > 0u ? out_bytes : 1u, 0);
+}
+
+static PyObject *py_svec_at(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_blob = NULL;
+    long long idx_ll = 0;
+    if (!PyArg_ParseTuple(args, "OL", &o_blob, &idx_ll)) return NULL;
+    Py_buffer bb;
+    if (sscm_get_ro_buf(o_blob, &bb, 136u, "svec_blob") != 0) return NULL;
+    sscm_svec sv;
+    if (sscm_svec_init(&sv, (const uint8_t *)bb.buf, (size_t)bb.len, 0) != SSCM_OK) {
+        PyBuffer_Release(&bb);
+        return sscm_raise_rc(SSCM_ECORRUPT, "Corrupt SSCMSV01 succinct scale vector");
+    }
+    if (idx_ll < 0 || (uint64_t)idx_ll >= sv.n_rows) {
+        PyBuffer_Release(&bb);
+        PyErr_SetString(PyExc_IndexError, "svec index out of bounds");
+        return NULL;
+    }
+    double val = sscm_svec_dict_at(&sv, sscm_svec_get(&sv, (int64_t)idx_ll));
+    PyBuffer_Release(&bb);
+    return PyFloat_FromDouble(val);
+}
+
+static PyObject *py_svec_slice_contig(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_blob = NULL;
+    long long a_ll = 0, b_ll = 0;
+    if (!PyArg_ParseTuple(args, "OLL", &o_blob, &a_ll, &b_ll)) return NULL;
+    Py_buffer bb;
+    if (sscm_get_ro_buf(o_blob, &bb, 136u, "svec_blob") != 0) return NULL;
+    sscm_svec sv;
+    if (sscm_svec_init(&sv, (const uint8_t *)bb.buf, (size_t)bb.len, 0) != SSCM_OK) {
+        PyBuffer_Release(&bb);
+        return sscm_raise_rc(SSCM_ECORRUPT, "Corrupt SSCMSV01 succinct scale vector");
+    }
+    if (a_ll < 0 || b_ll < a_ll || (uint64_t)b_ll > sv.n_rows) {
+        PyBuffer_Release(&bb);
+        PyErr_SetString(PyExc_IndexError, "svec slice out of bounds");
+        return NULL;
+    }
+    int64_t a = (int64_t)a_ll, b = (int64_t)b_ll;
+    int64_t m = b - a;
+    if (m < 512) {
+        size_t nb = (size_t)m * 8u;
+        double *out = (double *)malloc(nb > 0u ? nb : 1u);
+        if (!out) { PyBuffer_Release(&bb); return PyErr_NoMemory(); }
+        for (int64_t i = 0; i < m; i++) {
+            out[i] = sscm_svec_dict_at(&sv, sscm_svec_get(&sv, a + i));
+        }
+        PyBuffer_Release(&bb);
+        PyObject *sb = SscmBytes_Wrap((uint8_t *)out, nb, nb > 0u ? nb : 1u, 0);
+        if (!sb) return NULL;
+        return Py_BuildValue("(iN)", 0, sb);
+    }
+
+    uint16_t *codes = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)m);
+    if (!codes) { PyBuffer_Release(&bb); return PyErr_NoMemory(); }
+    int is_svec = 0;
+    uint8_t *out_buf = NULL;
+    size_t out_len = 0u;
+    int rc = SSCM_OK;
+    SSCM_BEGIN_NOGIL(ts);
+    int64_t pos = 0;
+    int64_t cur = a;
+    while (cur < b && (cur & 63) != 0) {
+        codes[pos++] = (uint16_t)sscm_svec_get(&sv, cur++);
+    }
+    while (b - cur >= 64) {
+        sscm_svec_get_block64(&sv, cur, 64, codes + pos);
+        cur += 64;
+        pos += 64;
+    }
+    if (cur < b) {
+        sscm_svec_get_block64(&sv, cur, (int)(b - cur), codes + pos);
+    }
+    rc = sscm_svec_reencode_or_f64_from_codes(
+        (const uint8_t *)bb.buf + 64u, sv.n_dict, codes, m, &is_svec, &out_buf, &out_len
+    );
+    SSCM_END_NOGIL(ts);
+    free(codes);
+    PyBuffer_Release(&bb);
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
+    PyObject *sb = SscmBytes_Wrap(out_buf, out_len, out_len > 0u ? out_len : 1u, 0);
+    if (!sb) return NULL;
+    return Py_BuildValue("(iN)", is_svec, sb);
+}
+
+static PyObject *py_svec_gather(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_blob = NULL, *o_idx = NULL;
+    if (!PyArg_ParseTuple(args, "OO", &o_blob, &o_idx)) return NULL;
+    Py_buffer bb, bi;
+    if (sscm_get_ro_buf(o_blob, &bb, 136u, "svec_blob") != 0) return NULL;
+    if (sscm_get_ro_buf(o_idx, &bi, 0u, "row_idx") != 0) {
+        PyBuffer_Release(&bb);
+        return NULL;
+    }
+    if ((bi.len % 8) != 0) {
+        PyBuffer_Release(&bi);
+        PyBuffer_Release(&bb);
+        PyErr_SetString(PyExc_ValueError, "row_idx must be int64");
+        return NULL;
+    }
+    sscm_svec sv;
+    if (sscm_svec_init(&sv, (const uint8_t *)bb.buf, (size_t)bb.len, 0) != SSCM_OK) {
+        PyBuffer_Release(&bi);
+        PyBuffer_Release(&bb);
+        return sscm_raise_rc(SSCM_ECORRUPT, "Corrupt SSCMSV01 succinct scale vector");
+    }
+    int64_t m = (int64_t)(bi.len / 8);
+    const int64_t *idx = (const int64_t *)bi.buf;
+    int64_t n_rows = (int64_t)sv.n_rows;
+
+    if (m < 512) {
+        size_t nb = (size_t)m * 8u;
+        double *out = (double *)malloc(nb > 0u ? nb : 1u);
+        if (!out) { PyBuffer_Release(&bi); PyBuffer_Release(&bb); return PyErr_NoMemory(); }
+        for (int64_t i = 0; i < m; i++) {
+            int64_t r = idx[i];
+            if (r < 0) r += n_rows;
+            if (SSCM_UNLIKELY(r < 0 || r >= n_rows)) {
+                free(out);
+                PyBuffer_Release(&bi);
+                PyBuffer_Release(&bb);
+                PyErr_SetString(PyExc_IndexError, "svec gather index out of bounds");
+                return NULL;
+            }
+            out[i] = sscm_svec_dict_at(&sv, sscm_svec_get(&sv, r));
+        }
+        PyBuffer_Release(&bi);
+        PyBuffer_Release(&bb);
+        PyObject *sb = SscmBytes_Wrap((uint8_t *)out, nb, nb > 0u ? nb : 1u, 0);
+        if (!sb) return NULL;
+        return Py_BuildValue("(iN)", 0, sb);
+    }
+
+    uint16_t *codes = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)m);
+    if (!codes) { PyBuffer_Release(&bi); PyBuffer_Release(&bb); return PyErr_NoMemory(); }
+    int oob = 0;
+    int is_svec = 0;
+    uint8_t *out_buf = NULL;
+    size_t out_len = 0u;
+    int rc = SSCM_OK;
+    SSCM_BEGIN_NOGIL(ts);
+    for (int64_t i = 0; i < m; i++) {
+        int64_t r = idx[i];
+        if (r < 0) r += n_rows;
+        if (SSCM_UNLIKELY(r < 0 || r >= n_rows)) { oob = 1; break; }
+        codes[i] = (uint16_t)sscm_svec_get(&sv, r);
+    }
+    if (!oob) {
+        rc = sscm_svec_reencode_or_f64_from_codes(
+            (const uint8_t *)bb.buf + 64u, sv.n_dict, codes, m, &is_svec, &out_buf, &out_len
+        );
+    }
+    SSCM_END_NOGIL(ts);
+    free(codes);
+    PyBuffer_Release(&bi);
+    PyBuffer_Release(&bb);
+    if (oob) {
+        PyErr_SetString(PyExc_IndexError, "svec gather index out of bounds");
+        return NULL;
+    }
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
+    PyObject *sb = SscmBytes_Wrap(out_buf, out_len, out_len > 0u ? out_len : 1u, 0);
+    if (!sb) return NULL;
+    return Py_BuildValue("(iN)", is_svec, sb);
+}
+
+static PyObject *py_svec_wrap_codes(PyObject *Py_UNUSED(self), PyObject *args) {
+    PyObject *o_dict = NULL, *o_codes = NULL;
+    unsigned int U = 0u;
+    if (!PyArg_ParseTuple(args, "OIO", &o_dict, &U, &o_codes)) return NULL;
+    if (U < 1u || U > 65536u) {
+        PyErr_SetString(PyExc_ValueError, "Invalid dictionary size U");
+        return NULL;
+    }
+    Py_buffer bd, bc;
+    if (sscm_get_ro_buf(o_dict, &bd, (size_t)U * 8u, "dict_bytes") != 0) return NULL;
+    if (sscm_get_ro_buf(o_codes, &bc, 0u, "codes_u16") != 0) {
+        PyBuffer_Release(&bd);
+        return NULL;
+    }
+    if ((bc.len % 2) != 0) {
+        PyBuffer_Release(&bc);
+        PyBuffer_Release(&bd);
+        PyErr_SetString(PyExc_ValueError, "codes_u16 byte length must be even");
+        return NULL;
+    }
+    int64_t m = (int64_t)(bc.len / 2);
+    uint16_t *codes_copy = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(m > 0 ? m : 1));
+    if (!codes_copy) {
+        PyBuffer_Release(&bc);
+        PyBuffer_Release(&bd);
+        return PyErr_NoMemory();
+    }
+    if (m > 0) memcpy(codes_copy, bc.buf, (size_t)m * 2u);
+    int is_svec = 0;
+    uint8_t *out_buf = NULL;
+    size_t out_len = 0u;
+    int rc = SSCM_OK;
+    SSCM_BEGIN_NOGIL(ts);
+    rc = sscm_svec_reencode_or_f64_from_codes(
+        (const uint8_t *)bd.buf, U, codes_copy, m, &is_svec, &out_buf, &out_len
+    );
+    SSCM_END_NOGIL(ts);
+    free(codes_copy);
+    PyBuffer_Release(&bc);
+    PyBuffer_Release(&bd);
+    if (rc != SSCM_OK) return sscm_raise_rc(rc, NULL);
+    PyObject *sb = SscmBytes_Wrap(out_buf, out_len, out_len > 0u ? out_len : 1u, 0);
+    if (!sb) return NULL;
+    return Py_BuildValue("(iN)", is_svec, sb);
 }
 
 static PyObject *py_scan_csr_chunk(PyObject *Py_UNUSED(self), PyObject *args) {
@@ -2969,6 +3424,13 @@ static PyMethodDef sscm_module_methods[] = {
     {"bucket_rows_by_pipe", py_bucket_rows_by_pipe, METH_VARARGS, "O(n) counting-bucket row splitter by pipeline ID."},
     {"pack_u32", py_pack_u32, METH_VARARGS, "Pack uint32 array into FOR-256 bitstream."},
     {"unpack_u32", py_unpack_u32, METH_VARARGS, "Unpack FOR-256 bitstream into uint32 buffer."},
+    {"encode_dict_f64", py_encode_dict_f64, METH_VARARGS, "Encode low-cardinality float64 vector into unified SSCMSV01 succinct buffer."},
+    {"svec_validate", py_svec_validate, METH_VARARGS, "Validate SSCMSV01 buffer and return (n_rows, n_dict, mode)."},
+    {"svec_to_f64", py_svec_to_f64, METH_VARARGS, "Materialize SSCMSV01 buffer into float64 array."},
+    {"svec_at", py_svec_at, METH_VARARGS, "O(1) single-element float64 lookup in SSCMSV01 buffer."},
+    {"svec_slice_contig", py_svec_slice_contig, METH_VARARGS, "Contiguous slice of SSCMSV01 buffer."},
+    {"svec_gather", py_svec_gather, METH_VARARGS, "Random-access gather on SSCMSV01 buffer."},
+    {"svec_wrap_codes", py_svec_wrap_codes, METH_VARARGS, "Re-encode or materialize uint16 codes + dict_bytes."},
     {"scan_csr_chunk", py_scan_csr_chunk, METH_VARARGS, "Validate CSR counts and accumulate per-cell/per-gene statistics."},
     {"encode_csr_payload", py_encode_csr_payload, METH_VARARGS, "Encode CSR rows into SSCM record payload bytes."},
     {"frame_data_chunks", py_frame_data_chunks, METH_VARARGS, "Frame payload chunk(s) into a padded SSCMDAT\\x01 stream."},

@@ -205,3 +205,158 @@ def test_three_introspection_surfaces_repr_advisories_and_privacy_diagnostics():
     assert "TIER_FAST_LUT16" in diag
     assert "LowRankOffset" in diag
     assert "987654" not in diag
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("u_card", [1, 12, 420])  # exercises SVEC_CONST, SVEC_FIXED, SVEC_DAC2, and SVEC_DAC3!
+def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
+    tmp_path: Path, fmt: str, tile_rows: int, u_card: int
+):
+    from sscm._transforms import DictVec
+
+    rng = np.random.default_rng(700 + tile_rows + u_card)
+    N, G = 3200, 96
+    # Ultra-sparse count matrix (~2 nnz/row) mimicking unbinned spatial / CRISPR gRNA regimes
+    csr = _make_csr(88 + tile_rows, (N, G), density=0.022)
+    X_raw = sscm.SSCMMatrix(csr, tile_rows=tile_rows, dtype=np.int32)
+
+    # Skewed discrete scale factors (so DAC2/DAC3 as well as CONST/FIXED are exercised!)
+    palette = 1e4 / np.arange(1, u_card + 1, dtype=np.float64)
+    if u_card > 1:
+        palette[0] = 0.0
+    if u_card > 2:
+        palette[1] = -0.0
+    if u_card == 1:
+        sf = np.full(N, 2.5, dtype=np.float64)
+    else:
+        # Skew 75% into top 3 entries, 20% into next 12, 5% across full palette -> triggers DAC2/DAC3!
+        u_draw = rng.random(N)
+        idx = np.where(
+            u_draw < 0.75,
+            rng.integers(0, min(3, u_card), size=N),
+            np.where(u_draw < 0.95, rng.integers(0, min(15, u_card), size=N), rng.integers(0, u_card, size=N)),
+        )
+        sf = palette[idx]
+    rp_pal = np.linspace(0.5, 1.75, max(1, min(u_card, 20)), dtype=np.float64)
+    if len(rp_pal) > 1:
+        rp_pal[0] = 0.0
+    rp = rp_pal[rng.integers(0, len(rp_pal), size=N)]
+    idf = rng.uniform(0.5, 2.5, size=(1, G))
+
+    # 1a. Pure `OP_ROWMUL -> OP_LOG1P` (`w1_dict` fast path!) + 1b. with `r_post`
+    X_cp10k = np.log1p(X_raw.astype(np.float64) * sf[:, None]).astype(np.float32)
+    ref_cp10k = np.log1p(csr.toarray().astype(np.float64) * sf[:, None]).astype(np.float32)
+    np.testing.assert_allclose(X_cp10k.toarray(), ref_cp10k, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(X_cp10k.mean_var(axis=0)[0], ref_cp10k.mean(axis=0), rtol=1e-5, atol=1e-6)
+
+    X_norm64 = np.log1p(X_raw.astype(np.float64) * sf[:, None]) * rp[:, None]
+    X_norm = X_norm64.astype(np.float32)
+    assert isinstance(X_norm.pipeline.ops[0].vec, DictVec)
+    assert isinstance(X_norm.pipeline.r_post, DictVec)
+    assert X_norm.nbytes < X_raw.nbytes + N * 4  # unified succinct RAM is >4x smaller than two float64[N] vectors!
+
+    ref_dense_f64 = np.log1p(csr.toarray().astype(np.float64) * sf[:, None]) * rp[:, None]
+    ref_dense = ref_dense_f64.astype(np.float32)
+    np.testing.assert_allclose(X_norm64.toarray(), ref_dense_f64, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(X_norm.toarray(), ref_dense, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(X_norm.tocsr().toarray(), ref_dense, rtol=1e-6, atol=1e-6)
+
+    W64 = rng.standard_normal((G, 8))
+    U64 = rng.standard_normal((N, 8))
+    np.testing.assert_allclose(X_norm64 @ W64, ref_dense_f64 @ W64, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_norm64.T @ U64, ref_dense_f64.T @ U64, rtol=1e-12, atol=1e-12)
+
+    W = W64.astype(np.float32)
+    U = U64.astype(np.float32)
+    np.testing.assert_allclose(X_norm @ W, ref_dense @ W, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(X_norm.T @ U, ref_dense.T @ U, rtol=1e-4, atol=1e-4)
+
+    # 2. EVAL_INLINE view (`OP_ROWMUL -> OP_COLMUL -> OP_LOG1P` + `r_post`)
+    X_inline = (np.log1p((X_raw.astype(np.float64) * sf[:, None]) * idf) * rp[:, None]).astype(np.float32)
+    ref_inline = (np.log1p((csr.toarray().astype(np.float64) * sf[:, None]) * idf) * rp[:, None]).astype(np.float32)
+    np.testing.assert_allclose(X_inline.toarray(), ref_inline, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(X_inline @ W, ref_inline @ W, rtol=1e-4, atol=1e-4)
+
+    # 3. GPU EmuBackend verification (`DeviceSSCMMatrix`)
+    dev_mat = X_norm.to_gpu(backend="emu")
+    np.testing.assert_allclose(dev_mat.toarray(), ref_dense, rtol=1e-5, atol=1e-5)
+
+    # 4. Unified byte-identical RAM & disk `.h5ad` / `.zarr`, full `read_elem`, and selective `read_rows`
+    dst = tmp_path / f"compact_{u_card}_{tile_rows}.{fmt}"
+    if fmt == "h5ad":
+        with h5py.File(dst, "w") as f:
+            sscm.write_elem(f, "X", X_norm)
+            assert f["X/pipeline/op_vec_0"].attrs["sscm_vec_encoding"] == "svec_dac_v1"
+            blob_bytes = int(f["X/pipeline/op_vec_0"].shape[0])
+            assert blob_bytes == X_norm.pipeline.ops[0].vec.nbytes  # 100% IDENTICAL bytes in RAM and on disk!
+            assert blob_bytes < N * 3
+        with h5py.File(dst, "r") as f:
+            loaded = sscm.read_elem(f["X"])
+    else:
+        zg = zarr.open_group(str(dst), mode="w")
+        sscm.write_elem(zg, "X", X_norm)
+        assert zg["X/pipeline/op_vec_0"].attrs["sscm_vec_encoding"] == "svec_dac_v1"
+        assert int(zg["X/pipeline/op_vec_0"].shape[0]) == X_norm.pipeline.ops[0].vec.nbytes
+        zg_r = zarr.open_group(str(dst), mode="r")
+        loaded = sscm.read_elem(zg_r["X"])
+
+    assert isinstance(loaded.pipeline.ops[0].vec, DictVec)
+    assert isinstance(loaded.pipeline.r_post, DictVec)
+    np.testing.assert_array_equal(loaded.pipeline.ops[0].vec.blob, X_norm.pipeline.ops[0].vec.blob)
+    np.testing.assert_array_equal(loaded.toarray(), X_norm.toarray())
+
+    # Contiguous slice & scattered/duplicate random-row `read_rows` across superblock boundaries
+    sub_slice = sscm.read_rows(dst, slice(900, 2250), elem_path="X")
+    np.testing.assert_array_equal(sub_slice.toarray(), X_norm.toarray()[900:2250])
+
+    rand_rows = np.array([3199, 0, 1023, 1024, 1025, 2048, 512, 1024, 17], dtype=np.int64)
+    sub_rand = sscm.read_rows(dst, rand_rows, elem_path="X", max_gap_bytes=0)
+    np.testing.assert_array_equal(sub_rand.toarray(), X_norm.toarray()[rand_rows])
+
+    # Unaligned byte-view construction remains 8-byte aligned & 0-ULP exact
+    orig_blob = X_norm.pipeline.ops[0].vec.blob
+    misaligned = np.empty(len(orig_blob) + 1, dtype=np.uint8)
+    misaligned[1:] = orig_blob
+    dv_unaligned = DictVec(misaligned[1:])
+    assert (dv_unaligned.blob.ctypes.data & 7) == 0
+    np.testing.assert_array_equal(dv_unaligned.to_numpy(), sf)
+
+    # 5. Legacy backward compatibility: raw `float64[N]` dataset in `op_vec_0` & `r_post` still loads cleanly!
+    if fmt == "h5ad":
+        leg = tmp_path / "legacy.h5ad"
+        with h5py.File(leg, "w") as f:
+            sscm.write_elem(f, "X", X_norm)
+            del f["X/pipeline/op_vec_0"]
+            del f["X/pipeline/r_post"]
+            f["X/pipeline"].create_dataset("op_vec_0", data=sf)
+            f["X/pipeline"].create_dataset("r_post", data=rp)
+        with h5py.File(leg, "r") as f:
+            leg_full = sscm.read_elem(f["X"])
+        np.testing.assert_array_equal(leg_full.toarray(), X_norm.toarray())
+        leg_sub = sscm.read_rows(leg, rand_rows, elem_path="X")
+        np.testing.assert_array_equal(leg_sub.toarray(), X_norm.toarray()[rand_rows])
+
+
+def test_corrupt_large_svec_selective_read_raises_cleanly(tmp_path: Path):
+    rng = np.random.default_rng(91)
+    N, G = 265_000, 16  # > 128 KB SSCMSV01 blob exercises selective >128KB `read_rows` path
+    csr = sp.random(N, G, density=0.02, format="csr", dtype=np.int32, random_state=rng)
+    csr.data[:] = 1
+    X = sscm.SSCMMatrix(csr)
+    sf = rng.choice(np.linspace(0.5, 4.0, 300), size=N)
+    Xn = np.log1p(X.astype(np.float64) * sf[:, None]).astype(np.float32)
+
+    p = tmp_path / "large_svec.h5ad"
+    with h5py.File(p, "w") as f:
+        sscm.write_elem(f, "X", Xn)
+        assert int(f["X/pipeline/op_vec_0"].shape[0]) > 131_072
+
+    sub = sscm.read_rows(p, np.array([264_999, 0, 777, 131_072, 777], dtype=np.int64), elem_path="X")
+    np.testing.assert_allclose(sub.toarray(), Xn[[264_999, 0, 777, 131_072, 777]].toarray(), rtol=1e-6, atol=1e-6)
+
+    # Corrupt b0 in header -> must raise CorruptFormatError (never KeyError)
+    with h5py.File(p, "r+") as f:
+        f["X/pipeline/op_vec_0"][21] = 7
+    with pytest.raises(sscm.CorruptFormatError):
+        sscm.read_rows(p, np.array([0, 100], dtype=np.int64), elem_path="X")

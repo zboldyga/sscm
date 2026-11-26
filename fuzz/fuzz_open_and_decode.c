@@ -75,23 +75,42 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
     sscm_view V;
     init_full_raw_view(St, &V);
 
-    /* Optionally attach a LUT16 or INLINE transform pipeline */
+    /* Optionally attach a LUT16 or INLINE transform pipeline (raw float64 or SSCMSV01 FIXED/DAC2/DAC3) */
     int32_t op_codes[3] = {SSCM_OP_ROWMUL, SSCM_OP_LOG1P, SSCM_OP_COLMUL};
     double op_args[3] = {0.0, 0.0, 0.0};
     double op_args2[3] = {0.0, 0.0, 0.0};
     double *rvec = NULL, *cvec = NULL, *rpost = NULL, *cpost = NULL, *cpost_st = NULL;
+    uint16_t *rcodes16 = NULL;
+    uint8_t *svec_blob = NULL;
+    sscm_svec svec_view = {0};
     const double *op_vecs[3] = {NULL, NULL, NULL};
+    const void *op_vec_codes[3] = {NULL, NULL, NULL};
+    uint8_t op_vec_kinds[3] = {0u, 0u, 0u};
+    double dict_tab[32];
+    uint64_t dict_bits[32];
+    double w1_dict_tab[32];
+    for (int d = 0; d < 32; d++) {
+        dict_tab[d] = 0.5 + 0.01 * (double)d;
+        memcpy(&dict_bits[d], &dict_tab[d], 8u);
+        w1_dict_tab[d] = log1p(dict_tab[d]);
+    }
 
     uint32_t mode_pick = (selector >> 1) & 3u;
+    uint32_t dict_pick = (selector >> 5) & 3u;
+    uint32_t w1_pick = (selector >> 7) & 1u;
     if (mode_pick == 1u || mode_pick == 2u) {
         rvec = (double *)malloc(sizeof(double) * n_alloc);
         cvec = (double *)malloc(sizeof(double) * g_alloc);
         rpost = (double *)malloc(sizeof(double) * n_alloc);
         cpost = (double *)malloc(sizeof(double) * g_alloc);
         cpost_st = (double *)malloc(sizeof(double) * g_alloc);
-        if (rvec && cvec && rpost && cpost && cpost_st) {
+        rcodes16 = (uint16_t *)malloc(sizeof(uint16_t) * n_alloc);
+        if (rvec && cvec && rpost && cpost && cpost_st && rcodes16) {
             for (int64_t r = 0; r < N; r++) {
-                rvec[r] = 0.5 + 0.01 * (double)(r & 15);
+                /* Skewed codes in 0..31 so DAC2 (4b->5b) and DAC3 (2b->4b->5b) both get exercised! */
+                uint16_t cd = (uint16_t)(((r & 7) == 7) ? (15 + (r & 15)) : (r & 3));
+                rvec[r] = dict_tab[cd];
+                rcodes16[r] = cd;
                 rpost[r] = 1.25;
             }
             for (int64_t c = 0; c < G; c++) {
@@ -101,17 +120,64 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
             for (int64_t sid = 0; sid < G; sid++) {
                 cpost_st[sid] = cpost[St->L.src_of_stored[sid]];
             }
-            op_vecs[0] = rvec;
-            op_vecs[2] = cvec;
+            int have_svec = 0;
+            if (dict_pick >= 1u && N > 0) {
+                sscm_svec_plan P;
+                memset(&P, 0, sizeof(P));
+                if (dict_pick == 1u) {
+                    P.mode = SSCM_SVEC_FIXED;
+                    P.b0 = 5u;
+                } else if (dict_pick == 2u) {
+                    P.mode = SSCM_SVEC_DAC2;
+                    P.b0 = 4u;
+                    P.b1 = 5u;
+                    for (int64_t r = 0; r < N; r++) if (rcodes16[r] >= 15u) P.n1++;
+                } else {
+                    P.mode = SSCM_SVEC_DAC3;
+                    P.b0 = 2u;
+                    P.b1 = 4u;
+                    P.b2 = 5u;
+                    for (int64_t r = 0; r < N; r++) {
+                        if (rcodes16[r] >= 3u) P.n1++;
+                        if (rcodes16[r] >= 18u) P.n2++;
+                    }
+                }
+                if (sscm_svec_compute_layout((uint64_t)N, 32u, P.mode, P.b0, P.b1, P.b2, P.n1, P.n2, &P.lay) == SSCM_OK) {
+                    size_t slen = 0u;
+                    if (sscm_svec_pack_from_u16_codes(dict_bits, 32u, rcodes16, (uint64_t)N, &P, &svec_blob, &slen) == SSCM_OK &&
+                        sscm_svec_init(&svec_view, svec_blob, slen, 1) == SSCM_OK) {
+                        have_svec = 1;
+                    }
+                }
+            }
+            if (have_svec) {
+                memcpy(dict_tab, svec_view.dict_bytes, sizeof(double) * 32u);
+                op_vecs[0] = dict_tab;
+                op_vec_codes[0] = &svec_view;
+                op_vec_kinds[0] = SSCM_VEC_SVEC;
+            } else {
+                op_vecs[0] = rvec;
+            }
+            op_vecs[2] = (mode_pick == 2u) ? cvec : NULL;
             V.nops = (mode_pick == 1u) ? 2 : 3;
             V.op_codes = op_codes;
             V.op_args = op_args;
             V.op_args2 = op_args2;
             V.op_vecs = op_vecs;
-            V.r_post = rpost;
-            V.c_post = cpost;
-            V.c_post_st = cpost_st;
-            V.eval_mode = sscm_classify_eval_mode(&V);
+            V.op_vec_codes = op_vec_codes;
+            V.op_vec_kinds = op_vec_kinds;
+            if (mode_pick == 1u && w1_pick && have_svec) {
+                V.r_post = NULL;
+                V.c_post = NULL;
+                V.c_post_st = NULL;
+                sscm_init_view_eval(&V);
+                V.w1_dict = w1_dict_tab;
+            } else {
+                V.r_post = rpost;
+                V.c_post = cpost;
+                V.c_post_st = cpost_st;
+                sscm_init_view_eval(&V);
+            }
         }
     }
 
@@ -241,6 +307,7 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
     }
 
     free(rvec); free(cvec); free(rpost); free(cpost); free(cpost_st);
+    free(rcodes16); free(svec_blob);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -266,6 +333,24 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (dlen > 0u) memcpy(dbuf, body, dlen);
     memset(dbuf + dlen, 0, SSCM_PAD);
     if (alen > 0u) memcpy(abuf, body + dlen, alen);
+
+    /* Also fuzz `sscm_svec_init` + random/block access directly against arbitrary (including odd-aligned!) byte streams! */
+    if (dlen + SSCM_PAD >= 137u) {
+        sscm_svec sv_f;
+        size_t off_unaligned = (selector & 256u) ? 1u : 0u;
+        if (sscm_svec_init(&sv_f, dbuf + off_unaligned, dlen + SSCM_PAD - off_unaligned, (selector & 64u) ? 1 : 0) == SSCM_OK &&
+            sv_f.n_rows <= 4096ULL) {
+            uint64_t acc = 0ULL;
+            for (uint64_t r = 0ULL; r < sv_f.n_rows; r++) acc += sscm_svec_get(&sv_f, (int64_t)r);
+            uint16_t bcodes[64];
+            for (uint64_t r = 0ULL; r < sv_f.n_rows; r += 64ULL) {
+                int nb = (int)((sv_f.n_rows - r < 64ULL) ? (sv_f.n_rows - r) : 64ULL);
+                sscm_svec_get_block64(&sv_f, (int64_t)r, nb, bcodes);
+                for (int i = 0; i < nb; i++) acc += bcodes[i];
+            }
+            (void)acc;
+        }
+    }
 
     sscm_store St;
     sscm_store_owned ow;
