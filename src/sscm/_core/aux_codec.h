@@ -1339,6 +1339,8 @@ typedef struct {
     int32_t pos;
     int32_t limit;
     int run_idx;
+    int32_t *heap_buf;
+    int32_t heap_cap;
     int32_t buf[SSCM_SOS_ITER_CAP];
 } sscm_sos_iter;
 
@@ -1347,11 +1349,18 @@ static inline void sscm_sos_iter_init(sscm_sos_iter *it, const sscm_store *St, i
     it->pos = 0;
     it->limit = (limit > St->L.G) ? St->L.G : limit;
     it->run_idx = 0;
+    it->heap_buf = NULL;
+    it->heap_cap = 0;
 }
 
 static inline int sscm_sos_iter_next(sscm_sos_iter *it, const int32_t **out_ptr, int32_t *out_sid0, int32_t *out_cnt) {
     const sscm_store *St = it->St;
-    if (it->pos >= it->limit) return 0;
+    if (it->pos >= it->limit) {
+        free(it->heap_buf);
+        it->heap_buf = NULL;
+        it->heap_cap = 0;
+        return 0;
+    }
 
     if (St->L.src_of_stored) {
         *out_ptr = St->L.src_of_stored + it->pos;
@@ -1390,18 +1399,35 @@ static inline int sscm_sos_iter_next(sscm_sos_iter *it, const int32_t **out_ptr,
         }
         int32_t k_run = rhi - rlo;
         int32_t end_in_run = (rhi < it->limit) ? rhi : it->limit;
-        if (it->pos == rlo && end_in_run == rhi && k_run <= SSCM_SOS_ITER_CAP) {
-            uint8_t corrupt = 0u;
-            (void)sscm_sef64_decode(St->sos_sec.sef_base, (size_t)St->sos_sec.run_bit_off[r],
-                                    (size_t)St->sos_sec.run_bit_off[r + 1], (uint32_t)k_run,
-                                    (uint32_t)G, (uint32_t *)it->buf, &corrupt);
-            if (SSCM_UNLIKELY(corrupt)) memset(it->buf, 0, (size_t)k_run * sizeof(int32_t));
-            *out_ptr = it->buf;
-            *out_sid0 = rlo;
-            *out_cnt = k_run;
-            it->pos = rhi;
-            it->run_idx++;
-            return 1;
+        if (it->pos == rlo && end_in_run == rhi) {
+            int32_t *dst = it->buf;
+            if (k_run > SSCM_SOS_ITER_CAP) {
+                if (k_run > it->heap_cap) {
+                    int32_t *nb = (int32_t *)realloc(it->heap_buf, (size_t)k_run * sizeof(int32_t));
+                    if (nb) {
+                        it->heap_buf = nb;
+                        it->heap_cap = k_run;
+                        dst = nb;
+                    } else {
+                        dst = NULL;
+                    }
+                } else {
+                    dst = it->heap_buf;
+                }
+            }
+            if (SSCM_LIKELY(dst != NULL)) {
+                uint8_t corrupt = 0u;
+                (void)sscm_sef64_decode(St->sos_sec.sef_base, (size_t)St->sos_sec.run_bit_off[r],
+                                        (size_t)St->sos_sec.run_bit_off[r + 1], (uint32_t)k_run,
+                                        (uint32_t)G, (uint32_t *)dst, &corrupt);
+                if (SSCM_UNLIKELY(corrupt)) memset(dst, 0, (size_t)k_run * sizeof(int32_t));
+                *out_ptr = dst;
+                *out_sid0 = rlo;
+                *out_cnt = k_run;
+                it->pos = rhi;
+                it->run_idx++;
+                return 1;
+            }
         }
         int32_t rem = end_in_run - it->pos;
         int32_t cnt = (rem < SSCM_SOS_ITER_CAP) ? rem : SSCM_SOS_ITER_CAP;
@@ -1526,7 +1552,8 @@ static inline int sscm_sos_invert_subset(
     if (G > 0) memset(col_of_stored, 0xFF, (size_t)G * sizeof(int32_t));
     if (G <= 0 || G_out <= 0) return SSCM_OK;
 
-    if ((uint64_t)G_out * 32ULL <= (uint64_t)G && St->sos_sec.mode != SSCM_SOS_SEF64_DEAD_PACKED) {
+    if ((uint64_t)G_out * (uint64_t)(St->L.n_tile_cols + 1) * 128ULL <= (uint64_t)G &&
+        St->sos_sec.mode != SSCM_SOS_SEF64_DEAD_PACKED) {
         size_t m = (size_t)G_out;
         uint64_t *q = (uint64_t *)malloc(m * sizeof(uint64_t));
         uint64_t *q_tmp = (m > 64u) ? (uint64_t *)malloc(m * sizeof(uint64_t)) : NULL;
@@ -1728,21 +1755,28 @@ static inline int sscm_sos_invert_subset(
         return SSCM_OK;
     }
 
-    /* Wide subset (`G_out * 32 > G`) or `DEAD_PACKED`: transient `sts[G]` freed immediately */
+    /* Wide subset or `DEAD_PACKED`: parallel SIMD `sscm_sos_decode_range` + `sts[G]` freed immediately */
     int32_t *sts = (int32_t *)malloc((size_t)G * sizeof(int32_t));
     if (!sts) return SSCM_ENOMEM;
     memset(sts, 0xFF, (size_t)G * sizeof(int32_t));
-    {
-        sscm_sos_iter it;
-        sscm_sos_iter_init(&it, St, G);
-        const int32_t *chunk;
-        int32_t sid0, cnt;
-        while (sscm_sos_iter_next(&it, &chunk, &sid0, &cnt)) {
-            for (int32_t i = 0; i < cnt; i++) {
-                int32_t sg = chunk[i];
-                if ((uint32_t)sg < (uint32_t)G) sts[sg] = sid0 + i;
-            }
+    if (St->L.src_of_stored != NULL) {
+        const int32_t *sos = St->L.src_of_stored;
+        for (int32_t sid = 0; sid < G; sid++) {
+            int32_t sg = sos[sid];
+            if ((uint32_t)sg < (uint32_t)G) sts[sg] = sid;
         }
+    } else {
+        int32_t *sos_tmp = (int32_t *)malloc((size_t)G * sizeof(int32_t));
+        if (!sos_tmp) {
+            free(sts);
+            return SSCM_ENOMEM;
+        }
+        sscm_sos_decode_range(St, G, 8, sos_tmp);
+        for (int32_t sid = 0; sid < G; sid++) {
+            int32_t sg = sos_tmp[sid];
+            if ((uint32_t)sg < (uint32_t)G) sts[sg] = sid;
+        }
+        free(sos_tmp);
     }
 
     int has_dup = 0;
