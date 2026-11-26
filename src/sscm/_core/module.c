@@ -88,6 +88,25 @@ static int sscm_get_ro_buf(PyObject *obj, Py_buffer *view, size_t min_bytes, con
     return 0;
 }
 
+static int sscm_get_matrix_ro_buf(
+    PyObject *obj, Py_buffer *view, int64_t rows, int64_t cols, int64_t ld, size_t esz, const char *name
+) {
+    if (rows <= 0 || cols <= 0) return sscm_get_ro_buf(obj, view, 0u, name);
+    if (PyObject_GetBuffer(obj, view, PyBUF_STRIDES) == 0) {
+        if (view->ndim == 2 && (size_t)view->itemsize == esz && view->shape && view->strides &&
+            view->shape[0] >= (Py_ssize_t)rows && view->shape[1] >= (Py_ssize_t)cols &&
+            view->strides[1] == (Py_ssize_t)esz && view->strides[0] == (Py_ssize_t)((size_t)ld * esz)) {
+            return 0;
+        }
+        PyBuffer_Release(view);
+        memset(view, 0, sizeof(*view));
+    } else {
+        PyErr_Clear();
+    }
+    size_t min_bytes = ((size_t)(rows - 1) * (size_t)ld + (size_t)cols) * esz;
+    return sscm_get_ro_buf(obj, view, min_bytes, name);
+}
+
 static int sscm_get_opt_ro_buf(PyObject *obj, Py_buffer *view, int *has_out, size_t expected_bytes, const char *name) {
     memset(view, 0, sizeof(*view));
     if (obj == NULL || obj == Py_None) {
@@ -2854,11 +2873,10 @@ static PyObject *py_matmul(PyObject *Py_UNUSED(self), PyObject *args) {
     }
     size_t esz = (dtype_tag == SSCM_OK_F32) ? 4u : 8u;
     int64_t M = vo->V.n_out_rows, K = vo->V.n_out_cols;
-    size_t min_d = (K > 0 && ncols > 0) ? (((size_t)(K - 1) * (size_t)ldd_ll + (size_t)ncols) * esz) : 0u;
     size_t min_y = (M > 0 && ncols > 0) ? (((size_t)(M - 1) * (size_t)ldy_ll + (size_t)ncols) * esz) : 0u;
 
     Py_buffer b_D, b_Y;
-    if (sscm_get_ro_buf(o_D, &b_D, min_d, "D") != 0) return NULL;
+    if (sscm_get_matrix_ro_buf(o_D, &b_D, K, ncols, (int64_t)ldd_ll, esz, "D") != 0) return NULL;
     if (PyObject_GetBuffer(o_Y, &b_Y, PyBUF_WRITABLE) != 0) {
         PyBuffer_Release(&b_D);
         return NULL;
@@ -2964,11 +2982,10 @@ static PyObject *py_rmatmul(PyObject *Py_UNUSED(self), PyObject *args) {
     }
     size_t esz = (dtype_tag == SSCM_OK_F32) ? 4u : 8u;
     int64_t M = vo->V.n_out_rows, K = vo->V.n_out_cols;
-    size_t min_u = (M > 0 && ncols > 0) ? (((size_t)(M - 1) * (size_t)ldu_ll + (size_t)ncols) * esz) : 0u;
     size_t min_z = (K > 0 && ncols > 0) ? (((size_t)(K - 1) * (size_t)ldz_ll + (size_t)ncols) * esz) : 0u;
 
     Py_buffer b_U, b_Z;
-    if (sscm_get_ro_buf(o_U, &b_U, min_u, "U") != 0) return NULL;
+    if (sscm_get_matrix_ro_buf(o_U, &b_U, M, ncols, (int64_t)ldu_ll, esz, "U") != 0) return NULL;
     if (PyObject_GetBuffer(o_Z, &b_Z, PyBUF_WRITABLE) != 0) {
         PyBuffer_Release(&b_U);
         return NULL;

@@ -226,6 +226,11 @@ static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc
 static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_matmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
+static int sscm_rmatmul_tr_fast(
+    const sscm_store *St, const sscm_view *V,
+    const void *U_mat, int64_t ldu, int ncols, int dtype_tag, int nt,
+    void *Z, int64_t ldz
+);
 static void sscm_shifted_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_csr_cnt_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_csr_fill_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);

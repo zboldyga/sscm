@@ -2019,6 +2019,473 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_tr_cache_free(&cache);
 }
 
+/* 1-decode L2-slab-bucketed Tile-Row `rSpMM` (`tile_rows > 1`, `fast_gt1`):
+   supports both direct sequential Tile Rows (`!V->st_rows && !St->row_of_stored`) and arbitrary row subsets /
+   permutations (`sscm_tr_get_row` + `sscm_tr_share_next`), decoding compressed bitstreams + `LUT16`/`INLINE`
+   strictly 1x into `[slab_w <= 2048]` buckets and accumulating balanced `k`-panels inside L2-resident `Z_slab`. */
+typedef struct {
+    void *flat_wv;
+    void *bkt_wv;
+    uint32_t *flat_rc;
+    uint32_t *bkt_rc;
+    uint16_t *flat_slab;
+    size_t *blk_slab_cnt;
+    size_t *blk_slab_dst;
+    size_t *slab_off;
+} sscm_rmm_tr_bufs;
+
+typedef struct {
+    const sscm_store *St;
+    const sscm_view *V;
+    int dtype_tag;
+    int direct_tr;
+    unsigned slab_shift;
+    uint32_t slab_mask;
+    int32_t n_slabs;
+    int64_t ro_w0;
+    const int64_t *blk_lim;
+    const size_t *blk_base;
+    size_t *blk_emit;
+    sscm_rmm_tr_bufs B;
+    int ncols;
+    int n_panels;
+    const void *U_mat;
+    int64_t ldu;
+    void *Z;
+    int64_t ldz;
+    void *ws_pool;
+    int n_ws_slots;
+    size_t ws_stride;
+} sscm_rmm_tr_fast_ctx;
+
+static inline size_t sscm_rmm_tr_carve(
+    void *raw, size_t cap_e, size_t elem_sz, int max_blks, int32_t n_slabs, sscm_rmm_tr_bufs *B
+) {
+    size_t s_wv  = (cap_e * elem_sz + 63u) & ~(size_t)63u;
+    size_t s_rc  = (cap_e * sizeof(uint32_t) + 63u) & ~(size_t)63u;
+    size_t s_sl  = (cap_e * sizeof(uint16_t) + 63u) & ~(size_t)63u;
+    size_t s_bs  = ((size_t)max_blks * (size_t)n_slabs * sizeof(size_t) + 63u) & ~(size_t)63u;
+    size_t s_off = (((size_t)n_slabs + 1u) * sizeof(size_t) + 63u) & ~(size_t)63u;
+    size_t total = 2u * s_wv + 2u * s_rc + s_sl + 2u * s_bs + s_off + 64u;
+    if (!raw) return total;
+    char *p = (char *)(((uintptr_t)raw + 63u) & ~(uintptr_t)63u);
+    B->flat_wv      = (void *)p;     p += s_wv;
+    B->bkt_wv       = (void *)p;     p += s_wv;
+    B->flat_rc      = (uint32_t *)p; p += s_rc;
+    B->bkt_rc       = (uint32_t *)p; p += s_rc;
+    B->flat_slab    = (uint16_t *)p; p += s_sl;
+    B->blk_slab_cnt = (size_t *)p;   p += s_bs;
+    B->blk_slab_dst = (size_t *)p;   p += s_bs;
+    B->slab_off     = (size_t *)p;
+    return total;
+}
+
+static inline size_t sscm_rmm_tr_plan_win(
+    const sscm_store *St, const sscm_view *V, int direct_tr,
+    int64_t total_len, int64_t max_span, uint64_t nnz_win_cap, int max_blks,
+    int64_t w0, int64_t *out_w1, int *out_n_blks,
+    int64_t blk_lim[65], size_t blk_base[65]
+) {
+    const unsigned tr_shift = St->L.tile_row_shift;
+    int64_t w1 = w0;
+    uint64_t wn = 0ULL;
+    if (direct_tr) {
+        while (w1 < total_len && (w1 - w0) < max_span &&
+               (wn == 0ULL || wn + St->cell_nnz[w1] <= nnz_win_cap)) {
+            wn += St->cell_nnz[w1++];
+        }
+    } else {
+        int64_t prev_ps = -1, prev_sr = -1;
+        while (w1 < total_len && (w1 - w0) < max_span) {
+            int64_t sr = sscm_view_stored_row(St, V, w1);
+            int64_t ps = sr >> tr_shift;
+            uint64_t add = (ps != prev_ps || sr <= prev_sr) ? (uint64_t)St->cell_nnz[ps] : 0ULL;
+            if (wn > 0ULL && wn + add > nnz_win_cap) break;
+            wn += add;
+            prev_ps = ps;
+            prev_sr = sr;
+            w1++;
+        }
+    }
+    *out_w1 = w1;
+    int64_t span = w1 - w0;
+    if (span <= 0 || wn == 0ULL) {
+        *out_n_blks = 0;
+        return 0u;
+    }
+    int n_blks = ((int64_t)max_blks < span) ? max_blks : (int)span;
+    if (n_blks < 1) n_blks = 1;
+    blk_lim[0] = w0;
+    blk_base[0] = 0u;
+    for (int b = 0; b < n_blks; b++) {
+        int64_t lo = w0 + ((int64_t)b * span) / n_blks;
+        int64_t hi = w0 + ((int64_t)(b + 1) * span) / n_blks;
+        blk_lim[b + 1] = hi;
+        size_t sb = 0u;
+        if (direct_tr) {
+            for (int64_t p = lo; p < hi; p++) sb += (size_t)St->cell_nnz[p];
+        } else {
+            int64_t prev_ps = -1, prev_sr = -1;
+            for (int64_t ro = lo; ro < hi; ro++) {
+                int64_t sr = sscm_view_stored_row(St, V, ro);
+                int64_t ps = sr >> tr_shift;
+                if (ps != prev_ps || sr <= prev_sr) sb += (size_t)St->cell_nnz[ps];
+                prev_ps = ps;
+                prev_sr = sr;
+            }
+        }
+        blk_base[b + 1] = blk_base[b] + sb;
+    }
+    *out_n_blks = n_blks;
+    return blk_base[n_blks];
+}
+
+static void sscm_rmm_tr_dec_item(void *vctx, int64_t blk, sscm_scratch *sc) {
+    sscm_rmm_tr_fast_ctx *ctx = (sscm_rmm_tr_fast_ctx *)vctx;
+    const sscm_store *St = ctx->St;
+    const sscm_view *V = ctx->V;
+    const unsigned tr_shift = St->L.tile_row_shift;
+    const unsigned sl_sh = ctx->slab_shift;
+    const uint32_t sl_mk = ctx->slab_mask;
+    const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
+    const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
+    const int is_f32 = (ctx->dtype_tag == SSCM_OK_F32);
+    size_t *SSCM_RESTRICT cnt_b = ctx->B.blk_slab_cnt + (size_t)blk * (size_t)ctx->n_slabs;
+    const size_t base = ctx->blk_base[blk];
+    size_t emit = 0u;
+    float *SSCM_RESTRICT fwv_f = is_f32 ? ((float *)ctx->B.flat_wv + base) : NULL;
+    double *SSCM_RESTRICT fwv_d = is_f32 ? NULL : ((double *)ctx->B.flat_wv + base);
+    uint32_t *SSCM_RESTRICT frc = ctx->B.flat_rc + base;
+    uint16_t *SSCM_RESTRICT fsl = ctx->B.flat_slab + base;
+
+    if (!ctx->direct_tr) {
+        const int64_t r0 = ctx->blk_lim[blk], r1 = ctx->blk_lim[blk + 1];
+        sscm_tr_cache cache;
+        sscm_tr_cache_init(&cache);
+        sscm_row_lut lut = {0};
+        for (int64_t ro = r0; ro < r1; ro++) {
+            int64_t sr = sscm_view_stored_row(St, V, ro);
+            int share = sscm_tr_share_next(St, V, ro, r1, sr);
+            const int32_t *sids = NULL;
+            const uint32_t *vals = NULL;
+            uint32_t m = 0u;
+            int grc = sscm_tr_get_row(&cache, St, sr, V->want_mask, 1, share, sc, &sids, &vals, &m);
+            if (grc != SSCM_OK) {
+                if (sc->job) atomic_claim32(&sc->job->cancel, grc);
+                break;
+            }
+            if (!m) {
+                if (sscm_job_stop_often(sc)) break;
+                continue;
+            }
+            if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
+            uint32_t ro_rel = (uint32_t)(ro - ctx->ro_w0) << 16;
+            float wv_f[64];
+            double wv_d[64];
+            uint32_t j = 0u;
+            while (j < m) {
+                int32_t sel_sid[64];
+                uint32_t sel_v[64];
+                unsigned nc = 0u;
+                const int32_t *chunk_sid = sids + j;
+                const uint32_t *chunk_val = vals + j;
+                if (!V->col_of_stored) {
+                    nc = (m - j < 64u) ? (m - j) : 64u;
+                    j += nc;
+                } else {
+                    for (; j < m && nc < 64u; j++) {
+                        int32_t sid = sids[j];
+                        if (V->col_of_stored[sid] < 0) continue;
+                        sel_sid[nc] = sid;
+                        sel_v[nc] = vals[j];
+                        nc++;
+                    }
+                    if (!nc) break;
+                    chunk_sid = sel_sid;
+                    chunk_val = sel_v;
+                }
+                if (is_f32) sscm_eval_sids_chunk_f32(V, &lut, ro, chunk_sid, chunk_val, nc, 0, wv_f);
+                else sscm_eval_sids_chunk_f64(V, &lut, ro, chunk_sid, chunk_val, nc, 0, wv_d);
+                for (unsigned u = 0u; u < nc; u++) {
+                    uint32_t usid = (uint32_t)chunk_sid[u];
+                    uint16_t sl = (uint16_t)(usid >> sl_sh);
+                    frc[emit] = ro_rel | (usid & sl_mk);
+                    fsl[emit] = sl;
+                    if (is_f32) fwv_f[emit] = wv_f[u];
+                    else fwv_d[emit] = wv_d[u];
+                    cnt_b[sl]++;
+                    emit++;
+                }
+            }
+            if (sscm_job_stop_often(sc)) break;
+        }
+        sscm_tr_cache_free(&cache);
+        ctx->blk_emit[blk] = emit;
+        return;
+    }
+
+    const int64_t B = (int64_t)1 << tr_shift;
+    const uint32_t tr_mask = (uint32_t)B - 1u;
+    const int64_t M = V->n_out_rows;
+    const int64_t ps0 = ctx->blk_lim[blk], ps1 = ctx->blk_lim[blk + 1];
+    sscm_row_lut luts[64];
+
+    for (int64_t ps = ps0; ps < ps1; ps++) {
+        sscm_rec R;
+        const uint8_t *buf = sscm_rec_open_tr(St, ps, V->want_mask, &R);
+        uint64_t mk = R.tile_mask & V->want_mask;
+        if (!mk) continue;
+
+        int64_t ro_base = ps << tr_shift;
+        int64_t b_cnt = (M - ro_base < B) ? (M - ro_base) : B;
+        uint32_t ro_rel_base = (uint32_t)(ro_base - ctx->ro_w0);
+        uint64_t lut_ready = 0ULL;
+        uint16_t tr_codes[64];
+        if (V->w1_dict) {
+            sscm_svec_get_block64((const sscm_svec *)V->op_vec_codes[0], ro_base, (int)b_cnt, tr_codes);
+        }
+
+        for (; mk; mk &= mk - 1ULL) {
+            int s = ctz64(mk);
+            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
+            uint32_t U_phys = sscm_tile_cols(St, s) << tr_shift;
+            size_t vpos = 0u;
+            uint32_t m = sscm_tile(buf, &R, s, U_phys, sc->ids, NULL, sc, &vpos);
+            if (!m) continue;
+            sscm_vh H;
+            sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
+            if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
+
+            if (!is_inline) {
+                for (uint32_t j = 0; j < m; j++) {
+                    uint32_t pid = sc->ids[j];
+                    uint32_t lr = pid & tr_mask;
+                    if ((int64_t)lr >= b_cnt) continue;
+                    uint32_t sid = glo + (pid >> tr_shift);
+                    if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+                    uint32_t rx = H.all_ones ? 1u : sc->vals[j];
+                    double vd = is_raw ? (double)rx : sscm_eval_tr_lut16(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
+                    uint16_t sl = (uint16_t)(sid >> sl_sh);
+                    frc[emit] = ((ro_rel_base + lr) << 16) | (sid & sl_mk);
+                    fsl[emit] = sl;
+                    if (is_f32) fwv_f[emit] = (float)vd;
+                    else fwv_d[emit] = vd;
+                    cnt_b[sl]++;
+                    emit++;
+                }
+            } else {
+                uint8_t c_lr[64];
+                int32_t c_sid[64];
+                uint32_t c_val[64];
+                float c_wvf[64];
+                double c_wvd[64];
+                uint32_t j = 0u;
+                while (j < m) {
+                    unsigned nc = 0u;
+                    for (; j < m && nc < 64u; j++) {
+                        uint32_t pid = sc->ids[j];
+                        uint32_t lr = pid & tr_mask;
+                        if ((int64_t)lr >= b_cnt) continue;
+                        int32_t sid = (int32_t)(glo + (pid >> tr_shift));
+                        if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+                        c_lr[nc] = (uint8_t)lr;
+                        c_sid[nc] = sid;
+                        if (!H.all_ones) c_val[nc] = sc->vals[j];
+                        nc++;
+                    }
+                    if (!nc) break;
+                    if (is_f32) sscm_eval_tile_inline_chunk_f32(V, ro_base, c_lr, c_sid, H.all_ones ? NULL : c_val, nc, 0, c_wvf);
+                    else sscm_eval_tile_inline_chunk_f64(V, ro_base, c_lr, c_sid, H.all_ones ? NULL : c_val, nc, 0, c_wvd);
+                    for (unsigned u = 0u; u < nc; u++) {
+                        uint32_t usid = (uint32_t)c_sid[u];
+                        uint16_t sl = (uint16_t)(usid >> sl_sh);
+                        frc[emit] = ((ro_rel_base + c_lr[u]) << 16) | (usid & sl_mk);
+                        fsl[emit] = sl;
+                        if (is_f32) fwv_f[emit] = c_wvf[u];
+                        else fwv_d[emit] = c_wvd[u];
+                        cnt_b[sl]++;
+                        emit++;
+                    }
+                }
+            }
+        }
+        if (sscm_job_stop_often(sc)) break;
+    }
+    ctx->blk_emit[blk] = emit;
+}
+
+static void sscm_rmm_tr_scat_item(void *vctx, int64_t blk, sscm_scratch *sc) {
+    (void)sc;
+    sscm_rmm_tr_fast_ctx *ctx = (sscm_rmm_tr_fast_ctx *)vctx;
+    size_t *SSCM_RESTRICT dst_b = ctx->B.blk_slab_dst + (size_t)blk * (size_t)ctx->n_slabs;
+    const size_t base = ctx->blk_base[blk];
+    const size_t n = ctx->blk_emit[blk];
+    const uint32_t *SSCM_RESTRICT frc = ctx->B.flat_rc + base;
+    const uint16_t *SSCM_RESTRICT fsl = ctx->B.flat_slab + base;
+    uint32_t *SSCM_RESTRICT brc = ctx->B.bkt_rc;
+    if (ctx->dtype_tag == SSCM_OK_F32) {
+        const float *SSCM_RESTRICT fwv = (const float *)ctx->B.flat_wv + base;
+        float *SSCM_RESTRICT bwv = (float *)ctx->B.bkt_wv;
+        for (size_t j = 0u; j < n; j++) { size_t d = dst_b[fsl[j]]++; brc[d] = frc[j]; bwv[d] = fwv[j]; }
+    } else {
+        const double *SSCM_RESTRICT fwv = (const double *)ctx->B.flat_wv + base;
+        double *SSCM_RESTRICT bwv = (double *)ctx->B.bkt_wv;
+        for (size_t j = 0u; j < n; j++) { size_t d = dst_b[fsl[j]]++; brc[d] = frc[j]; bwv[d] = fwv[j]; }
+    }
+}
+
+static void sscm_rmm_tr_acc_item(void *vctx, int64_t sl_idx, sscm_scratch *sc) {
+    sscm_rmm_tr_fast_ctx *ctx = (sscm_rmm_tr_fast_ctx *)vctx;
+    const size_t e0 = ctx->B.slab_off[sl_idx], e1 = ctx->B.slab_off[sl_idx + 1];
+    if (e0 >= e1) return;
+
+    const sscm_store *St = ctx->St;
+    const sscm_view *V = ctx->V;
+    const uint32_t slab_w = ctx->slab_mask + 1u;
+    const uint32_t glo = (uint32_t)sl_idx << ctx->slab_shift;
+    const uint32_t U = ((int32_t)(glo + slab_w) <= St->L.G) ? slab_w : (uint32_t)(St->L.G - (int32_t)glo);
+
+    char *ws_base = NULL;
+    char *ws_heap_raw = NULL;
+    if (!ctx->ws_pool) {
+        ws_base = (char *)sc->extra;
+    } else if (sc->slot < ctx->n_ws_slots) {
+        ws_base = (char *)ctx->ws_pool + (size_t)sc->slot * ctx->ws_stride;
+    } else {
+        ws_heap_raw = (char *)malloc(ctx->ws_stride + 64u);
+        if (!ws_heap_raw) {
+            if (sc->job) atomic_claim32(&sc->job->cancel, SSCM_ENOMEM);
+            return;
+        }
+        ws_base = (char *)(((uintptr_t)ws_heap_raw + 63u) & ~(uintptr_t)63u);
+    }
+
+    if (ctx->dtype_tag == SSCM_OK_F32) {
+        sscm_rmm_tr_acc_panels_f32(
+            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->ro_w0,
+            e0, e1, ctx->B.bkt_rc, ctx->B.bkt_wv,
+            ctx->U_mat, ctx->ldu, ctx->Z, ctx->ldz, ws_base, sc
+        );
+    } else {
+        sscm_rmm_tr_acc_panels_f64(
+            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->ro_w0,
+            e0, e1, ctx->B.bkt_rc, ctx->B.bkt_wv,
+            ctx->U_mat, ctx->ldu, ctx->Z, ctx->ldz, ws_base, sc
+        );
+    }
+    free(ws_heap_raw);
+}
+
+static int sscm_rmatmul_tr_fast(
+    const sscm_store *St, const sscm_view *V,
+    const void *U_mat, int64_t ldu, int ncols, int dtype_tag, int nt,
+    void *Z, int64_t ldz
+) {
+    const unsigned tr_shift = St->L.tile_row_shift;
+    const int direct_tr = (!V->st_rows && !St->row_of_stored);
+    const int64_t total_len = direct_tr ? sscm_calc_n_tile_rows(V->n_out_rows, tr_shift) : V->n_out_rows;
+    if (total_len <= 0 || St->L.G <= 0) return SSCM_OK;
+
+    const size_t elem_sz = (dtype_tag == SSCM_OK_F32) ? 4u : 8u;
+    const unsigned slab_shift = (St->L.G >= 65536) ? 11u : ((St->L.G >= 8192) ? 9u : 7u);
+    const uint32_t slab_w = 1u << slab_shift;
+    const uint32_t slab_mask = slab_w - 1u;
+    const int32_t n_slabs = (St->L.G + (int32_t)slab_w - 1) >> slab_shift;
+
+    const size_t zslab_cap = (size_t)1536 << 10; /* 1.5 MiB L2-resident slab accumulator */
+    int kt_cap = (int)(zslab_cap / ((size_t)slab_w * elem_sz));
+    if (kt_cap < 1) kt_cap = 1;
+    if (kt_cap > 128) kt_cap = 128;
+    const int n_panels = (ncols + kt_cap - 1) / kt_cap;
+    const int kt_max = (ncols + n_panels - 1) / n_panels;
+    const size_t ws_stride = (((size_t)slab_w * (size_t)kt_max * elem_sz) + 63u) & ~(size_t)63u;
+
+    const int64_t max_span = direct_tr ? ((int64_t)65536 >> tr_shift) : (int64_t)65536;
+    const uint64_t nnz_win_cap = 768000ULL;
+    const int max_blks = (nt * 2 > 64) ? 64 : (nt * 2 < 1 ? 1 : nt * 2);
+
+    int64_t blk_lim[65];
+    size_t blk_base[65];
+    size_t blk_emit[64];
+    size_t cap_e = 0u;
+    for (int64_t w0 = 0, w1 = 0; w0 < total_len; w0 = w1) {
+        int nb = 0;
+        size_t need = sscm_rmm_tr_plan_win(
+            St, V, direct_tr, total_len, max_span, nnz_win_cap, max_blks,
+            w0, &w1, &nb, blk_lim, blk_base
+        );
+        if (need > cap_e) cap_e = need;
+    }
+    if (cap_e == 0u) return SSCM_OK;
+
+    int use_pool_extra = (ws_stride <= ((size_t)4 << 20));
+    int n_ws_slots = use_pool_extra ? 0 : (nt + 2);
+    void *ws_pool_raw = NULL;
+    void *ws_pool = NULL;
+    if (!use_pool_extra) {
+        ws_pool_raw = malloc((size_t)n_ws_slots * ws_stride + 64u);
+        if (!ws_pool_raw) return SSCM_ENOMEM;
+        ws_pool = (void *)(((uintptr_t)ws_pool_raw + 63u) & ~(uintptr_t)63u);
+    }
+
+    sscm_rmm_tr_bufs B;
+    void *buf_raw = malloc(sscm_rmm_tr_carve(NULL, cap_e, elem_sz, max_blks, n_slabs, NULL));
+    if (!buf_raw) {
+        free(ws_pool_raw);
+        return SSCM_ENOMEM;
+    }
+    sscm_rmm_tr_carve(buf_raw, cap_e, elem_sz, max_blks, n_slabs, &B);
+
+    sscm_scratch_spec dec_spec = {sscm_tile_buf_len(St), 0u};
+    sscm_scratch_spec acc_spec = {0u, use_pool_extra ? (ws_stride + 64u) : 0u};
+
+    int rc = SSCM_OK;
+    for (int64_t w0 = 0, w1 = 0; w0 < total_len; w0 = w1) {
+        int n_blks = 0;
+        size_t win_ub = sscm_rmm_tr_plan_win(
+            St, V, direct_tr, total_len, max_span, nnz_win_cap, max_blks,
+            w0, &w1, &n_blks, blk_lim, blk_base
+        );
+        if (n_blks <= 0 || win_ub == 0u) continue;
+        memset(B.blk_slab_cnt, 0, sizeof(size_t) * (size_t)n_blks * (size_t)n_slabs);
+
+        sscm_rmm_tr_fast_ctx fctx = {
+            St, V, dtype_tag, direct_tr, slab_shift, slab_mask, n_slabs,
+            direct_tr ? (w0 << tr_shift) : w0,
+            blk_lim, blk_base, blk_emit, B,
+            ncols, n_panels, U_mat, ldu, Z, ldz,
+            ws_pool, n_ws_slots, ws_stride
+        };
+
+        int nt_dec = (nt < n_blks) ? nt : n_blks;
+        rc = sscm_parallel_for(n_blks, nt_dec, sscm_rmm_tr_dec_item, &fctx, &dec_spec);
+        if (rc != SSCM_OK) break;
+
+        size_t cur = 0u;
+        for (int32_t s = 0; s < n_slabs; s++) {
+            B.slab_off[s] = cur;
+            for (int b = 0; b < n_blks; b++) {
+                size_t idx = (size_t)b * (size_t)n_slabs + (size_t)s;
+                B.blk_slab_dst[idx] = cur;
+                cur += B.blk_slab_cnt[idx];
+            }
+        }
+        B.slab_off[n_slabs] = cur;
+        if (cur == 0u) continue;
+
+        rc = sscm_parallel_for(n_blks, nt_dec, sscm_rmm_tr_scat_item, &fctx, NULL);
+        if (rc != SSCM_OK) break;
+
+        int nt_acc = (nt < (int)n_slabs) ? nt : (int)n_slabs;
+        rc = sscm_parallel_for(n_slabs, nt_acc, sscm_rmm_tr_acc_item, &fctx, &acc_spec);
+        if (rc != SSCM_OK) break;
+    }
+
+    free(buf_raw);
+    free(ws_pool_raw);
+    return rc;
+}
+
 static void sscm_shifted_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_shifted_ctx *ctx = (sscm_shifted_ctx *)vctx;
     const sscm_store *St = ctx->St;
