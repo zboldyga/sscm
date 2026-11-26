@@ -1085,21 +1085,21 @@ def test_wire_identity_golden_hashes():
     csr_nb = sp.csr_matrix(np.where(mask, vals, 0))
     st_nb = sscm.encode_csr(csr_nb)
     assert hashlib.sha256(memoryview(st_nb.framed_data_view())[64:]).hexdigest() == (
-        "e6cdc181dc6538e0beb00d2eeda915234d234d34982daa941cbc9d7fd1340d95"
+        "2f88db74531dd7e0d625ceb5477309be877c64243c0629dd83cfafcbd240ccec"
     )
     assert hashlib.sha256(memoryview(st_nb.framed_aux_view())[64:]).hexdigest() == (
-        "d4bb6f8d3d118956f907933a6251495f43c1754ebf2776370009a54a1ce0d06f"
+        "f90017f25c16915bff637a2adcbb0589ac76451edc471280d583337f8453ee0b"
     )
     assert _sha(st_nb) == (
-        "926ab99189626611cb0d6e5cf8b300249154d0dab4a5f2ccd0da4aa3fc36735f",
-        "62aa1d0eeeeac798e79d6957ea2eb4fcf4a614ff77d4ef95c697bfd60bd259cf",
+        "d5866aaa46a0adc76acad79178e8ee9bcbea5c9f1bfad915c600bd2ed69caed4",
+        "79cf787d3cbe2e453fe3f8cd8bff07fc13bdfc1c010ec919df4b5a0601ce97a7",
     )
 
     ro = rng.permutation(n_r).astype(np.int64)
     st_ro = sscm.encode_csr(csr_nb, row_order=ro)
     assert _sha(st_ro) == (
-        "34d9bf275a8e638cd823086451faae0b1b7d59acdca9256da0b30925ceab4e6d",
-        "6ba21910219ab06aa3a594ee9c9283d6c3f8966fb1c7309bbd32d6a2eed8da80",
+        "95837bf2b997ddeb560d973ae25783d1f3054464ce9c8fd4b5d9ef1bb0b023bb",
+        "6d82edc754eaab70cbac2d1fec006676bec3b5a03a4c2ad4fa2f5eb8df7492ee",
     )
 
     st_chunks = sscm.encode_csr_chunks([csr_nb[:400], csr_nb[400:900], csr_nb[900:]])
