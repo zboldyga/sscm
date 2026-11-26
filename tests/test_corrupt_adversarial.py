@@ -78,8 +78,9 @@ def test_structural_header_and_aux_invariants_with_valid_checksums() -> None:
     def _expect_reject(d_mut: bytearray | bytes, a_mut: bytearray | bytes) -> None:
         d_rh = _rehash_stream(d_mut)
         a_rh = _rehash_stream(a_mut)
-        with pytest.raises(CorruptFormatError):
-            sscm.Store(d_rh, a_rh, verify_checksum=True, validate_records=True)
+        for vc in (False, True):
+            with pytest.raises(CorruptFormatError):
+                sscm.Store(d_rh, a_rh, verify_checksum=vc, validate_records=True)
         with pytest.raises(RefCorruptError):
             decode_store_to_csr(d_rh, a_rh)
 

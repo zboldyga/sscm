@@ -2045,6 +2045,10 @@ static PyObject *py_pool_stats(PyObject *Py_UNUSED(self), PyObject *args) {
     return Py_BuildValue("(LLLL)", (long long)st[0], (long long)st[1], (long long)st[2], (long long)st[3]);
 }
 
+static PyObject *py_pool_arena_bytes(PyObject *Py_UNUSED(self), PyObject *Py_UNUSED(ignored)) {
+    return PyLong_FromUnsignedLongLong((unsigned long long)sscm_pool_arena_bytes());
+}
+
 static PyObject *py_bucket_rows_by_pipe(PyObject *Py_UNUSED(self), PyObject *args) {
     PyObject *o_por = NULL, *o_ri = NULL, *o_off = NULL, *o_gr = NULL, *o_op = NULL;
     int n_pipes = 0;
@@ -4834,6 +4838,7 @@ static PyMethodDef sscm_module_methods[] = {
     {"cpu_features", py_cpu_features, METH_NOARGS, "Return runtime CPU ISA feature flags and compiled backend name."},
     {"set_thread_budget", py_set_thread_budget, METH_VARARGS, "Set global worker thread pool concurrency budget."},
     {"pool_stats", py_pool_stats, METH_VARARGS, "Return (workers, active, peak, calls) thread pool stats."},
+    {"pool_arena_bytes", py_pool_arena_bytes, METH_NOARGS, "Return total resident byte capacity across worker and spare thread-pool arenas."},
     {"bucket_rows_by_pipe", py_bucket_rows_by_pipe, METH_VARARGS, "O(n) counting-bucket row splitter by pipeline ID."},
     {"pack_u32", py_pack_u32, METH_VARARGS, "Pack uint32 array into FOR-256 bitstream."},
     {"unpack_u32", py_unpack_u32, METH_VARARGS, "Unpack FOR-256 bitstream into uint32 buffer."},

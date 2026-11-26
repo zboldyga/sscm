@@ -166,6 +166,16 @@ class Store:
         nd = int(self._info["ndense"])
         return int(cuts[nd]) if (len(cuts) > 1 and nd > 0) else 0
 
+    def memory_breakdown(self) -> dict[str, int]:
+        """Return exact in-RAM byte accounting (`data_bytes`, `aux_bytes`, `c_heap_bytes`, `total_bytes`)."""
+        c_heap = int(self._info.get("c_heap_bytes", 0))
+        return {
+            "data_bytes": self._data_logical_len,
+            "aux_bytes": self._aux_len,
+            "c_heap_bytes": c_heap,
+            "total_bytes": self._data_logical_len + self._aux_len + c_heap,
+        }
+
     def framed_data_view(self) -> memoryview:
         """Return a read-only zero-copy `memoryview` of the framed `SSCMDAT\\x01` stream (`data_logical_len` bytes)."""
         return memoryview(self._data_buf).cast("B")[: self._data_logical_len]
