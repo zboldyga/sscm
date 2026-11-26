@@ -33,6 +33,7 @@ ABSEF_GUARD_DEN: int = _sscm.ABSEF_GUARD_DEN
 _N_VAL_OCT = SSCM_MAX_K + 3
 _K_CANDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, SSCM_MAX_K)
 _TILE_DECODE_AMORT_BITS = 6.0
+_TR_SPLIT_NNZ_FLOOR = 640.0
 
 
 def _bw(x: int) -> int:
@@ -409,8 +410,8 @@ def _tile_cost_matrix(
     U_2d = pts[None, :] - pts[:, None]
     tr_sh = max(0, int(tr_shift))
 
-    base_min_u = max(1, 64 >> tr_sh) if tr_sh > 0 else 64
-    base_min_u0 = max(1, 24 >> tr_sh) if tr_sh > 0 else 24
+    base_min_u = max(1, 64 >> tr_sh)
+    base_min_u0 = max(1, 24 >> tr_sh)
     min_u = min(base_min_u, max(1, max_span // 3))
     min_u0 = min(base_min_u0, min_u) if max_mu > 16.0 else min_u
     a_idx = np.arange(K_pts)[:, None]
@@ -419,9 +420,10 @@ def _tile_cost_matrix(
     small_rem = (a_idx == 0) & (b_idx == (K_pts - 1)) & (U_2d > 0) & (U_2d < min_u)
     valid = ((U_2d >= u_req) | small_rem) & (U_2d <= max_span)
     mbar_2d = np.maximum(0.0, cp_pts[None, :] - cp_pts[:, None])
-    if enforce_tile_caps and tr_sh == 0:
+    if enforce_tile_caps:
         if Gnz >= 16384 and cp_pts[-1] > 0.0 and max_tc >= 8:
-            nnz_cap = cp_pts[-1] * max(0.105, 1.5 / float(max_tc))
+            m_floor = _TR_SPLIT_NNZ_FLOOR if tr_sh > 0 else 0.0
+            nnz_cap = max(m_floor, cp_pts[-1] * max(0.105, 1.5 / float(max_tc)))
             valid = valid & ((mbar_2d <= nnz_cap) | (b_idx == a_idx + 1))
         if n_markers >= 64 and max_tc >= 16:
             valid = valid & ~((pts[:, None] < n_markers) & (pts[None, :] > n_markers))
@@ -626,10 +628,11 @@ def plan_layout(
     else:
         n_ne_rec = n_ne
 
+    m_rec_est = float(total_nnz_in) / float(n_ne_rec)
     m_row = (
         max(1, eff_max_m)
         if eff_max_m is not None
-        else min(max(Gnz << eff_b, 1), max(1, int(round(float(total_nnz_in) / n_ne_rec * 4.0))))
+        else min(max(Gnz << eff_b, 1), max(1, int(round(m_rec_est * 4.0))))
     )
 
     gn_act = gene_nnz_arr[act]
@@ -736,7 +739,7 @@ def plan_layout(
         return _build_layout(even_cuts, order, 1 if d_even > 0 else 0)
 
     # 3. Candidate cut generation & single-pass backward DP over valid 1D transitions
-    band_log = max(1, band >> eff_b) if eff_b > 0 else band
+    band_log = max(1, band >> eff_b)
     if eff_b == 0:
         if max_tile_span is not None:
             span_cap = max(int(max_tile_span), math.ceil(Gnz / max(1, max_tc)))
@@ -750,6 +753,9 @@ def plan_layout(
         max_u_allowed = max(1, (0x7FFFFFFF >> eff_b))
         if max_tile_span is not None:
             span_cap = min(max_u_allowed, max(int(max_tile_span), math.ceil(Gnz / max(1, max_tc // 2))))
+        elif m_rec_est > _TR_SPLIT_NNZ_FLOOR:
+            k_span = min(max(1, max_tc // 4), math.ceil(m_rec_est / _TR_SPLIT_NNZ_FLOOR))
+            span_cap = min(max_u_allowed, min(Gnz, max(32768, math.ceil(Gnz / k_span))))
         else:
             span_cap = min(max_u_allowed, max(Gnz, 1))
 
@@ -781,7 +787,7 @@ def plan_layout(
         n_var_end = 0
     max_head_u = (
         min(span_cap, max(band_log, -(-n_head // 8)))
-        if (eff_b == 0 and n_head > 0 and Gnz >= 16384 and max_tc >= 16)
+        if ((eff_b == 0 or m_rec_est > _TR_SPLIT_NNZ_FLOOR) and n_head > 0 and Gnz >= 16384 and max_tc >= 16)
         else 0
     )
     step_h = min(max_head_u if max_head_u > 0 else band_log, max(8, n_head // 8)) if n_head > 0 else band_log

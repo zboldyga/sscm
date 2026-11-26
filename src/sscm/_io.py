@@ -14,14 +14,16 @@ Design invariants (§3.3.3):
 
 from __future__ import annotations
 
+import json
 import os
 import struct
+import threading
 import uuid
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -57,7 +59,7 @@ ENCODING_VERSION = "1.0.0"
 
 _PREAD_PIECE_BYTES = 16 << 20  # 16 MiB per pread task
 _PREAD_MIN_BYTES = 4 << 20  # >= 4 MiB triggers parallel pread
-_ZARR_CHUNK_BYTES = 4 << 20  # 4 MiB unfiltered byte chunks for large stores
+_ZARR_CHUNK_BYTES = 32 << 20  # 32 MiB unfiltered byte chunks for Zarr stores
 
 # Session-scoped weak caches for HDF5 / Zarr shared-`Store` deduplication across X & layers
 _H5_WRITE_SEEN: weakref.WeakKeyDictionary[Store, dict[int, tuple[str, str]]] = weakref.WeakKeyDictionary()
@@ -85,16 +87,65 @@ def _is_zarr_group(obj: Any) -> bool:
     return cls_mod.startswith("zarr")
 
 
+def _write_exact_to_handle(f: BinaryIO, src_view: memoryview) -> None:
+    pos = 0
+    total = len(src_view)
+    while pos < total:
+        put = f.write(src_view[pos:])
+        if not put:
+            raise OSError(f"Short write at byte {pos} of {total}")
+        pos += put
+
+
+def _write_local_zarr_u8_chunks(ds: Any, arr_mv: memoryview) -> bool:
+    """Write uncompressed 1D `uint8` chunks directly to local Zarr chunk files without `asyncio`/copy overhead."""
+    n = len(arr_mv)
+    if n <= 0:
+        return True
+    info = _resolve_local_zarr_u8_1d(ds)
+    if info is None:
+        return False
+    c_parent, f_pref, total_len, chunk_len = info
+    if total_len != n or chunk_len <= 0:
+        return False
+
+    try:
+        os.makedirs(c_parent, exist_ok=True)
+        n_chunks = (n + chunk_len - 1) // chunk_len
+
+        def _write_chunk(ci: int) -> None:
+            c_lo = ci * chunk_len
+            c_hi = min(n, c_lo + chunk_len)
+            c_path = os.path.join(c_parent, f"{f_pref}{ci}")
+            with open(c_path, "wb", buffering=0) as fh:
+                _write_exact_to_handle(fh, arr_mv[c_lo:c_hi])
+                rem = c_hi - c_lo
+                if rem < chunk_len:
+                    # Pad final chunk to `chunk_len` zero bytes to match Zarr regular chunk grid (`fill_value=0`)
+                    pad_rem = chunk_len - rem
+                    z_blk = bytes(min(pad_rem, 1 << 20))
+                    z_mv = memoryview(z_blk)
+                    while pad_rem > 0:
+                        step = min(pad_rem, len(z_blk))
+                        _write_exact_to_handle(fh, z_mv[:step])
+                        pad_rem -= step
+
+        nt = min(16, get_num_threads(), n_chunks)
+        if nt <= 1:
+            for ci in range(n_chunks):
+                _write_chunk(ci)
+        else:
+            with ThreadPoolExecutor(max_workers=nt) as pool:
+                list(pool.map(_write_chunk, range(n_chunks)))
+        return True
+    except Exception:
+        return False
+
+
 def _zarr_create_u8_1d(grp: Any, name: str, data_mv: memoryview | np.ndarray, *, chunk_len: int) -> None:
     arr = np.frombuffer(data_mv, dtype=np.uint8)
     n = len(arr)
-    if n <= 0:
-        eff_chunk = 1
-    elif chunk_len >= _ZARR_CHUNK_BYTES and n <= (64 << 20):
-        # Partition stores <= 64 MiB into <= 16 even chunks (>= 64 KiB) to eliminate Zarr tail-chunk zero padding
-        eff_chunk = min(n, max(64 << 10, (n + 15) // 16))
-    else:
-        eff_chunk = min(n, chunk_len)
+    eff_chunk = 1 if n <= 0 else min(n, max(1, int(chunk_len)))
     chunks = (max(1, eff_chunk),)
     if name in grp:
         del grp[name]
@@ -103,10 +154,353 @@ def _zarr_create_u8_1d(grp: Any, name: str, data_mv: memoryview | np.ndarray, *,
     z_major = int(str(getattr(zarr, "__version__", "2")).split(".")[0])
     if z_major >= 3:
         ds = grp.create_array(name, shape=(n,), chunks=chunks, dtype="uint8", compressors=(), overwrite=True)
-        if n > 0:
+        if n > 0 and not _write_local_zarr_u8_chunks(ds, memoryview(arr)):
             ds[:] = arr
     else:
-        grp.create_dataset(name, data=arr, shape=(n,), chunks=chunks, dtype="uint8", compressor=None, overwrite=True)
+        ds = grp.create_dataset(name, shape=(n,), chunks=chunks, dtype="uint8", compressor=None, overwrite=True)
+        if n > 0 and not _write_local_zarr_u8_chunks(ds, memoryview(arr)):
+            ds[:] = arr
+
+
+def _resolve_local_zarr_node_dir(node: Any) -> Path | None:
+    """Return local filesystem directory backing Zarr group or array `node`, or `None` if non-local."""
+    try:
+        store = getattr(node, "store", None)
+        if store is None or type(store).__name__ not in ("LocalStore", "DirectoryStore"):
+            return None
+        raw_root = getattr(store, "root", None)
+        if raw_root is None:
+            raw_root = getattr(store, "path", None)
+        if raw_root is None:
+            return None
+        root_dir = Path(os.fsdecode(raw_root))
+        if not root_dir.is_dir():
+            return None
+        rel = str(getattr(node, "path", getattr(node, "name", ""))).strip("/")
+        node_dir = root_dir.joinpath(*rel.split("/")) if rel else root_dir
+        return node_dir if node_dir.is_dir() else None
+    except Exception:
+        return None
+
+
+def _resolve_local_zarr_dir_u8_1d(
+    arr_dir: Path,
+    expected_len: int | None = None,
+) -> tuple[str, str, int, int] | None:
+    """Parse `zarr.json` (v3) or `.zarray` (v2) in `arr_dir` and return `(chunk_parent, prefix, total_len, chunk_len)`."""
+    try:
+        if not arr_dir.is_dir():
+            return None
+        v3_meta_path = arr_dir / "zarr.json"
+        v2_meta_path = arr_dir / ".zarray"
+        if v3_meta_path.is_file():
+            meta = json.loads(v3_meta_path.read_bytes())
+            if (
+                meta.get("zarr_format") != 3
+                or meta.get("node_type") != "array"
+                or meta.get("data_type") != "uint8"
+                or meta.get("storage_transformers")
+            ):
+                return None
+            m_shape = meta.get("shape")
+            if not isinstance(m_shape, list) or len(m_shape) != 1:
+                return None
+            total_len = int(m_shape[0])
+            if expected_len is not None and total_len != int(expected_len):
+                return None
+            cg = meta.get("chunk_grid")
+            if not isinstance(cg, dict) or cg.get("name") != "regular":
+                return None
+            cs = cg.get("configuration", {}).get("chunk_shape")
+            if not isinstance(cs, list) or len(cs) != 1 or int(cs[0]) < 1:
+                return None
+            chunk_len = int(cs[0])
+            codecs = meta.get("codecs")
+            if (
+                not isinstance(codecs, list)
+                or len(codecs) != 1
+                or not isinstance(codecs[0], dict)
+                or codecs[0].get("name") not in ("bytes", "endian")
+            ):
+                return None
+            cke = meta.get("chunk_key_encoding", {"name": "default"})
+            if not isinstance(cke, dict):
+                return None
+            cke_name = cke.get("name", "default")
+            if cke_name == "default":
+                sep = cke.get("configuration", {}).get("separator", "/")
+                if sep == "/":
+                    return str(arr_dir / "c"), "", total_len, chunk_len
+                if sep == ".":
+                    return str(arr_dir), "c.", total_len, chunk_len
+                return None
+            if cke_name == "v2":
+                return str(arr_dir), "", total_len, chunk_len
+            return None
+
+        if v2_meta_path.is_file():
+            meta = json.loads(v2_meta_path.read_bytes())
+            if (
+                meta.get("zarr_format") != 2
+                or meta.get("dtype") not in ("|u1", "<u1", ">u1", "u1", "uint8")
+                or meta.get("compressor") is not None
+                or meta.get("filters")
+            ):
+                return None
+            m_shape = meta.get("shape")
+            m_chunks = meta.get("chunks")
+            if (
+                not isinstance(m_shape, list)
+                or len(m_shape) != 1
+                or not isinstance(m_chunks, list)
+                or len(m_chunks) != 1
+                or int(m_chunks[0]) < 1
+            ):
+                return None
+            total_len = int(m_shape[0])
+            if expected_len is not None and total_len != int(expected_len):
+                return None
+            return str(arr_dir), "", total_len, int(m_chunks[0])
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_local_zarr_u8_1d(ds: Any) -> tuple[str, str, int, int] | None:
+    """Resolve `(chunk_parent_dir, chunk_file_prefix, total_len, chunk_len)` for a local unfiltered 1D `uint8` Zarr array."""
+    shape = getattr(ds, "shape", None)
+    if not shape or len(shape) != 1:
+        return None
+    arr_dir = _resolve_local_zarr_node_dir(ds)
+    if arr_dir is None:
+        return None
+    return _resolve_local_zarr_dir_u8_1d(arr_dir, expected_len=int(shape[0]))
+
+
+def _read_exact_from_handle(f: BinaryIO, file_off: int, dst_view: memoryview) -> None:
+    f.seek(file_off)
+    pos = 0
+    total = len(dst_view)
+    while pos < total:
+        got = f.readinto(dst_view[pos:])
+        if not got:
+            raise OSError(f"Unexpected EOF reading {total} bytes at offset {file_off + pos}")
+        pos += got
+
+
+def _read_zarr_info_slice_into(
+    info: tuple[str, str, int, int],
+    start_byte: int,
+    end_byte: int,
+    dst: np.ndarray | memoryview,
+    *,
+    min_parallel_bytes: int | None = None,
+) -> bool:
+    lo = int(start_byte)
+    hi = int(end_byte)
+    nbytes = hi - lo
+    if nbytes <= 0:
+        return True
+    c_parent, f_pref, total_len, chunk_len = info
+    if lo < 0 or hi > total_len:
+        return False
+
+    par_thr = _PREAD_MIN_BYTES if min_parallel_bytes is None else int(min_parallel_bytes)
+    max_workers = min(16, get_num_threads()) if nbytes >= par_thr else 1
+    piece_bytes = (
+        min(_PREAD_PIECE_BYTES, max(1 << 20, -(-nbytes // max_workers)))
+        if max_workers > 1
+        else _PREAD_PIECE_BYTES
+    )
+
+    c0 = lo // chunk_len
+    c1 = (hi - 1) // chunk_len
+    tasks: list[tuple[str, int, int, int]] = []
+    try:
+        for ci in range(c0, c1 + 1):
+            c_base = ci * chunk_len
+            in_lo = max(lo, c_base) - c_base
+            in_hi = min(hi, c_base + chunk_len) - c_base
+            c_path = os.path.join(c_parent, f"{f_pref}{ci}")
+            if os.path.getsize(c_path) < in_hi:
+                return False
+            dst_base = (c_base + in_lo) - lo
+            need = in_hi - in_lo
+            for rel in range(0, need, piece_bytes):
+                p_len = min(piece_bytes, need - rel)
+                tasks.append((c_path, in_lo + rel, dst_base + rel, p_len))
+    except OSError:
+        return False
+
+    dst_mv = memoryview(dst).cast("B")[:nbytes]
+    nt = min(max_workers, len(tasks))
+
+    try:
+        if nt <= 1:
+            handles_1t: dict[str, BinaryIO] = {}
+            try:
+                for c_path, f_off, d_off, p_len in tasks:
+                    fh = handles_1t.get(c_path)
+                    if fh is None:
+                        fh = open(c_path, "rb", buffering=0)  # noqa: SIM115
+                        handles_1t[c_path] = fh
+                    _read_exact_from_handle(fh, f_off, dst_mv[d_off : d_off + p_len])
+            finally:
+                for fh in handles_1t.values():
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+            return True
+
+        tls = threading.local()
+        opened: list[BinaryIO] = []
+        open_lock = threading.Lock()
+
+        def _read_task(task: tuple[str, int, int, int]) -> None:
+            c_path, f_off, d_off, p_len = task
+            cache: dict[str, BinaryIO] | None = getattr(tls, "cache", None)
+            if cache is None:
+                cache = {}
+                tls.cache = cache
+            fh = cache.get(c_path)
+            if fh is None:
+                fh = open(c_path, "rb", buffering=0)  # noqa: SIM115
+                cache[c_path] = fh
+                with open_lock:
+                    opened.append(fh)
+            _read_exact_from_handle(fh, f_off, dst_mv[d_off : d_off + p_len])
+
+        try:
+            with ThreadPoolExecutor(max_workers=nt) as pool:
+                list(pool.map(_read_task, tasks))
+        finally:
+            for fh in opened:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
+def _read_zarr_u8_slice_into(
+    ds: Any,
+    start_byte: int,
+    end_byte: int,
+    dst: np.ndarray | memoryview,
+    *,
+    min_parallel_bytes: int | None = None,
+) -> bool:
+    """Read `ds[start_byte:end_byte]` directly from local Zarr chunk files into `dst`."""
+    if int(end_byte) - int(start_byte) <= 0:
+        return True
+    info = _resolve_local_zarr_u8_1d(ds)
+    if info is None:
+        return False
+    return _read_zarr_info_slice_into(info, start_byte, end_byte, dst, min_parallel_bytes=min_parallel_bytes)
+
+
+def _read_zarr_u8_coalesced_spans(
+    ds: Any,
+    spans: Sequence[tuple[int, int]],
+) -> list[np.ndarray] | None:
+    """Read coalesced `(start_byte, end_byte)` spans directly from local Zarr chunk files, or return `None`."""
+    if not spans:
+        return []
+    info = _resolve_local_zarr_u8_1d(ds)
+    if info is None:
+        return None
+    c_parent, f_pref, total_len, chunk_len = info
+
+    chunk_info_cache: dict[int, tuple[str, int]] = {}
+    tasks: list[tuple[int, str, int, int, int]] = []
+    total_bytes = 0
+    try:
+        for si, (raw_lo, raw_hi) in enumerate(spans):
+            lo, hi = int(raw_lo), int(raw_hi)
+            if lo < 0 or hi > total_len or hi < lo:
+                return None
+            if hi == lo:
+                continue
+            total_bytes += hi - lo
+            c0 = lo // chunk_len
+            c1 = (hi - 1) // chunk_len
+            for ci in range(c0, c1 + 1):
+                cached = chunk_info_cache.get(ci)
+                if cached is None:
+                    c_path = os.path.join(c_parent, f"{f_pref}{ci}")
+                    cached = (c_path, os.path.getsize(c_path))
+                    chunk_info_cache[ci] = cached
+                c_path, st_sz = cached
+                c_base = ci * chunk_len
+                in_lo = max(lo, c_base) - c_base
+                in_hi = min(hi, c_base + chunk_len) - c_base
+                if st_sz < in_hi:
+                    return None
+                dst_base = (c_base + in_lo) - lo
+                need = in_hi - in_lo
+                for rel in range(0, need, _PREAD_PIECE_BYTES):
+                    p_len = min(_PREAD_PIECE_BYTES, need - rel)
+                    tasks.append((si, c_path, in_lo + rel, dst_base + rel, p_len))
+    except OSError:
+        return None
+
+    out_buffers = [np.empty(int(hi) - int(lo), dtype=np.uint8) for lo, hi in spans]
+    if not tasks:
+        return out_buffers
+    out_views = [memoryview(b) for b in out_buffers]
+    nt = min(16, get_num_threads(), len(tasks)) if (total_bytes >= 65536 and len(tasks) >= 2) else 1
+
+    try:
+        if nt <= 1:
+            handles_1t: dict[str, BinaryIO] = {}
+            try:
+                for si, c_path, f_off, d_off, p_len in tasks:
+                    fh = handles_1t.get(c_path)
+                    if fh is None:
+                        fh = open(c_path, "rb", buffering=0)  # noqa: SIM115
+                        handles_1t[c_path] = fh
+                    _read_exact_from_handle(fh, f_off, out_views[si][d_off : d_off + p_len])
+            finally:
+                for fh in handles_1t.values():
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+            return out_buffers
+
+        tls = threading.local()
+        opened: list[BinaryIO] = []
+        open_lock = threading.Lock()
+
+        def _read_span_task(task: tuple[int, str, int, int, int]) -> None:
+            si, c_path, f_off, d_off, p_len = task
+            cache: dict[str, BinaryIO] | None = getattr(tls, "cache", None)
+            if cache is None:
+                cache = {}
+                tls.cache = cache
+            fh = cache.get(c_path)
+            if fh is None:
+                fh = open(c_path, "rb", buffering=0)  # noqa: SIM115
+                cache[c_path] = fh
+                with open_lock:
+                    opened.append(fh)
+            _read_exact_from_handle(fh, f_off, out_views[si][d_off : d_off + p_len])
+
+        try:
+            with ThreadPoolExecutor(max_workers=nt) as pool:
+                list(pool.map(_read_span_task, tasks))
+        finally:
+            for fh in opened:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        return out_buffers
+    except Exception:
+        return None
 
 
 def _read_h5_store(grp: Any, *, verify_checksum: bool = True) -> Store:
@@ -155,6 +549,37 @@ def _read_zarr_store(grp: Any, *, verify_checksum: bool = True) -> Store:
             if cached is not None:
                 return cached
 
+    # Fast local filesystem path: resolve `data` and `aux` directories directly without Zarr `AsyncGroup.getitem`!
+    grp_dir = _resolve_local_zarr_node_dir(grp)
+    if grp_dir is not None:
+        src_dir = grp_dir
+        if not (grp_dir / "data").is_dir() and "sscm_store_ref" in grp.attrs:
+            ref_rel = str(grp.attrs["sscm_store_ref"]).strip("/")
+            raw_root = getattr(grp.store, "root", None) or getattr(grp.store, "path", None)
+            if raw_root is not None and ref_rel:
+                src_dir = Path(os.fsdecode(raw_root)).joinpath(*ref_rel.split("/"))
+        d_info = _resolve_local_zarr_dir_u8_1d(src_dir / "data")
+        a_info = _resolve_local_zarr_dir_u8_1d(src_dir / "aux")
+        if d_info is not None and a_info is not None:
+            d_sz = d_info[2]
+            a_sz = a_info[2]
+            _memory.check(
+                d_sz + a_sz,
+                lambda: f"Reading SSCMMatrix Store from Zarr ({d_sz + a_sz:,} compressed bytes)",
+                _memory.READ_ADVICE,
+            )
+            d_arr = np.empty(d_sz + PAD_BYTES, dtype=np.uint8)
+            d_arr[d_sz:] = 0
+            a_arr = np.empty(a_sz, dtype=np.uint8)
+            if (
+                _read_zarr_info_slice_into(d_info, 0, d_sz, d_arr[:d_sz], min_parallel_bytes=_PREAD_MIN_BYTES)
+                and _read_zarr_info_slice_into(a_info, 0, a_sz, a_arr, min_parallel_bytes=_PREAD_MIN_BYTES)
+            ):
+                st_local = Store(d_arr, a_arr, data_logical_len=d_sz, verify_checksum=verify_checksum)
+                if isinstance(uid, str):
+                    _ZARR_READ_CACHE[(root_id, uid)] = weakref.ref(st_local)
+                return st_local
+
     # Resolve optional deduplicated sibling reference (`sscm_store_ref`) within the same Zarr store
     src_grp = grp
     if "data" not in grp and "sscm_store_ref" in grp.attrs:
@@ -177,7 +602,7 @@ def _read_zarr_store(grp: Any, *, verify_checksum: bool = True) -> Store:
 
     data_arr = np.empty(d_size + PAD_BYTES, dtype=np.uint8)
     data_arr[d_size:] = 0
-    if d_size > 0:
+    if d_size > 0 and not _read_zarr_u8_slice_into(ds_data, 0, d_size, data_arr[:d_size], min_parallel_bytes=_PREAD_MIN_BYTES):
         chunk_len = int(ds_data.chunks[0]) if getattr(ds_data, "chunks", None) else _ZARR_CHUNK_BYTES
         chunk_len = max(chunk_len, 64 << 10)
         spans = [(lo, min(lo + chunk_len, d_size)) for lo in range(0, d_size, chunk_len)]
@@ -192,7 +617,9 @@ def _read_zarr_store(grp: Any, *, verify_checksum: bool = True) -> Store:
             with ThreadPoolExecutor(max_workers=nt) as ex:
                 list(ex.map(_load_span, spans))
 
-    aux_arr = np.asarray(ds_aux[:], dtype=np.uint8)
+    aux_arr = np.empty(a_size, dtype=np.uint8)
+    if a_size > 0 and not _read_zarr_u8_slice_into(ds_aux, 0, a_size, aux_arr, min_parallel_bytes=_PREAD_MIN_BYTES):
+        aux_arr[:] = np.asarray(ds_aux[:], dtype=np.uint8)
     st = Store(data_arr, aux_arr, data_logical_len=d_size, verify_checksum=verify_checksum)
     if isinstance(uid, str):
         _ZARR_READ_CACHE[(root_id, uid)] = weakref.ref(st)
@@ -329,9 +756,10 @@ def _read_bytes_at_offsets(
             cur_lo, cur_hi, u_lo = o_i, e_i, ui
     spans.append((cur_lo, cur_hi, u_lo, len(u_off)))
 
-    h5_bufs = None if is_zarr else read_h5_coalesced_spans(ds, [(blo, bhi) for blo, bhi, _, _ in spans])
+    byte_spans = [(blo, bhi) for blo, bhi, _, _ in spans]
+    raw_bufs = _read_zarr_u8_coalesced_spans(ds, byte_spans) if is_zarr else read_h5_coalesced_spans(ds, byte_spans)
     s_bufs: list[bytes | np.ndarray] = (
-        list(h5_bufs) if h5_bufs is not None else [np.asarray(ds[blo:bhi], dtype=np.uint8) for blo, bhi, _, _ in spans]
+        list(raw_bufs) if raw_bufs is not None else [np.asarray(ds[blo:bhi], dtype=np.uint8) for blo, bhi in byte_spans]
     )
     out_u = np.empty(len(u_off), dtype=dt)
     for si, (blo, _, ulo, uhi) in enumerate(spans):
@@ -371,21 +799,21 @@ def _read_row_vec(
 
     if row_sel is None or total_len <= 131072:
         if is_zarr:
-            chunk_len = int(ds.chunks[0]) if getattr(ds, "chunks", None) else _ZARR_CHUNK_BYTES
-            chunk_len = max(chunk_len, 64 << 10)
-            z_spans = [(lo, min(lo + chunk_len, total_len)) for lo in range(0, total_len, chunk_len)]
-            z_nt = min(16, nt, len(z_spans))
-            if z_nt <= 1:
-                blob = np.asarray(ds[:], dtype=np.uint8)
-            else:
-                blob = np.empty(total_len, dtype=np.uint8)
+            blob = np.empty(total_len, dtype=np.uint8)
+            if not _read_zarr_u8_slice_into(ds, 0, total_len, blob, min_parallel_bytes=_PREAD_MIN_BYTES):
+                chunk_len = int(ds.chunks[0]) if getattr(ds, "chunks", None) else _ZARR_CHUNK_BYTES
+                chunk_len = max(chunk_len, 64 << 10)
+                z_spans = [(lo, min(lo + chunk_len, total_len)) for lo in range(0, total_len, chunk_len)]
+                z_nt = min(16, nt, len(z_spans))
+                if z_nt <= 1:
+                    blob[:] = np.asarray(ds[:], dtype=np.uint8)
+                else:
+                    def _load_z(sp_pair: tuple[int, int]) -> None:
+                        lo, hi = sp_pair
+                        blob[lo:hi] = ds[lo:hi]
 
-                def _load_z(sp_pair: tuple[int, int]) -> None:
-                    lo, hi = sp_pair
-                    blob[lo:hi] = ds[lo:hi]
-
-                with ThreadPoolExecutor(max_workers=z_nt) as ex:
-                    list(ex.map(_load_z, z_spans))
+                    with ThreadPoolExecutor(max_workers=z_nt) as ex:
+                        list(ex.map(_load_z, z_spans))
         else:
             blob = read_h5_into_padded_u8(ds, 0, min_bytes=_PREAD_MIN_BYTES)
 
@@ -396,7 +824,9 @@ def _read_row_vec(
     # Selective row read on large (>128 KB) SSCMSV01 blob: fetch header + dict + touched O(1) bit/rank spans only!
     probe_n = min(total_len, 8192)
     prefix = np.empty(probe_n, dtype=np.uint8)
-    if not is_zarr and read_h5_contiguous_slice_into(ds, 0, probe_n, prefix, min_bytes=0):
+    if is_zarr and _read_zarr_u8_slice_into(ds, 0, probe_n, prefix, min_parallel_bytes=_PREAD_MIN_BYTES):
+        pass
+    elif not is_zarr and read_h5_contiguous_slice_into(ds, 0, probe_n, prefix, min_bytes=0):
         pass
     else:
         prefix[:] = ds[:probe_n]
@@ -481,7 +911,9 @@ def _read_row_vec(
         dict_bytes = np.empty(U * 8, dtype=np.uint8)
         got = probe_n - 64
         dict_bytes[:got] = prefix[64:probe_n]
-        if not is_zarr and read_h5_contiguous_slice_into(ds, probe_n, l0_off, dict_bytes[got:], min_bytes=0):
+        if is_zarr and _read_zarr_u8_slice_into(ds, probe_n, l0_off, dict_bytes[got:], min_parallel_bytes=_PREAD_MIN_BYTES):
+            pass
+        elif not is_zarr and read_h5_contiguous_slice_into(ds, probe_n, l0_off, dict_bytes[got:], min_bytes=0):
             pass
         else:
             dict_bytes[got:] = ds[probe_n:l0_off]
@@ -1017,7 +1449,10 @@ def read_rows(
 
     ds_aux = src_grp["aux"]
     ds_data = src_grp["data"]
-    aux_arr = np.asarray(ds_aux[:], dtype=np.uint8)
+    a_len = int(ds_aux.shape[0])
+    aux_arr = np.empty(a_len, dtype=np.uint8)
+    if a_len > 0 and not (is_zarr and _read_zarr_u8_slice_into(ds_aux, 0, a_len, aux_arr, min_parallel_bytes=_PREAD_MIN_BYTES)):
+        aux_arr[:] = np.asarray(ds_aux[:], dtype=np.uint8)
     meta = _parse_aux_for_selective_rows(aux_arr)
 
     N = meta["N"]
@@ -1082,7 +1517,11 @@ def read_rows(
                 if out_payload_bytes > 0 and sub_nnz > 0:
                     start_off = HEADER_BYTES + b_lo
                     end_off = HEADER_BYTES + b_hi
-                    if not is_zarr and read_h5_contiguous_slice_into(
+                    if is_zarr and _read_zarr_u8_slice_into(
+                        ds_data, start_off, end_off, payload, min_parallel_bytes=_PREAD_MIN_BYTES
+                    ):
+                        pass
+                    elif not is_zarr and read_h5_contiguous_slice_into(
                         ds_data, start_off, end_off, payload, min_bytes=_PREAD_MIN_BYTES
                     ):
                         pass
@@ -1214,20 +1653,16 @@ def read_rows(
                             spans_tr.append((cur_lo, cur_hi, u_lo, ui))
                             cur_lo, cur_hi, u_lo = s_i, e_i, ui
                     spans_tr.append((cur_lo, cur_hi, u_lo, len(ne_ps)))
-                    h5_bufs = (
-                        None
+                    tr_byte_spans = [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans_tr]
+                    raw_tr_bufs = (
+                        _read_zarr_u8_coalesced_spans(ds_data, tr_byte_spans)
                         if is_zarr
-                        else read_h5_coalesced_spans(
-                            ds_data, [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans_tr]
-                        )
+                        else read_h5_coalesced_spans(ds_data, tr_byte_spans)
                     )
-                    if h5_bufs is not None:
-                        s_bufs: list[bytes | np.ndarray] = list(h5_bufs)
+                    if raw_tr_bufs is not None:
+                        s_bufs: list[bytes | np.ndarray] = list(raw_tr_bufs)
                     else:
-                        s_bufs = [
-                            np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
-                            for blo, bhi, _, _ in spans_tr
-                        ]
+                        s_bufs = [np.asarray(ds_data[slo:shi], dtype=np.uint8) for slo, shi in tr_byte_spans]
                     pmv = memoryview(payload)
                     for si, (blo, _, ulo, uhi) in enumerate(spans_tr):
                         bmv = memoryview(s_bufs[si])
@@ -1326,7 +1761,11 @@ def read_rows(
         if out_payload_bytes > 0 and total_nnz > 0:
             start_off = HEADER_BYTES + b_lo
             end_off = HEADER_BYTES + b_hi
-            if not is_zarr and read_h5_contiguous_slice_into(
+            if is_zarr and _read_zarr_u8_slice_into(
+                ds_data, start_off, end_off, payload, min_parallel_bytes=_PREAD_MIN_BYTES
+            ):
+                pass
+            elif not is_zarr and read_h5_contiguous_slice_into(
                 ds_data, start_off, end_off, payload, min_bytes=_PREAD_MIN_BYTES
             ):
                 pass
@@ -1414,21 +1853,17 @@ def read_rows(
                     cur_lo, cur_hi, u_lo = s_i, e_i, ui
             spans.append((cur_lo, cur_hi, u_lo, len(u_st)))
 
-            # Read coalesced spans across threads (Linux, macOS, and Windows!) when local unfiltered HDF5
-            h5_span_bufs = (
-                None
+            # Read coalesced spans across threads (Linux, macOS, and Windows!) when local unfiltered HDF5 / Zarr
+            row_byte_spans = [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans]
+            raw_span_bufs = (
+                _read_zarr_u8_coalesced_spans(ds_data, row_byte_spans)
                 if is_zarr
-                else read_h5_coalesced_spans(
-                    ds_data, [(HEADER_BYTES + blo, HEADER_BYTES + bhi) for blo, bhi, _, _ in spans]
-                )
+                else read_h5_coalesced_spans(ds_data, row_byte_spans)
             )
-            if h5_span_bufs is not None:
-                span_buffers: list[bytes | np.ndarray] = list(h5_span_bufs)
+            if raw_span_bufs is not None:
+                span_buffers: list[bytes | np.ndarray] = list(raw_span_bufs)
             else:
-                span_buffers = [
-                    np.asarray(ds_data[HEADER_BYTES + blo : HEADER_BYTES + bhi], dtype=np.uint8)
-                    for blo, bhi, _, _ in spans
-                ]
+                span_buffers = [np.asarray(ds_data[slo:shi], dtype=np.uint8) for slo, shi in row_byte_spans]
 
             # Map each unique stored row `ui` to `(span_idx, offset_in_span, length)` and scatter into `payload`
             u_buf_slice: list[memoryview] = [memoryview(b"")] * len(u_st)
@@ -1566,6 +2001,63 @@ def read_rows(
 # ---------------------------------------------------------------------------
 
 
+class _H5CSRChunkIterable:
+    """Repeatable bounded-RAM CSR slice iterable over an open HDF5 `csr_matrix` group."""
+
+    def __init__(
+        self,
+        ip_all: np.ndarray,
+        idx_ds: Any,
+        dat_ds: Any,
+        n_rows: int,
+        n_cols: int,
+        chunk_rows: int,
+        dtype: np.dtype,
+    ) -> None:
+        self._ip = ip_all
+        self._idx_ds = idx_ds
+        self._dat_ds = dat_ds
+        self._n_rows = int(n_rows)
+        self._n_cols = int(n_cols)
+        self._chunk_rows = max(1, int(chunk_rows))
+        self._dtype = np.dtype(dtype)
+
+    def __iter__(self) -> Iterator[Any]:
+        import scipy.sparse as sp
+
+        if self._n_rows == 0:
+            yield sp.csr_matrix((0, self._n_cols), dtype=self._dtype)
+            return
+        for r0 in range(0, self._n_rows, self._chunk_rows):
+            r1 = min(r0 + self._chunk_rows, self._n_rows)
+            p0, p1 = int(self._ip[r0]), int(self._ip[r1])
+            sub_ip = self._ip[r0 : r1 + 1] - p0
+            sub_idx = np.asarray(self._idx_ds[p0:p1])
+            sub_dat = np.asarray(self._dat_ds[p0:p1])
+            yield sp.csr_matrix((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, self._n_cols))
+
+
+class _H5DenseChunkIterable:
+    """Repeatable bounded-RAM CSR slice iterable over an open HDF5 2D dense dataset."""
+
+    def __init__(self, ds: Any, n_rows: int, n_cols: int, chunk_rows: int, dtype: np.dtype) -> None:
+        self._ds = ds
+        self._n_rows = int(n_rows)
+        self._n_cols = int(n_cols)
+        self._chunk_rows = max(1, int(chunk_rows))
+        self._dtype = np.dtype(dtype)
+
+    def __iter__(self) -> Iterator[Any]:
+        import scipy.sparse as sp
+
+        if self._n_rows == 0:
+            yield sp.csr_matrix((0, self._n_cols), dtype=self._dtype)
+            return
+        for r0 in range(0, self._n_rows, self._chunk_rows):
+            r1 = min(r0 + self._chunk_rows, self._n_rows)
+            yield sp.csr_matrix(np.asarray(self._ds[r0:r1]))
+
+
 def convert_h5ad(
     src_path: str | os.PathLike[str],
     dst_path: str | os.PathLike[str],
@@ -1584,7 +2076,6 @@ def convert_h5ad(
     """
     import shutil
     import h5py
-    import scipy.sparse as sp
 
     src = Path(src_path)
     dst = Path(dst_path)
@@ -1615,31 +2106,17 @@ def convert_h5ad(
                     dat_ds = x_obj["data"]
                     orig_dt = dat_ds.dtype
                     ip_all = np.asarray(ip_ds[...], dtype=np.int64)
-                    chunks = []
-                    if N == 0:
-                        chunks.append(sp.csr_matrix((0, G), dtype=orig_dt))
-                    else:
-                        for r0 in range(0, N, chunk_rows):
-                            r1 = min(r0 + chunk_rows, N)
-                            p0, p1 = int(ip_all[r0]), int(ip_all[r1])
-                            sub_ip = ip_all[r0 : r1 + 1] - p0
-                            sub_idx = np.asarray(idx_ds[p0:p1])
-                            sub_dat = np.asarray(dat_ds[p0:p1])
-                            chunks.append(sp.csr_matrix((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, G)))
-                    st = encode_csr_chunks(chunks, RG=RG, band=band, dense_p=dense_p, validate=validate)
+                    chunks: _H5CSRChunkIterable | _H5DenseChunkIterable = _H5CSRChunkIterable(
+                        ip_all, idx_ds, dat_ds, N, G, chunk_rows, orig_dt
+                    )
+                    st = encode_csr_chunks(chunks, n_cols=G, RG=RG, band=band, dense_p=dense_p, validate=validate)
                     mat = SSCMMatrix(st, dtype=orig_dt)
                     write_elem(fout, "X", mat)
                 elif isinstance(x_obj, h5py.Dataset):
                     N, G = int(x_obj.shape[0]), int(x_obj.shape[1])
                     orig_dt = x_obj.dtype
-                    chunks = []
-                    if N == 0:
-                        chunks.append(sp.csr_matrix((0, G), dtype=orig_dt))
-                    else:
-                        for r0 in range(0, N, chunk_rows):
-                            r1 = min(r0 + chunk_rows, N)
-                            chunks.append(sp.csr_matrix(np.asarray(x_obj[r0:r1])))
-                    st = encode_csr_chunks(chunks, RG=RG, band=band, dense_p=dense_p, validate=validate)
+                    chunks = _H5DenseChunkIterable(x_obj, N, G, chunk_rows, orig_dt)
+                    st = encode_csr_chunks(chunks, n_cols=G, RG=RG, band=band, dense_p=dense_p, validate=validate)
                     mat = SSCMMatrix(st, dtype=orig_dt)
                     write_elem(fout, "X", mat)
                 else:
