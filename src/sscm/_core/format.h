@@ -170,6 +170,7 @@ typedef struct {
     uint8_t is_full_rows;         /* 1 iff st_rows == NULL (all N rows in logical order) */
     uint8_t is_full_cols;         /* 1 iff all G columns in identity source order 0..G-1 */
     uint8_t has_dup_cols;         /* 1 iff >= 1 stored column maps to >= 2 output columns */
+    uint8_t is_monotone_cols;     /* 1 iff selected columns are strictly ascending in source order (intra-tile order preserved) */
     uint8_t eval_mode;            /* SSCM_EVAL_RAW, SSCM_EVAL_LUT16, or SSCM_EVAL_INLINE */
     uint8_t vt;                   /* SSCM_VT_* logical dtype rounding semantics */
     uint8_t is_scale_log1p;       /* 1 iff eval_mode == LUT16 and phi_core is [ROWMUL|MUL]{0..2} -> LOG1P */

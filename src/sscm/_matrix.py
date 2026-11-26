@@ -66,6 +66,33 @@ _OUT_KIND: dict[np.dtype, int] = {
     np.dtype("bool"): M.OK_BOOL,
 }
 
+_CSR_PROBE = sp.csr_matrix(
+    (np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)),
+    shape=(0, 0),
+)
+_FAST_CSR_OK = (
+    hasattr(_CSR_PROBE, "_shape")
+    and set(_CSR_PROBE.__dict__.keys())
+    <= {"_shape", "maxprint", "indices", "indptr", "data", "_has_sorted_indices", "_has_canonical_format"}
+)
+_CSR_MAXPRINT = getattr(_CSR_PROBE, "maxprint", 50)
+
+
+def _make_canonical_csr(
+    data: np.ndarray, indices: np.ndarray, indptr: np.ndarray, shape: tuple[int, int]
+) -> sp.csr_matrix:
+    if _FAST_CSR_OK:
+        m = sp.csr_matrix.__new__(sp.csr_matrix)
+        m._shape = shape
+        m.maxprint = _CSR_MAXPRINT
+        m.data = data
+        m.indices = indices
+        m.indptr = indptr
+        m._has_sorted_indices = True
+        m._has_canonical_format = True
+        return m
+    return sp.csr_matrix((data, indices, indptr), shape=shape)
+
 
 def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
     """Convert slice / bool mask / int sequence into `int64` 1D index array, or `None` if identity `:`."""
@@ -74,6 +101,17 @@ def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
         if start == 0 and stop == axis_len and step == 1:
             return None
         return np.arange(start, stop, step, dtype=np.int64)
+
+    if type(idx) is np.ndarray and idx.ndim == 1 and idx.dtype == np.int64 and idx.flags.c_contiguous:
+        n = idx.shape[0]
+        if n == 0:
+            return None if axis_len == 0 else idx
+        mn = int(idx.min())
+        mx = int(idx.max())
+        if 0 <= mn and mx < axis_len:
+            if n == axis_len and np.array_equal(idx, np.arange(axis_len, dtype=np.int64)):
+                return None
+            return idx
 
     arr = np.asarray(idx)
     if arr.dtype == np.bool_:
@@ -93,11 +131,14 @@ def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
     if flat.ndim != 1:
         raise IndexError(f"Index array must be 1D, got shape {flat.shape}")
     if len(flat) > 0:
-        neg = flat < 0
-        if np.any(neg):
+        mn = int(flat.min())
+        mx = int(flat.max())
+        if mn < 0:
+            if mn < -axis_len or mx >= axis_len:
+                raise IndexError(f"Index out of bounds for axis with size {axis_len}")
             flat = flat.copy()
-            flat[neg] += axis_len
-        if int(flat.min()) < 0 or int(flat.max()) >= axis_len:
+            flat[flat < 0] += axis_len
+        elif mx >= axis_len:
             raise IndexError(f"Index out of bounds for axis with size {axis_len}")
     if len(flat) == axis_len and np.array_equal(flat, np.arange(axis_len, dtype=np.int64)):
         return None
@@ -177,6 +218,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         self._T: bool = False
         self._multi: _MultiPipelineState | None = None
         self._cached_core_view: Any = None
+        self._cached_core_view_f64: Any = None
         self._cached_nnz: int | None = None
 
     @classmethod
@@ -199,6 +241,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         obj._T = bool(transposed)
         obj._multi = multi
         obj._cached_core_view = None
+        obj._cached_core_view_f64 = None
         obj._cached_nnz = None
         return obj
 
@@ -210,6 +253,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         self._T = other._T
         self._multi = other._multi
         self._cached_core_view = other._cached_core_view
+        self._cached_core_view_f64 = other._cached_core_view_f64
         self._cached_nnz = other._cached_nnz
         return self
 
@@ -371,7 +415,14 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
     def _core_view(self, *, force_f64: bool = False):
         assert self._multi is None
-        if not force_f64 and self._cached_core_view is not None:
+        same_vt = self.dtype == np.dtype("float64") or self.has_offset
+        if force_f64:
+            if self._cached_core_view_f64 is not None:
+                return self._cached_core_view_f64
+            if same_vt and self._cached_core_view is not None:
+                self._cached_core_view_f64 = self._cached_core_view
+                return self._cached_core_view_f64
+        elif self._cached_core_view is not None:
             return self._cached_core_view
         cv = self._pipe.build_core_view(
             self._store.core,
@@ -380,9 +431,16 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             self._row_idx,
             self._col_idx,
             force_f64=force_f64,
+            max_value=self._store.max_value,
         )
-        if not force_f64:
+        if force_f64:
+            self._cached_core_view_f64 = cv
+            if same_vt and self._cached_core_view is None:
+                self._cached_core_view = cv
+        else:
             self._cached_core_view = cv
+            if same_vt and self._cached_core_view_f64 is None:
+                self._cached_core_view_f64 = cv
         return cv
 
     def _iter_partitions(self) -> Iterator[tuple[SSCMMatrix, np.ndarray]]:
@@ -689,6 +747,18 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return sliced.T
         return base._slice_base(idx0, idx1)
 
+    def _slice_rect(self, rows, cols) -> SSCMMatrix:
+        """Rectangular 2D subset `(rows, cols)` in a single view pass (used by AnnData `_subset_sscm`)."""
+        R, C = self.shape
+        idx0 = _normalize_1d_indexer(rows, R)
+        idx1 = _normalize_1d_indexer(cols, C)
+        if idx0 is None and idx1 is None:
+            return self
+        base = self._base_matrix()
+        if self._T:
+            return base._slice_base(idx1, idx0).T
+        return base._slice_base(idx0, idx1)
+
     def reindex(self, indexer: np.ndarray | Sequence[int], axis: int = 1) -> SSCMMatrix:
         """Reorder/subset `axis` (`0` or `1`), inserting all-zero rows/columns wherever `indexer == -1`."""
         ax = axis if axis >= 0 else axis + 2
@@ -952,6 +1022,39 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return np.dtype("bool"), M.OK_BOOL
         return np.dtype("float64"), M.OK_F64
 
+    def _tocsr_raw(self, *, indptr_i64: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Materialize canonical sorted `(indptr, indices, data)` arrays via C `M.to_csr`."""
+        R, C = self.shape
+        if self._T or self.has_offset or self._multi is not None:
+            csr = self.tocsr()
+            ip = np.ascontiguousarray(csr.indptr, dtype=np.int64) if indptr_i64 else csr.indptr
+            return ip, csr.indices, csr.data
+
+        nt = get_num_threads()
+        c_dt, ok_tag = self._resolve_out_kind(self.dtype)
+        cv = self._core_view()
+        nz_only = self._pipe.eval_mode != M.EVAL_RAW
+        ub_bytes = (R + 1) * 8 + R * C * (8 + c_dt.itemsize)
+        max_bytes = _memory.max_decode_bytes_for_bound(ub_bytes)
+
+        idx_i64, total_nnz, sb_ip, sb_idx, sb_dat = M.to_csr(cv, nz_only, ok_tag, nt, indptr_i64, max_bytes)
+        idx_dt = np.dtype("int64") if idx_i64 else np.dtype("int32")
+        ip_dt = np.dtype("int64") if (indptr_i64 or idx_i64) else np.dtype("int32")
+        if sb_ip is None:
+            need_bytes = (R + 1) * ip_dt.itemsize + total_nnz * (idx_dt.itemsize + c_dt.itemsize)
+            _memory.check(
+                need_bytes,
+                lambda: f"Decoding SSCMMatrix {self.shape} ({total_nnz:,} nnz) to CSR",
+            )
+            idx_i64, total_nnz, sb_ip, sb_idx, sb_dat = M.to_csr(cv, nz_only, ok_tag, nt, indptr_i64, -1)
+
+        ip_out = np.frombuffer(sb_ip, dtype=ip_dt, count=R + 1)
+        indices = np.frombuffer(sb_idx, dtype=idx_dt, count=total_nnz)
+        data = np.frombuffer(sb_dat, dtype=c_dt, count=total_nnz)
+        if c_dt != self.dtype:
+            data = data.astype(self.dtype)
+        return ip_out, indices, data
+
     def tocsr(self, copy: bool = False) -> sp.csr_matrix:  # noqa: ARG002
         """Materialize a canonical sorted `scipy.sparse.csr_matrix` (checked against `decode_limit`)."""
         if self._T:
@@ -962,9 +1065,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             dense = self.toarray()
             return sp.csr_matrix(dense)
 
-        nt = get_num_threads()
-        c_dt, ok_tag = self._resolve_out_kind(self.dtype)
-
+        c_dt, _ = self._resolve_out_kind(self.dtype)
         if self._multi is not None:
             part_csrs: list[tuple[np.ndarray, sp.csr_matrix]] = []
             est_nnz = int(self._store.cell_nnz.sum())
@@ -992,29 +1093,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                         indices[d0 : d0 + cnt] = cs_p.indices[s0:s1]
                         data[d0 : d0 + cnt] = cs_p.data[s0:s1]
             ip_out = indptr.astype(np.int32) if total_nnz < 0x7FFFFFFF else indptr
-            return sp.csr_matrix((data, indices, ip_out), shape=(R, C))
+            return _make_canonical_csr(data, indices, ip_out, (R, C))
 
-        cv = self._core_view()
-        nz_only = self._pipe.eval_mode != M.EVAL_RAW
-        indptr = np.empty(R + 1, dtype=np.int64)
-        total_nnz = int(M.to_csr_indptr(cv, nz_only, nt, indptr))
-
-        idx_i64 = 1 if (total_nnz >= 0x7FFFFFFF or C >= 0x7FFFFFFF) else 0
-        idx_dt = np.dtype("int64") if idx_i64 else np.dtype("int32")
-        need_bytes = indptr.nbytes + total_nnz * (idx_dt.itemsize + c_dt.itemsize)
-        _memory.check(
-            need_bytes,
-            lambda: f"Decoding SSCMMatrix {self.shape} ({total_nnz:,} nnz) to CSR",
-        )
-
-        indices = np.empty(total_nnz, dtype=idx_dt)
-        data = np.empty(total_nnz, dtype=c_dt)
-        if total_nnz > 0:
-            M.to_csr_fill(cv, nz_only, indptr, indices, idx_i64, data, ok_tag, nt)
-        if c_dt != self.dtype:
-            data = data.astype(self.dtype)
-        ip_out = indptr.astype(np.int32) if not idx_i64 else indptr
-        return sp.csr_matrix((data, indices, ip_out), shape=(R, C))
+        ip_out, indices, data = self._tocsr_raw(indptr_i64=False)
+        return _make_canonical_csr(data, indices, ip_out, (R, C))
 
     def tocsc(self, copy: bool = False) -> sp.csc_matrix:  # noqa: ARG002
         """Materialize a canonical sorted `scipy.sparse.csc_matrix` (checked against `decode_limit`)."""
@@ -1110,9 +1192,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         for r0 in range(0, R, step):
             r1 = min(r0 + step, R)
             sub_mat = self[r0:r1]
-            sub_cv = sub_mat._pipe.build_core_view(
-                self._store.core, r1 - r0, C, sub_mat._row_idx, self._col_idx, force_f64=True
-            )
+            sub_cv = sub_mat._core_view(force_f64=True)
             panel = np.empty((r1 - r0, C), dtype=np.float64)
             M.to_dense(sub_cv, panel, M.OK_F64, False, nt)
             panel += off.dense_block(r0, r1)

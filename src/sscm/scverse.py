@@ -116,7 +116,7 @@ def register_anndata() -> bool:
     except Exception:
         pass
 
-    if _sub_disp is not None and hasattr(_sub_disp, "registry") and SSCMMatrix not in _sub_disp.registry:
+    if _sub_disp is not None and hasattr(_sub_disp, "registry"):
 
         @_sub_disp.register(SSCMMatrix)
         @_ensure_numpy_idx
@@ -124,11 +124,7 @@ def register_anndata() -> bool:
             if len(subset_idx) == 1:
                 return a[subset_idx[0]]
             rows, cols = subset_idx
-            if isinstance(rows, slice) and rows == slice(None):
-                return a[:, cols]
-            if isinstance(cols, slice) and cols == slice(None):
-                return a[rows, :]
-            return a[rows, :][:, cols]
+            return a._slice_rect(rows, cols)
 
     if SSCMMatrix not in equal.registry:
 
