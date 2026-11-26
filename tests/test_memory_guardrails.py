@@ -205,17 +205,19 @@ def test_two_rule_slicing_zero_copy_and_compaction_frees_parent(tmp_path: Path) 
 
     adata_sub = ad.AnnData(X=X)
     adata_sub._inplace_subset_obs(rows_5pct)
+    assert adata_sub.X.is_view is False and adata_sub.X.store is not X.store
     adata_sub._inplace_subset_var(cols_sub)
+    assert adata_sub.X.is_view is False
     sub_h5 = tmp_path / "sub5pct.h5ad"
     sub_zarr = tmp_path / "sub5pct.zarr"
     adata_sub.write_h5ad(sub_h5)
     adata_sub.write_zarr(sub_zarr)
-    adata_sub_comp = adata_sub.copy()
+    adata_sub_comp = ad.AnnData(X=X)[rows_5pct, cols_sub].copy()
 
     assert sub_h5.stat().st_size < 0.25 * full_h5_bytes
     reloaded_h5 = ad.read_h5ad(sub_h5)
     reloaded_z = ad.read_zarr(sub_zarr)
-    for m_chk in (adata_sub_comp.X, reloaded_h5.X, reloaded_z.X):
+    for m_chk in (adata_sub.X, adata_sub_comp.X, reloaded_h5.X, reloaded_z.X):
         v_b, _ = _matrix_pipeline_vec_bytes(m_chk)
         tot_b = m_chk.store.memory_breakdown()["total_bytes"] + v_b
         assert tot_b < 0.20 * parent_total_bytes
@@ -223,10 +225,10 @@ def test_two_rule_slicing_zero_copy_and_compaction_frees_parent(tmp_path: Path) 
     # Drop all views & parent references -> weakref to parent `Store` (and `DictVec`) MUST be garbage-collected!
     w_store = weakref.ref(X.store)
     w_dvec = weakref.ref(parent_dvecs[0])
-    del X, sub_view, rows_only_5pct, adata_full, adata_sub, parent_dvecs
+    del X, sub_view, rows_only_5pct, adata_full, parent_dvecs
     gc.collect()
-    assert w_store() is None, "Compacted copy/files leaked a reference to parent Store!"
-    assert w_dvec() is None, "Compacted copy/files leaked a reference to parent DictVec!"
+    assert w_store() is None, "Compacted copy/files/AnnData._inplace_subset leaked a reference to parent Store!"
+    assert w_dvec() is None, "Compacted copy/files/AnnData._inplace_subset leaked a reference to parent DictVec!"
 
 
 # ---------------------------------------------------------------------------

@@ -15,7 +15,9 @@ typedef void (*sscm_item_fn)(void *ctx, int64_t item, sscm_scratch *s);
 typedef struct sscm_arena {
     char *p;
     size_t cap;
+    atomic_i64 tracked_cap;
     struct sscm_arena *next;
+    struct sscm_arena *next_all;
 } sscm_arena;
 
 struct sscm_job {
@@ -46,9 +48,10 @@ static struct {
     int64_t calls;
     struct sscm_job *open;
     sscm_arena *spare;
+    sscm_arena *all;
     int forked;
     atomic_i32 budget;
-} SSCM_POOL = {SSCM_MUTEX_INIT, SSCM_COND_INIT, SSCM_COND_INIT, 0, 0, 0, 0, 0, NULL, NULL, 0, 0};
+} SSCM_POOL = {SSCM_MUTEX_INIT, SSCM_COND_INIT, SSCM_COND_INIT, 0, 0, 0, 0, 0, NULL, NULL, NULL, 0, 0};
 
 #ifndef SSCM_API
 #define SSCM_API static
@@ -76,6 +79,17 @@ SSCM_API void sscm_pool_stats(int64_t out[4], int reset) {
     mutex_unlock(&SSCM_POOL.mu);
 }
 
+SSCM_API uint64_t sscm_pool_arena_bytes(void) {
+    uint64_t total = 0ULL;
+    mutex_lock(&SSCM_POOL.mu);
+    for (const sscm_arena *it = SSCM_POOL.all; it; it = it->next_all) {
+        int64_t c = atomic_get64(&it->tracked_cap);
+        if (c > 0) total += (uint64_t)c;
+    }
+    mutex_unlock(&SSCM_POOL.mu);
+    return total;
+}
+
 #ifndef _WIN32
 static void sscm_atfork_prepare(void) { mutex_lock(&SSCM_POOL.mu); }
 static void sscm_atfork_parent(void) { mutex_unlock(&SSCM_POOL.mu); }
@@ -86,6 +100,8 @@ static void sscm_atfork_child(void) {
     SSCM_POOL.workers = SSCM_POOL.idle = SSCM_POOL.total = SSCM_POOL.peak = 0;
     SSCM_POOL.calls = 0;
     SSCM_POOL.open = NULL;
+    SSCM_POOL.spare = NULL;
+    SSCM_POOL.all = NULL;
 }
 #endif
 
@@ -93,9 +109,15 @@ static int sscm_arena_reserve(sscm_arena *a, size_t bytes) {
     if (a->cap >= bytes) return 0;
     free(a->p);
     size_t cap = bytes + bytes / 4;
-    if (cap < bytes) return -1;
+    if (cap < bytes) {
+        a->p = NULL;
+        a->cap = 0;
+        atomic_set64(&a->tracked_cap, 0);
+        return -1;
+    }
     a->p = (char *)malloc(cap);
     a->cap = a->p ? cap : 0;
+    atomic_set64(&a->tracked_cap, (int64_t)a->cap);
     return a->p ? 0 : -1;
 }
 
@@ -169,6 +191,7 @@ static SSCM_THREAD_RETURN sscm_worker_main(void *arg) {
             free(a->p);
             a->p = NULL;
             a->cap = 0;
+            atomic_set64(&a->tracked_cap, 0);
         }
 
         mutex_lock(&SSCM_POOL.mu);
@@ -230,7 +253,15 @@ static int sscm_parallel_for(
     if (++SSCM_POOL.total > SSCM_POOL.peak) SSCM_POOL.peak = SSCM_POOL.total;
     SSCM_POOL.calls++;
     sscm_arena *a = SSCM_POOL.spare;
-    if (a) SSCM_POOL.spare = a->next;
+    if (a) {
+        SSCM_POOL.spare = a->next;
+    } else {
+        a = (sscm_arena *)calloc(1, sizeof(sscm_arena));
+        if (a) {
+            a->next_all = SSCM_POOL.all;
+            SSCM_POOL.all = a;
+        }
+    }
     int helpers = (int)((n < j.cap ? n : j.cap) - 1);
     if (helpers > 0) {
         j.link = SSCM_POOL.open;
@@ -241,6 +272,8 @@ static int sscm_parallel_for(
                 free(wa);
                 break;
             }
+            wa->next_all = SSCM_POOL.all;
+            SSCM_POOL.all = wa;
             SSCM_POOL.workers++;
         }
         if (helpers >= SSCM_POOL.idle) cond_broadcast(&SSCM_POOL.work);
@@ -248,7 +281,6 @@ static int sscm_parallel_for(
     }
     mutex_unlock(&SSCM_POOL.mu);
 
-    if (!a) a = (sscm_arena *)calloc(1, sizeof(sscm_arena));
     int err = a ? sscm_run_items(&j, a, 1) : SSCM_ENOMEM;
     if (err) atomic_claim32(&j.cancel, err);
 
@@ -268,6 +300,7 @@ static int sscm_parallel_for(
             free(a->p);
             a->p = NULL;
             a->cap = 0;
+            atomic_set64(&a->tracked_cap, 0);
         }
         a->next = SSCM_POOL.spare;
         SSCM_POOL.spare = a;

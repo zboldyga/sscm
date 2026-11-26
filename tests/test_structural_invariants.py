@@ -342,11 +342,12 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
 
         adata = ad.AnnData(X=X.astype(np.float64))
         adata._inplace_subset_obs(row_sel)
+        assert not adata.X.is_view
+        assert_store_sos_invariants(adata.X.store)
         adata._inplace_subset_var(col_cases[1])
-        # Force explicit compaction after view subset
-        adata_comp = adata.copy()
-        assert_store_sos_invariants(adata_comp.X.store)
-        np.testing.assert_array_equal(adata_comp.X.toarray(), dense[row_sel][:, col_cases[1]])
+        assert not adata.X.is_view
+        assert_store_sos_invariants(adata.X.store)
+        np.testing.assert_array_equal(adata.X.toarray(), dense[row_sel][:, col_cases[1]])
 
     merged = sscm.concat_stores(
         [st_csr, st_coo],
