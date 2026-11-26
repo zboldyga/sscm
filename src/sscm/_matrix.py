@@ -1667,32 +1667,26 @@ def from_csr_chunks(
     tile_rows: int | None = None,
     validate: bool = False,
 ) -> SSCMMatrix:
-    """Stream an iterable of CSR row blocks directly into a compressed `SSCMMatrix`."""
-    from ._writer import encode_csr_chunks
+    """Stream an iterable or zero-arg callable of CSR row blocks directly into a compressed `SSCMMatrix`."""
+    from ._writer import _encode_csr_chunks_impl
 
     if n_cols is None and shape is not None:
         n_cols = int(shape[1])
 
-    it = iter(chunks)
-    first = next(it, None)
-    if first is None:
-        if n_cols is None:
-            raise ValueError("n_cols is required when chunks is empty")
-        out_dt = np.dtype("float32") if dtype is None else np.dtype(dtype)
-        st = encode_csr_chunks(
-            (), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, max_tile_cols=max_tile_cols, pos_mode=pos_mode, tile_rows=tile_rows, validate=validate
-        )
-        return SSCMMatrix(st, dtype=out_dt)
-
-    out_dt = np.dtype(first.dtype) if dtype is None else np.dtype(dtype)
-
-    def _chain():
-        yield first
-        yield from it
-
-    st = encode_csr_chunks(
-        _chain(), n_cols=n_cols, RG=RG, band=band, dense_p=dense_p, max_tile_cols=max_tile_cols, pos_mode=pos_mode, tile_rows=tile_rows, validate=validate
+    st, inferred_dt = _encode_csr_chunks_impl(
+        chunks,
+        n_cols=n_cols,
+        RG=RG,
+        band=band,
+        dense_p=dense_p,
+        max_tile_cols=max_tile_cols,
+        pos_mode=pos_mode,
+        tile_rows=tile_rows,
+        validate=validate,
     )
+    out_dt = inferred_dt if dtype is None else np.dtype(dtype)
+    if out_dt == np.dtype("float16"):
+        out_dt = np.dtype("float32")
     return SSCMMatrix(st, dtype=out_dt)
 
 

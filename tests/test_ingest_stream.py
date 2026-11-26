@@ -1,0 +1,545 @@
+"""Unit tests for Track 5: 1-pass optimistic CSR ingest scan and repeatable-iterable chunk streaming."""
+
+from __future__ import annotations
+
+import gc
+import weakref
+from collections.abc import Iterator
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+import sscm
+from sscm._lib import M
+
+_IN_KIND = {
+    np.dtype("int32"): M.IN_I32,
+    np.dtype("uint32"): M.IN_U32,
+    np.dtype("int64"): M.IN_I64,
+    np.dtype("uint64"): M.IN_U64,
+    np.dtype("float32"): M.IN_F32,
+    np.dtype("float64"): M.IN_F64,
+    np.dtype("int16"): M.IN_I16,
+    np.dtype("uint16"): M.IN_U16,
+    np.dtype("int8"): M.IN_I8,
+    np.dtype("uint8"): M.IN_U8,
+    np.dtype("bool"): M.IN_BOOL,
+}
+
+
+def _oracle_scan_csr(csr: sp.spmatrix | sp.sparray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Pure-NumPy/SciPy canonicalizing reference oracle for `M.scan_csr_chunk`."""
+    N, G = int(csr.shape[0]), int(csr.shape[1])
+    canon = sp.csr_array(
+        (
+            np.array(csr.data, dtype=np.uint64, copy=True),
+            np.array(csr.indices, dtype=np.int64, copy=True),
+            np.array(csr.indptr, dtype=np.int64, copy=True),
+        ),
+        shape=(N, G),
+    )
+    canon.sum_duplicates()
+    canon.eliminate_zeros()
+
+    rnnz = np.diff(canon.indptr).astype(np.uint32)
+    ctot = np.add.reduceat(canon.data, canon.indptr[:-1]).astype(np.uint64) if N > 0 else np.zeros(0, dtype=np.uint64)
+    if N > 0:
+        ctot[rnnz == 0] = 0
+    gnnz = np.bincount(canon.indices, minlength=G).astype(np.uint64) if canon.nnz > 0 else np.zeros(G, dtype=np.uint64)
+    gsum = (
+        np.bincount(canon.indices, weights=canon.data.astype(np.float64), minlength=G).astype(np.uint64)
+        if canon.nnz > 0
+        else np.zeros(G, dtype=np.uint64)
+    )
+    # Exact uint64 sum when weights fit in uint64: use np.add.at for bit-exact integer accumulation
+    gsum_exact = np.zeros(G, dtype=np.uint64)
+    gsumsq_exact = np.zeros(G, dtype=np.float64)
+    if canon.nnz > 0:
+        np.add.at(gsum_exact, canon.indices, canon.data)
+        dv = canon.data.astype(np.float64)
+        np.add.at(gsumsq_exact, canon.indices, dv * dv)
+    _ = gsum
+    max_val = int(canon.data.max()) if canon.nnz > 0 else 0
+    return rnnz, ctot, gnnz, gsum_exact, gsumsq_exact, max_val
+
+
+@pytest.mark.parametrize(
+    "val_dtype",
+    [
+        np.int32,
+        np.int64,
+        np.uint32,
+        np.float32,
+        np.float64,
+        np.bool_,
+        np.uint64,
+        np.int16,
+        np.uint16,
+        np.int8,
+        np.uint8,
+    ],
+)
+@pytest.mark.parametrize("idx_dtype", [np.int32, np.int64])
+@pytest.mark.parametrize("ip_dtype", [np.int32, np.int64])
+def test_optimistic_scan_sorted_csr_all_dtypes_and_index_widths(val_dtype, idx_dtype, ip_dtype) -> None:
+    """Verify 1-pass optimistic scan bit-exact parity across all dtypes and int32/int64 indptr & indices."""
+    rng = np.random.default_rng(202605)
+    N, G = 320, 500
+    mask = rng.random((N, G)) < 0.08
+    if val_dtype == np.bool_:
+        dense = mask.astype(np.bool_)
+    elif np.dtype(val_dtype).itemsize == 1:
+        dense = np.where(mask, rng.integers(1, 60, size=(N, G), dtype=val_dtype), 0).astype(val_dtype)
+    else:
+        dense = np.where(mask, rng.integers(1, 2500, size=(N, G)), 0).astype(val_dtype)
+    dense[17, :] = 0  # include completely empty row
+
+    base_csr = sp.csr_array(dense)
+    base_csr.sort_indices()
+
+    ip = np.ascontiguousarray(base_csr.indptr, dtype=ip_dtype)
+    idx = np.ascontiguousarray(base_csr.indices, dtype=idx_dtype)
+    dat = np.ascontiguousarray(base_csr.data, dtype=val_dtype)
+    dk = _IN_KIND[np.dtype(val_dtype)]
+
+    ref_rnnz, ref_ctot, ref_gnnz, ref_gsum, ref_gsumsq, ref_max = _oracle_scan_csr(base_csr)
+
+    for nt in (1, 4):
+        rnnz = np.zeros(N, dtype=np.uint32)
+        ctot = np.zeros(N, dtype=np.uint64)
+        gnnz = np.zeros(G, dtype=np.uint64)
+        gsum = np.zeros(G, dtype=np.uint64)
+        gsumsq = np.zeros(G, dtype=np.float64)
+
+        mv = M.scan_csr_chunk(
+            N, G, ip, int(ip_dtype == np.int64), idx, int(idx_dtype == np.int64), dat, dk, nt,
+            rnnz, ctot, gnnz, gsum, gsumsq,
+        )
+        assert mv == ref_max
+        np.testing.assert_array_equal(rnnz, ref_rnnz)
+        np.testing.assert_array_equal(ctot, ref_ctot)
+        np.testing.assert_array_equal(gnnz, ref_gnnz)
+        np.testing.assert_array_equal(gsum, ref_gsum)
+        np.testing.assert_array_equal(gsumsq, ref_gsumsq)
+
+        # Also test optional gsumsq=None path (`HIST_GENERIC`)
+        rnnz2 = np.zeros(N, dtype=np.uint32)
+        ctot2 = np.zeros(N, dtype=np.uint64)
+        gnnz2 = np.zeros(G, dtype=np.uint64)
+        gsum2 = np.zeros(G, dtype=np.uint64)
+        mv2 = M.scan_csr_chunk(
+            N, G, ip, int(ip_dtype == np.int64), idx, int(idx_dtype == np.int64), dat, dk, nt,
+            rnnz2, ctot2, gnnz2, gsum2,
+        )
+        assert mv2 == ref_max
+        np.testing.assert_array_equal(gnnz2, ref_gnnz)
+        np.testing.assert_array_equal(gsum2, ref_gsum)
+
+    # Full encode round-trip check
+    csr_typed = sp.csr_array((dat, idx, ip), shape=(N, G))
+    X = sscm.SSCMMatrix(csr_typed, validate=True)
+    np.testing.assert_array_equal(X.toarray(), dense)
+
+
+@pytest.mark.parametrize("val_dtype", [np.uint32, np.int32, np.int64, np.float32, np.float64])
+@pytest.mark.parametrize("idx_dtype", [np.int32, np.int64])
+def test_unsorted_duplicates_and_explicit_zeros_rollback_parity(val_dtype, idx_dtype) -> None:
+    """Verify unsorted rows (start, middle, end), duplicate columns, and explicit zeros (sorted & unsorted)."""
+    G = 500
+    rows_idx = [
+        # Row 0: strictly sorted normal row
+        [2, 15, 100, 499],
+        # Row 1: unsorted right at the start of row (`col[1] < col[0]`)
+        [80, 10, 90, 120],
+        # Row 2: unsorted in the middle of row after several sorted nonzeros
+        [5, 20, 40, 60, 35, 100, 200],
+        # Row 3: unsorted only at the very last entry of row
+        [1, 12, 33, 77, 150, 300, 299],
+        # Row 4: duplicate columns (adjacent and non-adjacent) whose sum creates the new global max_val!
+        [10, 50, 50, 200, 10, 50, 400],
+        # Row 5: explicit zeros (including -0.0 on floats) at unsorted positions inside an otherwise sorted row
+        [400, 12, 300, 88, 5, 250],
+        # Row 6: explicit zeros mixed with unsorted & duplicate positive entries
+        [99, 12, 0, 99, 7, 99],
+        # Row 7: all-explicit-zero non-empty CSR slice
+        [300, 10, 10],
+        # Row 8: empty row
+        [],
+        # Row 9: > 40 entries unsorted to exercise radix sort (`n > 32`) in `sscm_sort_kv64` after rollback
+        list(range(0, 200, 5)) + [3, 7, 15, 25],
+    ]
+    rows_val = [
+        [3, 7, 1, 9],
+        [4, 8, 2, 5],
+        [1, 2, 3, 4, 9, 5, 6],
+        [2, 3, 4, 5, 6, 7, 8],
+        [100, 900, 800, 5, 200, 700, 11],  # col 50 sums to 900+800+700 = 2400 (global max!)
+        [0, 5, 0, 12, 0, 19],              # nonzeros at cols [12, 88, 250] are strictly sorted!
+        [6, 0, 4, 15, 0, 9],               # col 99 sums to 6+15+9 = 30
+        [0, 0, 0],
+        [],
+        [2] * 40 + [5, 6, 7, 8],
+    ]
+
+    indptr = [0]
+    flat_idx = []
+    flat_val = []
+    for r_i, r_v in zip(rows_idx, rows_val, strict=True):
+        flat_idx.extend(r_i)
+        flat_val.extend(r_v)
+        indptr.append(len(flat_idx))
+
+    N = len(rows_idx)
+    ip_arr = np.asarray(indptr, dtype=idx_dtype)
+    idx_arr = np.asarray(flat_idx, dtype=idx_dtype)
+    dat_arr = np.asarray(flat_val, dtype=val_dtype)
+    if np.dtype(val_dtype).kind == "f":
+        # Put IEEE-754 -0.0 in one of the explicit zero slots
+        zero_pos = np.flatnonzero(dat_arr == 0)
+        if len(zero_pos) > 0:
+            dat_arr[zero_pos[0]] = -0.0
+
+    raw_csr = sp.csr_array((dat_arr, idx_arr, ip_arr), shape=(N, G))
+    raw_csr.indptr = ip_arr
+    raw_csr.indices = idx_arr
+    raw_csr.data = dat_arr
+
+    ref_rnnz, ref_ctot, ref_gnnz, ref_gsum, ref_gsumsq, ref_max = _oracle_scan_csr(raw_csr)
+    assert ref_max == 2400
+
+    dk = _IN_KIND[np.dtype(val_dtype)]
+    for nt in (1, 4):
+        rnnz = np.zeros(N, dtype=np.uint32)
+        ctot = np.zeros(N, dtype=np.uint64)
+        gnnz = np.zeros(G, dtype=np.uint64)
+        gsum = np.zeros(G, dtype=np.uint64)
+        gsumsq = np.zeros(G, dtype=np.float64)
+
+        mv = M.scan_csr_chunk(
+            N, G, ip_arr, int(idx_dtype == np.int64), idx_arr, int(idx_dtype == np.int64), dat_arr, dk, nt,
+            rnnz, ctot, gnnz, gsum, gsumsq,
+        )
+        assert mv == ref_max
+        np.testing.assert_array_equal(rnnz, ref_rnnz)
+        np.testing.assert_array_equal(ctot, ref_ctot)
+        np.testing.assert_array_equal(gnnz, ref_gnnz)
+        np.testing.assert_array_equal(gsum, ref_gsum)
+        np.testing.assert_array_equal(gsumsq, ref_gsumsq)
+
+    # Full `encode_csr` parity against pre-canonicalized CSR
+    canon_csr = sp.csr_array((dat_arr.copy(), idx_arr.copy(), ip_arr.copy()), shape=(N, G))
+    canon_csr.sum_duplicates()
+    canon_csr.eliminate_zeros()
+    canon_csr.sort_indices()
+
+    st_raw = sscm.encode_csr(raw_csr, validate=True)
+    st_can = sscm.encode_csr(canon_csr, validate=True)
+    assert st_raw.max_value == 2400
+    assert st_raw.nnz == st_can.nnz
+    np.testing.assert_array_equal(st_raw.cell_nnz, st_can.cell_nnz)
+    np.testing.assert_array_equal(st_raw.cell_total, st_can.cell_total)
+    np.testing.assert_array_equal(st_raw.gene_nnz, st_can.gene_nnz)
+    np.testing.assert_array_equal(sscm.SSCMMatrix(st_raw).toarray(), sscm.SSCMMatrix(st_can).toarray())
+    assert bytes(st_raw.framed_data_view()) == bytes(st_can.framed_data_view())
+    assert bytes(st_raw.framed_aux_view()) == bytes(st_can.framed_aux_view())
+
+
+@pytest.mark.parametrize("val_dtype", [np.uint32, np.float32, np.int64])
+def test_wide_matrix_no_slot_hist_sorted_and_unsorted_mt(val_dtype) -> None:
+    """Force `use_slot_hist == 0` (`G = 300_000`, `nt = 8` -> `10 * 300k * 24 = 72 MB > 32 MB`) and verify parity."""
+    rng = np.random.default_rng(300000)
+    N, G = 1024, 300_000
+    nnz_per_row = 32
+    indptr = np.arange(0, (N + 1) * nnz_per_row, nnz_per_row, dtype=np.int64)
+    indices = np.empty(N * nnz_per_row, dtype=np.int32)
+    vals = rng.integers(1, 50, size=N * nnz_per_row).astype(val_dtype)
+
+    for r in range(N):
+        lo, hi = r * nnz_per_row, (r + 1) * nnz_per_row
+        cols = np.sort(rng.choice(G, size=nnz_per_row, replace=False)).astype(np.int32)
+        if r % 17 == 0:
+            # Deliberately make every 17th row unsorted + contain duplicate columns & an explicit 0
+            cols[10] = cols[3]
+            cols[25], cols[5] = cols[5], cols[25]
+            vals[lo + 7] = 0
+        indices[lo:hi] = cols
+
+    raw_csr = sp.csr_array((vals, indices, indptr), shape=(N, G))
+    raw_csr.indptr = indptr
+    raw_csr.indices = indices
+    raw_csr.data = vals
+
+    ref_rnnz, ref_ctot, ref_gnnz, ref_gsum, ref_gsumsq, ref_max = _oracle_scan_csr(raw_csr)
+
+    rnnz = np.zeros(N, dtype=np.uint32)
+    ctot = np.zeros(N, dtype=np.uint64)
+    gnnz = np.zeros(G, dtype=np.uint64)
+    gsum = np.zeros(G, dtype=np.uint64)
+    gsumsq = np.zeros(G, dtype=np.float64)
+
+    mv = M.scan_csr_chunk(
+        N, G, indptr, 1, indices, 0, vals, _IN_KIND[np.dtype(val_dtype)], 8,
+        rnnz, ctot, gnnz, gsum, gsumsq,
+    )
+    assert mv == ref_max
+    np.testing.assert_array_equal(rnnz, ref_rnnz)
+    np.testing.assert_array_equal(ctot, ref_ctot)
+    np.testing.assert_array_equal(gnnz, ref_gnnz)
+    np.testing.assert_array_equal(gsum, ref_gsum)
+    np.testing.assert_allclose(gsumsq, ref_gsumsq, rtol=0.0, atol=0.0)
+
+
+def test_optimistic_scan_error_rollback_and_invalid_inputs() -> None:
+    """Verify negative, fractional, NaN/Inf, overflow, and OOB column errors raise cleanly and roll back row prefix."""
+    for G in (64, 300_000):
+        nt = 8 if G == 300_000 else 2
+        ip = np.array([0, 4], dtype=np.int64)
+        idx_ok = np.array([1, 5, 10, 20], dtype=np.int32)
+
+        def _run_bad(idx_arr: np.ndarray, dat_arr: np.ndarray, dk: int):
+            rnnz = np.zeros(1, dtype=np.uint32)
+            ctot = np.zeros(1, dtype=np.uint64)
+            gnnz = np.zeros(G, dtype=np.uint64)
+            gsum = np.zeros(G, dtype=np.uint64)
+            gsumsq = np.zeros(G, dtype=np.float64)
+            try:
+                M.scan_csr_chunk(1, G, ip, 1, idx_arr, 0, dat_arr, dk, nt, rnnz, ctot, gnnz, gsum, gsumsq)
+            finally:
+                # Single-row partial prefix BEFORE the bad entry must have been rolled back to all zeros!
+                assert int(gnnz.sum()) == 0
+                assert int(gsum.sum()) == 0
+                assert float(gsumsq.sum()) == 0.0
+
+        # Negative values after 3 valid nonzeros
+        with pytest.raises(ValueError, match="negative"):
+            _run_bad(idx_ok, np.array([3, 4, 5, -1], dtype=np.int32), M.IN_I32)
+        with pytest.raises(ValueError, match="negative"):
+            _run_bad(idx_ok, np.array([3, 4, 5, -7], dtype=np.int64), M.IN_I64)
+        with pytest.raises(ValueError, match="negative"):
+            _run_bad(idx_ok, np.array([3.0, 4.0, 5.0, -2.0], dtype=np.float32), M.IN_F32)
+        with pytest.raises(ValueError, match="negative"):
+            _run_bad(idx_ok, np.array([3.0, 4.0, 5.0, -2.0], dtype=np.float64), M.IN_F64)
+
+        # Non-integer / NaN / Inf floats after valid nonzeros
+        for bad_f32 in (2.25, -0.5, np.nan, np.inf, -np.inf):
+            with pytest.raises(ValueError, match="non-integer|NaN"):
+                _run_bad(idx_ok, np.array([1.0, 2.0, 3.0, bad_f32], dtype=np.float32), M.IN_F32)
+        for bad_f64 in (2.25, -0.5, np.nan, np.inf, -np.inf):
+            with pytest.raises(ValueError, match="non-integer|NaN"):
+                _run_bad(idx_ok, np.array([1.0, 2.0, 3.0, bad_f64], dtype=np.float64), M.IN_F64)
+
+        # uint32 overflow (> 4294967295)
+        with pytest.raises(OverflowError):
+            _run_bad(idx_ok, np.array([1, 2, 3, 1 << 32], dtype=np.int64), M.IN_I64)
+        with pytest.raises(OverflowError):
+            _run_bad(idx_ok, np.array([1.0, 2.0, 3.0, 4294967296.0], dtype=np.float32), M.IN_F32)
+        with pytest.raises(OverflowError):
+            _run_bad(idx_ok, np.array([1.0, 2.0, 3.0, 4294967296.0], dtype=np.float64), M.IN_F64)
+        # Duplicate column sum overflow on unsorted row
+        with pytest.raises(OverflowError):
+            _run_bad(
+                np.array([2, 8, 12, 8], dtype=np.int32),
+                np.array([5, 0xFFFFFFFF, 3, 1], dtype=np.uint32),
+                M.IN_U32,
+            )
+
+        # Out-of-bounds column indices (< 0 and >= G), both sorted-prefix and post-unsorted
+        with pytest.raises(ValueError):
+            _run_bad(np.array([1, 5, 10, G], dtype=np.int32), np.array([1, 2, 3, 4], dtype=np.uint32), M.IN_U32)
+        with pytest.raises(ValueError):
+            _run_bad(np.array([1, 5, 10, -1], dtype=np.int32), np.array([1, 2, 3, 4], dtype=np.uint32), M.IN_U32)
+        with pytest.raises(ValueError):
+            _run_bad(np.array([10, 5, G, 12], dtype=np.int32), np.array([1, 2, 3, 4], dtype=np.uint32), M.IN_U32)
+
+
+class _TrackingChunkIterable:
+    """Custom repeatable `Iterable` that asserts bounded O(1-chunk) live retention via `weakref.ref`."""
+
+    def __init__(self, dense_blocks: list[np.ndarray], *, dtype=np.uint32) -> None:
+        self._dense_blocks = dense_blocks
+        self._dtype = dtype
+        self.iter_calls = 0
+        self.max_alive_during_yield = 0
+        self.refs: list[weakref.ReferenceType[sp.csr_matrix]] = []
+
+    def _count_alive(self) -> int:
+        gc.collect()
+        return sum(1 for r in self.refs if r() is not None)
+
+    def __iter__(self) -> Iterator[sp.csr_matrix]:
+        self.iter_calls += 1
+        for blk in self._dense_blocks:
+            # Before constructing the next chunk, NO previous chunk should still be alive in RAM!
+            alive_before = self._count_alive()
+            chunk = sp.csr_matrix(blk.astype(self._dtype))
+            self.refs.append(weakref.ref(chunk))
+            alive_now = alive_before + 1
+            if alive_now > self.max_alive_during_yield:
+                self.max_alive_during_yield = alive_now
+            # Drop local strong ref via yield-and-clear so generator frame doesn't pin `chunk` on next step!
+            try:
+                yield chunk
+            finally:
+                del chunk
+
+
+@pytest.mark.parametrize("tile_rows", [1, 16])
+def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_rows: int) -> None:
+    """Test `encode_csr_chunks` & `from_csr_chunks` on:
+    (a) `list` of chunks,
+    (b) custom repeatable `Iterable` (`iter_calls == 2`, `max_alive <= 1`),
+    (c) zero-arg `Callable` (`calls == 2`, `max_alive <= 1`),
+    (d) one-shot generator expression,
+    and verify 100% bit-identical `SSCMDAT` & `SSCMAUX` wire bytes to single-shot `encode_csr`!
+    """
+    rng = np.random.default_rng(777 + tile_rows)
+    G = 160
+    # Include unaligned chunk heights (37, 0, 80, 115 -> 232 rows) to test `tile_rows=16` carry alignment too!
+    heights = [37, 0, 80, 115]
+    dense_blocks = [
+        np.where(rng.random((h, G)) < 0.06, rng.integers(1, 20, size=(h, G)).astype(np.float32), 0.0).astype(np.float32)
+        for h in heights
+    ]
+    full_dense = np.vstack(dense_blocks)
+    full_csr = sp.csr_matrix(full_dense)
+
+    st_ref = sscm.encode_csr(full_csr, tile_rows=tile_rows, validate=True)
+    ref_data_bytes = bytes(st_ref.framed_data_view())
+    ref_aux_bytes = bytes(st_ref.framed_aux_view())
+
+    # (a) `list` of chunks
+    chunk_list = [sp.csr_matrix(b) for b in dense_blocks]
+    st_list = sscm.encode_csr_chunks(chunk_list, tile_rows=tile_rows, validate=True)
+    X_list = sscm.from_csr_chunks(chunk_list, tile_rows=tile_rows, validate=True)
+    assert X_list.dtype == np.dtype("float32")
+    assert bytes(st_list.framed_data_view()) == ref_data_bytes
+    assert bytes(st_list.framed_aux_view()) == ref_aux_bytes
+    assert bytes(X_list.store.framed_data_view()) == ref_data_bytes
+
+    # (b) Custom repeatable `Iterable` — `encode_csr_chunks` AND `from_csr_chunks`
+    rep_enc = _TrackingChunkIterable(dense_blocks, dtype=np.float32)
+    st_rep = sscm.encode_csr_chunks(rep_enc, tile_rows=tile_rows, validate=True)
+    assert rep_enc.iter_calls == 2
+    assert rep_enc.max_alive_during_yield == 1
+    assert rep_enc._count_alive() == 0
+    assert bytes(st_rep.framed_data_view()) == ref_data_bytes
+    assert bytes(st_rep.framed_aux_view()) == ref_aux_bytes
+
+    rep_mat = _TrackingChunkIterable(dense_blocks, dtype=np.float32)
+    X_rep = sscm.from_csr_chunks(rep_mat, tile_rows=tile_rows, validate=True)
+    assert rep_mat.iter_calls == 2
+    assert rep_mat.max_alive_during_yield == 1
+    assert rep_mat._count_alive() == 0
+    assert X_rep.dtype == np.dtype("float32")
+    assert bytes(X_rep.store.framed_data_view()) == ref_data_bytes
+    assert bytes(X_rep.store.framed_aux_view()) == ref_aux_bytes
+    np.testing.assert_array_equal(X_rep.toarray(), full_dense)
+
+    # (c) Zero-arg `Callable` — `encode_csr_chunks` AND `from_csr_chunks`
+    call_tracker_enc = _TrackingChunkIterable(dense_blocks, dtype=np.float32)
+    call_count_enc = 0
+
+    def _make_enc_iter():
+        nonlocal call_count_enc
+        call_count_enc += 1
+        return iter(call_tracker_enc)
+
+    st_call = sscm.encode_csr_chunks(_make_enc_iter, tile_rows=tile_rows, validate=True)
+    assert call_count_enc == 2
+    assert call_tracker_enc.max_alive_during_yield == 1
+    assert call_tracker_enc._count_alive() == 0
+    assert bytes(st_call.framed_data_view()) == ref_data_bytes
+    assert bytes(st_call.framed_aux_view()) == ref_aux_bytes
+
+    call_tracker_mat = _TrackingChunkIterable(dense_blocks, dtype=np.int32)
+    call_count_mat = 0
+
+    def _make_mat_iter():
+        nonlocal call_count_mat
+        call_count_mat += 1
+        return iter(call_tracker_mat)
+
+    X_call = sscm.from_csr_chunks(_make_mat_iter, tile_rows=tile_rows, validate=True)
+    assert call_count_mat == 2
+    assert call_tracker_mat.max_alive_during_yield == 1
+    assert call_tracker_mat._count_alive() == 0
+    assert X_call.dtype == np.dtype("int32")
+    np.testing.assert_array_equal(X_call.toarray(), full_dense.astype(np.int32))
+
+    # (d) One-shot generator expression (fallback path)
+    st_gen = sscm.encode_csr_chunks((sp.csr_matrix(b) for b in dense_blocks), tile_rows=tile_rows, validate=True)
+    X_gen = sscm.from_csr_chunks((sp.csr_matrix(b) for b in dense_blocks), tile_rows=tile_rows, validate=True)
+    assert bytes(st_gen.framed_data_view()) == ref_data_bytes
+    assert bytes(X_gen.store.framed_data_view()) == ref_data_bytes
+
+
+def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
+    """Verify empty chunk edge cases and clear `ValueError` on Pass-1 vs Pass-2 shape/count mismatches."""
+    # Empty chunks without n_cols raises ValueError
+    for empty_src in ([], (), lambda: iter(()), (x for x in ())):
+        with pytest.raises(ValueError, match="n_cols"):
+            sscm.encode_csr_chunks(empty_src)
+    for empty_src in ([], (), lambda: iter(()), (x for x in ())):
+        with pytest.raises(ValueError, match="n_cols"):
+            sscm.from_csr_chunks(empty_src)
+
+    # Empty chunks WITH n_cols / shape succeeds across all 4 modes
+    for empty_src in ([], (), lambda: iter(())):
+        st0 = sscm.encode_csr_chunks(empty_src, n_cols=25, validate=True)
+        assert st0.shape == (0, 25) and st0.nnz == 0
+        X0 = sscm.from_csr_chunks(empty_src, shape=(0, 25), validate=True)
+        assert X0.shape == (0, 25) and X0.nnz == 0
+
+    # All-zero-row chunks in streaming mode
+    X_zrows = sscm.from_csr_chunks(lambda: [sp.csr_matrix((0, 12), dtype=np.int64), sp.csr_matrix((0, 12), dtype=np.int64)])
+    assert X_zrows.shape == (0, 12) and X_zrows.dtype == np.dtype("int64")
+
+    # Non-deterministic iterable: mismatched row count on Pass 2
+    pass_num = 0
+
+    def _bad_rows():
+        nonlocal pass_num
+        pass_num += 1
+        yield sp.csr_matrix(np.ones((10 if pass_num == 1 else 11, 8), dtype=np.uint32))
+
+    with pytest.raises(ValueError, match="Pass 2 shape"):
+        sscm.encode_csr_chunks(_bad_rows)
+
+    # Non-deterministic iterable: mismatched col count on Pass 2
+    pass_num = 0
+
+    def _bad_cols():
+        nonlocal pass_num
+        pass_num += 1
+        yield sp.csr_matrix(np.ones((10, 8), dtype=np.uint32))
+        yield sp.csr_matrix(np.ones((10, 8 if pass_num == 1 else 9), dtype=np.uint32))
+
+    with pytest.raises(ValueError, match="Pass 2 shape"):
+        sscm.from_csr_chunks(_bad_cols)
+
+    # Non-deterministic iterable: fewer chunks on Pass 2
+    pass_num = 0
+
+    def _fewer_chunks():
+        nonlocal pass_num
+        pass_num += 1
+        yield sp.csr_matrix(np.ones((10, 8), dtype=np.uint32))
+        if pass_num == 1:
+            yield sp.csr_matrix(np.ones((5, 8), dtype=np.uint32))
+
+    with pytest.raises(ValueError, match="Pass 2 yielded 1 chunks, expected 2"):
+        sscm.encode_csr_chunks(_fewer_chunks)
+
+    # Non-deterministic iterable: extra chunks on Pass 2
+    pass_num = 0
+
+    def _more_chunks():
+        nonlocal pass_num
+        pass_num += 1
+        yield sp.csr_matrix(np.ones((10, 8), dtype=np.uint32))
+        if pass_num == 2:
+            yield sp.csr_matrix(np.ones((5, 8), dtype=np.uint32))
+
+    with pytest.raises(ValueError, match="Pass 2 yielded more than 1 chunks"):
+        sscm.encode_csr_chunks(_more_chunks)
