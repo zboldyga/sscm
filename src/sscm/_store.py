@@ -26,6 +26,7 @@ class Store:
         aux_buf: SscmBytes | bytes | memoryview | np.ndarray,
         *,
         data_logical_len: int | None = None,
+        aux_logical_len: int | None = None,
         verify_checksum: bool = True,
         validate_records: bool = False,
     ) -> None:
@@ -37,15 +38,21 @@ class Store:
             else:
                 data_logical_len = len(memoryview(data_buf))
 
-        self._core = CoreStore(data_buf, int(data_logical_len), aux_buf, bool(verify_checksum))
+        self._core = CoreStore(
+            data_buf,
+            int(data_logical_len),
+            aux_buf,
+            bool(verify_checksum),
+            -1 if aux_logical_len is None else int(aux_logical_len),
+        )
         if validate_records:
             self._core.validate_records(get_num_threads())
 
+        self._info: dict[str, Any] = self._core.info()
         self._data_buf = data_buf
         self._aux_buf = aux_buf
-        self._aux_len = int(len(memoryview(aux_buf)))
+        self._aux_len = int(self._info["aux_bytes"])
         self._data_logical_len = int(data_logical_len)
-        self._info: dict[str, Any] = self._core.info()
 
     @property
     def core(self) -> CoreStore:
@@ -82,6 +89,10 @@ class Store:
     @property
     def aux_bytes(self) -> int:
         return self._aux_len
+
+    @property
+    def c_heap_bytes(self) -> int:
+        return int(self._info["c_heap_bytes"])
 
     @property
     def nbytes(self) -> int:
@@ -166,8 +177,8 @@ class Store:
         return memoryview(self._data_buf).cast("B")[HEADER_BYTES : self._data_logical_len]
 
     def framed_aux_view(self) -> memoryview:
-        """Return a read-only `memoryview` of the framed `SSCMAUX\\x01` stream."""
-        return memoryview(self._aux_buf)[: self._aux_len]
+        """Return a read-only zero-copy `memoryview` of the framed `SSCMAUX\\x01` stream (`aux_bytes` bytes)."""
+        return memoryview(self._aux_buf).cast("B")[: self._aux_len]
 
     def validate_records(self, nthreads: int | None = None) -> None:
         """Run deep parallel bitstream verification over every compressed cell record."""

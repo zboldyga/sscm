@@ -149,20 +149,36 @@ def test_structural_header_and_aux_invariants_with_valid_checksums() -> None:
         struct.pack_into("<Q", rebuilt, 40, len(rebuilt) - 64)
         return rebuilt
 
-    # 12. Non-bijective `src_of_stored` (`sec_idx == 4`) and non-bijective `row_order` (`sec_idx == 5`)
+    # 12. Bad `max_tile_row_nnz` (`0` or `999999`) at `aux` file offset `64 + 404 = 468`, and unaligned `sec_len`
+    a = bytearray(aux_b); struct.pack_into("<I", a, 64 + 404, 0)
+    _expect_reject(data_b, a)
+    a = bytearray(aux_b); struct.pack_into("<I", a, 64 + 404, 999_999)
+    _expect_reject(data_b, a)
+    _expect_reject(data_b, _replace_aux_section(aux_b, 0, b"\x00" * 36))  # not 8-byte aligned
+
+    # 13. Non-bijective / non-ascending `src_of_stored` (`sec_idx == 4`, `MODE_RAW_I32 = 2`) and non-bijective `row_order` (`sec_idx == 5`, `PFOR-64`)
     st_orig = sscm.Store(data_b, aux_b)
-    bad_sos = st_orig.src_of_stored.astype(np.uint32).copy()
+    bad_sos = st_orig.src_of_stored.astype("<i4").copy()
     bad_sos[0] = bad_sos[1]
-    _expect_reject(data_b, _replace_aux_section(aux_b, 4, bytes(sscm._lib.M.pack_u32(bad_sos))))
+    raw_sos_hdr = bytearray(16); raw_sos_hdr[0] = 2  # MODE_RAW_I32
+    pad_sos = b"\x00" * ((8 - (bad_sos.nbytes & 7)) & 7)
+    _expect_reject(data_b, _replace_aux_section(aux_b, 4, bytes(raw_sos_hdr) + bad_sos.tobytes() + pad_sos))
 
-    bad_ro = np.arange(st_orig.n_rows, dtype=np.uint32)
-    bad_ro[0] = bad_ro[1]
-    _expect_reject(data_b, _replace_aux_section(aux_b, 5, bytes(sscm._lib.M.pack_u32(bad_ro))))
+    swap_sos = st_orig.src_of_stored.astype("<i4").copy()
+    swap_sos[0], swap_sos[1] = swap_sos[1], swap_sos[0]  # bijection, but violates intra-tile ascending!
+    _expect_reject(data_b, _replace_aux_section(aux_b, 4, bytes(raw_sos_hdr) + swap_sos.tobytes() + pad_sos))
 
-    # 13. Corrupt `FOR-256` block mode (`mode == 63 > 55`) in `row_byte_len` (`sec_idx == 0`)
-    _expect_reject(data_b, _replace_aux_section(aux_b, 0, b"\xff" * 16))
+    # Non-bijective `row_order`: valid 32B `PFOR-64` `MODE_CONST = 0` (`all zeros` on `N == 12`)
+    bad_ro_pfor = struct.pack("<3QBBBBBBBB", st_orig.n_rows, st_orig.n_rows, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    _expect_reject(data_b, _replace_aux_section(aux_b, 5, bad_ro_pfor))
 
-    # 14. Decompression-bomb claim (`total_nnz = 10_000_000` on tiny payload)
+    # 14. Corrupt `LFOR-64` (`b == 65 > 64`) in `sec_idx == 0` and corrupt `PFOR-64` (`mode == 99`) in `sec_idx == 1`
+    bad_lfor = struct.pack("<4Q", st_orig.n_tile_rows, st_orig.payload_bytes, 0, 65 << 41)
+    _expect_reject(data_b, _replace_aux_section(aux_b, 0, bad_lfor))
+    bad_pfor = struct.pack("<3QBBBBBBBB", st_orig.n_tile_rows, st_orig.n_tile_rows, 32, 99, 0, 0, 0, 0, 0, 0, 0)
+    _expect_reject(data_b, _replace_aux_section(aux_b, 1, bad_pfor))
+
+    # 15. Decompression-bomb claim (`total_nnz = 10_000_000` on tiny payload)
     d_bomb = bytearray(data_b); a_bomb = bytearray(aux_b)
     struct.pack_into("<Q", d_bomb, 32, 10_000_000)
     struct.pack_into("<Q", a_bomb, 32, 10_000_000)

@@ -497,14 +497,14 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
 }
 
 static inline void SSCM_SFX(sscm_rmm_seg_flush)(
-    const sscm_rmm_seg_ctx *ctx, const sscm_store *St, const sscm_view *V,
+    const sscm_rmm_seg_ctx *ctx, const sscm_view *V,
     int s, int needs_lock, uint32_t glo, uint32_t U, int k0, int kt,
-    const SSCM_SCALAR *SSCM_RESTRICT Zs
+    const int32_t *tile_sos, const SSCM_SCALAR *SSCM_RESTRICT Zs
 ) {
     if (needs_lock) mutex_lock(&ctx->seg_mu[s]);
     for (uint32_t id = 0; id < U; id++) {
         int32_t sid = (int32_t)(glo + id);
-        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+        int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[id];
         if (co < 0) continue;
         SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
         SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
@@ -765,6 +765,17 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
     SSCM_SCALAR *SSCM_RESTRICT u_w1 = (SSCM_SCALAR *)u_w1_buf;
 
+    int32_t tile_sos_buf[SSCM_RMM_SEG_CAP];
+    const int32_t *tile_sos = NULL;
+    if (!V->col_of_stored) {
+        if (St->L.src_of_stored) {
+            tile_sos = St->L.src_of_stored + glo;
+        } else {
+            sscm_sos_decode_tile(St, s, tile_sos_buf);
+            tile_sos = tile_sos_buf;
+        }
+    }
+
     if (use_zseg) {
         SSCM_SCALAR *SSCM_RESTRICT Zs = (SSCM_SCALAR *)Z_seg;
         if (ctx->n_panels == 1) {
@@ -776,7 +787,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                 );
                 if (sscm_job_stop_often(sc)) return;
             }
-            SSCM_SFX(sscm_rmm_seg_flush)(ctx, St, V, s, tk->needs_lock, glo, U, 0, ncols, Zs);
+            SSCM_SFX(sscm_rmm_seg_flush)(ctx, V, s, tk->needs_lock, glo, U, 0, ncols, tile_sos, Zs);
             return;
         }
 
@@ -809,7 +820,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
             }
             if (n_act == 0u) continue;
 
-            SSCM_SFX(sscm_rmm_seg_flush)(ctx, St, V, s, tk->needs_lock, glo, U, 0, kt0, Zs);
+            SSCM_SFX(sscm_rmm_seg_flush)(ctx, V, s, tk->needs_lock, glo, U, 0, kt0, tile_sos, Zs);
 
             for (int p = 1; p < ctx->n_panels; p++) {
                 int k0 = (int)(((int64_t)p * ncols) / ctx->n_panels);
@@ -840,7 +851,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                     }
                     if ((r & 63u) == 63u && sscm_job_stop_often(sc)) return;
                 }
-                SSCM_SFX(sscm_rmm_seg_flush)(ctx, St, V, s, tk->needs_lock, glo, U, k0, kt, Zs);
+                SSCM_SFX(sscm_rmm_seg_flush)(ctx, V, s, tk->needs_lock, glo, U, k0, kt, tile_sos, Zs);
             }
         }
         return;
@@ -871,8 +882,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                 sscm_eval_seg_chunk_f64(V, &lut, ro, glo, id, vc, e, 1, (double *)wv_arr);
             }
             for (unsigned j = 0; j < e; j++) {
-                int32_t sid = (int32_t)(glo + id[j]);
-                int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+                uint32_t idj = id[j];
+                int32_t sid = (int32_t)(glo + idj);
+                int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idj];
                 if (co < 0) continue;
                 SSCM_SCALAR wv = wv_arr[j];
                 SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz;

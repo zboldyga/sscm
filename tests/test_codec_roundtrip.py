@@ -1088,18 +1088,18 @@ def test_wire_identity_golden_hashes():
         "2f88db74531dd7e0d625ceb5477309be877c64243c0629dd83cfafcbd240ccec"
     )
     assert hashlib.sha256(memoryview(st_nb.framed_aux_view())[64:]).hexdigest() == (
-        "f90017f25c16915bff637a2adcbb0589ac76451edc471280d583337f8453ee0b"
+        "3203678aac56e8ac8c0a963ac65696fc8f9216e1a7ed9a056420280e93c811be"
     )
     assert _sha(st_nb) == (
         "d5866aaa46a0adc76acad79178e8ee9bcbea5c9f1bfad915c600bd2ed69caed4",
-        "79cf787d3cbe2e453fe3f8cd8bff07fc13bdfc1c010ec919df4b5a0601ce97a7",
+        "4da48d9cbb5ae271eb780f358157a362db37149d469f38ebb462b3a16b0f0bf9",
     )
 
     ro = rng.permutation(n_r).astype(np.int64)
     st_ro = sscm.encode_csr(csr_nb, row_order=ro)
     assert _sha(st_ro) == (
         "95837bf2b997ddeb560d973ae25783d1f3054464ce9c8fd4b5d9ef1bb0b023bb",
-        "6d82edc754eaab70cbac2d1fec006676bec3b5a03a4c2ad4fa2f5eb8df7492ee",
+        "b5a9d5b5d6053ba6aead7a5bd769af2d681d690158fe58d707b7486485e3c497",
     )
 
     st_chunks = sscm.encode_csr_chunks([csr_nb[:400], csr_nb[400:900], csr_nb[900:]])
@@ -1110,7 +1110,7 @@ def test_wire_identity_golden_hashes():
     st_sub = sscm.compact_store_subset(st_nb, sub_rows, sub_cols)
     assert _sha(st_sub) == (
         "e028fa06f988e30d72277291fd9ea5289fbe31104639ee825d0c705cdda61b7c",
-        "d92cfd9b8c7e0db2dbe19c9cdfb6d3b01156393429f1b11cb284c4939deae7ac",
+        "4cb0885f493e4d19dc689ea61a2c3454d29b8f1c6b936df20027916dbceeb024",
     )
 
     s1 = sscm.encode_csr(csr_nb[:500, :300])
@@ -1122,7 +1122,7 @@ def test_wire_identity_golden_hashes():
     )
     assert _sha(st_cat) == (
         "6052d21a365261efe8c326ed5b25f80fe2f1c4ce25b3186a077019a4aa44b7d6",
-        "f27fa831d1f993762f41faca1300f690a11d960a0c7013ae54ba99f20b3ae993",
+        "9a4764c9665e9728fd58152ef379c6f549b62eab63021e5ef1a3c20e83092be7",
     )
 
     rng2 = np.random.default_rng(19)
@@ -1134,7 +1134,7 @@ def test_wire_identity_golden_hashes():
     st_atac = sscm.encode_csr(sp.csr_matrix(np.where(amask, avals, 0)))
     assert _sha(st_atac) == (
         "eb8ea35f7158c3670d20b7d3ab8443affd16977c9f7bc0a3f3e1d8596b81e16d",
-        "284a35a9adb5d813054278b06cb780e453e664a814874f600aa4dfa86dcfa1e6",
+        "9ce0520412dfb7dc3b3b026ff2ddd60510975afa60166244d8789e52f3f5ef3c",
     )
 
     rng3 = np.random.default_rng(7)
@@ -1144,5 +1144,138 @@ def test_wire_identity_golden_hashes():
     st_adt = sscm.encode_dense(np.where(pm, fg, bg))
     assert _sha(st_adt) == (
         "7ab321da96883a1b54150ad8a2e5b67aa060919ba00195cbe912b9e7e804c5a6",
-        "6fbe330dad474cfc5c98fc90ee97504a59068cda516bb7e4a9135147b36abaf2",
+        "b37d4e97978c0efe3781f20ffc0c608e6705dcd692ac3fbd21fc046570a1012c",
+    )
+
+
+def test_unified_succinct_aux_zero_heap_modes_and_ram_eq_disk(tmp_path, monkeypatch):
+    """Verify Unified Succinct `SSCMAUX\\x01` (`In-Memory == On-Disk`) invariants:
+    - `c_heap_bytes == 0` in default `Pure` mode across `encode_csr`, `.h5ad`, `.zarr`, and `load_store`
+    - Exact byte-for-byte `RAM == Disk` identity and 8-byte alignment of all 6 sections
+    - `PFOR-64` `MODE_CONST=0` (`32` bytes on binary `max_value == 1`), `MODE_U24=1`, `MODE_U64=2`, and patched exceptions
+    - `SOS` `MODE_TILE_SEF64=0`, `MODE_TILE_SEF64_DEAD_PACKED=1`, `MODE_RAW_I32=2` (`SSCM_AUX_SOS_MODE=raw`), and `SSCM_AUX_LAZY_SOS=1`
+    - Narrow (`G_out * 32 <= G`) vs wide (`G_out * 32 > G`) column subsetting (with & without duplicates).
+    """
+    import h5py
+    import zarr
+    import sscm
+
+    rng = np.random.default_rng(2026)
+    N, G = 256, 320
+    arr = np.zeros((N, G), dtype=np.uint32)
+    # Leave dead columns scattered across `[0..G)` so dead tail `[cuts[S]..G)` tests `_enforce_intratile_ascending`
+    live_cols = np.setdiff1d(np.arange(G), np.array([5, 19, 77, 143, 211, 318]))
+    mask = rng.random((N, live_cols.size)) < 0.08
+    vals = rng.integers(1, 12, size=(N, live_cols.size), dtype=np.uint32)
+    # Inject a few large outlier counts in row 10 so PFOR-64 exercises patched exceptions AND MODE_U64 (`cell_exc > 2^32`)!
+    arr[:, live_cols] = np.where(mask, vals, 0)
+    arr[10, live_cols[:4]] = 1_500_000_000  # row sum > 6e9 -> cell_excess > 2^32 -> MODE_U64!
+
+    csr = sp.csr_matrix(arr)
+    st = sscm.encode_csr(csr, band=64, RG=32, validate=True)
+    assert st.c_heap_bytes == 0
+    assert st.info["sos_mode"] == 0  # MODE_TILE_SEF64
+    sec_lens = struct.unpack_from("<6Q", st.framed_aux_view(), 64 + 408)
+    assert all((ln & 7) == 0 for ln in sec_lens)
+
+    # Binary `max_value == 1` dataset: `cell_excess` (`sec_len[2]`) MUST be 32 bytes (`MODE_CONST = 0`)!
+    st_bin = sscm.encode_csr(sp.csr_matrix((arr > 0).astype(np.uint32)), band=64, validate=True)
+    assert st_bin.c_heap_bytes == 0
+    sec_lens_bin = struct.unpack_from("<6Q", st_bin.framed_aux_view(), 64 + 408)
+    assert sec_lens_bin[2] == 32
+
+    # `.h5ad`, `.zarr`, and `save_store`/`load_store` all pin `data` + `aux` zero-copy (`c_heap_bytes == 0`) with `RAM == Disk`!
+    X = sscm.SSCMMatrix(st, dtype=np.float64)
+    h5_p = tmp_path / "unified.h5"
+    with h5py.File(h5_p, "w") as f:
+        sscm.write_elem(f, "X", X)
+    with h5py.File(h5_p, "r") as f:
+        disk_aux_h5 = bytes(f["X"]["aux"][:])
+        disk_data_h5 = bytes(f["X"]["data"][:])
+        X_h5 = sscm.read_elem(f["X"])
+        assert X_h5.store.c_heap_bytes == 0
+        assert bytes(X_h5.store.framed_aux_view()) == disk_aux_h5 == bytes(st.framed_aux_view())
+        assert bytes(X_h5.store.framed_data_view()) == disk_data_h5 == bytes(st.framed_data_view())
+        np.testing.assert_array_equal(X_h5.toarray(), arr.astype(np.float64))
+
+    z_p = tmp_path / "unified.zarr"
+    zg = zarr.open_group(str(z_p), mode="w")
+    sscm.write_elem(zg, "X", X)
+    zg_r = zarr.open_group(str(z_p), mode="r")
+    X_z = sscm.read_elem(zg_r["X"])
+    assert X_z.store.c_heap_bytes == 0
+    assert bytes(X_z.store.framed_aux_view()) == bytes(st.framed_aux_view())
+    np.testing.assert_array_equal(X_z.toarray(), arr.astype(np.float64))
+
+    dir_p = tmp_path / "standalone_store"
+    sscm.save_store(st, dir_p)
+    st_dir = sscm.load_store(dir_p, validate_records=True)
+    assert st_dir.c_heap_bytes == 0
+    assert bytes(st_dir.framed_aux_view()) == (dir_p / "aux.bin").read_bytes() == bytes(st.framed_aux_view())
+
+    # Narrow (`G_out * 32 <= G`, e.g. 5 cols out of 320, including dead & duplicate cols) vs wide (`200` cols) subsetting
+    for cols in (
+        np.array([5, 0, 211, 17, 319], dtype=np.int64),
+        np.array([17, 5, 17, 0, 17], dtype=np.int64),
+        rng.choice(G, size=200, replace=False),
+        rng.choice(G, size=200, replace=True),
+    ):
+        sub = X[:, cols]
+        np.testing.assert_array_equal(sub.toarray(), arr[:, cols].astype(np.float64))
+        np.testing.assert_array_equal(sub.tocsr().toarray(), arr[:, cols].astype(np.float64))
+        np.testing.assert_allclose(sub.sum(axis=0), arr[:, cols].astype(np.float64).sum(axis=0), rtol=1e-12)
+
+    # Toggle `SSCM_AUX_SOS_MODE=raw` -> `sos_mode == 2` (`MODE_RAW_I32`), still zero-copy (`c_heap_bytes == 0`)!
+    monkeypatch.setenv("SSCM_AUX_SOS_MODE", "raw")
+    st_raw = sscm.encode_csr(csr, band=64, RG=32, validate=True)
+    assert st_raw.info["sos_mode"] == 2
+    assert st_raw.c_heap_bytes == 0
+    ref_raw = decode_store_ref(st_raw.framed_data_view(), st_raw.framed_aux_view())
+    np.testing.assert_array_equal(ref_raw.csr.toarray(), arr)
+    monkeypatch.delenv("SSCM_AUX_SOS_MODE")
+
+    # Toggle `SSCM_AUX_LAZY_SOS=1` -> unpacks `int32[G]` on open (`c_heap_bytes == 4 * G`)
+    monkeypatch.setenv("SSCM_AUX_LAZY_SOS", "1")
+    st_lazy = sscm.Store(
+        st._data_buf,
+        st._aux_buf,
+        data_logical_len=st.data_bytes,
+        aux_logical_len=st.aux_bytes,
+        verify_checksum=True,
+    )
+    assert st_lazy.c_heap_bytes == 4 * G
+    np.testing.assert_array_equal(sscm.SSCMMatrix(st_lazy, dtype=np.uint32).toarray(), arr)
+    monkeypatch.delenv("SSCM_AUX_LAZY_SOS")
+
+    # Exercise `MODE_TILE_SEF64_DEAD_PACKED = 1` when caller passes unsorted dead tail to `M.build_aux`
+    lay_tup = st.layout.c_tuple()
+    sos_unsorted = st.src_of_stored.copy()
+    gnz_cut = st.tile_col_cuts[-1]
+    assert G - gnz_cut >= 2
+    sos_unsorted[gnz_cut:] = sos_unsorted[gnz_cut:][::-1]
+    sts_unsorted = np.empty(G, dtype=np.int32)
+    sts_unsorted[sos_unsorted] = np.arange(G, dtype=np.int32)
+    rlen = np.diff(st.tile_row_byte_off).astype(np.uint32)
+    gnnz_st = np.zeros(G, dtype=np.uint64)
+    gnnz_st[:gnz_cut] = (arr > 0).sum(axis=0)[sos_unsorted[:gnz_cut]]
+    aux_dp = M.build_aux(
+        lay_tup,
+        sos_unsorted,
+        sts_unsorted,
+        N,
+        st.nnz,
+        rlen,
+        st.tile_row_nnz.copy(),
+        st.tile_row_total.copy(),
+        gnnz_st,
+        None,
+    )
+    st_dp = sscm.Store(st._data_buf, aux_dp, data_logical_len=st.data_bytes, validate_records=True)
+    assert st_dp.info["sos_mode"] == 1
+    assert st_dp.c_heap_bytes == 0
+    ref_dp = decode_store_ref(st_dp.framed_data_view(), st_dp.framed_aux_view())
+    np.testing.assert_array_equal(ref_dp.csr.toarray(), arr)
+    np.testing.assert_array_equal(
+        sscm.SSCMMatrix(st_dp, dtype=np.uint32)[:, [5, 0, 318, 17]].toarray(),
+        arr[:, [5, 0, 318, 17]],
     )

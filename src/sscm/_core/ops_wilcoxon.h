@@ -615,6 +615,14 @@ static int sscm_wilcoxon(
     }
 
     int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
+    sscm_store St_loc;
+    int32_t *tmp_sos = NULL;
+    if (sscm_store_with_sos(St, !V->col_of_stored, St->L.G, nt, &St_loc, &tmp_sos) != SSCM_OK) {
+        free(grp_n);
+        return SSCM_ENOMEM;
+    }
+    St = &St_loc;
+
     int64_t block_rows = 2048;
     if (N_out / block_rows < (int64_t)nt * 2) {
         block_rows = N_out / ((int64_t)nt * 4);
@@ -636,7 +644,7 @@ static int sscm_wilcoxon(
     int64_t *blk_cur = (int64_t *)malloc((size_t)n_blocks * (size_t)M_max * sizeof(int64_t));
     int64_t *col_off = (int64_t *)malloc(((size_t)M_max + 1u) * sizeof(int64_t));
     if (!blk_cnt || !blk_cur || !col_off) {
-        free(grp_n); free(blk_cnt); free(blk_cur); free(col_off);
+        free(tmp_sos); free(grp_n); free(blk_cnt); free(blk_cur); free(col_off);
         return SSCM_ENOMEM;
     }
 
@@ -660,7 +668,7 @@ static int sscm_wilcoxon(
             int64_t cur_s = c0;
             while (cur_s < lim) {
                 int32_t co = V->col_of_stored ? V->col_of_stored[cur_s] : St->L.src_of_stored[cur_s];
-                uint64_t g_nnz = (co >= 0 && St->gene_nnz_st) ? St->gene_nnz_st[cur_s] : 0ULL;
+                uint64_t g_nnz = (co >= 0) ? sscm_gene_nnz_st_at(St, cur_s) : 0ULL;
                 if (cur_s > c0 && acc_nnz + g_nnz > MAX_WIN_NNZ) break;
                 acc_nnz += g_nnz;
                 cur_s++;
@@ -776,6 +784,7 @@ static int sscm_wilcoxon(
 
     for (int s = 0; s < n_slots; s++) free(slot_bufs[s]);
     free(entries);
+    free(tmp_sos);
     free(grp_n);
     free(blk_cnt);
     free(blk_cur);

@@ -118,7 +118,7 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
                 cpost[c] = 0.5;
             }
             for (int64_t sid = 0; sid < G; sid++) {
-                cpost_st[sid] = cpost[St->L.src_of_stored[sid]];
+                cpost_st[sid] = cpost[sscm_sos_get(St, (int32_t)sid)];
             }
             int have_svec = 0;
             if (dict_pick >= 1u && N > 0) {
@@ -322,9 +322,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (dlen > body_len) dlen = body_len / 2u;
     size_t alen = body_len - dlen;
 
-    /* Allocate exact byte-granular ASan redzones around `dbuf` (`dlen + SSCM_PAD`) and `abuf` (`alen`). */
+    /* Allocate exact byte-granular ASan redzones around `dbuf` (`dlen + SSCM_PAD`) and `abuf` (`alen + SSCM_PAD`). */
     uint8_t *dbuf = (uint8_t *)malloc(dlen + SSCM_PAD);
-    uint8_t *abuf = (uint8_t *)malloc(alen > 0u ? alen : 1u);
+    uint8_t *abuf = (uint8_t *)malloc(alen + SSCM_PAD);
     if (!dbuf || !abuf) {
         free(dbuf);
         free(abuf);
@@ -333,6 +333,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (dlen > 0u) memcpy(dbuf, body, dlen);
     memset(dbuf + dlen, 0, SSCM_PAD);
     if (alen > 0u) memcpy(abuf, body + dlen, alen);
+    memset(abuf + alen, 0, SSCM_PAD);
 
     /* Also fuzz `sscm_svec_init` + random/block access directly against arbitrary (including odd-aligned!) byte streams! */
     if (dlen + SSCM_PAD >= 137u) {
@@ -355,7 +356,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     sscm_store St;
     sscm_store_owned ow;
     int verify_cksum = (selector & 64u) ? 1 : 0;
-    int rc = sscm_open_and_validate_store(dbuf, dlen + SSCM_PAD, abuf, alen, verify_cksum, &St, &ow);
+    int rc = sscm_open_and_validate_store(dbuf, dlen + SSCM_PAD, abuf, alen + SSCM_PAD, verify_cksum, &St, &ow);
     if (rc == SSCM_OK) {
         int nt = ((selector & 128u) != 0u) ? 2 : 1;
         exercise_store_kernels(&St, nt, selector);
@@ -516,8 +517,11 @@ static void build_csr_seed_ex(
     /* Verify round-trip open + deep record validation */
     sscm_store St;
     sscm_store_owned ow;
-    rc = sscm_open_and_validate_store(out->data, out->data_len + SSCM_PAD, out->aux, out->aux_len, 1, &St, &ow);
+    rc = sscm_open_and_validate_store(out->data, out->data_len + SSCM_PAD, out->aux, out->aux_len + SSCM_PAD, 1, &St, &ow);
     assert(rc == SSCM_OK);
+    if (!with_row_order && !sscm_env_lazy_sos()) {
+        assert(ow.heap_bytes == 0u);
+    }
     int64_t bad_row = -1;
     rc = sscm_validate_records(&St, 4, &bad_row);
     assert(rc == SSCM_OK && bad_row == -1);
@@ -664,11 +668,11 @@ int main(int argc, char **argv) {
         sscm_store_owned ow;
         int rc = sscm_open_and_validate_store(
             seeds[s_pick].data, seeds[s_pick].data_len + SSCM_PAD,
-            seeds[s_pick].aux, seeds[s_pick].aux_len, 1, &St, &ow
+            seeds[s_pick].aux, seeds[s_pick].aux_len + SSCM_PAD, 1, &St, &ow
         );
         assert(rc == SSCM_OK);
         double expected = 0.0;
-        for (int64_t r = 0; r < St.n_tile_rows; r++) expected += (double)St.cell_total[r];
+        for (int64_t r = 0; r < St.n_tile_rows; r++) expected += (double)sscm_cell_total_at(&St, r);
 
         enum { N_CALLERS = 8 };
         pthread_t th[N_CALLERS];

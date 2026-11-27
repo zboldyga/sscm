@@ -8,7 +8,7 @@ A Succinct Sparse Count Matrix (`SSCM`) store represents an immutable `N x G` 2D
 - **Tile Rows (`0 <= tr < n_tile_rows`):** Uniform-height blocks of `tile_rows = 1 << tile_row_shift` (`tile_row_shift in 0..6`, so `tile_rows in {1, 2, 4, 8, 16, 32, 64}`) consecutive stored rows `[tr << tile_row_shift, min(N, (tr + 1) << tile_row_shift))`, with `n_tile_rows = 0` when `N == 0` else `((N - 1) >> tile_row_shift) + 1`.
 
 1. **`data` (`SSCMDAT\x01`)**: 64-byte framed header followed by `n_tile_rows` concatenated, byte-aligned compressed Tile Row records.
-2. **`aux` (`SSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 `FOR-256`/Rice-compressed metadata sections (`tile_row_byte_len`, `tile_row_nnz`, `tile_row_excess`, `gene_nnz_st`, `src_of_stored`, and optional `row_order`).
+2. **`aux` (`SSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 8-byte-aligned unified succinct metadata sections (`LFOR-64` `tile_row_byte_off`, `PFOR-64` `cell_nnz`, `PFOR-64` `cell_excess`, `PFOR-64` `gene_nnz_st`, `Tile-SEF-64` / `RAW_I32` `src_of_stored`, and optional `PFOR-64` `row_order`), directly addressable zero-copy in RAM (`Disk == RAM`, `0 B` unpacked C heap).
 
 All multi-byte integers are unsigned or two's-complement signed **little-endian**. All bitstreams are **LSB-first** within bytes (`bit_pos` resides at byte `bit_pos >> 3`, bit `bit_pos & 7`).
 
@@ -51,13 +51,16 @@ When loaded into RAM, implementations MUST allocate at least **`64` trailing zer
 | `12..13` | `uint8` | `endianness` | `1` (little-endian). |
 | `13..14` | `uint8` | `n_tile_cols` | Must equal `data.n_tile_cols`. |
 | `14..15` | `uint8` | `ndense` | Must equal `data.ndense`. |
-| `15..16` | `uint8` | `flags` | Bit `0`: `pos_mode` (must match `data.flags`); Bit `1`: `gene_nnz_exact`; Bit `2`: `has_row_order`; Bit `3`: `row_order_u64`; Bit `4`: `cell_excess_u64`; Bit `5`: `gene_nnz_u64`; Bit `6`: `row_tiles` (must match `data.flags`); Bit `7` = `0`. |
+| `15..16` | `uint8` | `flags` | Bit `0` (`0x01`): `pos_mode` (must match `data.flags`); Bit `1` (`0x02`): `gene_nnz_exact`; Bit `2` (`0x04`): `has_row_order`; Bit `6` (`0x40`): `row_tiles` (must match `data.flags`); Bits `3..5, 7` MUST be `0` (`flags & ~0x47 == 0`). |
 | `16..24` | `uint64` | `n_rows` | Must equal `data.n_rows` (`N`). |
 | `24..32` | `uint64` | `n_cols` | Must equal `data.n_cols` (`G`). |
 | `32..40` | `uint64` | `total_nnz` | Must equal `data.total_nnz`. |
-| `40..48` | `uint64` | `payload_bytes` | Exact byte length of `aux[64 : 64 + payload_bytes]` (`>= 480`). |
+| `40..48` | `uint64` | `payload_bytes` | Exact byte length of `aux[64 : 64 + payload_bytes]` (`>= 480`, 8-byte aligned). |
 | `48..56` | `uint64` | `payload_xxh64` | `XXH64(aux[64 : 64 + payload_bytes], seed=0)`. |
 | `56..64` | `uint64` | `header_xxh64` | `XXH64(aux[0 : 56], seed=0)`. |
+
+**In-Memory Tail Padding (`SSCM_PAD = 64`):**
+Just like `data`, when `aux` is pinned zero-copy in RAM, implementations MUST ensure `aux` is 8-byte address-aligned and followed by at least **`64` trailing zero bytes** immediately after `aux[64 + payload_bytes]`.
 
 #### Fixed Layout Table (`64..544`, `480` bytes)
 
@@ -70,38 +73,57 @@ When loaded into RAM, implementations MUST allocate at least **`64` trailing zer
 | `80..340` | `int32[65]` | `tile_col_cuts` | `0 == tile_col_cuts[0] < tile_col_cuts[1] < ... < tile_col_cuts[n_tile_cols] <= G`; trailing entries `0`. |
 | `340..404` | `uint8[64]` | `wm` | Bit width (`0..32`) of `(m_s - 1)` in active Tile `(tr, s)` header (`0 <= s < n_tile_cols`). |
 | `404..468` | `uint8[64]` | `wl` | Bit width (`1..32`) of payload bit-length `L_s` in active Tile `(tr, s)` header (`0 <= s < n_tile_cols`). |
-| `468..472` | `uint32` | `reserved1` | Must be `0`. |
-| `472..520` | `uint64[6]` | `sec_len` | Byte lengths of the 6 metadata sections packed consecutively starting at byte `544`. |
+| `468..472` | `uint32` | `max_tile_row_nnz` | Exact `max_{0 <= tr < n_tile_rows} cell_nnz[tr]` (`0` iff `total_nnz == 0`), bounding per-worker decode scratch without scanning `cell_nnz` on open. |
+| `472..520` | `uint64[6]` | `sec_len` | 8-byte-aligned byte lengths (`sec_len[i] % 8 == 0`, `0` when empty) of the 6 metadata sections packed consecutively starting at byte `544`. |
 | `520..544` | `uint64[3]` | `reserved2` | Must be `{0, 0, 0}`. |
 
 `480 + sum(sec_len[0..5])` MUST equal `aux.payload_bytes`.
 
 #### Metadata Sections (`544 .. 64 + payload_bytes`)
 
-1. **Section 0 (`tile_row_byte_len`, `n_tile_rows` `uint32` elements, `FOR-256`/Rice):** Byte length of each Tile Row record `tr` in `data` payload. Cumulative `uint64` sum yields `tile_row_byte_off[0..n_tile_rows]` with `tile_row_byte_off[0] = 0` and `tile_row_byte_off[n_tile_rows] == data.payload_bytes`.
-2. **Section 1 (`tile_row_nnz`, `n_tile_rows` `uint32` elements, `FOR-256`/Rice):** Exact nonzero count of each Tile Row record (`0 <= tile_row_nnz[tr] <= tile_col_cuts[n_tile_cols] << tile_row_shift`); `sum(tile_row_nnz) == total_nnz`.
-3. **Section 2 (`tile_row_excess`, `n_tile_rows` elements):** Per-Tile-Row `tile_row_total[tr] - tile_row_nnz[tr]`. Encoded via `FOR-256`/Rice (`uint32`) when `cell_excess_u64 == 0`, or raw little-endian `uint64[n_tile_rows]` when `cell_excess_u64 == 1`.
-4. **Section 3 (`gene_nnz_st`, `G` elements):** Per-stored-column nonzero count (`gene_nnz[src_of_stored[g]]`). Encoded via `FOR-256`/Rice (`uint32`) when `gene_nnz_u64 == 0`, or raw little-endian `uint64[G]` when `gene_nnz_u64 == 1`.
-5. **Section 4 (`src_of_stored`, `G` `uint32` elements, `FOR-256`/Rice):** Bijective permutation of `0 .. G-1` mapping stored column ID -> logical source column ID. Within every active Tile Column `[tile_col_cuts[s], tile_col_cuts[s+1])`, `src_of_stored` is strictly ascending.
-6. **Section 5 (`row_order`, `0` bytes when `has_row_order == 0`, else `N` elements):** Bijective permutation of `0 .. N-1` mapping stored row `r` -> logical source row `row_order[r]`. Encoded via `FOR-256`/Rice (`uint32`) when `row_order_u64 == 0`, or raw little-endian `uint64[N]` when `row_order_u64 == 1`.
+1. **Section 0 (`tile_row_byte_off`, `n_tile_rows + 1` `uint64` offsets, `LFOR-64`):** `0` bytes when `n_tile_rows == 0` (yielding `[0]`); otherwise directly addressable `tile_row_byte_off[0..n_tile_rows]` with `tile_row_byte_off[0] == 0`, `tile_row_byte_off[tr] <= tile_row_byte_off[tr + 1]`, and `tile_row_byte_off[n_tile_rows] == data.payload_bytes`.
+2. **Section 1 (`cell_nnz`, `n_tile_rows` elements, `PFOR-64`):** Exact nonzero count of each Tile Row record (`0 <= cell_nnz[tr] <= max_tile_row_nnz <= tile_col_cuts[n_tile_cols] << tile_row_shift`); `sum(cell_nnz) == total_nnz`.
+3. **Section 2 (`cell_excess`, `n_tile_rows` elements, `PFOR-64`):** Per-Tile-Row `cell_total[tr] - cell_nnz[tr]` (`uint64`).
+4. **Section 3 (`gene_nnz_st`, `G` elements, `PFOR-64`):** Per-stored-column nonzero count (`gene_nnz[src_of_stored[g]]`, `0 <= gene_nnz_st[g] <= N`; `gene_nnz_st[tile_col_cuts[n_tile_cols] .. G) == 0`).
+5. **Section 4 (`src_of_stored`, `G` elements, `Tile-SEF-64` / `RAW_I32`):** Bijective permutation of `0 .. G-1` mapping stored column ID -> logical source column ID, strictly ascending inside every active Tile Column `[tile_col_cuts[s], tile_col_cuts[s+1])`.
+6. **Section 5 (`row_order`, `0` bytes when `has_row_order == 0`, else `N` elements, `PFOR-64`):** Bijective permutation of `0 .. N-1` mapping stored row `r` -> logical source row `row_order[r]`.
 
 ---
 
-## 2. `FOR-256` / Rice Metadata Codec (`pack_u32` / `unpack_u32`)
+## 2. Unified Succinct `SSCMAUX\x01` Codecs (`src/sscm/_core/aux_codec.h`)
 
-Given `n` `uint32` integers (`0` bytes when `n == 0`), values are partitioned into blocks of `cnt = min(256, n - i0)` elements (`i0 = 0, 256, ...`):
+Every non-empty metadata section has `sec_len % 8 == 0`, and every section bitstream is padded with zero bits to an 8-byte boundary (`((total_bits + 63) >> 6) * 8` bytes; all padding bits MUST be `0`).
 
-1. **Block Minimum `mn`:**
-   - Bit `0` == `0`: `mn = 0` (`1` bit).
-   - Bit `0` == `1`: `5`-bit `(bmn - 1)` (`bmn in 1..32`), followed by `bmn`-bit unsigned `mn`.
-2. **6-bit Block `mode`:**
-   - `mode == 0`: All `cnt` elements equal `mn` (`0` payload bits).
-   - `1 <= mode <= 32` (`FOR-b`, `b = mode`): `cnt` consecutive `b`-bit unsigned deltas `d[i]`, reconstructed as `mn + d[i]` (`uint32` modular or exact non-overflowing `mn + d[i] < 2^32`).
-   - `33 <= mode <= 55` (`Rice-k`, `k = mode - 33 in 0..22`):
-     - If `k > 0`: `cnt` consecutive `k`-bit low remainders `r[i]`.
-     - `cnt` unary quotients `q[i]`: `q[i]` zero bits terminated by a `1` bit, reconstructed as `mn + r[i] + (q[i] << k)`.
-   - `mode > 55`: Invalid (MUST be rejected as `SSCM_ECORRUPT`).
-3. **Byte Alignment:** `(8 - (bit_pos & 7)) & 7` zero bits pad the end of the array to an exact byte boundary.
+### 2.1 `LFOR-64` Linear Frame-of-Reference (`Section 0`: `tile_row_byte_off[0..Np]`)
+
+- Empty when `Np == 0` (`sec_len == 0`). For `Np >= 1`, `n_blk = (Np + 63) >> 6`:
+  - **Header (`0..16`):** `n_rows` (`uint64`, must equal `Np`), `total_bytes` (`uint64`, must equal `data.payload_bytes`).
+  - **Block Directory (`16 .. 16 + 16 * n_blk`):** For block `blk` (`i0 = 64 * blk`, `cnt = min(64, Np - i0)`):
+    - `B_blk` (`uint64`): unsigned 64-bit block base (`uint64` wraparound addition).
+    - `meta` (`uint64`): `bit_off = meta & ((1 << 41) - 1)`, `b = (meta >> 41) & 0x7F` (`0..64`), `sc = (meta >> 48) & 0xFFFF` with `step = (sc & 0x7FF) << (sc >> 11)`.
+  - **Bitstream (`16 + 16 * n_blk .. sec_len`):** For each block `blk`, `cnt + 1` consecutive `b`-bit unsigned residuals `d[0..cnt]` at `bit_off`, reconstructing `off[i0 + j] = (B_blk + j * step + d[j]) mod 2^64`. Adjacent blocks overlap at seam `off[i0]` (which MUST match the previous block's `off[i0]`), enabling single-block `O(1)` pair reads `(off[r], off[r + 1])`.
+
+### 2.2 `PFOR-64` Patched Frame-of-Reference (`Sections 1, 2, 3, 5`)
+
+- Empty when `n == 0` (`sec_len == 0`). For `n >= 1`:
+  - **Header (`0..32`):** `n_total` (`uint64`, must equal `n`), `n_stored` (`uint64`, non-zero prefix length `1 <= n_stored <= n_total`, with implicit trailing zeros `[n_stored .. n_total)`), `val_or_bits_off` (`uint64`), `mode` (`uint8` at byte `24`), and `7` zero bytes (`25..32`).
+  - **`mode == 0` (`CONST`):** `sec_len == 32`, `n_stored == n_total`, and all `n` elements equal `val_or_bits_off`.
+  - **`mode in {1 (U24), 2 (U64)}`:** `n_blk = (n_stored + 63) >> 6`, header entry size `hsz = 8` (`U24`) or `16` (`U64`), and `val_or_bits_off == 32 + n_blk * hsz`:
+    - `mode == 1` (`U24`, 8-byte block header `h`): `bit_off = h & ((1 << 33) - 1)`, `b_base = (h >> 33) & 0x3F` (`<= 32`), `has_exc = (h >> 39) & 1`, `mn = h >> 40`.
+    - `mode == 2` (`U64`, 16-byte block header `(mn, w1)`): `bit_off = w1 & ((1 << 48) - 1)`, `b_base = (w1 >> 48) & 0x7F` (`<= 64`), `has_exc = (w1 >> 55) & 1`, `(w1 >> 56) == 0`.
+    - For block `blk` (`cnt = min(64, n_stored - 64 * blk)`):
+      - `has_exc == 0`: `cnt` consecutive `b_base`-bit deltas `d[j]`, yielding `mn + d[j]`.
+      - `has_exc == 1`: `64`-bit `exc_mask` (`!= 0`, bits `>= cnt` zero), `6`-bit `(b_exc - 1)` (`b_base < b_exc`; `b_exc <= 32` in `U24`), `cnt` `b_base`-bit base slots (`0` at exception lanes), and `popcount(exc_mask)` consecutive `b_exc`-bit exception deltas `>= (1 << b_base)` ordered by lane index.
+
+### 2.3 `Tile-SEF-64` / `RAW_I32` Column Permutation (`Section 4`: `src_of_stored[0..G)`)
+
+- Empty when `G == 0` (`sec_len == 0`). For `G >= 1`, byte `0` selects `mode`:
+  - **`mode == 2` (`RAW_I32`):** Bytes `1..16` are `0`, followed by `int32[G]` (`0 <= v < G`), padded with `4` zero bytes when `G` is odd (`sec_len == 16 + (((4 * G) + 7) & ~7)`).
+  - **`mode in {0 (SEF64), 1 (SEF64_DEAD_PACKED)}`:** Let `gnz = tile_col_cuts[n_tile_cols]`.
+    - `mode == 0`: `n_runs = n_tile_cols + (1 if G > gnz else 0)`, `dead_bw = 0` (the dead tail `[gnz, G)`, if non-empty, is also strictly ascending and encoded as run `n_tile_cols`).
+    - `mode == 1`: requires `G > gnz`, `n_runs = n_tile_cols`, `dead_bw = bit_length(G - 1)` (`0` if `G <= 1`).
+    - Header (`0..16`): `mode` (`uint8`), `n_runs` (`uint8`), `dead_bw` (`uint8`), `5` zero bytes (`3..8`), `total_bits` (`uint64` at `8..16`), followed by `uint64[n_runs + 1]` `run_bit_off` at `16 .. roff_end` (`roff_end = 16 + 8 * (n_runs + 1)`, `run_bit_off[0] == 0`).
+    - Bitstream (`roff_end .. sec_len`): `n_runs` concatenated `SEF-64(src_of_stored[rlo:rhi], rhi - rlo, G)` runs (§3.2) at `run_bit_off[r] .. run_bit_off[r + 1]`, followed (when `mode == 1`) by `G - gnz` consecutive `dead_bw`-bit unsigned column IDs for `src_of_stored[gnz .. G)`.
 
 ---
 

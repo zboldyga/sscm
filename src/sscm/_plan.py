@@ -156,13 +156,16 @@ def compute_widths(
 
 
 def _enforce_intratile_ascending(order: np.ndarray, tile_col_cuts: np.ndarray, G: int) -> tuple[np.ndarray, np.ndarray]:
-    """Sort `src_of_stored` ascending within each active tile column `[tile_col_cuts[s], tile_col_cuts[s+1])` and invert."""
+    """Sort `src_of_stored` ascending within each active tile column `[tile_col_cuts[s], tile_col_cuts[s+1])` and dead tail `[tile_col_cuts[S], G)`, and invert."""
     order = np.array(order, dtype=np.int32, copy=True)
     n_tc = max(0, len(tile_col_cuts) - 1)
     for s in range(n_tc):
         a_s, b_s = int(tile_col_cuts[s]), int(tile_col_cuts[s + 1])
         if b_s - a_s > 1:
             order[a_s:b_s] = np.sort(order[a_s:b_s])
+    a_dead = int(tile_col_cuts[n_tc]) if len(tile_col_cuts) > n_tc else 0
+    if G - a_dead > 1:
+        order[a_dead:G] = np.sort(order[a_dead:G])
     inv = np.empty(G, dtype=np.int32)
     if G > 0:
         inv[order] = np.arange(G, dtype=np.int32)

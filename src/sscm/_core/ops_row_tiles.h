@@ -23,7 +23,7 @@ static void sscm_fill_stats_tr_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int64_t ps1 = (ps0 + ctx->block_phys < St->n_tile_rows) ? (ps0 + ctx->block_phys) : St->n_tile_rows;
 
     for (int64_t ps = ps0; ps < ps1; ps++) {
-        if (St->cell_nnz[ps] == 0u) continue;
+        if (sscm_cell_nnz_at(St, ps) == 0u) continue;
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_tr(St, ps, ~0ULL, &R);
         uint32_t l_nnz[64] = {0};
@@ -131,7 +131,7 @@ static void sscm_scan_raw_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             int64_t b_cnt = (St->n_rows - sr_base < B) ? (St->n_rows - sr_base) : B;
             for (int64_t lr = 0; lr < b_cnt; lr++) {
                 int64_t sr = sr_base + lr;
-                int64_t log_r = St->row_of_stored ? St->row_of_stored[sr] : sr;
+                int64_t log_r = sscm_row_of_stored_at(St, sr);
                 ctx->out_row_mask_sum[log_r] = msum[lr];
             }
         }
@@ -198,7 +198,7 @@ static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const uint32_t tr_mask = (uint32_t)B - 1u;
 
     /* Fast direct Tile-Row streaming path when rows are sequential in physical order and no min/max/dups! */
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         !ctx->row_min && !ctx->row_max && !ctx->col_min && !ctx->col_max &&
         ((r0 & (B - 1)) == 0) && (r1 == V->n_out_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
@@ -1157,7 +1157,7 @@ static void sscm_group_reduce_item_tr(void *vctx, int64_t item, sscm_scratch *sc
     const int64_t B_gr = (int64_t)1 << tr_shift;
     const uint32_t tr_mask_gr = (uint32_t)B_gr - 1u;
 
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         ((r0 & (B_gr - 1)) == 0) && (r1 == V->n_out_rows || ((r1 & (B_gr - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -1284,7 +1284,7 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
 
     /* Fast direct L1 Tile Row streaming path when rows are sequential in physical order! */
-    if (ctx->fast_gt1 && !V->st_rows && !St->row_of_stored &&
+    if (ctx->fast_gt1 && !V->st_rows && !St->L.has_row_order &&
         ((r0 & (B - 1)) == 0) && (r1 == St->n_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -2047,7 +2047,7 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
 
     /* Direct Tile Row streaming into `Z_loc[sid, 0..kt)` when physical rows align! */
-    if (ctx->fast_gt1 && !V->st_rows && !St->row_of_stored &&
+    if (ctx->fast_gt1 && !V->st_rows && !St->L.has_row_order &&
         ((r0 & (B - 1)) == 0) && (r1 == St->n_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -2349,7 +2349,7 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
 }
 
 /* 1-decode L2-slab-bucketed Tile-Row `rSpMM` (`tile_rows > 1`, `fast_gt1`):
-   supports both direct sequential Tile Rows (`!V->st_rows && !St->row_of_stored`) and arbitrary row subsets /
+   supports both direct sequential Tile Rows (`!V->st_rows && !St->L.has_row_order`) and arbitrary row subsets /
    permutations (`sscm_tr_get_row` + `sscm_tr_share_next`), decoding compressed bitstreams + `LUT16`/`INLINE`
    strictly 1x into `[slab_w <= 2048]` buckets and accumulating balanced `k`-panels inside L2-resident `Z_slab`. */
 typedef struct {
@@ -2410,7 +2410,7 @@ static inline size_t sscm_rmm_tr_carve(
 }
 
 static inline size_t sscm_rmm_tr_plan_win(
-    const sscm_store *St, const sscm_view *V, int direct_tr,
+    const sscm_store *St, const sscm_view *V, const uint32_t *SSCM_RESTRICT cnnz, int direct_tr,
     int64_t total_len, int64_t max_span, uint64_t nnz_win_cap, int max_blks,
     int64_t w0, int64_t *out_w1, int *out_n_blks,
     int64_t blk_lim[65], size_t blk_base[65]
@@ -2420,15 +2420,15 @@ static inline size_t sscm_rmm_tr_plan_win(
     uint64_t wn = 0ULL;
     if (direct_tr) {
         while (w1 < total_len && (w1 - w0) < max_span &&
-               (wn == 0ULL || wn + St->cell_nnz[w1] <= nnz_win_cap)) {
-            wn += St->cell_nnz[w1++];
+               (wn == 0ULL || wn + cnnz[w1] <= nnz_win_cap)) {
+            wn += cnnz[w1++];
         }
     } else {
         int64_t prev_ps = -1, prev_sr = -1;
         while (w1 < total_len && (w1 - w0) < max_span) {
             int64_t sr = sscm_view_stored_row(St, V, w1);
             int64_t ps = sr >> tr_shift;
-            uint64_t add = (ps != prev_ps || sr <= prev_sr) ? (uint64_t)St->cell_nnz[ps] : 0ULL;
+            uint64_t add = (ps != prev_ps || sr <= prev_sr) ? (uint64_t)cnnz[ps] : 0ULL;
             if (wn > 0ULL && wn + add > nnz_win_cap) break;
             wn += add;
             prev_ps = ps;
@@ -2452,13 +2452,13 @@ static inline size_t sscm_rmm_tr_plan_win(
         blk_lim[b + 1] = hi;
         size_t sb = 0u;
         if (direct_tr) {
-            for (int64_t p = lo; p < hi; p++) sb += (size_t)St->cell_nnz[p];
+            for (int64_t p = lo; p < hi; p++) sb += (size_t)cnnz[p];
         } else {
             int64_t prev_ps = -1, prev_sr = -1;
             for (int64_t ro = lo; ro < hi; ro++) {
                 int64_t sr = sscm_view_stored_row(St, V, ro);
                 int64_t ps = sr >> tr_shift;
-                if (ps != prev_ps || sr <= prev_sr) sb += (size_t)St->cell_nnz[ps];
+                if (ps != prev_ps || sr <= prev_sr) sb += (size_t)cnnz[ps];
                 prev_ps = ps;
                 prev_sr = sr;
             }
@@ -2711,9 +2711,13 @@ static int sscm_rmatmul_tr_fast(
     void *Z, int64_t ldz
 ) {
     const unsigned tr_shift = St->L.tile_row_shift;
-    const int direct_tr = (!V->st_rows && !St->row_of_stored);
+    const int direct_tr = (!V->st_rows && !St->L.has_row_order);
     const int64_t total_len = direct_tr ? sscm_calc_n_tile_rows(V->n_out_rows, tr_shift) : V->n_out_rows;
     if (total_len <= 0 || St->L.G <= 0) return SSCM_OK;
+
+    uint32_t *cnnz = (uint32_t *)malloc((size_t)(St->n_tile_rows > 0 ? St->n_tile_rows : 1) * sizeof(uint32_t));
+    if (!cnnz) return SSCM_ENOMEM;
+    sscm_pfor64_unpack_u32(&St->cnnz_pfor, cnnz);
 
     const size_t elem_sz = (dtype_tag == SSCM_OK_F32) ? 4u : 8u;
     const unsigned slab_shift = (St->L.G >= 65536) ? 11u : ((St->L.G >= 8192) ? 9u : 7u);
@@ -2740,12 +2744,15 @@ static int sscm_rmatmul_tr_fast(
     for (int64_t w0 = 0, w1 = 0; w0 < total_len; w0 = w1) {
         int nb = 0;
         size_t need = sscm_rmm_tr_plan_win(
-            St, V, direct_tr, total_len, max_span, nnz_win_cap, max_blks,
+            St, V, cnnz, direct_tr, total_len, max_span, nnz_win_cap, max_blks,
             w0, &w1, &nb, blk_lim, blk_base
         );
         if (need > cap_e) cap_e = need;
     }
-    if (cap_e == 0u) return SSCM_OK;
+    if (cap_e == 0u) {
+        free(cnnz);
+        return SSCM_OK;
+    }
 
     int use_pool_extra = (ws_stride <= ((size_t)4 << 20));
     int n_ws_slots = use_pool_extra ? 0 : (nt + 2);
@@ -2753,7 +2760,10 @@ static int sscm_rmatmul_tr_fast(
     void *ws_pool = NULL;
     if (!use_pool_extra) {
         ws_pool_raw = malloc((size_t)n_ws_slots * ws_stride + 64u);
-        if (!ws_pool_raw) return SSCM_ENOMEM;
+        if (!ws_pool_raw) {
+            free(cnnz);
+            return SSCM_ENOMEM;
+        }
         ws_pool = (void *)(((uintptr_t)ws_pool_raw + 63u) & ~(uintptr_t)63u);
     }
 
@@ -2761,6 +2771,7 @@ static int sscm_rmatmul_tr_fast(
     void *buf_raw = malloc(sscm_rmm_tr_carve(NULL, cap_e, elem_sz, max_blks, n_slabs, NULL));
     if (!buf_raw) {
         free(ws_pool_raw);
+        free(cnnz);
         return SSCM_ENOMEM;
     }
     sscm_rmm_tr_carve(buf_raw, cap_e, elem_sz, max_blks, n_slabs, &B);
@@ -2772,7 +2783,7 @@ static int sscm_rmatmul_tr_fast(
     for (int64_t w0 = 0, w1 = 0; w0 < total_len; w0 = w1) {
         int n_blks = 0;
         size_t win_ub = sscm_rmm_tr_plan_win(
-            St, V, direct_tr, total_len, max_span, nnz_win_cap, max_blks,
+            St, V, cnnz, direct_tr, total_len, max_span, nnz_win_cap, max_blks,
             w0, &w1, &n_blks, blk_lim, blk_base
         );
         if (n_blks <= 0 || win_ub == 0u) continue;
@@ -2812,6 +2823,7 @@ static int sscm_rmatmul_tr_fast(
 
     free(buf_raw);
     free(ws_pool_raw);
+    free(cnnz);
     return rc;
 }
 
@@ -3002,7 +3014,7 @@ static void sscm_csc_win_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
        Because `pid = (c_loc << tr_shift) | lr` orders `lr = 0..B-1` ascending within each column `c_loc`,
        iterating Tile Rows `ps` sequentially emits row indices `ro = (ps << tr_shift) + lr` in strictly
        ascending canonical CSC order with zero 64-way bucket sorting and selective value extraction! */
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         ((r0 & (B - 1)) == 0) && (r1 == V->n_out_rows || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);
@@ -3181,7 +3193,7 @@ static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
     const uint32_t tr_mask = (uint32_t)B - 1u;
 
     /* Direct Tile-Row streaming for dense materialization (`X.toarray()` and `X[:, markers].toarray()`)! */
-    if (!V->st_rows && !St->row_of_stored && !V->has_dup_cols &&
+    if (!V->st_rows && !St->L.has_row_order && !V->has_dup_cols &&
         ((r0 & (B - 1)) == 0) && (r1 == N_out || ((r1 & (B - 1)) == 0))) {
         const int64_t ps0 = r0 >> tr_shift;
         const int64_t ps1 = sscm_calc_n_tile_rows(r1, tr_shift);

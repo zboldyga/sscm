@@ -141,32 +141,24 @@ static int sscm_parse_header(const uint8_t *buf, size_t len, const uint8_t magic
     return SSCM_OK;
 }
 
-/* Allocated metadata buffers owned by a loaded `StoreObject` */
+/* Optional heap buffers owned by a loaded `CoreStoreObject` (0 bytes in default Pure mode!) */
 typedef struct {
-    int32_t *src_of_stored;  /* [G] */
-    int32_t *stored_of_src;  /* [G] */
-    uint64_t *tile_row_byte_off;  /* [N + 1] */
-    uint32_t *cell_nnz;      /* [N] */
-    uint64_t *cell_total;    /* [N] */
-    uint64_t *gene_nnz_st;   /* [G] */
-    int64_t *row_of_stored;  /* [N] or NULL */
-    int64_t *stored_of_row;  /* [N] or NULL */
+    int32_t *src_of_stored;       /* [G] only when SSCM_AUX_LAZY_SOS=1, else NULL */
+    uint32_t *stored_of_row_u32;  /* [N] only when has_row_order == 1 && N <= 0xFFFFFFFF, else NULL */
+    int64_t *stored_of_row_i64;   /* [N] only when has_row_order == 1 && N > 0xFFFFFFFF, else NULL */
+    size_t heap_bytes;
 } sscm_store_owned;
 
 static void sscm_store_owned_free(sscm_store_owned *ow) {
     free(ow->src_of_stored);
-    free(ow->stored_of_src);
-    free(ow->tile_row_byte_off);
-    free(ow->cell_nnz);
-    free(ow->cell_total);
-    free(ow->gene_nnz_st);
-    free(ow->row_of_stored);
-    free(ow->stored_of_row);
+    free(ow->stored_of_row_u32);
+    free(ow->stored_of_row_i64);
     memset(ow, 0, sizeof(*ow));
 }
 
-/* Validate `data_buf` and `aux_buf` against `spec/FORMAT.md`, unpack all 6 metadata sections,
-   and populate `St` + `ow`. Caller guarantees `data_buf` has `>= 64 + data_payload_bytes + SSCM_PAD`
+/* Validate `data_buf` and `aux_buf` against Unified Succinct `SSCMAUX\x01`, initialize all 6 succinct
+   metadata sections zero-copy in O(1) (plus full structural & bitset bijection checks when `verify_checksum != 0`),
+   and populate `St` + `ow`. Caller guarantees both `data_buf` and `aux_buf` have `>= 64 + payload_bytes + SSCM_PAD`
    readable bytes with zeroed trailing `SSCM_PAD` bytes. */
 static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len, const uint8_t *aux_buf,
                                         size_t aux_len, int verify_checksum, sscm_store *St, sscm_store_owned *ow) {
@@ -185,8 +177,17 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
     }
     if ((dh.flags & SSCM_FLAG_POS_MODE) != (ah.flags & SSCM_FLAG_POS_MODE)) return SSCM_ECORRUPT;
     if ((dh.flags & SSCM_FLAG_ROW_TILES) != (ah.flags & SSCM_FLAG_ROW_TILES)) return SSCM_ECORRUPT;
-    if (ah.payload_bytes < SSCM_AUX_TABLE_BYTES) return SSCM_ECORRUPT;
+    if (ah.payload_bytes < SSCM_AUX_TABLE_BYTES || (ah.payload_bytes & 7ULL) != 0ULL) return SSCM_ECORRUPT;
     if (data_len < SSCM_HEADER_BYTES + (size_t)dh.payload_bytes + SSCM_PAD) return SSCM_EINVAL;
+    if (aux_len < SSCM_HEADER_BYTES + (size_t)ah.payload_bytes + SSCM_PAD) return SSCM_EINVAL;
+
+    if (verify_checksum) {
+        const uint8_t *dtail = data_buf + SSCM_HEADER_BYTES + (size_t)dh.payload_bytes;
+        const uint8_t *atail = aux_buf + SSCM_HEADER_BYTES + (size_t)ah.payload_bytes;
+        for (size_t k = 0u; k < SSCM_PAD; k += 8u) {
+            if (load_u64_le(dtail + k) != 0ULL || load_u64_le(atail + k) != 0ULL) return SSCM_ECORRUPT;
+        }
+    }
 
     const int64_t N = (int64_t)dh.n_rows;
     const int32_t G = (int32_t)dh.n_cols;
@@ -228,12 +229,12 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
     for (int i = 0; i < 65; i++) tile_col_cuts_all[i] = (int32_t)load_u32_le(atab + 16 + 4 * i);
     const uint8_t *wm_all = atab + 276;
     const uint8_t *wl_all = atab + 340;
-    uint32_t rsv1 = load_u32_le(atab + 404);
-    if (rsv1 != 0u) return SSCM_ECORRUPT;
+    uint32_t max_tile_row_nnz = load_u32_le(atab + 404);
     uint64_t sec_len[6];
     uint64_t sec_sum = SSCM_AUX_TABLE_BYTES;
     for (int i = 0; i < 6; i++) {
         sec_len[i] = load_u64_le(atab + 408 + 8 * i);
+        if ((sec_len[i] & 7ULL) != 0ULL) return SSCM_ECORRUPT;
         if (sec_len[i] > ah.payload_bytes - sec_sum) return SSCM_ECORRUPT;
         sec_sum += sec_len[i];
     }
@@ -259,48 +260,20 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
     for (int s = S + 1; s < 65; s++) if (tile_col_cuts_all[s] != 0) return SSCM_ECORRUPT;
     for (int s = S; s < 64; s++) if (wm_all[s] != 0u || wl_all[s] != 0u) return SSCM_ECORRUPT;
 
+    const uint32_t active_g = (uint32_t)tile_col_cuts_all[S];
+    const uint64_t max_possible_tr_nnz = (uint64_t)active_g << tr_shift;
+    if (total_nnz == 0ULL) {
+        if (max_tile_row_nnz != 0u) return SSCM_ECORRUPT;
+    } else {
+        if (max_tile_row_nnz < 1u || (uint64_t)max_tile_row_nnz > max_possible_tr_nnz ||
+            (uint64_t)max_tile_row_nnz > total_nnz) {
+            return SSCM_ECORRUPT;
+        }
+        uint64_t min_max_nnz = (total_nnz - 1ULL) / (uint64_t)n_tile_rows + 1ULL;
+        if ((uint64_t)max_tile_row_nnz < min_max_nnz) return SSCM_ECORRUPT;
+    }
+
     const int has_row_order = (ah.flags & SSCM_FLAG_HAS_ROW_ORDER) != 0u;
-    const int row_order_u64 = (ah.flags & SSCM_FLAG_ROW_ORDER_U64) != 0u;
-    const int cell_exc_u64 = (ah.flags & SSCM_FLAG_CELL_EXC_U64) != 0u;
-    const int gene_nnz_u64 = (ah.flags & SSCM_FLAG_GENE_NNZ_U64) != 0u;
-
-    /* Pre-malloc decompression-bomb guard: every FOR-256 block of <= 256 elements consumes >= 7 bits. */
-    if (n_tile_rows > 0) {
-        uint64_t nblk = ((uint64_t)(n_tile_rows - 1) >> 8) + 1ULL;
-        uint64_t min_bytes = (nblk * 7ULL + 7ULL) >> 3;
-        if (sec_len[0] < min_bytes || sec_len[1] < min_bytes) return SSCM_ECORRUPT;
-    }
-    if (G > 0) {
-        uint64_t gblk = ((uint64_t)(G - 1) >> 8) + 1ULL;
-        uint64_t min_bytes = (gblk * 7ULL + 7ULL) >> 3;
-        if (sec_len[4] < min_bytes) return SSCM_ECORRUPT;
-    }
-    if (has_row_order && !row_order_u64 && N > 0) {
-        uint64_t rblk = ((uint64_t)(N - 1) >> 8) + 1ULL;
-        uint64_t min_bytes = (rblk * 7ULL + 7ULL) >> 3;
-        if (sec_len[5] < min_bytes) return SSCM_ECORRUPT;
-    }
-
-    /* Allocate metadata arrays (`n_tile_rows` for Sections 0..2 so Tile Row stores save up to 64x open RAM!) */
-    size_t np_alloc = (size_t)(n_tile_rows > 0 ? n_tile_rows : 1);
-    size_t n_alloc = (size_t)(N > 0 ? N : 1);
-    size_t g_alloc = (size_t)(G > 0 ? G : 1);
-    size_t tmp_len = np_alloc > g_alloc ? np_alloc : g_alloc;
-    if (has_row_order && !row_order_u64 && n_alloc > tmp_len) tmp_len = n_alloc;
-    ow->tile_row_byte_off = (uint64_t *)malloc(sizeof(uint64_t) * ((size_t)n_tile_rows + 1u));
-    ow->cell_nnz = (uint32_t *)malloc(sizeof(uint32_t) * np_alloc);
-    ow->cell_total = (uint64_t *)malloc(sizeof(uint64_t) * np_alloc);
-    ow->gene_nnz_st = (uint64_t *)malloc(sizeof(uint64_t) * g_alloc);
-    ow->src_of_stored = (int32_t *)malloc(sizeof(int32_t) * g_alloc);
-    ow->stored_of_src = (int32_t *)malloc(sizeof(int32_t) * g_alloc);
-    uint32_t *tmp_u32 = (uint32_t *)malloc(sizeof(uint32_t) * tmp_len);
-    if (!ow->tile_row_byte_off || !ow->cell_nnz || !ow->cell_total || !ow->gene_nnz_st || !ow->src_of_stored ||
-        !ow->stored_of_src || !tmp_u32) {
-        free(tmp_u32);
-        sscm_store_owned_free(ow);
-        return SSCM_ENOMEM;
-    }
-
     const uint8_t *sec_ptr[6];
     size_t off = SSCM_AUX_SEC_OFFSET;
     for (int i = 0; i < 6; i++) {
@@ -308,118 +281,70 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
         off += (size_t)sec_len[i];
     }
 
-    /* Section 0: `row_byte_len` -> `tile_row_byte_off` (`[n_tile_rows + 1]`) */
-    rc = sscm_unpack_u32_checked(sec_ptr[0], (size_t)sec_len[0], n_tile_rows, tmp_u32);
+    const int fc = (verify_checksum != 0);
+
+    /* Section 0: LFOR-64 `tile_row_byte_off[0..n_tile_rows]` */
+    rc = sscm_lfor64_init(&St->rbo, sec_ptr[0], (size_t)sec_len[0], n_tile_rows, dh.payload_bytes, fc);
     if (rc != SSCM_OK) goto fail;
-    ow->tile_row_byte_off[0] = 0ULL;
-    for (int64_t r = 0; r < n_tile_rows; r++) {
-        ow->tile_row_byte_off[r + 1] = ow->tile_row_byte_off[r] + (uint64_t)tmp_u32[r];
-    }
-    if (ow->tile_row_byte_off[n_tile_rows] != dh.payload_bytes) {
-        rc = SSCM_ECORRUPT;
-        goto fail;
-    }
 
-    /* Section 1: `cell_nnz` (`[n_tile_rows]`) */
-    rc = sscm_unpack_u32_checked(sec_ptr[1], (size_t)sec_len[1], n_tile_rows, ow->cell_nnz);
+    /* Section 1: PFOR-64 `cell_nnz[n_tile_rows]` */
+    rc = sscm_pfor64_init(&St->cnnz_pfor, sec_ptr[1], (size_t)sec_len[1], n_tile_rows,
+                          max_possible_tr_nnz > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : max_possible_tr_nnz, fc);
     if (rc != SSCM_OK) goto fail;
-    uint64_t sum_cnnz = 0ULL;
-    uint32_t active_g = (uint32_t)tile_col_cuts_all[S];
-    uint32_t max_tile_row_nnz = 0u;
-    const int64_t B_span = (int64_t)1 << tr_shift;
-    for (int64_t r = 0; r < n_tile_rows; r++) {
-        uint32_t cn = ow->cell_nnz[r];
-        int64_t rem = N - (r << tr_shift);
-        int64_t b_rows = rem < B_span ? rem : B_span;
-        if ((uint64_t)cn > (uint64_t)active_g * (uint64_t)b_rows) { rc = SSCM_ECORRUPT; goto fail; }
-        uint64_t rlen = ow->tile_row_byte_off[r + 1] - ow->tile_row_byte_off[r];
-        if ((cn == 0u && rlen != 0ULL) || (cn > 0u && rlen == 0ULL)) { rc = SSCM_ECORRUPT; goto fail; }
-        if (cn > max_tile_row_nnz) max_tile_row_nnz = cn;
-        sum_cnnz += cn;
-    }
-    if (sum_cnnz != total_nnz) { rc = SSCM_ECORRUPT; goto fail; }
 
-    /* Section 2: `cell_excess` -> `cell_total` (`[n_tile_rows]`) */
-    if (cell_exc_u64) {
-        if (sec_len[2] != (uint64_t)n_tile_rows * 8ULL) { rc = SSCM_ECORRUPT; goto fail; }
-        for (int64_t r = 0; r < n_tile_rows; r++) {
-            uint64_t ex = load_u64_le(sec_ptr[2] + (size_t)r * 8u);
-            if (ow->cell_nnz[r] == 0u && ex != 0ULL) { rc = SSCM_ECORRUPT; goto fail; }
-            if (ex > (~0ULL) - (uint64_t)ow->cell_nnz[r]) { rc = SSCM_ECORRUPT; goto fail; }
-            ow->cell_total[r] = (uint64_t)ow->cell_nnz[r] + ex;
-        }
-    } else {
-        rc = sscm_unpack_u32_checked(sec_ptr[2], (size_t)sec_len[2], n_tile_rows, tmp_u32);
-        if (rc != SSCM_OK) goto fail;
-        for (int64_t r = 0; r < n_tile_rows; r++) {
-            if (ow->cell_nnz[r] == 0u && tmp_u32[r] != 0u) { rc = SSCM_ECORRUPT; goto fail; }
-            ow->cell_total[r] = (uint64_t)ow->cell_nnz[r] + (uint64_t)tmp_u32[r];
-        }
-    }
-
-    /* Section 3: `gene_nnz_st` */
-    if (gene_nnz_u64) {
-        if (sec_len[3] != (uint64_t)G * 8ULL) { rc = SSCM_ECORRUPT; goto fail; }
-        for (int32_t g = 0; g < G; g++) {
-            uint64_t gn = load_u64_le(sec_ptr[3] + (size_t)g * 8u);
-            if (gn > (uint64_t)N) { rc = SSCM_ECORRUPT; goto fail; }
-            ow->gene_nnz_st[g] = gn;
-        }
-    } else {
-        rc = sscm_unpack_u32_checked(sec_ptr[3], (size_t)sec_len[3], G, tmp_u32);
-        if (rc != SSCM_OK) goto fail;
-        for (int32_t g = 0; g < G; g++) {
-            if ((uint64_t)tmp_u32[g] > (uint64_t)N) { rc = SSCM_ECORRUPT; goto fail; }
-            ow->gene_nnz_st[g] = (uint64_t)tmp_u32[g];
-        }
-    }
-    if ((ah.flags & SSCM_FLAG_GENE_NNZ_EXACT) != 0u) {
-        uint64_t sum_gnnz = 0ULL;
-        for (int32_t g = 0; g < G; g++) {
-            if (g >= tile_col_cuts_all[S] && ow->gene_nnz_st[g] != 0ULL) { rc = SSCM_ECORRUPT; goto fail; }
-            sum_gnnz += ow->gene_nnz_st[g];
-        }
-        if (sum_gnnz != total_nnz) { rc = SSCM_ECORRUPT; goto fail; }
-    }
-
-    /* Section 4: `src_of_stored` -> verify bijection & intra-tile ascending order -> invert to `stored_of_src` */
-    rc = sscm_unpack_u32_checked(sec_ptr[4], (size_t)sec_len[4], G, tmp_u32);
+    /* Section 2: PFOR-64 `cell_excess[n_tile_rows]` */
+    rc = sscm_pfor64_init(&St->cexc_pfor, sec_ptr[2], (size_t)sec_len[2], n_tile_rows, ~0ULL, fc);
     if (rc != SSCM_OK) goto fail;
-    for (int32_t g = 0; g < G; g++) ow->stored_of_src[g] = -1;
-    for (int32_t g = 0; g < G; g++) {
-        uint32_t sg = tmp_u32[g];
-        if (sg >= (uint32_t)G || ow->stored_of_src[sg] != -1) { rc = SSCM_ECORRUPT; goto fail; }
-        ow->src_of_stored[g] = (int32_t)sg;
-        ow->stored_of_src[sg] = g;
-    }
-    for (int s = 0; s < S; s++) {
-        for (int32_t g = tile_col_cuts_all[s] + 1; g < tile_col_cuts_all[s + 1]; g++) {
-            if (ow->src_of_stored[g] <= ow->src_of_stored[g - 1]) { rc = SSCM_ECORRUPT; goto fail; }
+
+    /* Section 3: PFOR-64 `gene_nnz_st[G]` */
+    uint64_t max_gnnz = ((ah.flags & SSCM_FLAG_GENE_NNZ_EXACT) != 0u) ? (uint64_t)N : ~0ULL;
+    rc = sscm_pfor64_init(&St->gnnz_pfor, sec_ptr[3], (size_t)sec_len[3], G, max_gnnz, fc);
+    if (rc != SSCM_OK) goto fail;
+    if ((ah.flags & SSCM_FLAG_GENE_NNZ_EXACT) != 0u && St->gnnz_pfor.n_stored > (uint64_t)active_g) {
+        if (St->gnnz_pfor.mode != SSCM_PFOR_CONST || St->gnnz_pfor.const_val != 0ULL) {
+            rc = SSCM_ECORRUPT;
+            goto fail;
         }
     }
 
-    /* Section 5: optional `row_order` */
+    /* Section 4: Tile-SEF-64 / RAW_I32 `src_of_stored[G]` */
+    rc = sscm_sos_init(&St->sos_sec, sec_ptr[4], (size_t)sec_len[4], G, S, tile_col_cuts_all, fc);
+    if (rc != SSCM_OK) goto fail;
+
+    /* Section 5: optional PFOR-64 `row_order[N]` */
     if (has_row_order) {
-        ow->row_of_stored = (int64_t *)malloc(sizeof(int64_t) * n_alloc);
-        ow->stored_of_row = (int64_t *)malloc(sizeof(int64_t) * n_alloc);
-        if (!ow->row_of_stored || !ow->stored_of_row) { rc = SSCM_ENOMEM; goto fail; }
-        for (int64_t r = 0; r < N; r++) ow->stored_of_row[r] = -1;
-        if (row_order_u64) {
-            if (sec_len[5] != (uint64_t)N * 8ULL) { rc = SSCM_ECORRUPT; goto fail; }
-            for (int64_t r = 0; r < N; r++) {
-                uint64_t lr = load_u64_le(sec_ptr[5] + (size_t)r * 8u);
-                if (lr >= (uint64_t)N || ow->stored_of_row[lr] != -1) { rc = SSCM_ECORRUPT; goto fail; }
-                ow->row_of_stored[r] = (int64_t)lr;
-                ow->stored_of_row[lr] = r;
-            }
-        } else {
-            rc = sscm_unpack_u32_checked(sec_ptr[5], (size_t)sec_len[5], N, tmp_u32);
-            if (rc != SSCM_OK) goto fail;
-            for (int64_t r = 0; r < N; r++) {
-                uint32_t lr = tmp_u32[r];
-                if ((uint64_t)lr >= (uint64_t)N || ow->stored_of_row[lr] != -1) { rc = SSCM_ECORRUPT; goto fail; }
-                ow->row_of_stored[r] = (int64_t)lr;
-                ow->stored_of_row[lr] = r;
+        uint64_t max_ro = (N > 0) ? (uint64_t)(N - 1) : 0ULL;
+        rc = sscm_pfor64_init(&St->rord_pfor, sec_ptr[5], (size_t)sec_len[5], N, max_ro, fc);
+        if (rc != SSCM_OK) goto fail;
+        if (N > 0) {
+            if ((uint64_t)N <= 0xFFFFFFFFULL) {
+                size_t sz = (size_t)N * sizeof(uint32_t);
+                ow->stored_of_row_u32 = (uint32_t *)malloc(sz);
+                if (!ow->stored_of_row_u32) { rc = SSCM_ENOMEM; goto fail; }
+                ow->heap_bytes += sz;
+                memset(ow->stored_of_row_u32, 0xFF, sz);
+                for (int64_t r = 0; r < N; r++) {
+                    uint64_t lr = sscm_pfor64_get(&St->rord_pfor, r);
+                    if (lr >= (uint64_t)N || ow->stored_of_row_u32[lr] != 0xFFFFFFFFu) {
+                        rc = SSCM_ECORRUPT;
+                        goto fail;
+                    }
+                    ow->stored_of_row_u32[lr] = (uint32_t)r;
+                }
+            } else {
+                size_t sz = (size_t)N * sizeof(int64_t);
+                ow->stored_of_row_i64 = (int64_t *)malloc(sz);
+                if (!ow->stored_of_row_i64) { rc = SSCM_ENOMEM; goto fail; }
+                ow->heap_bytes += sz;
+                for (int64_t r = 0; r < N; r++) ow->stored_of_row_i64[r] = -1;
+                for (int64_t r = 0; r < N; r++) {
+                    uint64_t lr = sscm_pfor64_get(&St->rord_pfor, r);
+                    if (lr >= (uint64_t)N || ow->stored_of_row_i64[lr] != -1) {
+                        rc = SSCM_ECORRUPT;
+                        goto fail;
+                    }
+                    ow->stored_of_row_i64[lr] = r;
+                }
             }
         }
     } else if (sec_len[5] != 0ULL) {
@@ -427,9 +352,7 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
         goto fail;
     }
 
-    free(tmp_u32);
-
-    /* Populate `sscm_store` */
+    /* Populate `sscm_store` before cross-section checks so `sscm_rbo_pair` can read `St->payload_bytes` */
     St->L.G = G;
     St->L.n_tile_cols = S;
     St->L.ndense = ndense;
@@ -443,8 +366,7 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
     memcpy(St->L.tile_col_cuts, tile_col_cuts_all, sizeof(tile_col_cuts_all));
     memcpy(St->L.wm, wm_all, 64u);
     memcpy(St->L.wl, wl_all, 64u);
-    St->L.src_of_stored = ow->src_of_stored;
-    St->L.stored_of_src = ow->stored_of_src;
+    St->L.stored_of_src = NULL;
 
     St->n_rows = N;
     St->n_tile_rows = n_tile_rows;
@@ -455,16 +377,62 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
     St->max_tile_u = max_u;
     St->max_tile_row_nnz = max_tile_row_nnz;
     St->data = data_buf + SSCM_HEADER_BYTES;
-    St->tile_row_byte_off = ow->tile_row_byte_off;
-    St->cell_nnz = ow->cell_nnz;
-    St->cell_total = ow->cell_total;
-    St->gene_nnz_st = ow->gene_nnz_st;
-    St->row_of_stored = ow->row_of_stored;
-    St->stored_of_row = ow->stored_of_row;
+    St->aux = aux_buf;
+    St->stored_of_row_u32 = ow->stored_of_row_u32;
+    St->stored_of_row_i64 = ow->stored_of_row_i64;
+
+    if (St->sos_sec.mode == SSCM_SOS_RAW_I32 && G > 0) {
+        /* Zero-copy `RAW_I32`: `sec_ptr[4] + 16` is guaranteed 8-byte aligned! */
+        St->L.src_of_stored = (const int32_t *)(sec_ptr[4] + 16u);
+    } else if (sscm_env_lazy_sos() && G > 0) {
+        size_t sz = (size_t)G * sizeof(int32_t);
+        ow->src_of_stored = (int32_t *)malloc(sz);
+        if (!ow->src_of_stored) { rc = SSCM_ENOMEM; goto fail; }
+        ow->heap_bytes += sz;
+        sscm_sos_decode_range(St, G, 1, ow->src_of_stored);
+        St->L.src_of_stored = ow->src_of_stored;
+    } else {
+        St->L.src_of_stored = NULL;
+    }
+
+    if (fc) {
+        uint64_t sum_cnnz = 0ULL;
+        uint32_t obs_max_cnnz = 0u;
+        const int64_t B_span = (int64_t)1 << tr_shift;
+        for (int64_t r = 0; r < n_tile_rows; r++) {
+            uint32_t cn = sscm_cell_nnz_at(St, r);
+            int64_t rem = N - (r << tr_shift);
+            int64_t b_rows = rem < B_span ? rem : B_span;
+            if ((uint64_t)cn > (uint64_t)active_g * (uint64_t)b_rows) { rc = SSCM_ECORRUPT; goto fail; }
+            uint64_t b0, b1;
+            sscm_rbo_pair(St, r, &b0, &b1);
+            uint64_t rlen = b1 - b0;
+            if ((cn == 0u && rlen != 0ULL) || (cn > 0u && rlen == 0ULL)) { rc = SSCM_ECORRUPT; goto fail; }
+            uint64_t ex = sscm_pfor64_get(&St->cexc_pfor, r);
+            if (cn == 0u && ex != 0ULL) { rc = SSCM_ECORRUPT; goto fail; }
+            if (ex > (~0ULL) - (uint64_t)cn) { rc = SSCM_ECORRUPT; goto fail; }
+            if (cn > obs_max_cnnz) obs_max_cnnz = cn;
+            sum_cnnz += cn;
+        }
+        if (sum_cnnz != total_nnz || obs_max_cnnz != max_tile_row_nnz) {
+            rc = SSCM_ECORRUPT;
+            goto fail;
+        }
+        if ((ah.flags & SSCM_FLAG_GENE_NNZ_EXACT) != 0u) {
+            uint64_t sum_gnnz = 0ULL;
+            for (int32_t g = 0; g < G; g++) {
+                uint64_t gn = sscm_gene_nnz_st_at(St, g);
+                if (g >= (int32_t)active_g && gn != 0ULL) { rc = SSCM_ECORRUPT; goto fail; }
+                sum_gnnz += gn;
+            }
+            if (sum_gnnz != total_nnz) { rc = SSCM_ECORRUPT; goto fail; }
+        }
+    }
+
     return SSCM_OK;
 
 fail:
-    free(tmp_u32);
+    memset(St, 0, sizeof(*St));
     sscm_store_owned_free(ow);
     return rc;
 }
@@ -628,11 +596,15 @@ static void sscm_deep_val_item(void *vctx, int64_t g, sscm_scratch *sc) {
     int64_t r1 = r0 + L->RG < n_rec ? r0 + L->RG : n_rec;
     for (int64_t r = r0; r < r1; r++) {
         if (atomic_get32(&ctx->err)) return;
-        uint64_t b0 = St->tile_row_byte_off[r], b1 = St->tile_row_byte_off[r + 1];
-        if (St->cell_nnz[r] == 0u) {
-            if (b0 != b1 || St->cell_total[r] != 0ULL) goto bad;
+        uint64_t b0, b1;
+        sscm_rbo_pair(St, r, &b0, &b1);
+        uint32_t cnnz_r = sscm_cell_nnz_at(St, r);
+        uint64_t ctot_r = sscm_cell_total_at(St, r);
+        if (cnnz_r == 0u) {
+            if (b0 != b1 || ctot_r != 0ULL) goto bad;
             continue;
         }
+        if (b0 >= b1) goto bad;
         sscm_rec R;
         const uint8_t *buf = tr_shift ? sscm_rec_open_tr(St, r, ~0ULL, &R) : sscm_rec_open(St, r, &R);
         if (R.corrupt || R.tile_mask == 0ULL) goto bad;
@@ -665,7 +637,7 @@ static void sscm_deep_val_item(void *vctx, int64_t g, sscm_scratch *sc) {
             }
             row_nnz += m;
         }
-        if (row_nnz != St->cell_nnz[r] || row_tot != St->cell_total[r]) goto bad;
+        if (row_nnz != cnnz_r || row_tot != ctot_r) goto bad;
         if (sscm_job_stop_often(sc)) return;
         continue;
     bad:

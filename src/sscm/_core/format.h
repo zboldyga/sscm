@@ -56,14 +56,20 @@
 #define SSCM_FLAG_POS_MODE        0x01u
 #define SSCM_FLAG_GENE_NNZ_EXACT  0x02u
 #define SSCM_FLAG_HAS_ROW_ORDER   0x04u
-#define SSCM_FLAG_ROW_ORDER_U64   0x08u
-#define SSCM_FLAG_CELL_EXC_U64    0x10u
-#define SSCM_FLAG_GENE_NNZ_U64    0x20u
 #define SSCM_FLAG_ROW_TILES       0x40u
 #define SSCM_DATA_FLAG_MASK       0x41u
-#define SSCM_AUX_FLAG_MASK        0x7Fu
+#define SSCM_AUX_FLAG_MASK        0x47u
 #define SSCM_MAX_TILE_ROW_SHIFT   6u
 #define SSCM_MAX_TILE_ROWS        (1u << SSCM_MAX_TILE_ROW_SHIFT)
+
+/* Unified Succinct `SSCMAUX\x01` section modes (`aux_codec.h`) */
+#define SSCM_PFOR_CONST           0u
+#define SSCM_PFOR_U24             1u
+#define SSCM_PFOR_U64             2u
+
+#define SSCM_SOS_SEF64             0u
+#define SSCM_SOS_SEF64_DEAD_PACKED 1u
+#define SSCM_SOS_RAW_I32           2u
 
 /* Output element kinds (`to_csr`, `to_csc`, `to_dense`) */
 #define SSCM_OK_F64  0
@@ -120,6 +126,35 @@ typedef struct {
 } sscm_svec;
 
 typedef struct {
+    const uint8_t *hdr;           /* [16 * n_blk] block headers (`sec0 + 16`), or NULL when n_rows == 0 */
+    const uint8_t *bits;          /* bitstream (`sec0 + 16 + 16 * n_blk`, followed by >= 64B zero pad) */
+    uint64_t n_rows;              /* Np */
+    uint64_t total_bytes;         /* off[Np] == data.payload_bytes */
+    uint64_t bit_limit;           /* readable bit capacity of `bits` */
+} sscm_lfor64;
+
+typedef struct {
+    const uint8_t *hdr;           /* block headers (`sec + 32`), or NULL when CONST or empty */
+    const uint8_t *bits;          /* bitstream (`sec + bits_byte_off`, followed by >= 64B zero pad) */
+    uint64_t n_total;             /* logical length n */
+    uint64_t n_stored;            /* non-zero prefix length (0 <= n_stored <= n_total) */
+    uint64_t const_val;           /* v0 when mode == SSCM_PFOR_CONST */
+    uint64_t bit_limit;           /* readable bit capacity of `bits` */
+    uint8_t mode;                 /* SSCM_PFOR_{CONST=0, U24=1, U64=2} */
+} sscm_pfor64;
+
+typedef struct {
+    const uint8_t *base;          /* section 4 start (`sec4`), or NULL when G == 0 */
+    const uint8_t *sef_base;      /* bitstream start (`sec4 + 16 + 8 * (n_runs + 1)`) for modes 0 & 1 */
+    uint64_t run_bit_off[SSCM_MAX_TILE_COLS + 2]; /* [0..n_runs] bit offsets from sef_base */
+    uint64_t total_bits;          /* total bitstream bits from sef_base */
+    int32_t G;                    /* total columns */
+    uint8_t mode;                 /* SSCM_SOS_{SEF64=0, SEF64_DEAD_PACKED=1, RAW_I32=2} */
+    uint8_t n_runs;               /* 1..65 for mode 0; 0..64 for mode 1; 0 for mode 2 */
+    uint8_t dead_bw;              /* bw32(G - 1) for mode 1, else 0 */
+} sscm_sos_sec;
+
+typedef struct {
     int32_t G;
     int32_t n_tile_cols;          /* active Tile Columns (<= SSCM_MAX_TILE_COLS) */
     int32_t ndense;
@@ -133,8 +168,8 @@ typedef struct {
     int32_t tile_col_cuts[SSCM_MAX_TILE_COLS + 1];
     uint8_t wm[SSCM_MAX_TILE_COLS];
     uint8_t wl[SSCM_MAX_TILE_COLS];
-    const int32_t *src_of_stored; /* [G] stored col -> logical source col */
-    const int32_t *stored_of_src; /* [G] logical source col -> stored col */
+    const int32_t *src_of_stored; /* [G] stored col -> logical source col (NULL in Pure SEF mode) */
+    const int32_t *stored_of_src; /* [G] encoder-only logical source col -> stored col (NULL on open) */
 } sscm_layout;
 
 typedef struct {
@@ -145,15 +180,18 @@ typedef struct {
     uint64_t total_nnz;
     uint64_t payload_bytes;
     int64_t ng;                   /* ceil(n_tile_rows / RG) */
-    uint32_t max_tile_u;           /* max_{0 <= s < n_tile_cols} ((tile_col_cuts[s+1] - tile_col_cuts[s]) << L.tile_row_shift) */
+    uint32_t max_tile_u;          /* max_{0 <= s < n_tile_cols} ((tile_col_cuts[s+1] - tile_col_cuts[s]) << L.tile_row_shift) */
     uint32_t max_tile_row_nnz;    /* max_{0 <= tr < n_tile_rows} cell_nnz[tr] */
     const uint8_t *data;          /* points to record payload (64B after SSCMDAT header), followed by >= 64 zero bytes */
-    const uint64_t *tile_row_byte_off; /* [n_tile_rows + 1] */
-    const uint32_t *cell_nnz;     /* [n_tile_rows] per Tile Row record */
-    const uint64_t *cell_total;   /* [n_tile_rows] per Tile Row record */
-    const uint64_t *gene_nnz_st;  /* [G] per stored column */
-    const int64_t *row_of_stored; /* [N] stored row -> logical row, or NULL when identity */
-    const int64_t *stored_of_row; /* [N] logical row -> stored row, or NULL when identity */
+    const uint8_t *aux;           /* points to 64B SSCMAUX header, followed by payload + >= 64 zero bytes */
+    sscm_lfor64 rbo;              /* Section 0: succinct LFOR-64 tile_row_byte_off[0 .. n_tile_rows] */
+    sscm_pfor64 cnnz_pfor;        /* Section 1: succinct PFOR-64 cell_nnz[0 .. n_tile_rows) */
+    sscm_pfor64 cexc_pfor;        /* Section 2: succinct PFOR-64 cell_excess[0 .. n_tile_rows) */
+    sscm_pfor64 gnnz_pfor;        /* Section 3: succinct PFOR-64 gene_nnz_st[0 .. G) */
+    sscm_sos_sec sos_sec;         /* Section 4: succinct Tile-SEF-64 / RAW_I32 src_of_stored[0 .. G) */
+    sscm_pfor64 rord_pfor;        /* Section 5: succinct PFOR-64 row_of_stored[0 .. N) when L.has_row_order == 1 */
+    const uint32_t *stored_of_row_u32; /* [N] logical row -> stored row when L.has_row_order && N <= 0xFFFFFFFF */
+    const int64_t *stored_of_row_i64;  /* [N] logical row -> stored row when L.has_row_order && N > 0xFFFFFFFF */
 } sscm_store;
 
 /* Zero-preserving Layer-1 + post-axis scale view over a `sscm_store`:
@@ -257,9 +295,15 @@ static inline int64_t sscm_calc_n_tile_rows(int64_t n_rows, unsigned tile_row_sh
     return (n_rows > 0) ? (((n_rows - 1) >> tile_row_shift) + 1) : 0;
 }
 
+static inline int64_t sscm_stored_of_row_at(const sscm_store *S, int64_t lr) {
+    if (S->stored_of_row_u32) return (int64_t)S->stored_of_row_u32[lr];
+    if (S->stored_of_row_i64) return S->stored_of_row_i64[lr];
+    return lr;
+}
+
 static inline int64_t sscm_view_stored_row(const sscm_store *S, const sscm_view *V, int64_t ro) {
     if (V->st_rows) return V->st_rows[ro];
-    return S->stored_of_row ? S->stored_of_row[ro] : ro;
+    return sscm_stored_of_row_at(S, ro);
 }
 
 #endif /* SSCM_FORMAT_H */
