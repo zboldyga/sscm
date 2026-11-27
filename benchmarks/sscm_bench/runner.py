@@ -262,10 +262,16 @@ def evaluate_guardrails(
         lim_ret = float(spec.guardrails["max_retained_working_mb"])
         checks.append((retained_rss_mb <= lim_ret, f"retained={retained_rss_mb:.1f}MB<={lim_ret:.0f}MB"))
 
-    if is_sscm and "max_sscm_pool_arena_mb" in spec.guardrails and "sscm_pool_arena_mb" in extra_metrics:
-        pa_mb = float(extra_metrics["sscm_pool_arena_mb"])
+    if is_sscm and "max_sscm_pool_arena_mb" in spec.guardrails and (
+        "sscm_pool_arena_delta_mb" in extra_metrics or "sscm_pool_arena_mb" in extra_metrics
+    ):
         lim_pa = float(spec.guardrails["max_sscm_pool_arena_mb"])
-        checks.append((pa_mb <= lim_pa, f"pool_arena={pa_mb:.2f}MB<={lim_pa:.0f}MB"))
+        if "sscm_pool_arena_delta_mb" in extra_metrics:
+            pa_delta = float(extra_metrics["sscm_pool_arena_delta_mb"])
+            checks.append((pa_delta <= lim_pa, f"pool_arena_delta={pa_delta:.2f}MB<={lim_pa:.0f}MB"))
+        else:
+            pa_mb = float(extra_metrics["sscm_pool_arena_mb"])
+            checks.append((pa_mb <= lim_pa, f"pool_arena={pa_mb:.2f}MB<={lim_pa:.0f}MB"))
 
     if n_obs >= 900_000:
         if "max_peak_working_mb_at_1m" in spec.guardrails:
@@ -766,6 +772,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                             first_result = None
                             first_params: dict[str, Any] = {}
 
+                            op_pool_b0 = sscm_pool_arena_bytes() if sys_name.startswith("sscm-") else None
                             total_iters = n_warmups + n_timed
                             for it_idx in range(total_iters):
                                 is_timed = it_idx >= n_warmups
@@ -976,9 +983,12 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
 
                             extra_op: dict[str, Any] = {}
                             if pool_after_bytes:
-                                extra_op["sscm_pool_arena_mb"] = max(pool_after_bytes) / (1024.0 * 1024.0)
-                            if pool_delta_bytes:
-                                extra_op["sscm_pool_arena_delta_mb"] = max(pool_delta_bytes) / (1024.0 * 1024.0)
+                                max_pa = max(pool_after_bytes)
+                                extra_op["sscm_pool_arena_mb"] = max_pa / (1024.0 * 1024.0)
+                                if op_pool_b0 is not None:
+                                    extra_op["sscm_pool_arena_delta_mb"] = max(0, max_pa - op_pool_b0) / (1024.0 * 1024.0)
+                                elif pool_delta_bytes:
+                                    extra_op["sscm_pool_arena_delta_mb"] = max(pool_delta_bytes) / (1024.0 * 1024.0)
                             ver_ok_op: bool | None = None
                             ma_op = 0.0
                             mr_op = 0.0

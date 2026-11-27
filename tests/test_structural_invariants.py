@@ -33,7 +33,7 @@ import scipy.sparse as sp
 import sscm
 from sscm import CorruptFormatError
 from sscm._lib import M
-from sscm._plan import _TR_SPLIT_NNZ_FLOOR, choose_tile_rows, plan_layout
+from sscm._plan import choose_tile_rows, plan_layout
 from sscm.torch import _cpu_pack_tokens
 from .conformance.ref_decoder import (
     CorruptFormatError as RefCorruptError,
@@ -507,6 +507,8 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(verify_chec
 
 def test_planner_ultrasparse_wide_vs_dense_geometry_invariants() -> None:
     """Verify ultra-sparse wide matrices choose `tile_rows > 1` AND cap `n_tile_cols` above `_TR_SPLIT_NNZ_FLOOR`."""
+    from sscm._plan import _TR_SPLIT_NNZ_FLOOR
+
     rng = np.random.default_rng(77)
 
     # 1. Ultra-sparse wide (`N = 32,768, G = 65,536, ~4 nnz/row`): models subcellular spatial / scCUT&Tag
