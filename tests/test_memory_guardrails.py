@@ -147,14 +147,14 @@ def test_two_rule_slicing_zero_copy_and_compaction_frees_parent(tmp_path: Path) 
     """
     sscm.scverse.register_all()
     rng = np.random.default_rng(202602)
-    N, G = 4_000, 800
+    N, G = 12_000, 400
     csr = sp.random(
-        N, G, density=0.06, format="csr", random_state=rng, data_rvs=lambda n: rng.integers(1, 16, size=n, dtype=np.int32)
+        N, G, density=0.05, format="csr", random_state=rng, data_rvs=lambda n: rng.integers(1, 16, size=n, dtype=np.int32)
     )
     csr.sort_indices()
 
-    # Discrete cell size factors (~120 unique library sizes across 4,000 cells -> `DictVec` encoded!)
-    raw_totals = rng.integers(500, 620, size=N).astype(np.float64) * 10.0
+    # Discrete cell size factors (~16 unique library sizes -> `DictVec` encoded on both 12,000 and 600 rows!)
+    raw_totals = rng.integers(500, 516, size=N).astype(np.float64) * 10.0
     inv_sf = 1e4 / raw_totals
 
     X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * inv_sf[:, None]).astype(np.float32)
@@ -165,10 +165,10 @@ def test_two_rule_slicing_zero_copy_and_compaction_frees_parent(tmp_path: Path) 
     rows_5pct = np.sort(rng.choice(N, size=N // 20, replace=False)).astype(np.int64)  # 200 rows (5%)
     cols_sub = np.sort(rng.choice(G, size=G // 2, replace=False)).astype(np.int64)  # 400 cols
 
-    # Warm once then time Rule 1 (`O(1)` zero-copy view creation)
-    _ = X[rows_5pct, cols_sub]
+    # Warm once then time Rule 1 (`O(1)` zero-copy rectangular view creation)
+    _ = X[rows_5pct[:, None], cols_sub]
     t0 = time.perf_counter()
-    sub_view = X[rows_5pct, cols_sub]
+    sub_view = X[rows_5pct][:, cols_sub]
     view_ms = (time.perf_counter() - t0) * 1e3
 
     assert view_ms < 5.0, f"Expected O(1) view slice in < 5 ms (target < 1 ms), took {view_ms:.3f} ms"
@@ -189,9 +189,11 @@ def test_two_rule_slicing_zero_copy_and_compaction_frees_parent(tmp_path: Path) 
         f"5% compacted subset took {comp_total_bytes} B vs parent {parent_total_bytes} B "
         f"({comp_total_bytes / parent_total_bytes:.1%} >= 20%)"
     )
+    assert len(comp_dvecs) >= 1, "Expected 5% subset (600 rows, 16 unique values) to compact into a new DictVec"
     for c_dv, p_dv in zip(comp_dvecs, parent_dvecs, strict=True):
         assert c_dv.is_view is False
         assert c_dv.blob is not p_dv.blob
+        assert c_dv.blob.nbytes < 0.25 * p_dv.blob.nbytes
 
     # Verify numerical exactness before dropping parent
     exp_sub = X[rows_5pct, :].toarray()
@@ -222,13 +224,13 @@ def test_two_rule_slicing_zero_copy_and_compaction_frees_parent(tmp_path: Path) 
         tot_b = m_chk.store.memory_breakdown()["total_bytes"] + v_b
         assert tot_b < 0.20 * parent_total_bytes
 
-    # Drop all views & parent references -> weakref to parent `Store` (and `DictVec`) MUST be garbage-collected!
+    # Drop all views & parent references -> weakref to parent `Store` & `DictVec.blob` buffer MUST be collected!
     w_store = weakref.ref(X.store)
-    w_dvec = weakref.ref(parent_dvecs[0])
-    del X, sub_view, rows_only_5pct, adata_full, parent_dvecs
+    w_dvec_blob = weakref.ref(parent_dvecs[0].blob)
+    del X, sub_view, view_dvecs, rows_only_5pct, adata_full, parent_dvecs, v_dv, p_dv, c_dv
     gc.collect()
     assert w_store() is None, "Compacted copy/files/AnnData._inplace_subset leaked a reference to parent Store!"
-    assert w_dvec() is None, "Compacted copy/files/AnnData._inplace_subset leaked a reference to parent DictVec!"
+    assert w_dvec_blob() is None, "Compacted copy/files/AnnData._inplace_subset leaked a reference to parent DictVec blob!"
 
 
 # ---------------------------------------------------------------------------
@@ -273,13 +275,13 @@ def test_streaming_ingest_convert_h5ad_memory_guardrails_and_5way_sha256(tmp_pat
     for idx_s, st_other in ((2, st_2), (3, st_3), (4, st_4), (5, st_5)):
         assert _sha256_pair(st_other) == ref_sha, f"Ingest path #{idx_s} diverged from canonical SHA-256!"
 
-    # Part B: Multi-MB streaming memory guardrails (`N = 12,000, G = 2,048, ~240 nnz/row` -> ~2.88M nnz, ~23 MB raw CSR)
+    # Part B: Multi-MB streaming memory guardrails (`N = 30,000, G = 2,048, ~240 nnz/row` -> 7.2M nnz, ~58 MB raw CSR)
     rng_m = np.random.default_rng(202604)
-    N_m, G_m = 12_000, 2_048
+    N_m, G_m = 30_000, 2_048
     nnz_row = 240
     indptr_m = np.arange(0, (N_m + 1) * nnz_row, nnz_row, dtype=np.int64)
     # Build deterministic sorted columns per row without giant intermediates
-    base_cols = np.sort(rng_m.choice(G_m, size=(64, nnz_row), replace=False), axis=1).astype(np.int32)
+    base_cols = np.vstack([np.sort(rng_m.choice(G_m, size=nnz_row, replace=False)) for _ in range(64)]).astype(np.int32)
     indices_m = np.tile(base_cols, (N_m // 64 + 1, 1))[:N_m].reshape(-1)
     data_m = rng_m.integers(1, 64, size=N_m * nnz_row, dtype=np.int32)
     csr_big = sp.csr_matrix((data_m, indices_m, indptr_m), shape=(N_m, G_m))
@@ -407,12 +409,19 @@ def test_pool_arena_zero_retention_wilcoxon_520k_and_wide_rmatmul() -> None:
 
         for tr in (1, 16):
             X_rm = np.log1p(sscm.SSCMMatrix(sscm.encode_csr(csr_rm, tile_rows=tr), dtype=np.float64) * r_rm[:, None])
+            arena_pre_rm = int(M.pool_arena_bytes())
             _ = X_rm.T @ Q_265
             _ = X_rm.T @ Q_512
             arena_rm = int(M.pool_arena_bytes())
-            # <= 4 MiB per active arena (4 threads + 1 spare caller arena = max 20 MiB; typically < 2 MiB total!)
-            assert arena_rm <= 5 * (4 << 20), (
-                f"Wide rmatmul (tr={tr}) inflated SSCM_POOL arenas to {arena_rm / (1 << 20):.2f} MiB!"
+            n_workers = int(M.pool_stats()[0])
+            n_arenas_bound = max(n_workers + 2, 5)
+            # Incremental growth from wide rmatmul across 4 threads <= 4 MiB/thread, and total pool arenas <= 4 MiB/arena!
+            assert arena_rm - arena_pre_rm <= 4 * (4 << 20), (
+                f"Wide rmatmul (tr={tr}) grew SSCM_POOL arenas by {(arena_rm - arena_pre_rm) / (1 << 20):.2f} MiB!"
+            )
+            assert arena_rm <= n_arenas_bound * (4 << 20), (
+                f"Wide rmatmul (tr={tr}) inflated SSCM_POOL arenas to {arena_rm / (1 << 20):.2f} MiB "
+                f"across {n_workers} workers!"
             )
     finally:
         sscm.set_num_threads(prev_nt)

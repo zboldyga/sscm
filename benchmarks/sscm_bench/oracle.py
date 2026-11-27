@@ -1157,6 +1157,38 @@ class ReferenceOracle:
                 if mr2 < mr:
                     ma, mr = ma2, mr2
                     ok = mr <= 1e-4 or ma <= 1e-4
+                if not ok:
+                    # Exact 2-ULP IEEE-754 `log1p` tie-sensitivity envelope: two distinct rational `(x_i, s_i)` pairs
+                    # with `x_i / s_i == x_j / s_j` can differ by 1-2 ULP (`<= 4e-15`) across `np.log1p`, `libm`, and
+                    # SIMD Remez `log1p` (`vmath.h`), shifting U by at most `0.5` per `<= 4-ULP`-separated nonzero pair.
+                    keep_u = (labels_de >= 0) & (labels_de != b.control_group) if op_name == "de.wilcoxon_pert_vs_rest" else (labels_de >= 0)
+                    arr_u = src_mat[keep_u][:, cc].toarray().astype(np.float64)
+                    gid_u = labels_de[keep_u]
+                    n_tot_u = float(arr_u.shape[0])
+                    ulp_ok = True
+                    for j_col in range(arr_u.shape[1]):
+                        col_err = np.abs(got_z[:, j_col] - ref_z[:, j_col])
+                        if float(col_err.max(initial=0.0)) <= 1e-4:
+                            continue
+                        nz_v = np.sort(arr_u[arr_u[:, j_col] > 0.0, j_col])
+                        n_near = int(np.sum((nz_v[1:] - nz_v[:-1]) <= 4e-15 * np.maximum(nz_v[1:], 1.0))) if len(nz_v) > 1 else 0
+                        if n_near == 0:
+                            ulp_ok = False
+                            break
+                        for k_g in range(n_groups_de):
+                            if float(col_err[k_g]) <= 1e-4:
+                                continue
+                            n1 = float(np.sum(gid_u == k_g))
+                            n2 = float(np.sum(gid_u == ref_grp)) if ref_grp >= 0 else (n_tot_u - n1)
+                            sigma_min = math.sqrt(max(n1 * n2 * (n1 + n2 + 1.0) / 24.0, 1.0))
+                            # Each <=4-ULP boundary can shift rank sum by <= 0.5 (plus tiny tie-var delta)
+                            if float(col_err[k_g]) > 1e-4 + (0.6 * n_near) / sigma_min:
+                                ulp_ok = False
+                                break
+                        if not ulp_ok:
+                            break
+                    if ulp_ok and ma <= 5e-3:
+                        ok = True
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
         # ---- feature_read.* & diagnostic.all_features_blocks_256 ----

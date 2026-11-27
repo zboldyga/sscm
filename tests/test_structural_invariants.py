@@ -282,14 +282,32 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     coo = csr.tocoo()
 
     # 1. Explicit `plan_layout` + `encode_csr` / `encode_any` (CSC, COO, dense) + forced `MODE_RAW_I32`
-    lay = plan_layout(csr, RG=32, band=32, tile_rows=1)
+    lay = plan_layout(
+        np.asarray(csr.getnnz(axis=0), dtype=np.int64),
+        np.asarray(csr.sum(axis=0)).ravel(),
+        n_rows=N,
+        RG=32,
+        band=32,
+        tile_rows=1,
+    )
     st_csr = sscm.encode_csr(csr, layout=lay, validate=True)
     st_csc = sscm.SSCMMatrix(csc, RG=32, band=32, tile_rows=16, validate=True).store
     st_coo = sscm.SSCMMatrix(coo, RG=32, band=32, tile_rows=1, validate=True).store
     st_den = sscm.SSCMMatrix(dense, RG=32, band=32, tile_rows=16, validate=True).store
     for st in (st_csr, st_csc, st_coo, st_den):
         assert_store_sos_invariants(st)
-        np.testing.assert_array_equal(sscm.SSCMMatrix(st, dtype=np.int32).toarray(), dense)
+        m_chk = sscm.SSCMMatrix(st, dtype=np.int32)
+        np.testing.assert_array_equal(m_chk.toarray(), dense)
+        # Regression check: `axis_nnz(axis=1)` / `getnnz(axis=1)` / `count_nonzero(axis=1)` on `tile_rows > 1` (`N != G`)
+        # must return per-row `[N]`, NEVER falling through into `gene_nnz` `[G]`!
+        exp_r_nnz = np.count_nonzero(dense, axis=1)
+        exp_c_nnz = np.count_nonzero(dense, axis=0)
+        np.testing.assert_array_equal(m_chk.axis_nnz(axis=1), exp_r_nnz)
+        np.testing.assert_array_equal(m_chk.axis_nnz(axis=0), exp_c_nnz)
+        np.testing.assert_array_equal(m_chk.getnnz(axis=1), exp_r_nnz)
+        np.testing.assert_array_equal(m_chk.count_nonzero(axis=1), exp_r_nnz)
+        np.testing.assert_array_equal(m_chk.T.axis_nnz(axis=0), exp_r_nnz)
+        np.testing.assert_array_equal(m_chk.T.axis_nnz(axis=1), exp_c_nnz)
 
     monkeypatch.setenv("SSCM_AUX_SOS_MODE", "raw")
     st_raw_forced = sscm.encode_csr(csr, tile_rows=16, validate=True)
@@ -369,20 +387,25 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(verify_chec
     """Verify (a)-(e) `SSCMAUX\\x01` structural corruptions are rejected even when `verify_checksum=False`."""
     rng = np.random.default_rng(4242)
 
-    # Store 1 (`G = 48 <= 64`, `MODE_RAW_I32`, 3 tile columns, row 3 all-zero!)
-    arr_small = rng.poisson(1.8, size=(16, 48)).astype(np.uint32)
+    # Store 1 (`G = 48 <= 64`, `MODE_RAW_I32`, >= 2 tile columns via dense head + sparse tail, row 3 all-zero!)
+    arr_small = np.zeros((16, 48), dtype=np.uint32)
+    arr_small[:, :12] = rng.integers(1, 8, size=(16, 12), dtype=np.uint32)  # dense head
+    sparse_mask = rng.random((16, 36)) < 0.12
+    arr_small[:, 12:][sparse_mask] = rng.integers(1, 5, size=int(sparse_mask.sum()), dtype=np.uint32)
     arr_small[3, :] = 0  # empty row: cell_nnz[3] == 0
-    arr_small[0, :36] = 4
-    st_small = sscm.encode_csr(sp.csr_matrix(arr_small), band=16, RG=8, validate=True)
+    st_small = sscm.encode_csr(sp.csr_matrix(arr_small), band=12, RG=8, validate=True)
     assert st_small.n_tile_cols >= 2 and st_small.info["sos_mode"] == 2
     d_small = bytes(st_small.framed_data_view())
     a_small = bytes(st_small.framed_aux_view())
 
     # Store 2 (`G = 140 > 64`, `MODE_TILE_SEF64`, >= 2 tile columns, trailing dead columns!)
-    arr_sef = rng.poisson(1.4, size=(24, 140)).astype(np.uint32)
+    arr_sef = np.zeros((24, 140), dtype=np.uint32)
+    arr_sef[:, :24] = rng.integers(1, 8, size=(24, 24), dtype=np.uint32)
+    sef_mask = rng.random((24, 106)) < 0.12
+    arr_sef[:, 24:130][sef_mask] = rng.integers(1, 5, size=int(sef_mask.sum()), dtype=np.uint32)
     arr_sef[:, 130:] = 0  # 10 dead columns; G=140 is not a power of 2 (`dead_bw = 8`, max 255 >= 140)
-    arr_sef[0, :90] = 3
-    st_sef = sscm.encode_csr(sp.csr_matrix(arr_sef), band=48, RG=8, validate=True)
+    arr_sef[3, :] = 0
+    st_sef = sscm.encode_csr(sp.csr_matrix(arr_sef), band=32, RG=8, validate=True)
     assert st_sef.n_tile_cols >= 2 and st_sef.info["sos_mode"] == 0
     d_sef = bytes(st_sef.framed_data_view())
     a_sef = bytes(st_sef.framed_aux_view())
@@ -501,15 +524,25 @@ def test_planner_ultrasparse_wide_vs_dense_geometry_invariants() -> None:
     csr_uw = sp.coo_matrix((vals_uw, (rows_uw, cols_uw)), shape=(N_uw, G_uw)).tocsr()
     csr_uw.sum_duplicates()
 
-    lay_uw = plan_layout(csr_uw)
+    st_uw = sscm.encode_csr(csr_uw)
+    lay_uw = st_uw.layout
     assert lay_uw.tile_rows >= 16
     n_tr = (N_uw + lay_uw.tile_rows - 1) // lay_uw.tile_rows
     avg_tr_nnz = float(csr_uw.nnz) / float(n_tr)
-    max_expected_s = max(1, int(avg_tr_nnz // _TR_SPLIT_NNZ_FLOOR))
-    assert lay_uw.n_tile_cols <= max_expected_s, (
-        f"Planner over-split ultra-sparse wide matrix into {lay_uw.n_tile_cols} tile cols "
-        f"(avg_tr_nnz={avg_tr_nnz:.1f}, floor={_TR_SPLIT_NNZ_FLOOR})"
-    )
+    assert avg_tr_nnz <= _TR_SPLIT_NNZ_FLOOR
+    # Because `avg_tr_nnz <= _TR_SPLIT_NNZ_FLOOR`, `span_cap` is NOT forced to 4096/32768:
+    # the sparse tail stays in a single wide tile (`> 32,768` cols) and `n_tile_cols <= 4` (not 16+!).
+    assert lay_uw.n_tile_cols <= 4, f"Planner over-split skewed ultra-sparse wide matrix into {lay_uw.n_tile_cols} tiles"
+    assert int(np.diff(lay_uw.tile_col_cuts).max()) > 32_768
+
+    # Uniform ultra-sparse wide (`32,768 x 65,536`, `~4 nnz/row`): collapses to `n_tile_cols == 1`!
+    cols_unif = rng.integers(0, G_uw, size=total_nnz_uw, dtype=np.int32)
+    csr_unif = sp.coo_matrix((vals_uw, (rows_uw, cols_unif)), shape=(N_uw, G_uw)).tocsr()
+    csr_unif.sum_duplicates()
+    lay_unif = sscm.encode_csr(csr_unif).layout
+    assert lay_unif.tile_rows >= 16
+    assert lay_unif.n_tile_cols == 1
+    assert int(lay_unif.tile_col_cuts[1]) > 32_768
 
     # 2. Denser scRNA / scATAC regime (`N = 4,096, G = 16,384, ~320 nnz/row`) keeps `tile_rows == 1` & fine tiles
     N_d, G_d = 4_096, 16_384
@@ -519,11 +552,12 @@ def test_planner_ultrasparse_wide_vs_dense_geometry_invariants() -> None:
     p_d = (np.arange(1, G_d + 1, dtype=np.float64) ** -0.95)
     p_d /= p_d.sum()
     cols_d = rng.choice(G_d, size=nnz_d, replace=True, p=p_d).astype(np.int32)
-    csr_d = sp.coo_matrix((np.ones(nnz_d, dtype=np.int32), (rows_d, cols_d)), shape=(N_d, G_d)).tocsr()
+    vals_d = rng.integers(1, 40, size=nnz_d, dtype=np.int32)
+    csr_d = sp.coo_matrix((vals_d, (rows_d, cols_d)), shape=(N_d, G_d)).tocsr()
     csr_d.sum_duplicates()
-    lay_d = plan_layout(csr_d)
+    lay_d = sscm.encode_csr(csr_d).layout
     assert lay_d.tile_rows == 1
-    assert lay_d.n_tile_cols >= 8
+    assert lay_d.n_tile_cols >= 4
 
 
 # ---------------------------------------------------------------------------

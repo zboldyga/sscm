@@ -127,7 +127,7 @@ class SSCMStatsMixin:
                 if base_ax == 1 and (base._store.tile_rows == 1 or "row_nnz_stored" in base._store.__dict__):
                     cn = base._store.cell_nnz if base._row_idx is None else base._store.cell_nnz[base._row_idx]
                     return cn.astype(np.int64)
-                if base._row_idx is None and base._store.gene_nnz_exact:
+                if base_ax == 0 and base._row_idx is None and base._store.gene_nnz_exact:
                     return base._store.gene_nnz.astype(np.int64)
             cv = base._core_view()
             nz_only = base._pipe.eval_mode != M.EVAL_RAW
