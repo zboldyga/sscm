@@ -42,6 +42,7 @@ class OperationSpec:
     secondary_tier: TierName | None = None
     needs_perturbations: bool = False
     needs_donor_celltype: bool = False
+    needs_paired_modality: bool = False
     gpu_only: bool = False
     skip_on_atac: bool = False
     supports_cold: bool = False
@@ -114,6 +115,19 @@ _SPECS: tuple[OperationSpec, ...] = (
         description="500 set batches (16 random perturbations + control pool, normalized 2,000 HVGs; screen datasets).",
         needs_perturbations=True,
         is_stream=True,
+    ),
+    OperationSpec(
+        name="batch.paired_multimodal",
+        tier="A",
+        description=(
+            "1 shuffled epoch of 256-row synchronized batches across paired modalities "
+            "(primary normalized HVGs + companion modality normalized features, e.g. RNA+ATAC / RNA+ADT / Velocity; "
+            "pair-randomness rho <= 1.05)."
+        ),
+        needs_paired_modality=True,
+        supports_cold=True,
+        is_stream=True,
+        guardrails={"max_pair_rho": 1.05},
     ),
     # ------------------------------------------------------------------ subset.* (Tier A & C)
     OperationSpec(
@@ -302,10 +316,9 @@ _SPECS: tuple[OperationSpec, ...] = (
     ),
     OperationSpec(
         name="stats.grouped_pseudobulk_sum",
-        tier="C",
+        tier="B",
         description="Grouped exact raw count sums across donor x cell-type groups (~200-1,000 groups) for pseudobulk DE.",
         needs_donor_celltype=True,
-        guardrails={"max_ratio_to_best": 2.0},
     ),
     OperationSpec(
         name="stats.grouped_markers_64",
@@ -352,6 +365,22 @@ _SPECS: tuple[OperationSpec, ...] = (
         description="512 pathway/gene-set scores minus matched expression-bin controls via sparse N @ W_512.",
     ),
     OperationSpec(
+        name="linalg.feature_rollup_sparse",
+        tier="B",
+        description=(
+            "Sparse column-space feature aggregation X_raw @ M_rollup -> sparse CSR [N, G_out] "
+            "(scATAC Gene Activity peaks->genes, Long-read isoforms->genes, 16S ASVs->taxa, scCNV window re-binning)."
+        ),
+    ),
+    OperationSpec(
+        name="linalg.spatial_morans_i",
+        tier="B",
+        description=(
+            "Spatial/kNN neighborhood graph aggregation W_graph @ X_norm + all-feature Moran's I autocorrelation "
+            "(spatial transcriptomics SVG/niche smoothing and RNA velocity moment aggregation)."
+        ),
+    ),
+    OperationSpec(
         name="linalg.spmm_left_hvg_64",
         tier="C",
         description="Variable-feature left dense product N_hvg.T @ U (K=64) on normalized 2,000 HVGs.",
@@ -382,6 +411,31 @@ _SPECS: tuple[OperationSpec, ...] = (
             "(verifying principal subspace cosine >= 0.999)."
         ),
         guardrails={"min_subspace_cosine": 0.999},
+    ),
+    OperationSpec(
+        name="transforms.tfidf_lsi_wide_50",
+        tier="B",
+        description=(
+            "50-component zero-centered TF-IDF LSI/SVD via iterative randomized SVD over wide variable features "
+            "(up to 25,000 peaks/features, matching real scATAC/Multiome LSI; subspace cosine >= 0.999)."
+        ),
+        guardrails={"min_subspace_cosine": 0.999},
+    ),
+    OperationSpec(
+        name="transforms.clr_cell_spmm_64",
+        tier="B",
+        description=(
+            "Per-cell Centered Log-Ratio (Seurat margin=1) right dense product log1p(X * inv_g_row) @ W (K=64): "
+            "0-byte lazy ROWMUL+LOG1P (LUT16) in SSCM/BPCells vs materialized float32 CLR CSR/CSC (CITE-seq / 16S)."
+        ),
+    ),
+    OperationSpec(
+        name="transforms.clr_feature_spmm_64",
+        tier="B",
+        description=(
+            "Per-feature Centered Log-Ratio (Seurat margin=2 / muon default) right dense product log1p(X * inv_g_col) @ W (K=64): "
+            "0-byte lazy COLMUL+LOG1P (inline) in SSCM/BPCells vs materialized float32 CLR CSR/CSC (CITE-seq / 16S)."
+        ),
     ),
     OperationSpec(
         name="transforms.control_subtract_pert_means",
@@ -534,6 +588,7 @@ def filter_operations(
     include_gpu: bool = True,
     has_perturbations: bool | None = None,
     has_donor_celltype: bool | None = None,
+    has_paired_modality: bool | None = None,
     modality: str | None = None,
 ) -> list[OperationSpec]:
     """Filter canonical `OperationSpec` entries by tier names, glob patterns, and dataset capabilities."""
@@ -574,6 +629,8 @@ def filter_operations(
         if has_perturbations is False and spec.needs_perturbations:
             continue
         if has_donor_celltype is False and spec.needs_donor_celltype:
+            continue
+        if has_paired_modality is False and spec.needs_paired_modality:
             continue
         if is_atac and spec.skip_on_atac:
             continue

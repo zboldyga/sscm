@@ -313,6 +313,16 @@ op_matmul <- function(a) {
     y <- run_right_spmm(V, W)
     return(list(path = "native:t(log1p_tfidf(X)) %*% W", threads = st$T, res = list(y = y)))
   }
+  if (identical(mode, "clr_cell")) {
+    V <- sub_genes(log1p_slow(multiply_cols(st$m, as.numeric(a$inv_g))), a$genes)
+    y <- run_right_spmm(V, W)
+    return(list(path = "native:t(log1p_slow(multiply_cols(X, inv_g_row))) %*% W", threads = st$T, res = list(y = y)))
+  }
+  if (identical(mode, "clr_feature")) {
+    V <- sub_genes(log1p_slow(multiply_rows(st$m, as.numeric(a$inv_g))), a$genes)
+    y <- run_right_spmm(V, W)
+    return(list(path = "native:t(log1p_slow(multiply_rows(X, inv_g_col))) %*% W", threads = st$T, res = list(y = y)))
+  }
   if (identical(mode, "center")) {
     mu <- as.numeric(a$mu)
     y_nat <- tryCatch({
@@ -596,6 +606,23 @@ op_group_ranks <- function(a) {
   list(path = "generic-R:ranks(gene_blocks)", threads = 1L, partial = partial, res = list(u = U, z = Z, done_genes = done_genes))
 }
 
+op_svds_wide <- function(a) {
+  V <- sub_genes(tfidf_view(a$idf), a$genes)
+  k <- as.integer(a$k)
+  mu <- matrix_stats(V, row_stats = "mean", threads = st$T)$row_stats["mean", ]
+  Vc <- BPCells::add_rows(V, -mu)
+  sv <- BPCells::svds(Vc, k = k, threads = st$T)
+  # V is features x cells, so sv$u is features x k (loadings) and sv$v is cells x k
+  scores <- sweep(sv$v, 2, sv$d, "*")
+  comps <- t(sv$u)
+  var_v <- (sv$d^2) / max(n_cells() - 1.0, 1.0)
+  list(
+    path = "native:BPCells::svds(add_rows(tfidf_wide, -mu), threads)",
+    threads = st$T,
+    res = list(scores = scores, comps = comps, svals = sv$d, var = var_v)
+  )
+}
+
 OPS <- list(
   write = op_write,
   open = op_open,
@@ -606,6 +633,7 @@ OPS <- list(
   matmul = op_matmul,
   rmatmul = op_rmatmul,
   gram = op_gram,
+  svds_wide = op_svds_wide,
   read_rows = op_read_rows,
   read_cols = op_read_cols,
   batches = op_batches,
@@ -639,6 +667,14 @@ fetch_outputs <- function(op, a, res_env) {
   if (op == "matmul") return(list(y = wr_bin("y", r$y)))
   if (op == "rmatmul") return(list(z = wr_bin("z", r$z)))
   if (op == "gram") return(list(g = wr_bin("g", r$g), col_sum = wr_bin("col_sum", r$col_sum)))
+  if (op == "svds_wide") {
+    return(list(
+      scores = wr_bin("scores", r$scores),
+      comps = wr_bin("comps", r$comps),
+      svals = wr_bin("svals", r$svals),
+      var = wr_bin("var", r$var)
+    ))
+  }
   if (op == "read_rows") {
     dgc <- r$dgc
     return(list(

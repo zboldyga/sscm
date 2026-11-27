@@ -111,7 +111,7 @@ def _build_op_params(
     params: dict[str, Any] = {"seed": rep_seed}
     N = bundle.n_obs
 
-    if op_name == "batch.epoch_hvg_256":
+    if op_name in ("batch.epoch_hvg_256", "batch.paired_multimodal"):
         params["batches"] = draw_epoch_batches(N, 256, rep_seed)
     elif op_name == "batch.epoch_all_4096":
         params["batches"] = draw_epoch_batches(N, 4096, rep_seed)
@@ -375,6 +375,7 @@ def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
                 include_gpu=True,
                 has_perturbations=bundle.has_perturbations,
                 has_donor_celltype=bundle.has_donor_celltype,
+                has_paired_modality=bundle.has_paired_modality,
                 modality=bundle.modality,
             )
             exec_ops = [op for op in all_matching_ops if (not op.gpu_only or eff_gpu)]

@@ -39,6 +39,9 @@ class DatasetBundle:
     donor_celltype: np.ndarray  # int32[N] (-1 if no donor_celltype)
     pathway_W: sp.csc_matrix  # float64[G, n_pathways]
     _transform_stats_cache: dict[str, np.ndarray] | None = None
+    _rollup_cache: sp.csc_matrix | None = None
+    _spatial_graph_cache: sp.csr_matrix | None = None
+    _mod2_sf_cache: np.ndarray | None = None
 
     @property
     def name(self) -> str:
@@ -67,6 +70,183 @@ class DatasetBundle:
     @property
     def has_donor_celltype(self) -> bool:
         return bool(self.meta.get("has_donor_celltype", False))
+
+    @property
+    def has_paired_modality(self) -> bool:
+        return (self.root / "X_mod2.indptr.npy").is_file()
+
+    @property
+    def n_vars_mod2(self) -> int:
+        if "n_vars_mod2" in self.meta:
+            return int(self.meta["n_vars_mod2"])
+        if not self.has_paired_modality:
+            return 0
+        m2 = self.load_mod2_csr(mmap=True)
+        return int(m2.shape[1])
+
+    @property
+    def nnz_mod2(self) -> int:
+        if "nnz_mod2" in self.meta:
+            return int(self.meta["nnz_mod2"])
+        if not self.has_paired_modality:
+            return 0
+        ip = np.load(self.root / "X_mod2.indptr.npy", mmap_mode="r")
+        val = int(ip[-1])
+        del ip
+        return val
+
+    @property
+    def mod2_size_factors(self) -> np.ndarray:
+        if self._mod2_sf_cache is not None:
+            return self._mod2_sf_cache
+        sf_path = self.root / "mod2_size_factors.npy"
+        if sf_path.is_file():
+            self._mod2_sf_cache = np.load(sf_path).astype(np.float64, copy=False)
+        else:
+            m2 = self.load_mod2_csr(mmap=False)
+            self._mod2_sf_cache = np.asarray(m2.sum(axis=1)).reshape(-1).astype(np.float64)
+        return self._mod2_sf_cache
+
+    def load_mod2_csr(self, *, mmap: bool = False) -> sp.csr_matrix:
+        use_mmap = mmap and (os.name != "nt" or self.nnz_mod2 >= 50_000_000)
+        mode = "r" if use_mmap else None
+        indptr = np.asarray(np.load(self.root / "X_mod2.indptr.npy", mmap_mode=mode), dtype=np.int64)
+        indices = np.load(self.root / "X_mod2.indices.npy", mmap_mode=mode)
+        data = np.load(self.root / "X_mod2.data.npy", mmap_mode=mode)
+        if use_mmap:
+            indices = np.asarray(indices)
+            data = np.asarray(data)
+        elif data.dtype.kind == "f":
+            max_v = float(data.max()) if len(data) > 0 else 0.0
+            data = np.rint(data).astype(np.int32 if max_v <= 0x7FFFFFFF else np.int64)
+        n_vars2 = int(self.meta.get("n_vars_mod2", int(indices.max(initial=-1)) + 1))
+        csr = sp.csr_matrix((data, indices, indptr), shape=(self.n_obs, n_vars2))
+        csr.sort_indices()
+        return csr
+
+    def iter_mod2_csr_chunks(self, chunk_rows: int = 10_000) -> Iterator[sp.csr_matrix]:
+        indptr = np.load(self.root / "X_mod2.indptr.npy", mmap_mode="r")
+        indices = np.load(self.root / "X_mod2.indices.npy", mmap_mode="r")
+        data = np.load(self.root / "X_mod2.data.npy", mmap_mode="r")
+        try:
+            N = self.n_obs
+            G2 = self.n_vars_mod2
+            if N == 0:
+                yield sp.csr_matrix((0, G2), dtype=np.int32)
+                return
+            for r0 in range(0, N, chunk_rows):
+                r1 = min(r0 + chunk_rows, N)
+                p0, p1 = int(indptr[r0]), int(indptr[r1])
+                sub_ip = np.asarray(indptr[r0 : r1 + 1], dtype=np.int64) - p0
+                sub_idx = np.array(indices[p0:p1], copy=True)
+                sub_dat = np.array(data[p0:p1], copy=True)
+                if sub_dat.dtype.kind == "f":
+                    max_v = float(sub_dat.max()) if len(sub_dat) > 0 else 0.0
+                    sub_dat = np.rint(sub_dat).astype(np.int32 if max_v <= 0x7FFFFFFF else np.int64)
+                if p1 - p0 < 0x7FFFFFFF and sub_idx.dtype != np.int32:
+                    sub_idx = sub_idx.astype(np.int32)
+                    sub_ip = sub_ip.astype(np.int32)
+                yield sp.csr_matrix((sub_dat, sub_idx, sub_ip), shape=(r1 - r0, G2))
+        finally:
+            for arr in (indptr, indices, data):
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
+            del indptr, indices, data
+
+    def rollup_matrix(self) -> sp.csc_matrix:
+        """Deterministic sparse feature-rollup mapping `M_rollup: float32[G, G_out]` (~10:1 aggregation).
+
+        Models scATAC Gene Activity (`peaks/tiles -> genes`), Long-read `isoform -> gene`,
+        16S `ASV -> taxon`, and scCNV `20 kb -> 1 Mb` window re-binning.
+        """
+        if self._rollup_cache is not None:
+            return self._rollup_cache
+        G = self.n_vars
+        G_out = min(2048, max(16, G // 10))
+        G_out = min(G_out, max(G, 1))
+        rng = np.random.default_rng(int(self.meta.get("seed", 2026)) + 31337 + G)
+        # Primary genomic/taxonomic block assignment + 25% overlapping secondary enhancer/isoform weight
+        primary_col = (np.arange(G, dtype=np.int64) * G_out) // max(G, 1)
+        rows_list = [np.arange(G, dtype=np.int32)]
+        cols_list = [primary_col.astype(np.int32)]
+        vals_list = [rng.uniform(0.5, 1.0, size=G).astype(np.float32)]
+        if G_out >= 4:
+            sec_mask = rng.random(G) < 0.25
+            sec_r = np.flatnonzero(sec_mask).astype(np.int32)
+            if len(sec_r) > 0:
+                sec_c = ((primary_col[sec_r] + 1) % G_out).astype(np.int32)
+                sec_v = rng.uniform(0.15, 0.5, size=len(sec_r)).astype(np.float32)
+                rows_list.append(sec_r)
+                cols_list.append(sec_c)
+                vals_list.append(sec_v)
+        M = sp.coo_matrix(
+            (np.concatenate(vals_list), (np.concatenate(rows_list), np.concatenate(cols_list))),
+            shape=(G, G_out),
+            dtype=np.float32,
+        ).tocsc()
+        M.sum_duplicates()
+        M.sort_indices()
+        self._rollup_cache = M
+        return M
+
+    def spatial_graph(self, k: int = 10) -> sp.csr_matrix:
+        """Deterministic symmetric sparse spatial/kNN neighbor graph `W_graph: float64[N, N]` (~`k` edges/cell).
+
+        Connects each observation to local neighbors within its spatial/cluster domain (emulating 2D spatial
+        tissue adjacency / kNN graph even when matrix rows are shuffled), with zero diagonal and `W == W.T`.
+        """
+        if self._spatial_graph_cache is not None:
+            return self._spatial_graph_cache
+        N = self.n_obs
+        if N <= 1:
+            self._spatial_graph_cache = sp.csr_matrix((N, N), dtype=np.float64)
+            return self._spatial_graph_cache
+        k_eff = min(max(2, int(k)), N - 1)
+        half_k = max(1, k_eff // 2)
+        # Order cells by (cluster, sample_block, original index) so neighbors share biological/spatial niches
+        order = np.lexsort((np.arange(N, dtype=np.int64), self.sample_block.astype(np.int64), self.cluster.astype(np.int64)))
+        rows_l: list[np.ndarray] = []
+        cols_l: list[np.ndarray] = []
+        for off in range(1, half_k + 1):
+            u = order[:-off]
+            v = order[off:]
+            rows_l.append(u)
+            cols_l.append(v)
+            rows_l.append(v)
+            cols_l.append(u)
+        # Add 1 wrap-around ring offset so endpoints also have full degree
+        if N > half_k + 1:
+            u_w = order[-half_k:]
+            v_w = order[:half_k]
+            rows_l.append(u_w)
+            cols_l.append(v_w)
+            rows_l.append(v_w)
+            cols_l.append(u_w)
+        rr = np.concatenate(rows_l).astype(np.int32)
+        cc = np.concatenate(cols_l).astype(np.int32)
+        vv = np.full(len(rr), 1.0 / float(2 * half_k), dtype=np.float64)
+        W = sp.coo_matrix((vv, (rr, cc)), shape=(N, N), dtype=np.float64).tocsr()
+        W.sum_duplicates()
+        W.setdiag(0.0)
+        W.eliminate_zeros()
+        # Symmetrize exactly so W == W.T (`d_in == d_out`)
+        W = (0.5 * (W + W.T)).tocsr()
+        W.sort_indices()
+        self._spatial_graph_cache = W
+        return W
+
+    def wide_var_indices(self, max_features: int = 25_000) -> np.ndarray:
+        """Return sorted top-`min(G, max_features)` variable feature indices for wide TF-IDF LSI."""
+        tstats = self.transform_stats()
+        wv = tstats.get("wide_var_indices")
+        if wv is not None and len(wv) == min(self.n_vars, max_features):
+            return wv
+        eff = min(self.n_vars, int(max_features))
+        return np.sort(np.argsort(tstats["std_g64"], kind="stable")[-eff:]).astype(np.int64)
 
     @property
     def n_clusters(self) -> int:
@@ -186,6 +366,8 @@ class DatasetBundle:
         s1_32 = np.zeros(G, dtype=np.float64)
         s2_32 = np.zeros(G, dtype=np.float64)
         c1_32 = np.zeros(G, dtype=np.float64)
+        row_log1p_raw = np.zeros(N, dtype=np.float64)
+        col_log1p_raw = np.zeros(G, dtype=np.float64)
 
         indptr = np.load(self.root / "X.indptr.npy", mmap_mode="r")
         indices = np.load(self.root / "X.indices.npy", mmap_mode="r")
@@ -207,6 +389,9 @@ class DatasetBundle:
                 r_loc = np.repeat(np.arange(r1 - r0, dtype=np.int64), row_nnz)
 
                 col_nnz += np.bincount(sub_idx, minlength=G)
+                l1p_raw = np.log1p(sub_raw.astype(np.float64))
+                row_log1p_raw[r0:r1] = np.bincount(r_loc, weights=l1p_raw, minlength=r1 - r0)
+                col_log1p_raw += np.bincount(sub_idx, weights=l1p_raw, minlength=G)
                 v64 = np.log1p(sub_raw.astype(np.float64) * inv_sf64[r0 + r_loc])
                 v32 = np.log1p(sub_raw.astype(np.float32) / sf32[r0 + r_loc]).astype(np.float32).astype(np.float64)
 
@@ -243,6 +428,11 @@ class DatasetBundle:
         var32 = np.maximum((s2_32 - float(N) * mu_g32 * mu_g32) / denom_ddof1, 0.0)
         std_g32 = np.where(var32 > 1e-24, np.sqrt(var32), 1.0)
 
+        clr_inv_g_row64 = np.exp(-row_log1p_raw / float(max(G, 1)))
+        clr_inv_g_col64 = np.exp(-col_log1p_raw / float(max(N, 1)))
+        eff_wide = min(G, 25_000)
+        wide_var_indices = np.sort(np.argsort(var64, kind="stable")[-eff_wide:]).astype(np.int64)
+
         stats = {
             "idf": idf,
             "ctrl_rows": ctrl_rows,
@@ -252,6 +442,9 @@ class DatasetBundle:
             "std_g64": std_g64,
             "mu_g32": mu_g32,
             "std_g32": std_g32,
+            "clr_inv_g_row64": clr_inv_g_row64,
+            "clr_inv_g_col64": clr_inv_g_col64,
+            "wide_var_indices": wide_var_indices,
         }
         self._transform_stats_cache = stats
         return stats
@@ -737,6 +930,41 @@ def write_bundle_from_parts(
     return DatasetBundle.load(dst)
 
 
+def attach_paired_modality(
+    bundle_dir: str | os.PathLike[str],
+    csr_mod2: sp.spmatrix | sp.sparray,
+    *,
+    name_mod2: str = "companion",
+) -> DatasetBundle:
+    """Attach a row-aligned companion count matrix (`X_mod2.*`) to an existing `DatasetBundle` directory."""
+    dst = Path(bundle_dir)
+    meta = dict(json.loads((dst / "meta.json").read_text(encoding="utf-8")))
+    m2 = sp.csr_matrix(csr_mod2)
+    m2.sort_indices()
+    if m2.shape[0] != int(meta["n_obs"]):
+        raise ValueError(f"Paired modality row count {m2.shape[0]} != primary n_obs {meta['n_obs']}")
+    G2 = int(m2.shape[1])
+    indptr = np.ascontiguousarray(m2.indptr, dtype=np.int64)
+    idx_dt = np.int32 if G2 <= 0x7FFFFFFF else np.int64
+    indices = np.ascontiguousarray(m2.indices, dtype=idx_dt)
+    max_v = int(m2.data.max()) if m2.nnz > 0 else 0
+    val_dt = np.int32 if max_v <= 0x7FFFFFFF else np.int64
+    data = np.ascontiguousarray(np.rint(m2.data), dtype=val_dt)
+    sf2 = np.asarray(m2.sum(axis=1)).reshape(-1).astype(np.float64)
+
+    np.save(dst / "X_mod2.indptr.npy", indptr)
+    np.save(dst / "X_mod2.indices.npy", indices)
+    np.save(dst / "X_mod2.data.npy", data)
+    np.save(dst / "mod2_size_factors.npy", sf2)
+
+    meta["has_paired_modality"] = True
+    meta["mod2_name"] = str(name_mod2)
+    meta["n_vars_mod2"] = G2
+    meta["nnz_mod2"] = int(len(data))
+    (dst / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return DatasetBundle.load(dst)
+
+
 def make_ephemeral_bundle_from_csr(csr_counts: sp.csr_matrix, out_dir: Path) -> DatasetBundle:
     """Create a minimal fast bundle without computing entropy/pathways (used for archival BPCells size checks)."""
     return write_bundle_from_parts(
@@ -1086,7 +1314,7 @@ def make_mini_bundle(
     n_hvg = min(G, 64 if G < 2000 else 2000)
     n_pw = 64 if N < 2000 else 512
 
-    return write_bundle_from_parts(
+    b_out = write_bundle_from_parts(
         out_dir,
         sp.csr_matrix(counts),
         name=f"mini_{modality}_{N}x{G}",
@@ -1105,6 +1333,17 @@ def make_mini_bundle(
         compute_entropy=True,
         seed=seed,
     )
+    # Attach a compact realistic companion modality (e.g. CITE-seq ADT / Velocity unspliced / Multiome partner)
+    G2 = max(16, min(64, G // 2))
+    rng_m2 = np.random.default_rng(seed + 777)
+    m2_rates = rng_m2.lognormal(mean=0.2, sigma=0.8, size=(N, G2))
+    m2_counts = rng_m2.poisson(m2_rates).astype(np.int32)
+    m2_drop = rng_m2.random((N, G2)) < 0.35
+    m2_counts[m2_drop] = 0
+    empty_m2 = np.flatnonzero(m2_counts.sum(axis=1) == 0)
+    if len(empty_m2) > 0:
+        m2_counts[empty_m2, 0] = 1
+    return attach_paired_modality(out_dir, sp.csr_matrix(m2_counts), name_mod2="adt_companion")
 
 
 # ---------------------------------------------------------------------------

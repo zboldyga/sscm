@@ -35,8 +35,10 @@ from .adapters.base import (
     IngestOutput,
     MaterializeNormOutput,
     MeanVarOutput,
+    MoransIOutput,
     PCAOutput,
     RawQCOutput,
+    SparseMatrixOutput,
     SpMMOutput,
     SubsetOutput,
     SweepOutput,
@@ -182,8 +184,12 @@ class ReferenceOracle:
         self._csr_norm32: sp.csr_matrix | None = None
         self._csr_tfidf64: sp.csr_matrix | None = None
         self._csr_tfidf32: sp.csr_matrix | None = None
+        self._csr_mod2_raw: sp.csr_matrix | None = None
+        self._csr_mod2_norm64: sp.csr_matrix | None = None
+        self._csr_mod2_norm32: sp.csr_matrix | None = None
         self._pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
         self._tfidf_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
+        self._tfidf_wide_pca_cache: dict[bool, tuple[np.ndarray, np.ndarray]] = {}
         self._norm_hvg_cache: dict[bool, sp.csr_matrix] = {}
         self._ref_cache: dict[Any, Any] = {}
         self._check_cols: np.ndarray | None = None
@@ -235,6 +241,35 @@ class ReferenceOracle:
             self._norm_hvg_cache[holds_norm32] = self.norm_csr(holds_norm32)[:, self.bundle.hvg_indices].tocsr()
         return self._norm_hvg_cache[holds_norm32]
 
+    def mod2_norm_csr(self, holds_norm32: bool) -> sp.csr_matrix:
+        if self._csr_mod2_norm64 is None or self._csr_mod2_norm32 is None:
+            raw2 = self.bundle.load_mod2_csr(mmap=False)
+            raw2.sort_indices()
+            self._csr_mod2_raw = raw2
+            N, G2 = raw2.shape
+            totals2 = np.asarray(raw2.sum(axis=1)).reshape(-1).astype(np.float64)
+            row_ids2 = (
+                np.repeat(np.arange(N, dtype=np.int64), np.diff(raw2.indptr))
+                if raw2.nnz > 0
+                else np.zeros(0, np.int64)
+            )
+            sf64 = np.where(totals2 > 0.0, totals2 / 1e4, 1.0)
+            d64 = (
+                np.log1p(raw2.data.astype(np.float64) * (1.0 / sf64)[row_ids2])
+                if raw2.nnz > 0
+                else np.zeros(0, np.float64)
+            )
+            self._csr_mod2_norm64 = sp.csr_matrix((d64, raw2.indices.copy(), raw2.indptr.copy()), shape=(N, G2))
+            sf32 = np.where(totals2 > 0.0, (totals2.astype(np.float32) / np.float32(1e4)), np.float32(1.0))
+            d32 = (
+                np.log1p(raw2.data.astype(np.float32) / sf32[row_ids2]).astype(np.float32)
+                if raw2.nnz > 0
+                else np.zeros(0, np.float32)
+            )
+            self._csr_mod2_norm32 = sp.csr_matrix((d32, raw2.indices.copy(), raw2.indptr.copy()), shape=(N, G2))
+        assert self._csr_mod2_norm64 is not None and self._csr_mod2_norm32 is not None
+        return self._csr_mod2_norm32 if holds_norm32 else self._csr_mod2_norm64
+
     def tfidf_csr(self, holds_norm32: bool) -> sp.csr_matrix:
         if self._csr_tfidf64 is None or self._csr_tfidf32 is None:
             raw = self.csr_raw
@@ -274,6 +309,38 @@ class ReferenceOracle:
         N = self.bundle.n_obs
         var = (s[:k] ** 2) / max(N - 1, 1)
         return None, s[:k], vt[:k], var
+
+    def _tfidf_wide_pca_ref(self, holds_norm32: bool, n_comps: int) -> tuple[None, np.ndarray, np.ndarray, np.ndarray]:
+        if holds_norm32 not in self._tfidf_wide_pca_cache:
+            wide_cols = self.bundle.wide_var_indices(25_000)
+            X_w = self.tfidf_csr(holds_norm32)[:, wide_cols].tocsr()
+            N, G_w = X_w.shape
+            if N * G_w <= 12_000_000:
+                M = X_w.toarray().astype(np.float64)
+                M -= M.mean(axis=0, keepdims=True)
+                self._tfidf_wide_pca_cache[holds_norm32] = self._fast_svd_top(M)
+            else:
+                # High-accuracy centered randomized SVD reference (`n_iter=10`, `n_oversamples=25`, `float64`)
+                X64 = X_w.astype(np.float64)
+                col_mean = np.asarray(X64.mean(axis=0)).reshape(-1)
+                l_sub = min(min(N, G_w), max(n_comps, 50) + 25)
+                rng = np.random.default_rng(1234567)
+                omega = rng.standard_normal((G_w, l_sub))
+                y = np.asarray(X64 @ omega) - (col_mean @ omega)[None, :]
+                q, _ = scipy.linalg.qr(y, mode="economic")
+                for _ in range(10):
+                    z = np.asarray(X64.T @ q) - np.outer(col_mean, q.sum(axis=0))
+                    qz, _ = scipy.linalg.qr(z, mode="economic")
+                    y = np.asarray(X64 @ qz) - (col_mean @ qz)[None, :]
+                    q, _ = scipy.linalg.qr(y, mode="economic")
+                b_small = (np.asarray(X64.T @ q) - np.outer(col_mean, q.sum(axis=0))).T
+                _, s_all, vt_all = scipy.linalg.svd(b_small, full_matrices=False)
+                self._tfidf_wide_pca_cache[holds_norm32] = (s_all, vt_all)
+        s, vt = self._tfidf_wide_pca_cache[holds_norm32]
+        k = min(n_comps, len(s))
+        N = self.bundle.n_obs
+        var = (s[:k] ** 2) / max(N - 1, 1)
+        return None, s, vt, var
 
     @property
     def check_cols(self) -> np.ndarray:
@@ -341,10 +408,12 @@ class ReferenceOracle:
         if op_name.startswith("batch."):
             assert isinstance(output, BatchStreamOutput)
             is_raw = op_name == "batch.epoch_all_4096"
+            is_paired = op_name == "batch.paired_multimodal"
             ref_mat = self.csr_raw if is_raw else self.norm_hvg_csr(holds_norm32)
+            ref_mod2 = self.mod2_norm_csr(holds_norm32) if is_paired else None
 
             metrics: dict[str, float] = {}
-            if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096") and not output.partial:
+            if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096", "batch.paired_multimodal") and not output.partial:
                 all_rows = np.concatenate(output.batch_rows) if output.batch_rows else np.zeros(0, np.int64)
                 if len(all_rows) != b.n_obs or not np.array_equal(np.sort(all_rows), np.arange(b.n_obs, dtype=np.int64)):
                     return VerificationResult(
@@ -370,7 +439,14 @@ class ReferenceOracle:
                 return VerificationResult(verified=False, message="0 batches completed")
             step = max(1, n_done // 24)
             chk_idx = list(range(0, n_done, step))
-            ref_sums = np.array([float(ref_mat[output.batch_rows[i]].sum()) for i in chk_idx], dtype=np.float64)
+            if is_paired:
+                assert ref_mod2 is not None
+                ref_sums = np.array(
+                    [float(ref_mat[output.batch_rows[i]].sum()) + float(ref_mod2[output.batch_rows[i]].sum()) for i in chk_idx],
+                    dtype=np.float64,
+                )
+            else:
+                ref_sums = np.array([float(ref_mat[output.batch_rows[i]].sum()) for i in chk_idx], dtype=np.float64)
             got_sums = output.batch_sums[chk_idx]
             errs = [_err_pair(got_sums, ref_sums)]
 
@@ -378,6 +454,10 @@ class ReferenceOracle:
                 s_rows = output.batch_rows[output.sample_batch_idx]
                 ref_sub = ref_mat[s_rows]
                 errs.append(_err_pair(output.sample_batch_csr.toarray(), ref_sub.toarray()))
+            if is_paired and output.sample_batch_mod2_csr is not None and 0 <= output.sample_batch_idx < len(output.batch_rows):
+                assert ref_mod2 is not None
+                s_rows = output.batch_rows[output.sample_batch_idx]
+                errs.append(_err_pair(output.sample_batch_mod2_csr.toarray(), ref_mod2[s_rows].toarray()))
 
             ma, mr = _combine_errs(errs)
             tol = 0.0 if is_raw else 2e-5
@@ -625,6 +705,50 @@ class ReferenceOracle:
             ok = _allclose_ok(got_s, ref_s_m, rtol=2e-4, atol=_spmm_atol(got_s, ref_s_m, base_atol=5e-4))
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
+        if op_name == "linalg.feature_rollup_sparse":
+            assert isinstance(output, SparseMatrixOutput)
+            M_roll = b.rollup_matrix()
+            exp_shape = (b.n_obs, M_roll.shape[1])
+            got_m = output.matrix
+            if got_m.shape != exp_shape:
+                return VerificationResult(verified=False, message=f"rollup shape mismatch: {got_m.shape} vs {exp_shape}")
+            take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
+            got_sub = sp.csr_matrix(got_m)[take_r].toarray().astype(np.float64)
+            ref_sub = (self.csr_raw[take_r].astype(np.float64) @ M_roll.astype(np.float64)).toarray()
+            ma, mr = _err_pair(got_sub, ref_sub, denom_floor=1e-4)
+            ok = _allclose_ok(got_sub, ref_sub, rtol=2e-4, atol=1e-4)
+            return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "feature_rollup_sparse mismatch")
+
+        if op_name == "linalg.spatial_morans_i":
+            assert isinstance(output, MoransIOutput)
+            got_mi = np.asarray(output.morans_i, dtype=np.float64).reshape(-1)
+            if got_mi.shape != (b.n_vars,):
+                return VerificationResult(verified=False, message=f"morans_i shape mismatch: {got_mi.shape} vs ({b.n_vars},)")
+            cc = self.check_cols
+            mi_key = ("spatial_morans_i", holds_norm32)
+            if mi_key not in self._ref_cache:
+                W = b.spatial_graph()
+                X_c = self.norm_csr(holds_norm32)[:, cc].astype(np.float64)
+                N = b.n_obs
+                d = np.asarray(W.sum(axis=1), dtype=np.float64).reshape(-1)
+                s0 = float(d.sum())
+                s1 = np.asarray(X_c.sum(axis=0), dtype=np.float64).reshape(-1)
+                s2 = np.asarray(X_c.power(2).sum(axis=0), dtype=np.float64).reshape(-1)
+                mu = s1 / max(N, 1)
+                denom = np.maximum(s2 - float(N) * mu * mu, 0.0)
+                dx = np.asarray(X_c.T @ d, dtype=np.float64).reshape(-1)
+                Y_c = W @ X_c
+                xwx = np.asarray(Y_c.multiply(X_c).sum(axis=0), dtype=np.float64).reshape(-1)
+                num = xwx - 2.0 * mu * dx + (mu * mu) * s0
+                ref_mi = np.where((denom > 1e-18) & (s0 > 0.0), (float(N) / max(s0, 1e-300)) * (num / np.maximum(denom, 1e-300)), 0.0)
+                self._ref_cache[mi_key] = ref_mi
+            ref_mi = self._ref_cache[mi_key]
+            ma, mr = _err_pair(got_mi[cc], ref_mi, denom_floor=1e-3)
+            tol_r = 2e-3 if holds_norm32 else 2e-4
+            tol_a = 5e-4 if holds_norm32 else 1e-4
+            ok = _allclose_ok(got_mi[cc], ref_mi, rtol=tol_r, atol=tol_a)
+            return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "spatial_morans_i mismatch")
+
         if op_name == "linalg.pca_hvg_50":
             assert isinstance(output, PCAOutput)
             k = output.components.shape[0]
@@ -702,6 +826,66 @@ class ReferenceOracle:
                     metrics={"subspace_min_cosine": cos_min, "checked_subspace_dim": float(k_sub)},
                     message="ok" if ok else f"TF-IDF PCA mismatch: cos_min={cos_min:.6f}, rel_err={mr:.6e}",
                 )
+
+            if op_name == "transforms.tfidf_lsi_wide_50":
+                assert isinstance(output, PCAOutput)
+                k = output.components.shape[0]
+                _, ref_s_all, ref_vt_all, ref_var = self._tfidf_wide_pca_ref(holds_norm32, k)
+                ref_s = ref_s_all[:k]
+                # Randomized SVD (`n_iter=5`) converges geometrically as `(s_{r+1}/s_r)^11`;
+                # verify principal subspace cosine >= 0.999 on the well-separated signal subspace (`gap >= 4%`
+                # and `s_j > 0.1 * s_0`), plus relative singular-value accuracy across all `k` components.
+                nondeg = int(np.sum(ref_s > 0.05 * max(float(ref_s[0]), 1e-12)))
+                k_sub = max(1, min(k, nondeg))
+                while k_sub > 1 and k_sub < len(ref_s_all):
+                    gap = abs(float(ref_s_all[k_sub - 1]) - float(ref_s_all[k_sub])) / max(float(ref_s_all[k_sub - 1]), 1e-12)
+                    if gap >= 0.04:
+                        break
+                    k_sub -= 1
+                cos_min = _subspace_min_cosine(output.components[:k_sub], ref_vt_all[:k_sub])
+                ma_sig, mr_sig = _err_pair(output.singular_values[:k_sub], ref_s[:k_sub], denom_floor=1e-4)
+                ma_all, mr_all = _err_pair(output.singular_values[:k], ref_s[:k], denom_floor=1e-4)
+                top_gap = (
+                    abs(float(ref_s_all[0]) - float(ref_s_all[1])) / max(float(ref_s_all[0]), 1e-12)
+                    if len(ref_s_all) >= 2
+                    else 1.0
+                )
+                cos_req = 0.999 if (k_sub >= 2 or top_gap >= 0.04) else 0.99
+                ok = cos_min >= cos_req and (mr_sig <= 1.5e-2 or ma_sig <= 5e-3) and (mr_all <= 0.10 or ma_all <= 5e-2)
+                return VerificationResult(
+                    verified=ok,
+                    max_abs_err=ma_sig,
+                    max_rel_err=mr_sig,
+                    metrics={
+                        "subspace_min_cosine": cos_min,
+                        "checked_subspace_dim": float(k_sub),
+                        "tail_sval_rel_err": mr_all,
+                    },
+                    message="ok" if ok else f"TF-IDF Wide LSI mismatch: cos_min={cos_min:.6f}, sig_rel_err={mr_sig:.6e}, all_rel_err={mr_all:.6e}",
+                )
+
+            if op_name in ("transforms.clr_cell_spmm_64", "transforms.clr_feature_spmm_64"):
+                assert isinstance(output, SpMMOutput)
+                W = b.W_all_64.astype(np.float64)
+                take_r = np.arange(b.n_obs) if b.n_obs <= 1024 else np.linspace(0, b.n_obs - 1, 256, dtype=np.int64)
+                raw_sub = self.csr_raw[take_r]
+                r_ids = (
+                    np.repeat(np.arange(len(take_r), dtype=np.int64), np.diff(raw_sub.indptr))
+                    if raw_sub.nnz > 0
+                    else np.zeros(0, dtype=np.int64)
+                )
+                if op_name == "transforms.clr_cell_spmm_64":
+                    inv_r = tstats["clr_inv_g_row64"][take_r]
+                    d64 = np.log1p(raw_sub.data.astype(np.float64) * inv_r[r_ids]) if raw_sub.nnz > 0 else np.zeros(0, np.float64)
+                else:
+                    inv_c = tstats["clr_inv_g_col64"]
+                    d64 = np.log1p(raw_sub.data.astype(np.float64) * inv_c[raw_sub.indices]) if raw_sub.nnz > 0 else np.zeros(0, np.float64)
+                clr_sub = sp.csr_matrix((d64, raw_sub.indices.copy(), raw_sub.indptr.copy()), shape=raw_sub.shape)
+                ref_y = np.asarray(clr_sub @ W)
+                got_c = output.result[take_r]
+                ma, mr = _err_pair(got_c, ref_y, denom_floor=1e-3)
+                ok = _allclose_ok(got_c, ref_y, rtol=3e-4, atol=_spmm_atol(got_c, ref_y, base_atol=5e-4))
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
 
             if op_name == "transforms.control_subtract_pert_means":
                 assert isinstance(output, GroupedStatsOutput)

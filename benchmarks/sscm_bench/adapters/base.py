@@ -57,6 +57,7 @@ class BatchStreamOutput:
     partial: bool = False
     producer_time_s: float | None = None
     sample_batch_dense: np.ndarray | None = None
+    sample_batch_mod2_csr: sp.csr_matrix | None = None
 
 
 @dataclass
@@ -125,6 +126,18 @@ class SpMMOutput:
     orientation: Literal["right", "left", "left_subset", "pathway"]
     rows: np.ndarray | None = None
     cols: np.ndarray | None = None
+
+
+@dataclass
+class SparseMatrixOutput:
+    matrix: sp.csr_matrix
+    mode: Literal["raw", "norm"] = "raw"
+
+
+@dataclass
+class MoransIOutput:
+    morans_i: np.ndarray  # float64[G]
+    s0: float
 
 
 @dataclass

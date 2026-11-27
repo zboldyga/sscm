@@ -27,7 +27,7 @@ from sscm_bench.registry import FAMILIES, OPERATIONS, filter_operations  # noqa:
 from sscm_bench.report import compile_summary  # noqa: E402
 from sscm_bench.runner import BenchmarkConfig, run_benchmark  # noqa: E402
 
-EXPECTED_61_OPERATIONS = {
+EXPECTED_67_OPERATIONS = {
     # storage
     "storage.ingest_chunks",
     "storage.footprint_and_open",
@@ -36,6 +36,7 @@ EXPECTED_61_OPERATIONS = {
     "batch.epoch_hvg_256",
     "batch.epoch_all_4096",
     "batch.perturbation_sets",
+    "batch.paired_multimodal",
     # subset
     "subset.sample_block",
     "subset.cluster_raw",
@@ -77,11 +78,16 @@ EXPECTED_61_OPERATIONS = {
     "linalg.spmm_left_subset_cluster",
     "linalg.pca_hvg_50",
     "linalg.pathway_scores_512",
+    "linalg.feature_rollup_sparse",
+    "linalg.spatial_morans_i",
     "linalg.spmm_left_hvg_64",
     # transforms
     "transforms.raw_spmm_64",
     "transforms.tfidf_spmm_64",
     "transforms.tfidf_pca_50",
+    "transforms.tfidf_lsi_wide_50",
+    "transforms.clr_cell_spmm_64",
+    "transforms.clr_feature_spmm_64",
     "transforms.control_subtract_pert_means",
     "transforms.control_subtract_spmm_64",
     "transforms.control_subtract_batch_hvg",
@@ -104,7 +110,7 @@ EXPECTED_61_OPERATIONS = {
 
 
 def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.CaptureFixture[str]) -> None:
-    assert set(OPERATIONS.keys()) == EXPECTED_61_OPERATIONS
+    assert set(OPERATIONS.keys()) == EXPECTED_67_OPERATIONS
     for name, spec in OPERATIONS.items():
         assert "." in name
         assert spec.family in FAMILIES
@@ -115,6 +121,7 @@ def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.Capture
         "batch.epoch_hvg_256",
         "batch.epoch_all_4096",
         "batch.perturbation_sets",
+        "batch.paired_multimodal",
         "linalg.pca_hvg_50",
     ]
     diag_only = filter_operations(tiers="diagnostic")
@@ -300,16 +307,16 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     bad = [r for r in recs if r["status"] in ("verify_failed", "error", "oom")]
     assert bad == [], f"Unexpected benchmark failures: {bad[:3]}"
 
-    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 52 CPU ops with `verified == True`!
+    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 58 CPU ops with `verified == True`!
     full_systems = [s for s in python_systems if s != "csr-gather"]
     for sys_name in full_systems:
         ok_sys = [r for r in recs if r["system"] == sys_name and r["status"] == "ok"]
-        assert len(ok_sys) == 52, f"Expected 52 ok CPU ops for {sys_name}, got {len(ok_sys)}"
+        assert len(ok_sys) == 58, f"Expected 58 ok CPU ops for {sys_name}, got {len(ok_sys)}"
         assert all(r["verified"] is True for r in ok_sys), f"Unverified op in {sys_name}"
 
-    # `csr-gather` must pass storage(3) + batch(3) + subset(9) + transforms.*_batch_hvg(2) + diagnostic.random_1pct_rows(1) = 18 ops, rest `unsupported`
+    # `csr-gather` must pass storage(3) + batch(4) + subset(9) + transforms.*_batch_hvg(2) + diagnostic.random_1pct_rows(1) = 19 ops, rest `unsupported`
     gather_ok = [r for r in recs if r["system"] == "csr-gather" and r["status"] == "ok"]
-    assert len(gather_ok) == 18
+    assert len(gather_ok) == 19
     assert all(r["verified"] is True for r in gather_ok)
 
     # Check derived ratios (`ratio_to_csr_mem`, `subset_vs_full_time_ratio`, `right_over_left_symmetry_ratio`, `norm_over_raw_spmm_ratio`, PCA `subspace_min_cosine`)
@@ -321,6 +328,9 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
         assert by_key[(sys_name, "linalg.spmm_right_all_64")]["metrics"]["norm_over_raw_spmm_ratio"] > 0.0
         assert by_key[(sys_name, "linalg.pca_hvg_50")]["metrics"]["subspace_min_cosine"] >= 0.999
         assert by_key[(sys_name, "transforms.tfidf_pca_50")]["metrics"]["subspace_min_cosine"] >= 0.999
+    for sscm_sys in ("sscm-h5ad", "sscm-zarr"):
+        assert by_key[(sscm_sys, "linalg.feature_rollup_sparse")]["execution_kind"] == "native"
+        assert by_key[(sscm_sys, "linalg.spatial_morans_i")]["execution_kind"] == "native"
 
     # Also test matched `float32` PCA gram_dtype on `sscm-h5ad` and `csr-mem`
     f32_json = tmp_path / "pca_f32.json"

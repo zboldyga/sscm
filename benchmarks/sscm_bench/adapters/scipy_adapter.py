@@ -28,6 +28,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import scanpy as sc
+import scipy.linalg
 import scipy.sparse as sp
 import zarr
 
@@ -47,8 +48,10 @@ from .base import (
     IngestOutput,
     MaterializeNormOutput,
     MeanVarOutput,
+    MoransIOutput,
     PCAOutput,
     RawQCOutput,
+    SparseMatrixOutput,
     SpMMOutput,
     SubsetOutput,
     SweepOutput,
@@ -284,6 +287,51 @@ def tfidf_sparse_bounded_pieces(
     return csc_out
 
 
+def clr_sparse_bounded_pieces(
+    mat: sp.csr_matrix | sp.csc_matrix,
+    inv_g: np.ndarray,
+    *,
+    axis: int,
+    piece: int = PIECE_NNZ,
+) -> sp.csr_matrix | sp.csc_matrix:
+    """Compute Seurat/muon CLR `log1p(X * inv_g)` (`float32`) in bounded `2^26`-nnz pieces (`axis=1` per-cell, `axis=0` per-feature)."""
+    N, G = mat.shape
+    nnz = int(mat.nnz)
+    out_data = np.empty(nnz, dtype=np.float32)
+    inv_arr = np.asarray(inv_g, dtype=np.float64)
+
+    if sp.isspmatrix_csr(mat):
+        for r0, r1 in _major_pieces(mat.indptr, piece):
+            p0, p1 = int(mat.indptr[r0]), int(mat.indptr[r1])
+            if p1 == p0:
+                continue
+            if axis == 1:
+                sub_ip = mat.indptr[r0 : r1 + 1] - p0
+                r_local = np.repeat(np.arange(r0, r1, dtype=np.int64), np.diff(sub_ip))
+                v64 = np.log1p(mat.data[p0:p1].astype(np.float64) * inv_arr[r_local])
+            else:
+                v64 = np.log1p(mat.data[p0:p1].astype(np.float64) * inv_arr[mat.indices[p0:p1]])
+            out_data[p0:p1] = v64.astype(np.float32)
+        csr_out = sp.csr_matrix((out_data, mat.indices.copy(), mat.indptr.copy()), shape=(N, G), copy=False)
+        csr_out.has_sorted_indices = True
+        return csr_out
+
+    for c0, c1 in _major_pieces(mat.indptr, piece):
+        p0, p1 = int(mat.indptr[c0]), int(mat.indptr[c1])
+        if p1 == p0:
+            continue
+        if axis == 1:
+            v64 = np.log1p(mat.data[p0:p1].astype(np.float64) * inv_arr[mat.indices[p0:p1]])
+        else:
+            sub_ip = mat.indptr[c0 : c1 + 1] - p0
+            c_local = np.repeat(np.arange(c0, c1, dtype=np.int64), np.diff(sub_ip))
+            v64 = np.log1p(mat.data[p0:p1].astype(np.float64) * inv_arr[c_local])
+        out_data[p0:p1] = v64.astype(np.float32)
+    csc_out = sp.csc_matrix((out_data, mat.indices.copy(), mat.indptr.copy()), shape=(N, G), copy=False)
+    csc_out.has_sorted_indices = True
+    return csc_out
+
+
 # ---------------------------------------------------------------------------
 # Shared Scanpy / AnnData Compute Mixin
 # ---------------------------------------------------------------------------
@@ -300,12 +348,22 @@ class _SciPyAnnDataBase(SystemAdapter):
         self.adata_raw: ad.AnnData | None = None
         self.adata_norm: ad.AnnData | None = None
         self.adata_tfidf: ad.AnnData | None = None
+        self.adata_clr_cell: ad.AnnData | None = None
+        self.adata_clr_feat: ad.AnnData | None = None
+        self.adata_raw_mod2: ad.AnnData | None = None
+        self.adata_norm_mod2: ad.AnnData | None = None
         self._tfidf_materialize_s: float = 0.0
         self._tfidf_extra_bytes: int = 0
+        self._clr_cell_materialize_s: float = 0.0
+        self._clr_cell_extra_bytes: int = 0
+        self._clr_feat_materialize_s: float = 0.0
+        self._clr_feat_extra_bytes: int = 0
         self._backed_raw_h5: ad.AnnData | None = None
         self._backed_norm_h5: ad.AnnData | None = None
+        self._backed_norm_mod2_h5: ad.AnnData | None = None
         self._zarr_raw_grp: Any = None
         self._zarr_norm_grp: Any = None
+        self._zarr_norm_mod2_grp: Any = None
         self._cold_mode_active: bool = False
         self._is_large_scale: bool = False
 
@@ -336,8 +394,18 @@ class _SciPyAnnDataBase(SystemAdapter):
             return store_dir / "norm_npy"
         return store_dir / f"norm.{self.storage_backend}"
 
+    def _raw_mod2_container_path(self, store_dir: Path) -> Path:
+        if self.storage_backend == "mem":
+            return store_dir / "raw_mod2_npy"
+        return store_dir / f"raw_mod2.{self.storage_backend}"
+
+    def _norm_mod2_container_path(self, store_dir: Path) -> Path:
+        if self.storage_backend == "mem":
+            return store_dir / "norm_mod2_npy"
+        return store_dir / f"norm_mod2.{self.storage_backend}"
+
     def _close_backed_handles(self) -> None:
-        for bk in (self._backed_raw_h5, self._backed_norm_h5):
+        for bk in (self._backed_raw_h5, self._backed_norm_h5, self._backed_norm_mod2_h5):
             if bk is not None and getattr(bk, "file", None) is not None:
                 try:
                     bk.file.close()
@@ -345,14 +413,20 @@ class _SciPyAnnDataBase(SystemAdapter):
                     pass
         self._backed_raw_h5 = None
         self._backed_norm_h5 = None
+        self._backed_norm_mod2_h5 = None
         self._zarr_raw_grp = None
         self._zarr_norm_grp = None
+        self._zarr_norm_mod2_grp = None
 
     def close(self) -> None:
         self._close_backed_handles()
         self.adata_raw = None
         self.adata_norm = None
         self.adata_tfidf = None
+        self.adata_clr_cell = None
+        self.adata_clr_feat = None
+        self.adata_raw_mod2 = None
+        self.adata_norm_mod2 = None
 
     # ---- Persistence Helpers ----
 
@@ -401,6 +475,16 @@ class _SciPyAnnDataBase(SystemAdapter):
             return ad.read_h5ad(src)
         return ad.read_zarr(src)
 
+    def _read_adata_mod2_container(self, src: Path, bundle: DatasetBundle) -> ad.AnnData:
+        if self.storage_backend == "mem":
+            m = self._load_npy_sparse(src, (bundle.n_obs, bundle.n_vars_mod2))
+            obs2 = pd.DataFrame(index=[f"obs_{i}" for i in range(bundle.n_obs)])
+            var2 = pd.DataFrame(index=[f"mod2_var_{j}" for j in range(bundle.n_vars_mod2)])
+            return ad.AnnData(X=m, obs=obs2, var=var2)
+        if self.storage_backend == "h5ad":
+            return ad.read_h5ad(src)
+        return ad.read_zarr(src)
+
     # ---- Storage Lifecycle ----
 
     def ingest_chunks(self, bundle: DatasetBundle, store_dir: Path) -> AdapterCallResult:
@@ -423,6 +507,22 @@ class _SciPyAnnDataBase(SystemAdapter):
 
         adata = ad.AnnData(X=mat, obs=bundle.make_obs_df(), var=bundle.make_var_df())
         self._write_adata_container(adata, raw_dst)
+        if bundle.has_paired_modality:
+            raw_mod2_dst = self._raw_mod2_container_path(store_dir)
+            if self.sparse_fmt == "csr":
+                mat2: sp.csr_matrix | sp.csc_matrix = csr_chunks_to_csr_preallocated(
+                    bundle.iter_mod2_csr_chunks(10_000),
+                    bundle.n_obs,
+                    bundle.n_vars_mod2,
+                    total_nnz_hint=bundle.nnz_mod2,
+                )
+            else:
+                mat2 = csr_chunks_to_csc_preallocated(
+                    lambda: bundle.iter_mod2_csr_chunks(10_000), bundle.n_obs, bundle.n_vars_mod2
+                )
+            obs2 = pd.DataFrame(index=[f"obs_{i}" for i in range(bundle.n_obs)])
+            var2 = pd.DataFrame(index=[f"mod2_var_{j}" for j in range(bundle.n_vars_mod2)])
+            self._write_adata_container(ad.AnnData(X=mat2, obs=obs2, var=var2), raw_mod2_dst)
         sz = path_total_bytes(raw_dst)
         bpn = 8.0 * sz / max(bundle.nnz, 1)
         return AdapterCallResult(
@@ -440,6 +540,13 @@ class _SciPyAnnDataBase(SystemAdapter):
         norm_mat = normalize_sparse_bounded_pieces(a_raw.X)
         a_norm = ad.AnnData(X=norm_mat, obs=a_raw.obs, var=a_raw.var)
         self._write_adata_container(a_norm, norm_dst)
+        if bundle.has_paired_modality:
+            raw_mod2_dst = self._raw_mod2_container_path(store_dir)
+            norm_mod2_dst = self._norm_mod2_container_path(store_dir)
+            if raw_mod2_dst.exists():
+                a_raw2 = self._read_adata_mod2_container(raw_mod2_dst, bundle)
+                norm_mat2 = normalize_sparse_bounded_pieces(a_raw2.X)
+                self._write_adata_container(ad.AnnData(X=norm_mat2, obs=a_raw2.obs, var=a_raw2.var), norm_mod2_dst)
 
         raw_sz = path_total_bytes(raw_dst)
         norm_sz = path_total_bytes(norm_dst)
@@ -507,17 +614,52 @@ class _SciPyAnnDataBase(SystemAdapter):
                 self.adata_raw = None
         return self.adata_tfidf
 
+    def _ensure_clr_adata(self, bundle: DatasetBundle, *, axis: int) -> ad.AnnData:
+        if axis == 1:
+            if self.adata_clr_cell is None:
+                a_raw = self._get_loaded_adata("raw")
+                tstats = bundle.transform_stats()
+                t0 = time.perf_counter()
+                clr_mat = clr_sparse_bounded_pieces(a_raw.X, tstats["clr_inv_g_row64"], axis=1)
+                self._clr_cell_materialize_s = time.perf_counter() - t0
+                self._clr_cell_extra_bytes = int(clr_mat.data.nbytes + clr_mat.indices.nbytes + clr_mat.indptr.nbytes)
+                self.adata_clr_cell = ad.AnnData(X=clr_mat, obs=a_raw.obs, var=a_raw.var)
+                if self._is_large_scale:
+                    self.adata_raw = None
+            return self.adata_clr_cell
+        if self.adata_clr_feat is None:
+            a_raw = self._get_loaded_adata("raw")
+            tstats = bundle.transform_stats()
+            t0 = time.perf_counter()
+            clr_mat = clr_sparse_bounded_pieces(a_raw.X, tstats["clr_inv_g_col64"], axis=0)
+            self._clr_feat_materialize_s = time.perf_counter() - t0
+            self._clr_feat_extra_bytes = int(clr_mat.data.nbytes + clr_mat.indices.nbytes + clr_mat.indptr.nbytes)
+            self.adata_clr_feat = ad.AnnData(X=clr_mat, obs=a_raw.obs, var=a_raw.var)
+            if self._is_large_scale:
+                self.adata_raw = None
+        return self.adata_clr_feat
+
     def prepare_call(self, op_name: str, *, mode: str = "warm") -> None:
         self._cold_mode_active = mode == "cold"
         if self.store_dir is None or self.bundle is None or op_name.startswith("storage."):
             return
-        if op_name in ("transforms.tfidf_spmm_64", "transforms.tfidf_pca_50") and not self.gather_only:
+        if op_name in ("transforms.tfidf_spmm_64", "transforms.tfidf_pca_50", "transforms.tfidf_lsi_wide_50") and not self.gather_only:
             if self._is_large_scale:
                 self.adata_norm = None
+                self.adata_clr_cell = None
+                self.adata_clr_feat = None
             self._ensure_tfidf_adata(self.bundle)
+            return
+        if op_name in ("transforms.clr_cell_spmm_64", "transforms.clr_feature_spmm_64") and not self.gather_only:
+            if self._is_large_scale:
+                self.adata_norm = None
+                self.adata_tfidf = None
+            self._ensure_clr_adata(self.bundle, axis=1 if op_name == "transforms.clr_cell_spmm_64" else 0)
             return
         if self._is_large_scale:
             self.adata_tfidf = None
+            self.adata_clr_cell = None
+            self.adata_clr_feat = None
 
         if op_name == "curation.sort_by_condition":
             if self._is_large_scale:
@@ -536,6 +678,7 @@ class _SciPyAnnDataBase(SystemAdapter):
             if self._is_large_scale or mode == "cold":
                 self.adata_raw = None
                 self.adata_norm = None
+                self.adata_norm_mod2 = None
             self._ensure_backed_handles()
             return
 
@@ -544,6 +687,7 @@ class _SciPyAnnDataBase(SystemAdapter):
             "stats.full_qc_raw",
             "stats.subset_0p1pct_raw",
             "stats.grouped_pseudobulk_sum",
+            "linalg.feature_rollup_sparse",
             "transforms.raw_spmm_64",
             "gpu_loader.dense_all_4096",
             "gpu_train.count_vae_epoch",
@@ -565,6 +709,10 @@ class _SciPyAnnDataBase(SystemAdapter):
         self.adata_raw = None
         self.adata_norm = None
         self.adata_tfidf = None
+        self.adata_clr_cell = None
+        self.adata_clr_feat = None
+        self.adata_raw_mod2 = None
+        self.adata_norm_mod2 = None
         if self.storage_backend in ("h5ad", "zarr") and self.store_dir is not None:
             self._ensure_backed_handles()
         return time.perf_counter() - t0
@@ -573,16 +721,21 @@ class _SciPyAnnDataBase(SystemAdapter):
         assert self.store_dir is not None
         raw_p = self._raw_container_path(self.store_dir)
         norm_p = self._norm_container_path(self.store_dir)
+        norm2_p = self._norm_mod2_container_path(self.store_dir)
         if self.storage_backend == "h5ad":
             if self._backed_raw_h5 is None and raw_p.exists():
                 self._backed_raw_h5 = ad.read_h5ad(raw_p, backed="r")
             if self._backed_norm_h5 is None and norm_p.exists():
                 self._backed_norm_h5 = ad.read_h5ad(norm_p, backed="r")
+            if self._backed_norm_mod2_h5 is None and norm2_p.exists():
+                self._backed_norm_mod2_h5 = ad.read_h5ad(norm2_p, backed="r")
         elif self.storage_backend == "zarr":
             if self._zarr_raw_grp is None and raw_p.exists():
                 self._zarr_raw_grp = zarr.open_group(str(raw_p), mode="r")
             if self._zarr_norm_grp is None and norm_p.exists():
                 self._zarr_norm_grp = zarr.open_group(str(norm_p), mode="r")
+            if self._zarr_norm_mod2_grp is None and norm2_p.exists():
+                self._zarr_norm_mod2_grp = zarr.open_group(str(norm2_p), mode="r")
 
     def _get_loaded_adata(self, mode: Literal["raw", "norm"]) -> ad.AnnData:
         assert self.store_dir is not None and self.bundle is not None
@@ -593,6 +746,36 @@ class _SciPyAnnDataBase(SystemAdapter):
         if self.adata_norm is None:
             self.adata_norm = self._read_adata_container(self._norm_container_path(self.store_dir), self.bundle)
         return self.adata_norm
+
+    def _get_loaded_adata_mod2(self) -> ad.AnnData:
+        assert self.store_dir is not None and self.bundle is not None
+        if self.adata_norm_mod2 is None:
+            self.adata_norm_mod2 = self._read_adata_mod2_container(
+                self._norm_mod2_container_path(self.store_dir), self.bundle
+            )
+        return self.adata_norm_mod2
+
+    def _slice_partial_rows_mod2(self, rows: np.ndarray) -> sp.csr_matrix:
+        if self.gather_only:
+            a2 = self._get_loaded_adata_mod2()
+            return gather_csr_rows(a2.X, rows, cols=None, threads=self.threads)
+        if self.storage_backend == "h5ad":
+            self._ensure_backed_handles()
+            assert self._backed_norm_mod2_h5 is not None
+            csr = sp.csr_matrix(self._backed_norm_mod2_h5[rows].X)
+            csr.sort_indices()
+            return csr
+        if self.storage_backend == "zarr":
+            self._ensure_backed_handles()
+            assert self._zarr_norm_mod2_grp is not None
+            sd = ad.io.sparse_dataset(self._zarr_norm_mod2_grp["X"])
+            csr = sp.csr_matrix(sd[rows])
+            csr.sort_indices()
+            return csr
+        a2 = self._get_loaded_adata_mod2()
+        csr = sp.csr_matrix(a2[rows].X)
+        csr.sort_indices()
+        return csr
 
     def _slice_partial_rows(
         self, rows: np.ndarray, *, mode: Literal["raw", "norm"], cols: np.ndarray | None
@@ -718,6 +901,76 @@ class _SciPyAnnDataBase(SystemAdapter):
             )
 
         # ---- batch.* ----
+        if op_name == "batch.paired_multimodal":
+            batch_rows_p: list[np.ndarray] = params["batches"]
+            cols_p = bundle.hvg_indices
+            cmap_p = build_col_map(bundle.n_vars, cols_p) if self.gather_only else None
+            sums_p: list[float] = []
+            samp_c1: sp.csr_matrix | None = None
+            samp_c2: sp.csr_matrix | None = None
+            t0 = time.perf_counter()
+            partial_p = False
+            for bi, br in enumerate(batch_rows_p):
+                if self.gather_only:
+                    c1 = gather_csr_rows(
+                        self._get_loaded_adata("norm").X, br, cols=cols_p, col_map=cmap_p, threads=self.threads
+                    )
+                    c2 = gather_csr_rows(
+                        self._get_loaded_adata_mod2().X, br, cols=None, threads=self.threads
+                    )
+                else:
+                    c1 = self._slice_partial_rows(br, mode="norm", cols=cols_p)
+                    c2 = self._slice_partial_rows_mod2(br)
+                sums_p.append(float(c1.data.sum(dtype=np.float64)) + float(c2.data.sum(dtype=np.float64)))
+                if bi == 0:
+                    samp_c1 = c1
+                    samp_c2 = c2
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial_p = True
+                    break
+            consumer_s_p = time.perf_counter() - t0
+
+            prod_s_p: float | None = None
+            if not self._cold_mode_active and not partial_p:
+                tp0 = time.perf_counter()
+                for br in batch_rows_p:
+                    if self.gather_only:
+                        _ = gather_csr_rows(
+                            self._get_loaded_adata("norm").X, br, cols=cols_p, col_map=cmap_p, threads=self.threads
+                        )
+                        _ = gather_csr_rows(
+                            self._get_loaded_adata_mod2().X, br, cols=None, threads=self.threads
+                        )
+                    else:
+                        _ = self._slice_partial_rows(br, mode="norm", cols=cols_p)
+                        _ = self._slice_partial_rows_mod2(br)
+                prod_s_p = time.perf_counter() - tp0
+
+            how_bp = (
+                "paired C11 pthread CSR gather (mod1+mod2)"
+                if self.gather_only
+                else (
+                    f"paired backed {self.storage_backend} slice (mod1+mod2)"
+                    if self.storage_backend != "mem"
+                    else "paired AnnData_mod1[batch, hvg] + AnnData_mod2[batch]"
+                )
+            )
+            return AdapterCallResult(
+                output=BatchStreamOutput(
+                    batch_rows=batch_rows_p[: len(sums_p)],
+                    batch_sums=np.array(sums_p, dtype=np.float64),
+                    sample_batch_idx=0,
+                    sample_batch_csr=samp_c1,
+                    sample_batch_mod2_csr=samp_c2,
+                    completed_batches=len(sums_p),
+                    total_batches=len(batch_rows_p),
+                    partial=partial_p,
+                    producer_time_s=prod_s_p,
+                ),
+                impl_detail=how_bp,
+                override_elapsed_s=consumer_s_p,
+            )
+
         if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096", "batch.perturbation_sets"):
             batch_rows: list[np.ndarray] = params["batches"]
             is_raw = op_name == "batch.epoch_all_4096"
@@ -1245,6 +1498,37 @@ class _SciPyAnnDataBase(SystemAdapter):
                 impl_detail="AnnData.X @ W_512_sparse",
             )
 
+        if op_name == "linalg.feature_rollup_sparse":
+            M_raw = self._get_loaded_adata("raw").X
+            M_roll = bundle.rollup_matrix()
+            res_csr = sp.csr_matrix(M_raw @ M_roll)
+            res_csr.sort_indices()
+            return AdapterCallResult(
+                output=SparseMatrixOutput(matrix=res_csr),
+                impl_detail=f"AnnData_raw.X ({self.sparse_fmt.upper()}) @ M_rollup -> CSR",
+            )
+
+        if op_name == "linalg.spatial_morans_i":
+            M_n = self._get_loaded_adata("norm").X
+            W = bundle.spatial_graph()
+            N = bundle.n_obs
+            d = np.asarray(W.sum(axis=1), dtype=np.float64).reshape(-1)
+            s0 = float(d.sum())
+            X64 = M_n.astype(np.float64, copy=False)
+            s1 = np.asarray(X64.sum(axis=0), dtype=np.float64).reshape(-1)
+            s2 = np.asarray(X64.power(2).sum(axis=0), dtype=np.float64).reshape(-1)
+            mu = s1 / max(N, 1)
+            denom = np.maximum(s2 - float(N) * mu * mu, 0.0)
+            dx = np.asarray(X64.T @ d, dtype=np.float64).reshape(-1)
+            Y = W @ X64
+            xwx = np.asarray(Y.multiply(X64).sum(axis=0), dtype=np.float64).reshape(-1)
+            num = xwx - 2.0 * mu * dx + (mu * mu) * s0
+            mi = np.where((denom > 1e-18) & (s0 > 0.0), (float(N) / max(s0, 1e-300)) * (num / np.maximum(denom, 1e-300)), 0.0)
+            return AdapterCallResult(
+                output=MoransIOutput(morans_i=mi, s0=s0),
+                impl_detail=f"W_graph @ AnnData.X ({self.sparse_fmt.upper()}) + exact Moran's I",
+            )
+
         if op_name == "linalg.pca_hvg_50":
             a_nrm = self._get_loaded_adata("norm")
             dt_str = "float32" if pca_gram_dtype == "float32" else "float64"
@@ -1361,6 +1645,60 @@ class _SciPyAnnDataBase(SystemAdapter):
                         "tfidf_materialize_s": self._tfidf_materialize_s,
                         "tfidf_extra_bytes": self._tfidf_extra_bytes,
                     },
+                )
+
+            if op_name == "transforms.tfidf_lsi_wide_50":
+                a_tf = self._ensure_tfidf_adata(bundle)
+                wide_cols = bundle.wide_var_indices(25_000)
+                M_wide = a_tf[:, wide_cols].X
+                N_w, G_w = M_wide.shape
+                k_lsi = min(50, N_w - 1, G_w - 1)
+                col_mean = np.asarray(M_wide.sum(axis=0), dtype=np.float64).reshape(-1) / max(N_w, 1)
+                l_sub = min(min(N_w, G_w), k_lsi + 15)
+                rng_lsi = np.random.default_rng(0)
+                omega = rng_lsi.standard_normal((G_w, l_sub))
+                y_proj = np.asarray(M_wide @ omega, dtype=np.float64) - (col_mean @ omega)[None, :]
+                q_mat, _ = scipy.linalg.qr(y_proj, mode="economic")
+                for _ in range(5):
+                    z_proj = np.asarray(M_wide.T @ q_mat, dtype=np.float64) - np.outer(col_mean, q_mat.sum(axis=0))
+                    q_z, _ = scipy.linalg.qr(z_proj, mode="economic")
+                    y_proj = np.asarray(M_wide @ q_z, dtype=np.float64) - (col_mean @ q_z)[None, :]
+                    q_mat, _ = scipy.linalg.qr(y_proj, mode="economic")
+                b_small = (np.asarray(M_wide.T @ q_mat, dtype=np.float64) - np.outer(col_mean, q_mat.sum(axis=0))).T
+                u_hat, svals_all, vt_all = scipy.linalg.svd(b_small, full_matrices=False)
+                u_lsi = q_mat @ u_hat[:, :k_lsi]
+                svals = svals_all[:k_lsi]
+                vt = vt_all[:k_lsi, :]
+                scores = u_lsi * svals[None, :]
+                var_lsi = (svals * svals) / max(N_w - 1, 1)
+                return AdapterCallResult(
+                    output=PCAOutput(
+                        scores=scores,
+                        components=vt,
+                        variance=var_lsi,
+                        singular_values=svals,
+                        gram_dtype_used="randomized_f64",
+                    ),
+                    impl_detail=f"centered randomized SVD (pre-materialized TF-IDF wide {G_w} cols, n_iter=5)",
+                    extra_metrics={
+                        "tfidf_materialize_s": self._tfidf_materialize_s,
+                        "tfidf_extra_bytes": self._tfidf_extra_bytes,
+                    },
+                )
+
+            if op_name in ("transforms.clr_cell_spmm_64", "transforms.clr_feature_spmm_64"):
+                is_cell = op_name == "transforms.clr_cell_spmm_64"
+                M_clr = self._ensure_clr_adata(bundle, axis=1 if is_cell else 0).X
+                y = np.asarray(M_clr @ bundle.W_all_64.astype(np.float64))
+                mat_s = self._clr_cell_materialize_s if is_cell else self._clr_feat_materialize_s
+                ext_b = self._clr_cell_extra_bytes if is_cell else self._clr_feat_extra_bytes
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail=(
+                        f"pre-materialized float32 CLR({'cell' if is_cell else 'feature'}) {self.sparse_fmt.upper()} @ W_64 "
+                        f"(+{ext_b / 1e6:.1f} MB, +{mat_s:.3f} s build)"
+                    ),
+                    extra_metrics={"clr_materialize_s": mat_s, "clr_extra_bytes": ext_b},
                 )
 
             if op_name == "transforms.control_subtract_pert_means":

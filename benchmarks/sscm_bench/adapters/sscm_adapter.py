@@ -36,8 +36,10 @@ from .base import (
     IngestOutput,
     MaterializeNormOutput,
     MeanVarOutput,
+    MoransIOutput,
     PCAOutput,
     RawQCOutput,
+    SparseMatrixOutput,
     SpMMOutput,
     SubsetOutput,
     SweepOutput,
@@ -68,7 +70,9 @@ class _SSCMContainerBase(SystemAdapter):
         super().__init__()
         sscm.scverse.register_all()
         self.adata: ad.AnnData | None = None
+        self.adata_mod2: ad.AnnData | None = None
         self.container_path: Path | None = None
+        self.mod2_container_path: Path | None = None
         self._cold_mode_active: bool = False
 
     def set_threads(self, nthreads: int) -> None:
@@ -83,6 +87,9 @@ class _SSCMContainerBase(SystemAdapter):
 
     def _target_file(self, store_dir: Path) -> Path:
         return store_dir / f"dataset.{self.container_ext}"
+
+    def _mod2_file(self, store_dir: Path) -> Path:
+        return store_dir / f"dataset_mod2.{self.container_ext}"
 
     def _write_adata(self, adata: ad.AnnData, dst: Path, *, sync: bool = True) -> None:
         if self.container_ext == "h5ad":
@@ -111,10 +118,12 @@ class _SSCMContainerBase(SystemAdapter):
         # For cold subset/batch/feature_read calls, release in-RAM `adata` so `sscm.read_rows`
         # (or `ad.read_h5ad` for full-matrix ops) hits disk directly without pre-loaded RAM!
         self.adata = None
+        self.adata_mod2 = None
         return 0.0
 
     def close(self) -> None:
         self.adata = None
+        self.adata_mod2 = None
 
     # ---- Storage Lifecycle ----
 
@@ -123,6 +132,8 @@ class _SSCMContainerBase(SystemAdapter):
         dst = self._target_file(store_dir)
         self.store_dir = store_dir
         self.container_path = dst
+        self.mod2_container_path = None
+        self.adata_mod2 = None
         self.bundle = bundle
 
         chunks = list(bundle.iter_csr_chunks(10_000))
@@ -138,6 +149,19 @@ class _SSCMContainerBase(SystemAdapter):
         adata.X = adata.X.astype(np.float32)
 
         self._write_adata(adata, dst)
+        if bundle.has_paired_modality:
+            dst2 = self._mod2_file(store_dir)
+            self.mod2_container_path = dst2
+            raw_m2 = sscm.from_csr_chunks(list(bundle.iter_mod2_csr_chunks(10_000)), dtype=np.int32)
+            obs2 = pd.DataFrame(index=obs.index)
+            var2 = pd.DataFrame(index=[f"mod2_var_{j}" for j in range(bundle.n_vars_mod2)])
+            ad2 = ad.AnnData(X=raw_m2.astype(np.float64), obs=obs2, var=var2, layers={"counts": raw_m2})
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                sc.pp.normalize_total(ad2, target_sum=1e4)
+                sc.pp.log1p(ad2)
+            ad2.X = ad2.X.astype(np.float32)
+            self._write_adata(ad2, dst2)
         sz = path_total_bytes(dst)
         bpn = 8.0 * sz / max(bundle.nnz, 1)
         return AdapterCallResult(
@@ -159,6 +183,9 @@ class _SSCMContainerBase(SystemAdapter):
         dst = self._target_file(store_dir)
         self.store_dir = store_dir
         self.container_path = dst
+        dst2 = self._mod2_file(store_dir)
+        self.mod2_container_path = dst2 if dst2.exists() else None
+        self.adata_mod2 = None
         self.bundle = bundle
         rss_before = total_rss_mb()
         self.adata = self._read_adata(dst)
@@ -187,6 +214,12 @@ class _SSCMContainerBase(SystemAdapter):
             assert self.container_path is not None
             self.adata = self._read_adata(self.container_path)
         return self.adata
+
+    def _ensure_adata_mod2(self) -> ad.AnnData:
+        if self.adata_mod2 is None:
+            assert self.mod2_container_path is not None
+            self.adata_mod2 = self._read_adata(self.mod2_container_path)
+        return self.adata_mod2
 
     def _slice_rows(self, rows: np.ndarray, *, mode: Literal["raw", "norm"], cols: np.ndarray | None) -> sp.csr_matrix:
         if self._cold_mode_active and self.container_path is not None:
@@ -255,6 +288,66 @@ class _SSCMContainerBase(SystemAdapter):
             )
 
         # ---- batch.* ----
+        if op_name == "batch.paired_multimodal":
+            batch_rows_p: list[np.ndarray] = params["batches"]
+            cols_p = bundle.hvg_indices
+            a1_col = None
+            a2_full = None
+            if not self._cold_mode_active:
+                a1_col = self._ensure_adata()[:, cols_p]
+                a2_full = self._ensure_adata_mod2()
+
+            sums_p: list[float] = []
+            samp_c1: sp.csr_matrix | None = None
+            samp_c2: sp.csr_matrix | None = None
+            t0 = time.perf_counter()
+            partial_p = False
+            for bi, br in enumerate(batch_rows_p):
+                if self._cold_mode_active:
+                    assert self.mod2_container_path is not None
+                    c1 = self._slice_rows(br, mode="norm", cols=cols_p)
+                    c2 = sscm.read_rows(self.mod2_container_path, br, elem_path="X").tocsr()
+                else:
+                    assert a1_col is not None and a2_full is not None
+                    c1 = a1_col[br].X.tocsr()
+                    c2 = a2_full[br].X.tocsr()
+                sums_p.append(float(c1.data.sum(dtype=np.float64)) + float(c2.data.sum(dtype=np.float64)))
+                if bi == 0:
+                    samp_c1 = c1
+                    samp_c2 = c2
+                if deadline_s is not None and (time.perf_counter() - t0) > deadline_s:
+                    partial_p = True
+                    break
+            consumer_s_p = time.perf_counter() - t0
+
+            prod_s_p: float | None = None
+            if not self._cold_mode_active and not partial_p and a1_col is not None and a2_full is not None:
+                tp0 = time.perf_counter()
+                for br in batch_rows_p:
+                    _ = a1_col[br].X.tocsr()
+                    _ = a2_full[br].X.tocsr()
+                prod_s_p = time.perf_counter() - tp0
+
+            return AdapterCallResult(
+                output=BatchStreamOutput(
+                    batch_rows=batch_rows_p[: len(sums_p)],
+                    batch_sums=np.array(sums_p, dtype=np.float64),
+                    sample_batch_idx=0,
+                    sample_batch_csr=samp_c1,
+                    sample_batch_mod2_csr=samp_c2,
+                    completed_batches=len(sums_p),
+                    total_batches=len(batch_rows_p),
+                    partial=partial_p,
+                    producer_time_s=prod_s_p,
+                ),
+                impl_detail=(
+                    f"paired sscm.read_rows({self.container_ext}) mod1+mod2"
+                    if self._cold_mode_active
+                    else "paired lockstep AnnData_mod1[batch, hvg].X.tocsr() + AnnData_mod2[batch].X.tocsr()"
+                ),
+                override_elapsed_s=consumer_s_p,
+            )
+
         if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096", "batch.perturbation_sets"):
             batch_rows: list[np.ndarray] = params["batches"]
             is_raw = op_name == "batch.epoch_all_4096"
@@ -608,6 +701,28 @@ class _SSCMContainerBase(SystemAdapter):
                 impl_detail="AnnData.X @ W_512_sparse",
             )
 
+        if op_name == "linalg.feature_rollup_sparse":
+            a = self._ensure_adata()
+            M_roll = bundle.rollup_matrix()
+            x_raw: sscm.SSCMMatrix = a.layers["counts"]
+            res_csr = x_raw.matmul_sparse_csr(M_roll)
+            return AdapterCallResult(
+                output=SparseMatrixOutput(matrix=res_csr),
+                execution_kind="native",
+                impl_detail="AnnData.layers['counts'].matmul_sparse_csr(M_rollup) (native C11 Gustavson SPA)",
+            )
+
+        if op_name == "linalg.spatial_morans_i":
+            a = self._ensure_adata()
+            W = bundle.spatial_graph()
+            s0 = float(np.sum(W.data, dtype=np.float64))
+            mi = np.nan_to_num(sscm.linalg.morans_i(a.X.astype(np.float64), W), nan=0.0)
+            return AdapterCallResult(
+                output=MoransIOutput(morans_i=mi, s0=s0),
+                execution_kind="native",
+                impl_detail="sscm.linalg.morans_i(AnnData.X, W) (native C11 Tile-Column sparse/slabbed kernel)",
+            )
+
         if op_name == "linalg.pca_hvg_50":
             a = self._ensure_adata()
             x_hvg: sscm.SSCMMatrix = a[:, bundle.hvg_indices].X
@@ -645,7 +760,7 @@ class _SSCMContainerBase(SystemAdapter):
                     impl_detail="AnnData.layers['counts'].astype(float32) @ W_64 (SSCM_EVAL_RAW)",
                 )
 
-            if op_name in ("transforms.tfidf_spmm_64", "transforms.tfidf_pca_50"):
+            if op_name in ("transforms.tfidf_spmm_64", "transforms.tfidf_pca_50", "transforms.tfidf_lsi_wide_50"):
                 a = self._ensure_adata()
                 inv_rs = np.where(bundle.size_factors > 0.0, 1e4 / bundle.size_factors, 1.0)[:, None]
                 idf_row = tstats["idf"][None, :]
@@ -655,6 +770,31 @@ class _SSCMContainerBase(SystemAdapter):
                     return AdapterCallResult(
                         output=SpMMOutput(result=y, orientation="right"),
                         impl_detail="log1p((counts / row_sum) * idf * 1e4) @ W_64 (0-byte lazy SSCM_EVAL_INLINE)",
+                        extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                    )
+                if op_name == "transforms.tfidf_lsi_wide_50":
+                    wide_cols = bundle.wide_var_indices(25_000)
+                    x_wide = x_tfidf[:, wide_cols]
+                    k_lsi = min(50, x_wide.shape[0] - 1, x_wide.shape[1] - 1)
+                    res_lsi = sscm.pca(
+                        x_wide,
+                        n_components=k_lsi,
+                        zero_center=True,
+                        svd_solver="randomized",
+                        n_oversamples=15,
+                        n_iter=5,
+                        random_state=0,
+                        dtype=np.float64,
+                    )
+                    return AdapterCallResult(
+                        output=PCAOutput(
+                            scores=np.asarray(res_lsi.X_pca),
+                            components=np.asarray(res_lsi.components),
+                            variance=np.asarray(res_lsi.variance),
+                            singular_values=np.asarray(res_lsi.singular_values),
+                            gram_dtype_used="randomized_f64",
+                        ),
+                        impl_detail=f"sscm.pca(lazy TF-IDF wide {len(wide_cols)} cols, randomized SVD n_iter=5)",
                         extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
                     )
                 x_hvg = x_tfidf[:, bundle.hvg_indices]
@@ -679,6 +819,25 @@ class _SSCMContainerBase(SystemAdapter):
                     ),
                     impl_detail=f"sscm.pca(lazy TF-IDF, covariance_eigh, gram_dtype={eff_dt})",
                     extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                )
+
+            if op_name in ("transforms.clr_cell_spmm_64", "transforms.clr_feature_spmm_64"):
+                a = self._ensure_adata()
+                if op_name == "transforms.clr_cell_spmm_64":
+                    x_clr = np.log1p(a.layers["counts"].astype(np.float64) * tstats["clr_inv_g_row64"][:, None]).astype(
+                        np.float32
+                    )
+                    how_clr = "log1p(counts * inv_g_row) @ W_64 (0-byte lazy TIER_FAST_LUT16)"
+                else:
+                    x_clr = np.log1p(a.layers["counts"].astype(np.float64) * tstats["clr_inv_g_col64"][None, :]).astype(
+                        np.float32
+                    )
+                    how_clr = "log1p(counts * inv_g_col) @ W_64 (0-byte lazy TIER_INLINE)"
+                y = np.asarray(x_clr @ bundle.W_all_64)
+                return AdapterCallResult(
+                    output=SpMMOutput(result=y, orientation="right"),
+                    impl_detail=how_clr,
+                    extra_metrics={"clr_extra_bytes": 0, "clr_materialize_s": 0.0},
                 )
 
             if op_name == "transforms.control_subtract_pert_means":

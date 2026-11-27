@@ -244,6 +244,10 @@ def compile_summary(
                         diag_parts.append(
                             f"tfidf_build={_fmt_s(m['tfidf_materialize_s'])} (+{m.get('tfidf_extra_bytes', 0) / 1e6:.0f} MB)"
                         )
+                    if "clr_materialize_s" in m and m["clr_materialize_s"] > 0:
+                        diag_parts.append(
+                            f"clr_build={_fmt_s(m['clr_materialize_s'])} (+{m.get('clr_extra_bytes', 0) / 1e6:.0f} MB)"
+                        )
                     if "naive_dense_gb" in m:
                         diag_parts.append(f"naive_dense={m['naive_dense_gb']:.1f} GB")
                     if "sc_pp_scale_hvg_dense_mb" in m:

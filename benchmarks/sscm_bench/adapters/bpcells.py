@@ -499,6 +499,11 @@ class BPCellsAdapter(SystemAdapter):
 
         br = self._ensure_bridge(bundle)
 
+        if op_name == "batch.paired_multimodal":
+            raise UnsupportedOperationError(
+                f"{self.name} paired multimodal bridge is not yet staged in bpcells_worker.R (single-store bridge)"
+            )
+
         if op_name in ("batch.epoch_hvg_256", "batch.epoch_all_4096", "batch.perturbation_sets"):
             batches: list[np.ndarray] = params["batches"]
             is_raw = op_name == "batch.epoch_all_4096"
@@ -831,6 +836,11 @@ class BPCellsAdapter(SystemAdapter):
                 override_cpu_s=cu,
             )
 
+        if op_name in ("linalg.feature_rollup_sparse", "linalg.spatial_morans_i"):
+            raise UnsupportedOperationError(
+                f"{self.name} does not natively support sparse*sparse matrix multiply ({op_name!r}) without Matrix::dgCMatrix materialization"
+            )
+
         if op_name == "linalg.pca_hvg_50":
             out_g, el1, cu1, how1, _ = br.run_timed("gram", {"genes": bundle.hvg_indices.astype(np.int32)})
             import time as _time
@@ -936,6 +946,45 @@ class BPCellsAdapter(SystemAdapter):
                     override_elapsed_s=el1 + eig_s + el2,
                     override_cpu_s=cu1 + cu2,
                     extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                )
+
+            if op_name == "transforms.tfidf_lsi_wide_50":
+                wide32 = bundle.wide_var_indices(25_000).astype(np.int32)
+                k_lsi = min(50, bundle.n_obs - 1, len(wide32) - 1)
+                out_sv, el, cu, how, _ = br.run_timed(
+                    "svds_wide", {"genes": wide32, "idf": tstats["idf"], "k": k_lsi}
+                )
+                return AdapterCallResult(
+                    output=PCAOutput(
+                        scores=np.asarray(out_sv["scores"], dtype=np.float64),
+                        components=np.asarray(out_sv["comps"], dtype=np.float64),
+                        variance=np.asarray(out_sv["var"], dtype=np.float64),
+                        singular_values=np.asarray(out_sv["svals"], dtype=np.float64),
+                        gram_dtype_used="svds_f64",
+                    ),
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                    extra_metrics={"tfidf_extra_bytes": 0, "tfidf_materialize_s": 0.0},
+                )
+
+            if op_name in ("transforms.clr_cell_spmm_64", "transforms.clr_feature_spmm_64"):
+                is_cell = op_name == "transforms.clr_cell_spmm_64"
+                out_d, el, cu, how, _ = br.run_timed(
+                    "matmul",
+                    {
+                        "w": bundle.W_all_64.astype(np.float64),
+                        "genes": None,
+                        "mode": "clr_cell" if is_cell else "clr_feature",
+                        "inv_g": tstats["clr_inv_g_row64"] if is_cell else tstats["clr_inv_g_col64"],
+                    },
+                )
+                return AdapterCallResult(
+                    output=SpMMOutput(result=out_d["y"], orientation="right"),
+                    impl_detail=how,
+                    override_elapsed_s=el,
+                    override_cpu_s=cu,
+                    extra_metrics={"clr_extra_bytes": 0, "clr_materialize_s": 0.0},
                 )
 
             if op_name == "transforms.control_subtract_pert_means":
