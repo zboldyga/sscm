@@ -58,6 +58,30 @@ def _has_fau() -> bool:
         return False
 
 
+class _RepeatableChunks:
+    """Re-iterable wrapper around a chunk generator factory (`O(1-chunk)` on `main` & iterable on older builds)."""
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+
+    def __iter__(self):
+        return self._factory()
+
+
+def _legacy_store_c_heap_bytes(st: Any) -> int:
+    """Return exact unpacked C-heap index bytes for pre-`memory_breakdown()` `Store` builds."""
+    if hasattr(st, "c_heap_bytes"):
+        return int(st.c_heap_bytes)
+    ntr = int(getattr(st, "n_tile_rows", st.n_rows))
+    np_alloc = max(1, ntr)
+    n_alloc = max(1, int(st.n_rows))
+    g_alloc = max(1, int(st.n_cols))
+    tot = 8 * (ntr + 1) + 12 * np_alloc + 16 * g_alloc
+    if bool(getattr(st, "has_row_order", False)):
+        tot += 16 * n_alloc
+    return tot
+
+
 class _SSCMContainerBase(SystemAdapter):
     """Shared implementation for `sscm-h5ad` and `sscm-zarr`."""
 
@@ -136,7 +160,7 @@ class _SSCMContainerBase(SystemAdapter):
         self.adata_mod2 = None
         self.bundle = bundle
 
-        raw_mat = sscm.from_csr_chunks(lambda: bundle.iter_csr_chunks(10_000), dtype=np.int32)
+        raw_mat = sscm.from_csr_chunks(_RepeatableChunks(lambda: bundle.iter_csr_chunks(10_000)), dtype=np.int32)
         obs = bundle.make_obs_df()
         var = bundle.make_var_df()
 
@@ -151,7 +175,9 @@ class _SSCMContainerBase(SystemAdapter):
         if bundle.has_paired_modality:
             dst2 = self._mod2_file(store_dir)
             self.mod2_container_path = dst2
-            raw_m2 = sscm.from_csr_chunks(lambda: bundle.iter_mod2_csr_chunks(10_000), dtype=np.int32)
+            raw_m2 = sscm.from_csr_chunks(
+                _RepeatableChunks(lambda: bundle.iter_mod2_csr_chunks(10_000)), dtype=np.int32
+            )
             obs2 = pd.DataFrame(index=obs.index)
             var2 = pd.DataFrame(index=[f"mod2_var_{j}" for j in range(bundle.n_vars_mod2)])
             ad2 = ad.AnnData(X=raw_m2.astype(np.float64), obs=obs2, var=var2, layers={"counts": raw_m2})
@@ -202,7 +228,7 @@ class _SSCMContainerBase(SystemAdapter):
             st_disk = int(mb["data_bytes"] + mb["aux_bytes"])
             st_ram = int(mb["total_bytes"])
         else:
-            c_heap = int(getattr(st_open, "c_heap_bytes", 0))
+            c_heap = _legacy_store_c_heap_bytes(st_open)
             st_disk = int(st_open.nbytes)
             st_ram = st_disk + c_heap
         ram_disk_ratio = float(st_ram) / float(max(st_disk, 1))
@@ -328,7 +354,7 @@ class _SSCMContainerBase(SystemAdapter):
                         for r0 in range(0, bundle.n_obs, 10_000):
                             yield sp.csr_matrix(sd[r0 : min(bundle.n_obs, r0 + 10_000)])
 
-                m_cv = sscm.from_csr_chunks(_iter_h5_chunks, dtype=np.int32)
+                m_cv = sscm.from_csr_chunks(_RepeatableChunks(_iter_h5_chunks), dtype=np.int32)
                 with h5py.File(src_h5ad, "r") as fin:
                     obs_cv = ad.io.read_elem(fin["obs"])
                     var_cv = ad.io.read_elem(fin["var"])
@@ -698,7 +724,12 @@ class _SSCMContainerBase(SystemAdapter):
             el_vc = time.perf_counter() - t0
 
             def _mat_ram_bytes(m: sscm.SSCMMatrix) -> int:
-                tot = int(m.store.nbytes + getattr(m.store, "c_heap_bytes", 0))
+                mb_m = getattr(m.store, "memory_breakdown", None)
+                tot = (
+                    int(mb_m()["total_bytes"])
+                    if mb_m is not None
+                    else int(m.store.nbytes + _legacy_store_c_heap_bytes(m.store))
+                )
                 seen: set[int] = set()
                 for v in (*(op.vec for op in m.pipeline.ops), m.pipeline.r_post, m.pipeline.c_post):
                     if v is None:
@@ -710,6 +741,9 @@ class _SSCMContainerBase(SystemAdapter):
                         if id(base) not in seen:
                             seen.add(id(base))
                             tot += int(base.nbytes)
+                    elif hasattr(v, "nbytes") and id(v) not in seen:
+                        seen.add(id(v))
+                        tot += int(v.nbytes)
                 return tot
 
             parent_ram = _mat_ram_bytes(a_in.X)
@@ -895,23 +929,72 @@ class _SSCMContainerBase(SystemAdapter):
             a = self._ensure_adata()
             M_roll = bundle.rollup_matrix()
             x_raw: sscm.SSCMMatrix = a.layers["counts"]
-            res_csr = x_raw.matmul_sparse_csr(M_roll, dtype=np.float32)
+            if hasattr(x_raw, "matmul_sparse_csr"):
+                res_csr = x_raw.matmul_sparse_csr(M_roll, dtype=np.float32)
+                return AdapterCallResult(
+                    output=SparseMatrixOutput(matrix=res_csr),
+                    execution_kind="native",
+                    impl_detail="AnnData.layers['counts'].matmul_sparse_csr(M_rollup) (native C11 Gustavson SpGEMM)",
+                )
+            n_rows_r = x_raw.shape[0]
+            step_r = 4_096
+            blocks: list[sp.csr_matrix] = []
+            for r0 in range(0, n_rows_r, step_r):
+                r1 = min(n_rows_r, r0 + step_r)
+                blk_csr = x_raw[r0:r1].tocsr()
+                prod = sp.csr_matrix(blk_csr @ M_roll)
+                prod.sort_indices()
+                blocks.append(prod)
+            res_csr = sp.vstack(blocks, format="csr") if len(blocks) > 1 else blocks[0]
+            res_csr.sort_indices()
             return AdapterCallResult(
                 output=SparseMatrixOutput(matrix=res_csr),
-                execution_kind="native",
-                impl_detail="AnnData.layers['counts'].matmul_sparse_csr(M_rollup) (native C11 Gustavson SpGEMM)",
+                execution_kind="non_native",
+                impl_detail="bounded 4k-row chunked layers['counts'][r0:r1].tocsr() @ M_rollup (no C11 SpGEMM yet)",
             )
 
         if op_name == "linalg.spatial_morans_i":
             a = self._ensure_adata()
             W = bundle.spatial_graph()
             s0 = float(W.sum())
-            mi_raw = sscm.linalg.morans_i(a.X, W, row_normalize=False)
-            mi = np.nan_to_num(mi_raw, nan=0.0)
+            if hasattr(sscm.linalg, "morans_i"):
+                mi_raw = sscm.linalg.morans_i(a.X, W, row_normalize=False)
+                mi = np.nan_to_num(mi_raw, nan=0.0)
+                return AdapterCallResult(
+                    output=MoransIOutput(morans_i=mi, s0=s0),
+                    execution_kind="native",
+                    impl_detail="sscm.linalg.morans_i(AnnData.X, W_graph) (native C11 Tile-Column slabbed Moran's I)",
+                )
+            N_m, G_m = bundle.n_obs, bundle.n_vars
+            d = np.asarray(W.sum(axis=1), dtype=np.float64).reshape(-1)
+            mu, var = a.X.mean_var(axis=0, correction=0)
+            mu = np.asarray(mu, dtype=np.float64).reshape(-1)
+            denom = np.maximum(np.asarray(var, dtype=np.float64).reshape(-1) * float(N_m), 0.0)
+            dx = np.asarray(a.X.T @ d, dtype=np.float64).reshape(-1)
+            if bundle.nnz <= 100_000_000:
+                X_csr = a.X.tocsr()
+                Y_csr = W @ X_csr
+                xwx = np.asarray(Y_csr.multiply(X_csr).sum(axis=0), dtype=np.float64).reshape(-1)
+                how_mi = "native mean_var + X.T @ d + fallback W @ X.tocsr() (no C11 sparse*sparse yet)"
+            else:
+                xwx = np.zeros(G_m, dtype=np.float64)
+                c_step = 4_096
+                for c0 in range(0, G_m, c_step):
+                    c1 = min(G_m, c0 + c_step)
+                    Xc = a[:, c0:c1].X.tocsr()
+                    Yc = W @ Xc
+                    xwx[c0:c1] = np.asarray(Yc.multiply(Xc).sum(axis=0), dtype=np.float64).reshape(-1)
+                how_mi = "native mean_var + X.T @ d + 4k-col-blocked W @ X.tocsr() (no C11 sparse*sparse yet)"
+            num = xwx - 2.0 * mu * dx + (mu * mu) * s0
+            mi = np.where(
+                (denom > 1e-18) & (s0 > 0.0),
+                (float(N_m) / max(s0, 1e-300)) * (num / np.maximum(denom, 1e-300)),
+                0.0,
+            )
             return AdapterCallResult(
                 output=MoransIOutput(morans_i=mi, s0=s0),
-                execution_kind="native",
-                impl_detail="sscm.linalg.morans_i(AnnData.X, W_graph) (native C11 Tile-Column slabbed Moran's I)",
+                execution_kind="non_native",
+                impl_detail=how_mi,
             )
 
         if op_name == "linalg.pca_wide_150":
