@@ -281,7 +281,10 @@ static int sscm_open_and_validate_store(const uint8_t *data_buf, size_t data_len
         off += (size_t)sec_len[i];
     }
 
-    const int fc = (verify_checksum != 0);
+    /* Always validate SSCMAUX\x01 section headers, block offsets, bounds, bijections, and strict
+       intra-tile `src_of_stored` monotonicity even when `verify_checksum == 0` (which skips only
+       the O(data_bytes) payload xxHash64 & 64B tail scan on warm opens). */
+    const int fc = 1;
 
     /* Section 0: LFOR-64 `tile_row_byte_off[0..n_tile_rows]` */
     rc = sscm_lfor64_init(&St->rbo, sec_ptr[0], (size_t)sec_len[0], n_tile_rows, dh.payload_bytes, fc);

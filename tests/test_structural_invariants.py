@@ -96,15 +96,17 @@ def _encode_sef64_seq(seq: np.ndarray, U: int) -> tuple[bytes, int]:
     low_mask = (1 << l) - 1
     if l > 0:
         for j in range(k):
-            pos = _put_bits_le(buf, pos, int(seq[j]) & low_mask, l)
+            zj = max(0, int(seq[j]) - j)
+            pos = _put_bits_le(buf, pos, zj & low_mask, l)
     if pcw > 0:
         for c in range(ncp):
             idx = 64 * (c + 1)
-            hq_c = (int(seq[idx]) - idx) >> l
+            hq_c = max(0, int(seq[idx]) - idx) >> l
             pos = _put_bits_le(buf, pos, hq_c, pcw)
     if max_hq > 0:
         for j in range(k):
-            hq = (int(seq[j]) >> l) if l > 0 else int(seq[j])
+            zj = max(0, int(seq[j]) - j)
+            hq = (zj >> l) if l > 0 else zj
             bit_idx = pos + j + hq
             buf[bit_idx >> 3] |= 1 << (bit_idx & 7)
         pos += k + max_hq
@@ -290,7 +292,12 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
         band=32,
         tile_rows=1,
     )
-    st_csr = sscm.encode_csr(csr, layout=lay, validate=True)
+    assert len(lay.src_of_stored) == G
+    for s in range(lay.n_tile_cols):
+        t_sos = lay.src_of_stored[lay.tile_col_cuts[s] : lay.tile_col_cuts[s + 1]]
+        if len(t_sos) > 1:
+            assert np.all(np.diff(t_sos) > 0)
+    st_csr = sscm.encode_csr(csr, RG=32, band=32, tile_rows=1, validate=True)
     st_csc = sscm.SSCMMatrix(csc, RG=32, band=32, tile_rows=16, validate=True).store
     st_coo = sscm.SSCMMatrix(coo, RG=32, band=32, tile_rows=1, validate=True).store
     st_den = sscm.SSCMMatrix(dense, RG=32, band=32, tile_rows=16, validate=True).store
@@ -383,29 +390,33 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
 
 
 @pytest.mark.parametrize("verify_checksum", [False, True])
-def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(verify_checksum: bool) -> None:
+def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(
+    verify_checksum: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify (a)-(e) `SSCMAUX\\x01` structural corruptions are rejected even when `verify_checksum=False`."""
     rng = np.random.default_rng(4242)
 
-    # Store 1 (`G = 48 <= 64`, `MODE_RAW_I32`, >= 2 tile columns via dense head + sparse tail, row 3 all-zero!)
-    arr_small = np.zeros((16, 48), dtype=np.uint32)
-    arr_small[:, :12] = rng.integers(1, 8, size=(16, 12), dtype=np.uint32)  # dense head
-    sparse_mask = rng.random((16, 36)) < 0.12
-    arr_small[:, 12:][sparse_mask] = rng.integers(1, 5, size=int(sparse_mask.sum()), dtype=np.uint32)
+    # Store 1 (`MODE_RAW_I32` with >= 2 tile columns via dense head + ultra-sparse tail, row 3 all-zero!)
+    arr_small = np.zeros((64, 128), dtype=np.uint32)
+    arr_small[:, :24] = rng.integers(10, 80, size=(64, 24), dtype=np.uint32)  # dense high-count head
+    for c_tail in range(24, 128):
+        arr_small[rng.choice(64, size=2, replace=False), c_tail] = 1  # ~3% sparse binary tail
     arr_small[3, :] = 0  # empty row: cell_nnz[3] == 0
-    st_small = sscm.encode_csr(sp.csr_matrix(arr_small), band=12, RG=8, validate=True)
+    monkeypatch.setenv("SSCM_AUX_SOS_MODE", "raw")
+    st_small = sscm.encode_csr(sp.csr_matrix(arr_small), band=24, RG=16, validate=True)
+    monkeypatch.delenv("SSCM_AUX_SOS_MODE")
     assert st_small.n_tile_cols >= 2 and st_small.info["sos_mode"] == 2
     d_small = bytes(st_small.framed_data_view())
     a_small = bytes(st_small.framed_aux_view())
 
     # Store 2 (`G = 140 > 64`, `MODE_TILE_SEF64`, >= 2 tile columns, trailing dead columns!)
-    arr_sef = np.zeros((24, 140), dtype=np.uint32)
-    arr_sef[:, :24] = rng.integers(1, 8, size=(24, 24), dtype=np.uint32)
-    sef_mask = rng.random((24, 106)) < 0.12
-    arr_sef[:, 24:130][sef_mask] = rng.integers(1, 5, size=int(sef_mask.sum()), dtype=np.uint32)
+    arr_sef = np.zeros((64, 140), dtype=np.uint32)
+    arr_sef[:, :24] = rng.integers(10, 80, size=(64, 24), dtype=np.uint32)
+    for c_tail in range(24, 130):
+        arr_sef[rng.choice(64, size=2, replace=False), c_tail] = 1
     arr_sef[:, 130:] = 0  # 10 dead columns; G=140 is not a power of 2 (`dead_bw = 8`, max 255 >= 140)
     arr_sef[3, :] = 0
-    st_sef = sscm.encode_csr(sp.csr_matrix(arr_sef), band=32, RG=8, validate=True)
+    st_sef = sscm.encode_csr(sp.csr_matrix(arr_sef), band=32, RG=16, validate=True)
     assert st_sef.n_tile_cols >= 2 and st_sef.info["sos_mode"] == 0
     d_sef = bytes(st_sef.framed_data_view())
     a_sef = bytes(st_sef.framed_aux_view())
@@ -438,10 +449,12 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(verify_chec
     runs_orig = [sos_sef[cuts_sef[s] : cuts_sef[s + 1]] for s in range(st_sef.n_tile_cols)]
     if cuts_sef[-1] < st_sef.n_cols:
         runs_orig.append(sos_sef[cuts_sef[-1] :])
-    # Craft descending low-bit pair inside run 0 (`seq[0] > seq[1]` within same `hq` bucket `[0, 1] -> [1, 0]`)
-    bad_run0 = runs_orig[0].copy()
-    bad_run0[0] = 1
-    bad_run0[1] = 0
+    # Craft descending low-bit pair inside run 0 (`k=24, U=140 => l=2`: `seq=[2, 1, ...]` has `z=[2, 0, ...]`
+    # with valid non-decreasing `hq=[0, 0, ...]` that decodes to `2 > 1`, violating intra-tile monotonicity!)
+    bad_run0 = np.arange(len(runs_orig[0]), dtype=np.int32)
+    bad_run0[0] = 2
+    bad_run0[1] = 1
+    bad_run0[2] = 3
     _assert_rejected(d_sef, _replace_aux_section(a_sef, 4, _build_sos_sef64_section([bad_run0, *runs_orig[1:]], 140)))
 
     # (b) Duplicate column ACROSS two tiles (each tile is individually strictly ascending!)
@@ -458,7 +471,7 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(verify_chec
     _assert_rejected(d_sef, _replace_aux_section(a_sef, 4, _build_sos_sef64_section(runs_dup_sef, 140)))
 
     # (c) Out-of-range column `>= G` or `< 0` (`RAW_I32` and `SEF64_DEAD_PACKED`)
-    for bad_col in (48, 999, -1):
+    for bad_col in (st_small.n_cols, 999, -1):
         sos_oor = st_small.src_of_stored.copy()
         sos_oor[0] = bad_col
         _assert_rejected(d_small, _replace_aux_section(a_small, 4, _raw_sos_bytes(sos_oor)))
@@ -493,7 +506,7 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(verify_chec
 
     # Also test non-constant `PFOR_U24` where ONLY empty row 3 has `cell_excess[3] = 1`!
     pfor_u24 = bytearray(32 + 8 + 8)
-    struct.pack_into("<3Q", pfor_u24, 0, 16, 16, 40)
+    struct.pack_into("<3Q", pfor_u24, 0, st_small.n_tile_rows, st_small.n_tile_rows, 40)
     pfor_u24[24] = 1  # SSCM_PFOR_U24
     struct.pack_into("<Q", pfor_u24, 32, 1 << 33)  # bit_off=0, b_base=1, has_exc=0, mn=0
     pfor_u24[40] = 1 << 3  # delta=1 at row 3 (`cell_nnz[3] == 0`), 0 everywhere else!
