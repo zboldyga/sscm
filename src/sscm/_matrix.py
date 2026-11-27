@@ -1730,7 +1730,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         W: sp.spmatrix | sp.sparray,
         *,
         row_normalize: bool = False,
-        slab_cols: int = 256,
+        slab_cols: int | None = None,
     ) -> np.ndarray:
         """Compute per-feature spatial Moran's I across columns of `self` (`[N, G]`) in bounded column slabs."""
         from .linalg import morans_i

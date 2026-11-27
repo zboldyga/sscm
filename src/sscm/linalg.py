@@ -485,11 +485,17 @@ def spatial_lag(
     return X.rmatmul_sparse(w_csr, dense=dense, dtype=dtype)
 
 
-def _tile_grouped_col_slabs(X: SSCMMatrix, b_max: int) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Partition `0..G-1` into slabs `(out_positions, col_selector)` grouped by SSCM Tile Column `s`.
+def _tile_grouped_col_slabs(
+    X: SSCMMatrix,
+    b_max: int,
+    *,
+    max_slab_nnz: int | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Partition `0..G-1` into slabs `(out_positions, col_selector)` aligned to SSCM Tile Columns.
 
-    Grouping by Tile Column guarantees `V->want_mask` has a single bit set (`1ULL << s`) per slab,
-    so every compressed Tile Column is decoded at most once across the full Moran's I pass.
+    Whole Tile Columns are greedily coalesced up to `b_max` columns (and optional `max_slab_nnz`
+    expected nonzeros for L3 residency), so every compressed Tile Column is decoded at most once
+    across the full Moran's I pass while minimizing `O(N + W.nnz)` per-slab graph passes.
     """
     G = X.shape[1]
     if X._T or G == 0:
@@ -497,7 +503,10 @@ def _tile_grouped_col_slabs(X: SSCMMatrix, b_max: int) -> list[tuple[np.ndarray,
 
     st = X._store
     cuts = st.tile_col_cuts
-    slabs: list[tuple[np.ndarray, np.ndarray]] = []
+    col_nnz_st = st.col_nnz_stored if st.gene_nnz_exact else None
+    row_frac = 1.0 if X._row_idx is None else min(1.0, len(X._row_idx) / max(st.n_rows, 1))
+
+    tile_buckets: list[tuple[np.ndarray, int]] = []
     if X._col_idx is None:
         sos = st.src_of_stored
         for s in range(st.n_tile_cols):
@@ -505,23 +514,61 @@ def _tile_grouped_col_slabs(X: SSCMMatrix, b_max: int) -> list[tuple[np.ndarray,
             if lo >= hi:
                 continue
             cols_s = np.ascontiguousarray(sos[lo:hi], dtype=np.int64)
-            for p in range(0, len(cols_s), b_max):
-                sub = cols_s[p : p + b_max]
-                slabs.append((sub, sub))
-        return slabs
+            est_nnz = (
+                int(col_nnz_st[lo:hi].sum() * row_frac)
+                if col_nnz_st is not None
+                else int(st.total_nnz * (hi - lo) * row_frac // max(st.n_cols, 1))
+            )
+            tile_buckets.append((cols_s, max(0, est_nnz)))
+    else:
+        cidx = X._col_idx
+        sids = st.stored_of_src[cidx]
+        tile_ids = np.searchsorted(cuts[1:], sids, side="right")
+        order = np.argsort(tile_ids, kind="mergesort")
+        sorted_t = tile_ids[order]
+        splits = np.flatnonzero(sorted_t[1:] != sorted_t[:-1]) + 1
+        for bucket in np.split(order, splits):
+            if len(bucket) == 0:
+                continue
+            pos = np.ascontiguousarray(bucket, dtype=np.int64)
+            est_nnz = (
+                int(col_nnz_st[sids[pos]].sum() * row_frac)
+                if col_nnz_st is not None
+                else int(st.total_nnz * len(pos) * row_frac // max(st.n_cols, 1))
+            )
+            tile_buckets.append((pos, max(0, est_nnz)))
 
-    cidx = X._col_idx
-    sids = st.stored_of_src[cidx]
-    tile_ids = np.searchsorted(cuts[1:], sids, side="right")
-    order = np.argsort(tile_ids, kind="mergesort")
-    sorted_t = tile_ids[order]
-    splits = np.flatnonzero(sorted_t[1:] != sorted_t[:-1]) + 1
-    for bucket in np.split(order, splits):
-        if len(bucket) == 0:
+    slabs: list[tuple[np.ndarray, np.ndarray]] = []
+    cur_parts: list[np.ndarray] = []
+    cur_cols = 0
+    cur_nnz = 0
+
+    def _flush() -> None:
+        nonlocal cur_parts, cur_cols, cur_nnz
+        if not cur_parts:
+            return
+        merged = cur_parts[0] if len(cur_parts) == 1 else np.concatenate(cur_parts)
+        slabs.append((merged, merged))
+        cur_parts = []
+        cur_cols = 0
+        cur_nnz = 0
+
+    for arr, b_nnz in tile_buckets:
+        if len(arr) > b_max:
+            _flush()
+            for p in range(0, len(arr), b_max):
+                sub = np.ascontiguousarray(arr[p : p + b_max], dtype=np.int64)
+                slabs.append((sub, sub))
             continue
-        for p in range(0, len(bucket), b_max):
-            pos = np.ascontiguousarray(bucket[p : p + b_max], dtype=np.int64)
-            slabs.append((pos, pos))
+        if cur_cols > 0 and (
+            cur_cols + len(arr) > b_max
+            or (max_slab_nnz is not None and cur_nnz + b_nnz > max_slab_nnz)
+        ):
+            _flush()
+        cur_parts.append(arr)
+        cur_cols += len(arr)
+        cur_nnz += b_nnz
+    _flush()
     return slabs
 
 
@@ -530,7 +577,7 @@ def morans_i(
     W: sp.spmatrix | sp.sparray,
     *,
     row_normalize: bool = False,
-    slab_cols: int = 256,
+    slab_cols: int | None = None,
 ) -> np.ndarray:
     """Compute exact per-feature spatial Moran's I (`float64[G]`) in L3-resident Tile-Column slabs.
 
@@ -541,7 +588,7 @@ def morans_i(
     """
     if not isinstance(X, SSCMMatrix):
         raise TypeError(f"sscm.linalg.morans_i expects an SSCMMatrix, got {type(X)!r}")
-    if slab_cols < 1:
+    if slab_cols is not None and slab_cols < 1:
         raise ValueError(f"slab_cols must be >= 1, got {slab_cols}")
 
     N, G = X.shape
@@ -559,28 +606,40 @@ def morans_i(
     slab_dt = np.dtype("float32") if use_f32 else np.dtype("float64")
     elem_sz = 4 if use_f32 else 8
     ok_tag = M.OK_F32 if use_f32 else M.OK_F64
+    nt = get_num_threads()
+    fast_direct = (not X._T) and (not X.has_offset) and (X._multi is None)
 
     lim = _memory.get_decode_limit()
     if isinstance(lim, int):
         _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
         max_by_lim = max(1, lim // max(N * elem_sz, 1))
+        b_dense_max = max(1, min(int(slab_cols) if slab_cols is not None else 256, int(max_by_lim), G))
+        b_sparse_max = b_dense_max
+        max_slab_nnz: int | None = max(1, lim // 24)
     else:
         _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
-        max_by_lim = max(1, _memory.chunk_bytes(128 << 20) // max(N * elem_sz, 1))
-    b_max = max(1, min(int(slab_cols), int(max_by_lim), G))
+        chunk_b = _memory.chunk_bytes(128 << 20)
+        max_by_lim = max(1, chunk_b // max(N * elem_sz, 1))
+        b_dense_max = max(1, min(int(slab_cols) if slab_cols is not None else 256, int(max_by_lim), G))
+        if fast_direct:
+            req_sp = 32768 if slab_cols is None else min(int(slab_cols), 32768)
+            b_sparse_max = max(1, min(req_sp, max(b_dense_max, chunk_b // max(68 * (nt + 2), 1)), G))
+            max_slab_nnz = max(65536, min(393216, chunk_b // 24)) if slab_cols is None else None
+        else:
+            b_sparse_max = b_dense_max
+            max_slab_nnz = None
 
     ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
     idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
     dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
     w_nnz = int(len(dat))
-    nt = get_num_threads()
 
-    num_buf = np.empty(b_max, dtype=np.float64)
-    den_buf = np.empty(b_max, dtype=np.float64)
+    buf_cap = max(b_sparse_max, b_dense_max)
+    num_buf = np.empty(buf_cap, dtype=np.float64)
+    den_buf = np.empty(buf_cap, dtype=np.float64)
     out = np.full(G, np.nan, dtype=np.float64)
     scale = float(N) / s0
 
-    fast_direct = (not X._T) and (not X.has_offset) and (X._multi is None)
     rc_sum = (
         np.ascontiguousarray(
             np.asarray(w_csr.sum(axis=1), dtype=np.float64).ravel()
@@ -591,7 +650,8 @@ def morans_i(
         else None
     )
     flat_buf: np.ndarray | None = None
-    slabs = _tile_grouped_col_slabs(X, b_max)
+    w_checked = False
+    slabs = _tile_grouped_col_slabs(X, b_sparse_max, max_slab_nnz=max_slab_nnz)
 
     for out_pos, sel_cols in slabs:
         b = len(out_pos)
@@ -600,21 +660,27 @@ def morans_i(
         den_s = den_buf[:b]
 
         done_sparse = False
-        if fast_direct and rc_sum is not None:
+        if fast_direct and rc_sum is not None and b <= 32768:
             sub_cv = x_sub._core_view(force_f64=(not use_f32))
             done_sparse = bool(
-                M.morans_i_sparse(sub_cv, ip, idx, dat, w_nnz, rc_sum, s0, use_f32, nt, num_s, den_s)
+                M.morans_i_sparse(sub_cv, ip, idx, dat, w_nnz, rc_sum, s0, use_f32, nt, num_s, den_s, w_checked)
             )
+            if done_sparse:
+                w_checked = True
         if not done_sparse:
             if flat_buf is None:
-                flat_buf = np.empty(N * b_max, dtype=slab_dt)
-            slab_view = flat_buf[: N * b].reshape(N, b)
-            if fast_direct:
-                sub_cv = x_sub._core_view(force_f64=(not use_f32))
-                M.to_dense(sub_cv, slab_view, ok_tag, False, nt)
-            else:
-                x_sub.toarray(out=slab_view)
-            M.csr_morans_slab(N, b, ip, idx, dat, w_nnz, slab_view, use_f32, nt, num_s, den_s)
+                flat_buf = np.empty(N * b_dense_max, dtype=slab_dt)
+            for p in range(0, b, b_dense_max):
+                sub_cols = sel_cols[p : p + b_dense_max]
+                bp = len(sub_cols)
+                x_p = X[:, sub_cols]
+                slab_view = flat_buf[: N * bp].reshape(N, bp)
+                if fast_direct:
+                    sub_cv = x_p._core_view(force_f64=(not use_f32))
+                    M.to_dense(sub_cv, slab_view, ok_tag, False, nt)
+                else:
+                    x_p.toarray(out=slab_view)
+                M.csr_morans_slab(N, bp, ip, idx, dat, w_nnz, slab_view, use_f32, nt, num_s[p : p + bp], den_s[p : p + bp])
 
         valid = den_s > 0.0
         vals = np.full(b, np.nan, dtype=np.float64)

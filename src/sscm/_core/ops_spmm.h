@@ -2798,6 +2798,8 @@ typedef struct {
     const int32_t *w_indices;
     const double *w_data;
     double *slot_xwx;
+    double *slot_row_x;
+    uint32_t *slot_mark;
     atomic_i32 err;
 } sscm_moran_sp_ctx;
 
@@ -2913,11 +2915,10 @@ static void sscm_moran_sp_lag_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int32_t B = ctx->B;
     const int64_t r0 = blk * ctx->block_rows;
     const int64_t r1 = (r0 + ctx->block_rows < ctx->V->n_out_rows) ? (r0 + ctx->block_rows) : ctx->V->n_out_rows;
-    double *SSCM_RESTRICT lxwx = ctx->slot_xwx + (size_t)sc->slot * (size_t)B;
-
-    size_t b_d = (((size_t)B * sizeof(double)) + 63u) & ~(size_t)63u;
-    double *SSCM_RESTRICT row_x = (double *)sc->extra;
-    uint32_t *SSCM_RESTRICT mark = (uint32_t *)((char *)sc->extra + b_d);
+    size_t sb = (size_t)sc->slot * (size_t)B;
+    double *SSCM_RESTRICT lxwx = ctx->slot_xwx + sb;
+    double *SSCM_RESTRICT row_x = ctx->slot_row_x + sb;
+    uint32_t *SSCM_RESTRICT mark = ctx->slot_mark + sb;
     memset(mark, 0, (size_t)B * sizeof(uint32_t));
     uint32_t tag = 1u;
 
@@ -2958,21 +2959,23 @@ static void sscm_moran_sp_lag_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 static int sscm_morans_i_sparse(
     const sscm_store *St, const sscm_view *V,
     const int64_t *w_indptr, const int32_t *w_indices, const double *w_data, int64_t w_nnz,
-    const double *rc_sum, double s0, int is_f32, int nthreads,
+    const double *rc_sum, double s0, int is_f32, int w_checked, int nthreads,
     double *out_num, double *out_den
 ) {
     const int64_t N = V->n_out_rows;
     const int32_t B = (int32_t)V->n_out_cols;
     if (N <= 0 || B <= 0) return SSCM_OK;
-    if (V->has_dup_cols || B > 4096) return SSCM_MORAN_FALLBACK_DENSE;
+    if (V->has_dup_cols || B > 32768) return SSCM_MORAN_FALLBACK_DENSE;
 
     if (w_indptr[0] < 0 || w_indptr[N] > w_nnz) return SSCM_EINVAL;
-    for (int64_t i = 0; i < N; i++) {
-        if (w_indptr[i] > w_indptr[i + 1]) return SSCM_EINVAL;
-    }
     int64_t used_nnz = w_indptr[N];
-    for (int64_t p = 0; p < used_nnz; p++) {
-        if (w_indices[p] < 0 || w_indices[p] >= N) return SSCM_EINVAL;
+    if (!w_checked) {
+        for (int64_t i = 0; i < N; i++) {
+            if (w_indptr[i] > w_indptr[i + 1]) return SSCM_EINVAL;
+        }
+        for (int64_t p = 0; p < used_nnz; p++) {
+            if (w_indices[p] < 0 || w_indices[p] >= N) return SSCM_EINVAL;
+        }
     }
     if (St->total_nnz == 0ULL || V->want_mask == 0ULL || used_nnz == 0) {
         memset(out_num, 0, (size_t)B * sizeof(double));
@@ -2998,9 +3001,10 @@ static int sscm_morans_i_sparse(
     int64_t *ip = (int64_t *)calloc((size_t)(N + 1), sizeof(int64_t));
     sscm_moran_sp_blk *blks = (sscm_moran_sp_blk *)calloc((size_t)n_blocks, sizeof(sscm_moran_sp_blk));
     int64_t *slot_nnz = (int64_t *)calloc(sb_len, sizeof(int64_t));
-    double *dbuf = (double *)calloc(sb_len * 6u, sizeof(double));
-    if (!ip || !blks || !slot_nnz || !dbuf) {
-        free(ip); free(blks); free(slot_nnz); free(dbuf); free(tmp_sos);
+    double *dbuf = (double *)calloc(sb_len * 7u, sizeof(double));
+    uint32_t *slot_mark = (uint32_t *)malloc(sb_len * sizeof(uint32_t));
+    if (!ip || !blks || !slot_nnz || !dbuf || !slot_mark) {
+        free(ip); free(blks); free(slot_nnz); free(dbuf); free(slot_mark); free(tmp_sos);
         return SSCM_ENOMEM;
     }
     double *slot_sum = dbuf;
@@ -3009,6 +3013,7 @@ static int sscm_morans_i_sparse(
     double *slot_min_nz = slot_cross + sb_len;
     double *slot_max_nz = slot_min_nz + sb_len;
     double *slot_xwx = slot_max_nz + sb_len;
+    double *slot_row_x = slot_xwx + sb_len;
     for (size_t i = 0; i < sb_len; i++) {
         slot_min_nz[i] = INFINITY;
         slot_max_nz[i] = -INFINITY;
@@ -3036,6 +3041,8 @@ static int sscm_morans_i_sparse(
     ctx.w_indices = w_indices;
     ctx.w_data = w_data;
     ctx.slot_xwx = slot_xwx;
+    ctx.slot_row_x = slot_row_x;
+    ctx.slot_mark = slot_mark;
 
     sscm_scratch_spec spec1 = {sscm_tile_buf_len(&St_loc), 0u};
     int rc = sscm_parallel_for(
@@ -3100,10 +3107,7 @@ static int sscm_morans_i_sparse(
     }
 
     if (rc == SSCM_OK) {
-        size_t b_d = (((size_t)B * sizeof(double)) + 63u) & ~(size_t)63u;
-        size_t b_m = (((size_t)B * sizeof(uint32_t)) + 63u) & ~(size_t)63u;
-        sscm_scratch_spec spec2 = {0u, b_d + b_m};
-        rc = sscm_parallel_for(n_blocks, nt, sscm_moran_sp_lag_item, &ctx, &spec2);
+        rc = sscm_parallel_for(n_blocks, nt, sscm_moran_sp_lag_item, &ctx, NULL);
     }
 
     if (rc == SSCM_OK) {
@@ -3157,6 +3161,7 @@ cleanup:
     free(ip);
     free(slot_nnz);
     free(dbuf);
+    free(slot_mark);
     return rc;
 }
 

@@ -884,3 +884,55 @@ def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_rows
     got_dup = X_dup[dup_rows].group_reduce(np.array([0, 0, 0, 1], dtype=np.int32), 2, nnz=True, sum=True, sumsq=False)
     assert got_dup["sum"][0, 1] == 6_000_000_000.0
     assert got_dup["nnz"][0, 1] == 3
+
+
+@pytest.mark.parametrize("tile_rows", [1, 16])
+def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows: int) -> None:
+    """Verify wide ultra-sparse `morans_i` coalesces Tile-Column slabs without redundant decodes or arena bloat."""
+    rng = np.random.default_rng(9182)
+    N, G = 512, 8192
+    rows = rng.integers(0, N, size=3200, dtype=np.int32)
+    cols = rng.integers(0, G, size=3200, dtype=np.int32)
+    vals = rng.integers(1, 9, size=3200, dtype=np.uint32)
+    csr = sp.csr_matrix((vals, (rows, cols)), shape=(N, G), dtype=np.uint32)
+    csr.sum_duplicates()
+
+    # Symmetric k-NN style sparse spatial graph
+    w_rows = np.repeat(np.arange(N, dtype=np.int32), 8)
+    w_cols = (w_rows + rng.integers(1, 25, size=N * 8, dtype=np.int32)) % N
+    w_vals = rng.uniform(0.2, 1.0, size=N * 8)
+    W = sp.csr_matrix((w_vals, (w_rows, w_cols)), shape=(N, N), dtype=np.float64)
+    W = (W + W.T).tocsr()
+
+    st = sscm.encode_csr(csr, tile_rows=tile_rows, validate=True)
+    X_f64 = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * 1.35)
+    X_f32 = X_f64.astype(np.float32)
+
+    # Warm worker pool tile buffers first so `pool_arena_bytes` measures `morans_i` scratch retention exactly
+    with sscm.num_threads(4):
+        _ = X_f64.sum(axis=0)
+        arena_b0 = int(M.pool_arena_bytes())
+        mi_auto = sscm.linalg.morans_i(X_f64, W)
+        arena_b1 = int(M.pool_arena_bytes())
+        assert arena_b1 == arena_b0, f"morans_i grew worker pool arenas: {arena_b0} -> {arena_b1}"
+
+        mi_s32 = sscm.linalg.morans_i(X_f64, W, slab_cols=32)
+        mi_f32 = sscm.linalg.morans_i(X_f32, W)
+
+    # Exact float64 oracle: I_g = (N / S0) * (z_g^T W z_g) / (z_g^T z_g)
+    dense = X_f64.toarray()
+    zc = dense - dense.mean(axis=0, keepdims=True)
+    den = np.einsum("ij,ij->j", zc, zc)
+    num = np.einsum("ij,ij->j", zc, W @ zc)
+    s0 = float(W.data.sum())
+    ref = np.where(den > 0.0, (N / s0) * (num / np.where(den > 0.0, den, 1.0)), np.nan)
+
+    assert np.array_equal(np.isnan(mi_auto), np.isnan(ref))
+    valid = ~np.isnan(ref)
+    np.testing.assert_allclose(mi_auto[valid], ref[valid], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(mi_s32[valid], ref[valid], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(mi_f32[valid], ref[valid], rtol=5e-5, atol=5e-5)
+
+    # Verify tile-grouped slab count on wide `G=8192` coalesces all live columns into 1 slab (<< 32 slabs!)
+    slabs = sscm.linalg._tile_grouped_col_slabs(X_f64, 32768, max_slab_nnz=393216)
+    assert len(slabs) == 1 and len(slabs[0][0]) == int(st.tile_col_cuts[-1])
