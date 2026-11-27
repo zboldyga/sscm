@@ -87,6 +87,14 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
     sscm.write_elem(gb_w, "X", X_big)
     assert _count_zarr_chunk_files(z_big / "X" / "data") == exp_chunks
     assert _count_zarr_chunk_files(z_big / "X" / "aux") == 1
+    disk_data_bytes = sum(
+        p.stat().st_size
+        for p in (z_big / "X" / "data").rglob("*")
+        if p.is_file() and p.name not in ("zarr.json", ".zarray", ".zattrs", ".zgroup")
+    )
+    assert disk_data_bytes <= d_bytes + exp_chunks * 4096, (
+        f"Zarr balanced chunk tail padding exceeded 4 KiB/chunk: disk={disk_data_bytes:,} vs logical={d_bytes:,}"
+    )
 
     _io_mod._ZARR_READ_CACHE.clear()
     gb_r = zarr.open_group(str(z_big), mode="r")

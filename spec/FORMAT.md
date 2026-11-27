@@ -209,8 +209,8 @@ Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
 
 ### 4.2 Core Stream Datasets (`data` and `aux`)
 
-- `data`: `uint8[64 + data.payload_bytes]` (`SSCMDAT\x01`, §1.1 & §3) — written **contiguous and unfiltered** in HDF5 (`chunks=None, compression=None`) and in uncompressed 1D `uint8` chunks (`min(L_data, 32 MiB)`, `compressors=()` in Zarr v3 / `compressor=None, filters=None` in Zarr v2) for multithreaded zero-copy local `pread`.
-- `aux`: `uint8[64 + aux.payload_bytes]` (`SSCMAUX\x01`, §1.2 & §2) — unfiltered 1D `uint8` (`min(L_aux, 32 MiB)` in Zarr).
+- `data`: `uint8[64 + data.payload_bytes]` (`SSCMDAT\x01`, §1.1 & §3) — written **contiguous and unfiltered** in HDF5 (`chunks=None, compression=None`) and in balanced uncompressed 1D `uint8` chunks (`<= 32 MiB`, `ceil(L_data / ceil(L_data / 32 MiB))` aligned to `4 KiB`, `compressors=()` in Zarr v3 / `compressor=None, filters=None` in Zarr v2) for multithreaded zero-copy local `pread` without multi-megabyte tail-chunk padding.
+- `aux`: `uint8[64 + aux.payload_bytes]` (`SSCMAUX\x01`, §1.2 & §2) — unfiltered 1D `uint8` (balanced chunks `<= 32 MiB` in Zarr).
 
 ### 4.3 `pipeline` Subgroup (`Diag(r_post) * phi_core(X) * Diag(c_post) + Offset`)
 

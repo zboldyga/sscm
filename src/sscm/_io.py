@@ -142,10 +142,26 @@ def _write_local_zarr_u8_chunks(ds: Any, arr_mv: memoryview) -> bool:
         return False
 
 
+def _balanced_zarr_chunk_len(n: int, max_chunk: int) -> int:
+    """Choose a balanced chunk length `<= max_chunk` with `ceil(n / max_chunk)` chunks and minimal tail padding."""
+    if n <= 0:
+        return 1
+    cap = max(1, int(max_chunk))
+    if n <= cap:
+        return n
+    n_chunks = (n + cap - 1) // cap
+    raw = (n + n_chunks - 1) // n_chunks
+    if cap >= 4096:
+        aligned = (raw + 4095) & ~4095
+        if aligned <= cap and (aligned - 4096) * n_chunks < n:
+            return aligned
+    return raw
+
+
 def _zarr_create_u8_1d(grp: Any, name: str, data_mv: memoryview | np.ndarray, *, chunk_len: int) -> None:
     arr = np.frombuffer(data_mv, dtype=np.uint8)
     n = len(arr)
-    eff_chunk = 1 if n <= 0 else min(n, max(1, int(chunk_len)))
+    eff_chunk = _balanced_zarr_chunk_len(n, chunk_len)
     chunks = (max(1, eff_chunk),)
     if name in grp:
         del grp[name]

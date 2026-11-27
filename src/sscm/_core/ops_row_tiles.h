@@ -2720,7 +2720,7 @@ static int sscm_rmatmul_tr_fast(
     sscm_pfor64_unpack_u32(&St->cnnz_pfor, cnnz);
 
     const size_t elem_sz = (dtype_tag == SSCM_OK_F32) ? 4u : 8u;
-    const unsigned slab_shift = (St->L.G >= 65536) ? 11u : ((St->L.G >= 8192) ? 9u : 7u);
+    const unsigned slab_shift = (St->L.G >= 65536) ? 11u : ((St->L.G >= 8192) ? 9u : ((St->L.G >= 2048) ? 7u : 5u));
     const uint32_t slab_w = 1u << slab_shift;
     const uint32_t slab_mask = slab_w - 1u;
     const int32_t n_slabs = (St->L.G + (int32_t)slab_w - 1) >> slab_shift;
