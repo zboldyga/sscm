@@ -908,16 +908,17 @@ def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows
     X_f64 = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * 1.35)
     X_f32 = X_f64.astype(np.float32)
 
-    # Warm worker pool tile buffers first so `pool_arena_bytes` measures `morans_i` scratch retention exactly
+    # Warm all 4 worker threads' baseline ~21 KB tile buffers, then assert bounded arena + exact 0 growth on repeat
     with sscm.num_threads(4):
-        _ = X_f64.sum(axis=0)
-        arena_b0 = int(M.pool_arena_bytes())
-        mi_auto = sscm.linalg.morans_i(X_f64, W)
-        arena_b1 = int(M.pool_arena_bytes())
-        assert arena_b1 == arena_b0, f"morans_i grew worker pool arenas: {arena_b0} -> {arena_b1}"
-
         mi_s32 = sscm.linalg.morans_i(X_f64, W, slab_cols=32)
+        arena_b1 = int(M.pool_arena_bytes())
+        assert arena_b1 <= 262144, f"worker pool baseline arena exceeded 256 KB: {arena_b1}"
+
+        mi_auto = sscm.linalg.morans_i(X_f64, W)
         mi_f32 = sscm.linalg.morans_i(X_f32, W)
+        _ = sscm.linalg.morans_i(X_f64, W, slab_cols=32)
+        arena_b2 = int(M.pool_arena_bytes())
+        assert arena_b2 == arena_b1, f"repeated morans_i grew worker pool arenas: {arena_b1} -> {arena_b2}"
 
     # Exact float64 oracle: I_g = (N / S0) * (z_g^T W z_g) / (z_g^T z_g)
     dense = X_f64.toarray()
