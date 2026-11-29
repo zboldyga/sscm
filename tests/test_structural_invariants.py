@@ -936,3 +936,143 @@ def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows
     # Verify tile-grouped slab count on wide `G=8192` coalesces all live columns into 1 slab (<< 32 slabs!)
     slabs = sscm.linalg._tile_grouped_col_slabs(X_f64, 32768, max_slab_nnz=393216)
     assert len(slabs) == 1 and len(slabs[0][0]) == int(st.tile_col_cuts[-1])
+
+
+def test_spmm_wide_280k_cols_tile_sos_heap_reuse() -> None:
+    """Regression test for `ops_spmm.h` `tile_sos_stk[4096]` overflow when `G = 280,000 > 262,144` (`Gnz > 262,144`)
+    and subsequent tiles have `4096 < u_s <= tile_sos_cap` during multi-column `X @ W` (`fast_gt1`).
+    """
+    G = 280_000
+    G_nz = 270_000
+    N = 64
+    rng = np.random.default_rng(280_001)
+
+    # Ensure every one of the 270,000 active columns (> 64 * 4096 = 262,144) has >= 1 nonzero,
+    # with stratified column counts so multiple tiles have u_s > 4096 in descending/mixed widths.
+    base_cols = np.arange(G_nz, dtype=np.int32)
+    base_rows = (base_cols % N).astype(np.int32)
+    base_vals = ((base_cols % 7) + 1).astype(np.int32)
+
+    # Add extra hits on the first 12,000 columns so earlier Tile Columns split with different u_s > 4096
+    extra_cols = np.repeat(np.arange(12_000, dtype=np.int32), 2)
+    extra_rows = ((extra_cols * 3 + np.tile([1, 2], 12_000)) % N).astype(np.int32)
+    extra_vals = rng.integers(2, 12, size=len(extra_cols), dtype=np.int32)
+
+    all_rows = np.concatenate([base_rows, extra_rows])
+    all_cols = np.concatenate([base_cols, extra_cols])
+    all_vals = np.concatenate([base_vals, extra_vals])
+    csr = sp.coo_matrix((all_vals, (all_rows, all_cols)), shape=(N, G)).tocsr()
+    csr.sum_duplicates()
+    csr.sort_indices()
+    assert int(np.count_nonzero(csr.getnnz(axis=0))) == G_nz > 262_144
+
+    st = sscm.encode_csr(csr, tile_rows=1, validate=True)
+    tile_widths = np.diff(st.tile_col_cuts)
+    assert int(tile_widths.max()) > 4096, f"Expected max tile width > 4096, got {tile_widths.max()}"
+
+    W64 = rng.standard_normal((G, 4), dtype=np.float64)
+    W32 = W64.astype(np.float32)
+
+    X_f64 = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * 0.75)
+    X_f32 = X_f64.astype(np.float32)
+    ref_csr64 = np.log1p(csr.astype(np.float64) * 0.75)
+
+    with sscm.num_threads(4):
+        got64 = np.asarray(X_f64 @ W64)
+        got32 = np.asarray(X_f32 @ W32)
+
+    ref64 = np.asarray(ref_csr64 @ W64)
+    ref32 = np.asarray(ref_csr64.astype(np.float32) @ W32)
+    np.testing.assert_allclose(got64, ref64, rtol=1e-12, atol=1e-10)
+    np.testing.assert_allclose(got32, ref32, rtol=1e-5, atol=1e-4)
+
+
+def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
+    """Verify `func='median'` in `sscm.scverse` (`_aggregate_sscm_impl` / `sc.get.aggregate`) with `group_reduce(nnz)`
+    pre-filtering matches `csc_median_axis_0` across odd, even, and empty group sizes, masks, dtypes, and offsets.
+    """
+    import pandas as pd
+    import scanpy as sc
+    from sklearn.utils.sparsefuncs import csc_median_axis_0
+
+    sscm.scverse.register_all()
+    rng = np.random.default_rng(20261129)
+
+    # Construct groups with BOTH odd and even sizes (1, 2, 3, 4, 5, 6, 15, 16) plus an empty group (size 0)!
+    group_sizes = [1, 2, 3, 4, 5, 6, 15, 16]
+    N = sum(group_sizes)
+    G = 320
+    labels = np.concatenate([np.full(sz, gi, dtype=np.int32) for gi, sz in enumerate(group_sizes)])
+    rng.shuffle(labels)
+
+    # Sparse matrix where ~85% of columns are ultra-sparse (median == 0 in all groups)
+    # and ~15% have exact boundary densities around ceil(n_g / 2) - 1, ceil(n_g / 2), and > 50%!
+    dense = np.zeros((N, G), dtype=np.int32)
+    for c in range(G):
+        if c < 260:
+            # Sparse tail (< 15% overall)
+            k = int(rng.integers(0, max(1, N // 8)))
+            if k > 0:
+                r_sel = rng.choice(N, size=k, replace=False)
+                dense[r_sel, c] = rng.integers(1, 20, size=k, dtype=np.int32)
+        else:
+            # Boundary-hitting columns across odd & even groups
+            for gi, sz in enumerate(group_sizes):
+                g_rows = np.flatnonzero(labels == gi)
+                mode = (c + gi) % 4
+                k = 0 if mode == 0 else (sz // 2 if mode == 1 else ((sz + 1) // 2 if mode == 2 else sz))
+                if k > 0:
+                    r_sel = rng.choice(g_rows, size=min(k, sz), replace=False)
+                    dense[r_sel, c] = rng.integers(1, 30, size=len(r_sel), dtype=np.int32)
+
+    csr_i32 = sp.csr_matrix(dense)
+    sf = rng.uniform(0.5, 2.0, size=N)
+    csr_f64 = sp.csr_matrix(np.log1p(dense.astype(np.float64) * sf[:, None]))
+    csr_f32 = csr_f64.astype(np.float32)
+
+    # Categories include an empty trailing category `len(group_sizes)`
+    n_cats = len(group_sizes) + 1
+    by_cat = pd.Categorical.from_codes(labels, categories=[f"g{i}" for i in range(n_cats)])
+    mask = rng.random(N) > 0.15
+    # Ensure non-empty groups stay non-empty under mask except group 0 (1 cell) if masked out
+    for m_use in (None, mask):
+        for dt_name, csr_ref, sscm_mat in (
+            ("int32", csr_i32, sscm.SSCMMatrix(csr_i32, dtype=np.int32)),
+            (
+                "float64",
+                csr_f64,
+                np.log1p(sscm.SSCMMatrix(csr_i32, dtype=np.float64) * sf[:, None]),
+            ),
+            (
+                "float32",
+                csr_f32,
+                np.log1p(sscm.SSCMMatrix(csr_i32, dtype=np.float64) * sf[:, None]).astype(np.float32),
+            ),
+        ):
+            got = sscm.scverse._aggregate_sscm_impl(sscm_mat, by_cat, ["count_nonzero", "median"], mask=m_use)["median"]
+            got_only = sscm.scverse._aggregate_sscm_impl(sscm_mat, by_cat, "median", mask=m_use)["median"]
+            np.testing.assert_array_equal(got, got_only)
+
+            for gi in range(n_cats):
+                gm = (labels == gi) if m_use is None else ((labels == gi) & m_use)
+                if not np.any(gm):
+                    assert np.all(np.isnan(got[gi])), f"Expected NaN for empty group {gi} ({dt_name})"
+                else:
+                    ref_g = csc_median_axis_0(csr_ref[gm].tocsc())
+                    if dt_name == "float32":
+                        np.testing.assert_allclose(got[gi], ref_g, rtol=1e-6, atol=1e-6)
+                    else:
+                        np.testing.assert_allclose(got[gi], ref_g, rtol=1e-14, atol=1e-14)
+
+    # Also verify end-to-end `sc.get.aggregate` dispatch and offset-bearing SSCMMatrix
+    obs = pd.DataFrame({"grp": pd.Categorical([f"c{x}" for x in labels])}, index=[f"cell_{i}" for i in range(N)])
+    ad_sscm = ad.AnnData(X=np.log1p(sscm.SSCMMatrix(csr_i32, dtype=np.float64) * sf[:, None]), obs=obs)
+    ad_csr = ad.AnnData(X=csr_f64, obs=obs)
+    agg_s = sc.get.aggregate(ad_sscm, by="grp", func="median")
+    agg_c = sc.get.aggregate(ad_csr, by="grp", func="median")
+    np.testing.assert_allclose(agg_s.layers["median"], agg_c.layers["median"], rtol=1e-14, atol=1e-14)
+
+    shift = np.linspace(-0.5, 0.5, G, dtype=np.float64)
+    x_off = ad_sscm.X + shift[None, :]
+    got_off = sscm.scverse._aggregate_sscm_impl(x_off, obs["grp"].values, "median")["median"]
+    np.testing.assert_allclose(got_off, agg_c.layers["median"] + shift[None, :], rtol=1e-13, atol=1e-13)

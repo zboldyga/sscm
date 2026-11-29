@@ -171,7 +171,7 @@ def _build_op_params(
         params["shard_specs"] = specs
         params["shard_paths"] = sh_paths
         params["out_dir"] = work_dir / "w4_out"
-    elif op_name in ("stats.grouped_clusters", "stats.grouped_markers_64"):
+    elif op_name in ("stats.grouped_clusters", "stats.grouped_markers_64", "stats.grouped_cluster_medians"):
         params["labels"] = bundle.cluster
         params["n_groups"] = bundle.n_clusters
     elif op_name == "stats.grouped_all_perturbations":

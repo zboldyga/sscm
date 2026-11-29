@@ -194,7 +194,7 @@ def compile_summary(
             ("A", False, "### 2.2 Tier A — Decisive CPU/Disk Operations (`batch.*`, `subset.*`, `storage.*`)"),
             ("A", True, "### 2.3 Tier A — GPU Batch Loading & PyTorch Training (`gpu_loader.*`, `gpu_train.*`)"),
             ("B", False, "### 2.4 Tier B — Tie-Breakers (`curation.*`, `stats.*`, `linalg.*`, `transforms.*`, `de.*`)"),
-            ("C", False, "### 2.5 Tier C — Guardrails (`storage.materialize_normalized`, `transforms.raw_spmm_64`, `stats.*`, `feature_read.*`)"),
+            ("C", False, "### 2.5 Tier C — Guardrails & Count-Coupled DE/Panel Operations (`storage.*`, `transforms.*`, `stats.*`, `linalg.*`, `de.*`, `feature_read.*`)"),
             ("diagnostic", False, "### 2.6 Diagnostic Operations (`diagnostic.*`, Shown & Never Ranked)"),
         ]
 

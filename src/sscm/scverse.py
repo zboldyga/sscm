@@ -333,17 +333,65 @@ def _aggregate_sscm_impl(
         if "mean" in funcs:
             result["mean"] = mean_
     if "median" in funcs:
-        medians = []
-        for g in range(n_groups):
-            g_mask = codes_raw == g
-            if mask is not None:
-                g_mask = g_mask & mask
-            g_data = data[g_mask]
-            if g_data.has_offset:
-                medians.append(np.median(g_data.toarray(), axis=0))
-            else:
-                medians.append(csc_median_axis_0(g_data.tocsc()))
-        result["median"] = np.array(medians)
+        C = data.shape[1]
+        if data.has_offset:
+            medians = []
+            for g in range(n_groups):
+                if group_counts[g] == 0:
+                    medians.append(np.full(C, np.nan, dtype=np.float64))
+                else:
+                    medians.append(np.median(data[codes == g].toarray(), axis=0).astype(np.float64, copy=False))
+            result["median"] = np.array(medians, dtype=np.float64)
+        else:
+            gnnz = (
+                result["count_nonzero"]
+                if "count_nonzero" in result
+                else data.group_reduce(codes, n_groups, want_nnz=True, want_sum=False, want_sumsq=False)["nnz"]
+            )
+            need_nnz = ((group_counts + 1) // 2)[:, None]
+            active_gc = (group_counts[:, None] > 0) & (gnnz >= need_nnz)
+            med_out = np.zeros((n_groups, C), dtype=np.float64)
+            if np.any(group_counts == 0):
+                med_out[group_counts == 0] = np.nan
+            active_cols = np.flatnonzero(active_gc.any(axis=0)).astype(np.int64)
+            if len(active_cols) > 0:
+                from . import _memory
+                from .linalg import _tile_grouped_col_slabs
+
+                n_rows = data.shape[0]
+                elem_b = max(int(data.dtype.itemsize), 4)
+                lim = _memory.get_decode_limit()
+                sub_act = data[:, active_cols]
+                if isinstance(lim, int) and n_rows * elem_b > lim:
+                    for g in range(n_groups):
+                        k_loc = np.flatnonzero(active_gc[g, active_cols])
+                        if len(k_loc) > 0:
+                            med_out[g, active_cols[k_loc]] = csc_median_axis_0(
+                                sub_act[codes == g][:, k_loc].tocsc()
+                            )
+                else:
+                    budget = (
+                        min(_memory.chunk_bytes(32 << 20), lim)
+                        if isinstance(lim, int)
+                        else _memory.chunk_bytes(32 << 20)
+                    )
+                    slab_w = max(1, min(len(active_cols), 256, budget // max(n_rows * elem_b, 1)))
+                    g_rows_list = [np.flatnonzero(codes == g) for g in range(n_groups)]
+                    slabs = _tile_grouped_col_slabs(sub_act, slab_w)
+                    max_b = max(len(sel) for _, sel in slabs)
+                    slab_buf = np.empty((n_rows, max_b), dtype=data.dtype)
+                    for _, sel_loc in slabs:
+                        b_len = len(sel_loc)
+                        slab_cols = active_cols[sel_loc]
+                        view_buf = slab_buf if b_len == max_b else np.empty((n_rows, b_len), dtype=data.dtype)
+                        data[:, slab_cols].toarray(out=view_buf)
+                        for g in range(n_groups):
+                            k_loc = np.flatnonzero(active_gc[g, slab_cols])
+                            if len(k_loc) > 0:
+                                med_out[g, slab_cols[k_loc]] = np.median(
+                                    view_buf[g_rows_list[g]][:, k_loc], axis=0
+                                ).astype(np.float64, copy=False)
+            result["median"] = med_out
     return result
 
 

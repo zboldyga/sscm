@@ -28,17 +28,22 @@ from ..measure import total_rss_mb
 from .base import (
     AdapterCallResult,
     BatchStreamOutput,
+    Combinatorial2GeneOutput,
     CurationOutput,
     FeatureBlocksOutput,
     FeatureReadOutput,
     FootprintOpenOutput,
+    GraphMinkowskiOutput,
     GroupedStatsOutput,
+    HurdleMASTOutput,
     IngestOutput,
     MaterializeNormOutput,
     MeanVarOutput,
     MoransIOutput,
+    NBIRLSOutput,
     PCAOutput,
     RawQCOutput,
+    SparseHistSplitOutput,
     SparseMatrixOutput,
     SpMMOutput,
     SubsetOutput,
@@ -874,6 +879,27 @@ class _SSCMContainerBase(SystemAdapter):
                 impl_detail="AnnData.X.group_reduce(nnz, sum, sumsq)",
             )
 
+        if op_name == "stats.grouped_cluster_medians":
+            a = self._ensure_adata()
+            labels_m: np.ndarray = params["labels"]
+            n_groups_m = int(params["n_groups"])
+            valid_m = (labels_m >= 0) & (labels_m < n_groups_m)
+            n_cells_m = np.bincount(labels_m[valid_m], minlength=n_groups_m)[:n_groups_m].astype(np.int64)
+            agg_m = sc.get.aggregate(a, by="cluster", func="median")
+            gi_m = (
+                agg_m.obs["cluster"].astype(int).to_numpy()
+                if "cluster" in agg_m.obs
+                else agg_m.obs_names.astype(int).to_numpy()
+            )
+            v_med = agg_m.layers["median"]
+            arr_med = v_med.toarray() if sp.issparse(v_med) else np.asarray(v_med, dtype=np.float64)
+            full_med = np.zeros((n_groups_m, bundle.n_vars), dtype=np.float64)
+            full_med[gi_m] = np.nan_to_num(arr_med, nan=0.0)
+            return AdapterCallResult(
+                output=GroupedStatsOutput(n_cells=n_cells_m, mode="norm_median", median=full_med),
+                impl_detail="sc.get.aggregate(func='median') (1-pass group_reduce(nnz) >= ceil(n_k/2) prune + Tile-Column slabs)",
+            )
+
         # ---- linalg.* ----
         if op_name == "linalg.spmm_right_all_64":
             a = self._ensure_adata()
@@ -995,6 +1021,54 @@ class _SSCMContainerBase(SystemAdapter):
                 output=MoransIOutput(morans_i=mi, s0=s0),
                 execution_kind="non_native",
                 impl_detail=how_mi,
+            )
+
+        if op_name == "linalg.overlapping_group_spgemm":
+            a = self._ensure_adata()
+            A_T = bundle.overlapping_nhood_matrix()
+            x_raw_og: sscm.SSCMMatrix = a.layers["counts"]
+            if bundle.n_obs / max(A_T.shape[0], 1) >= 10.0:
+                P_og = np.asarray(x_raw_og.rmatmul_sparse(A_T, dense=True, dtype=np.float64))
+                how_og = "AnnData.layers['counts'].rmatmul_sparse(A_T, dense=True) (native C11 left SpGEMM)"
+            else:
+                P_og = x_raw_og.rmatmul_sparse_csr(A_T, dtype=np.float64).toarray()
+                how_og = "AnnData.layers['counts'].rmatmul_sparse_csr(A_T).toarray() (native C11 Gustavson left SpGEMM)"
+            return AdapterCallResult(
+                output=SpMMOutput(result=P_og, orientation="spgemm_left"),
+                impl_detail=how_og,
+                extra_metrics={"k_agg": int(A_T.shape[0]), "nhood_nnz": int(A_T.nnz)},
+            )
+
+        if op_name == "linalg.graph_minkowski_p3":
+            from sscm.linalg import _tile_grouped_col_slabs
+
+            a = self._ensure_adata()
+            x_norm_mk: sscm.SSCMMatrix = a.X
+            W_mk = bundle.spatial_graph(k=10)
+            N_mk, G_mk = x_norm_mk.shape
+            dt_mk = np.dtype("float32") if x_norm_mk.dtype == np.dtype("float32") else np.dtype("float64")
+            w_sp_mk = W_mk.astype(dt_mk, copy=False)
+            slabs_mk = _tile_grouped_col_slabs(x_norm_mk, 256)
+            max_b_mk = max((len(sel) for _, sel in slabs_mk), default=1)
+            slab_buf_mk = np.empty((N_mk, max_b_mk), dtype=dt_mk)
+            scores_mk = np.zeros(G_mk, dtype=np.float64)
+            for out_pos, sel_cols in slabs_mk:
+                b_len = len(sel_cols)
+                view_buf = slab_buf_mk if b_len == max_b_mk else np.empty((N_mk, b_len), dtype=dt_mk)
+                x_norm_mk[:, sel_cols].toarray(out=view_buf)
+                wx_mk = w_sp_mk @ view_buf
+                np.subtract(view_buf, wx_mk, out=wx_mk)
+                np.abs(wx_mk, out=wx_mk)
+                np.multiply(wx_mk, wx_mk, out=view_buf)
+                np.multiply(view_buf, wx_mk, out=view_buf)
+                scores_mk[out_pos] = np.cbrt(view_buf.sum(axis=0, dtype=np.float64))
+            return AdapterCallResult(
+                output=GraphMinkowskiOutput(scores=scores_mk, p=3.0),
+                impl_detail="Tile-Column L3 slabbed (width<=256) |X_norm - W_graph @ X_norm|^3^(1/3)",
+                extra_metrics={
+                    "n_slabs": len(slabs_mk),
+                    "slab_working_mb": float(slab_buf_mk.nbytes * 2) / (1024.0 * 1024.0),
+                },
             )
 
         if op_name == "linalg.pca_wide_150":
@@ -1260,6 +1334,67 @@ class _SSCMContainerBase(SystemAdapter):
             return AdapterCallResult(
                 output=WilcoxonOutput(z_scores=z_w, u_stat=None, rank_precision="float64"),
                 impl_detail="AnnData.X.wilcoxon (native bounded-RAM C11 parallel tie-corrected kernel)",
+            )
+
+        if op_name == "de.combinatorial_bitmask_2gene":
+            from ..de_kernels import eval_comet_2gene_bitmasks, pack_bool_cols_u64, pack_bool_vec_u64
+
+            a = self._ensure_adata()
+            cand_m = bundle.comet_candidate_indices(256)
+            y_bool = bundle.cluster == 0
+            if not np.any(y_bool) and bundle.n_obs > 0:
+                y_bool = bundle.cluster == int(bundle.cluster[0])
+            x_raw_cm: sscm.SSCMMatrix = a.layers["counts"]
+            bool_nm = (x_raw_cm[:, cand_m] > 0).toarray()
+            masks_u64 = pack_bool_cols_u64(bool_nm)
+            c_mask_u64 = pack_bool_vec_u64(y_bool)
+            tp_pp, pos_pp, min_z = eval_comet_2gene_bitmasks(masks_u64, c_mask_u64, bundle.n_obs, int(y_bool.sum()))
+            return AdapterCallResult(
+                output=Combinatorial2GeneOutput(cand_cols=cand_m, tp_pp=tp_pp, pos_pp=pos_pp, min_z=min_z),
+                impl_detail="1-pass Tile-Column (X_raw[:, cand_M] > 0) -> uint64[M, ceil(N/64)] AND + popcount (4 gates)",
+            )
+
+        if op_name == "de.sparse_hist_split_256":
+            from ..de_kernels import build_sscm_hist_256
+
+            a = self._ensure_adata()
+            hvg_hs = bundle.hvg_indices
+            y_pos_hs = bundle.cluster == 0
+            if not np.any(y_pos_hs) and bundle.n_obs > 0:
+                y_pos_hs = bundle.cluster == int(bundle.cluster[0])
+            hist_cnt, hist_pos, gain = build_sscm_hist_256(a[:, hvg_hs].X, y_pos_hs)
+            return AdapterCallResult(
+                output=SparseHistSplitOutput(cols=hvg_hs, gini_gain=gain, hist_cnt=hist_cnt, hist_pos=hist_pos),
+                impl_detail="L3-chunked C11 M.to_csr_fill nonzero 256-bin histogram + O(1) zero-bin subtraction",
+            )
+
+        if op_name == "de.hurdle_mast_ols":
+            from ..de_kernels import build_mast_vech, solve_mast_ols_from_packed
+
+            a = self._ensure_adata()
+            hvg_hm = bundle.hvg_indices
+            Z_hm = bundle.mast_design_matrix()
+            U_vech, tri_i, tri_j = build_mast_vech(Z_hm)
+            x_hvg_raw: sscm.SSCMMatrix = a[:, hvg_hm].layers["counts"]
+            x_hvg_norm: sscm.SSCMMatrix = a[:, hvg_hm].X.astype(np.float64)
+            G_packed = np.asarray((x_hvg_raw > 0).astype(np.float64).T @ U_vech, dtype=np.float64)
+            B_rhs = np.asarray(x_hvg_norm.T @ Z_hm, dtype=np.float64)
+            score_p1, beta_p2 = solve_mast_ols_from_packed(G_packed, B_rhs, tri_i, tri_j)
+            return AdapterCallResult(
+                output=HurdleMASTOutput(cols=hvg_hm, score_part1=score_p1, beta_part2=beta_p2),
+                impl_detail="(X_hvg_raw > 0).T @ vech(ZZ^T) + X_hvg_norm.T @ Z + batched 5x5 solve",
+            )
+
+        if op_name == "de.nb_irls_weighted_step":
+            from ..de_kernels import nb_irls_sscm_lut64
+
+            a = self._ensure_adata()
+            cols_nb, Z_nb, s_off, Beta0, alpha0 = bundle.nb_irls_inputs(512)
+            x_sub_nb: sscm.SSCMMatrix = a[:, cols_nb].layers["counts"]
+            beta_grad, theta_score = nb_irls_sscm_lut64(x_sub_nb, Z_nb, s_off, Beta0, alpha0)
+            return AdapterCallResult(
+                output=NBIRLSOutput(cols=cols_nb, beta_grad=beta_grad, theta_score=theta_score),
+                impl_detail="4k-row L3-blocked zero/nonzero split + <64 integer recurrence LUT for digamma(y+theta)-digamma(theta)",
             )
 
         # ---- feature_read.* & diagnostic.all_features_blocks_256 ----

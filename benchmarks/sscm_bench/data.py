@@ -95,6 +95,10 @@ class DatasetBundle:
     _spatial_graph_cache: sp.csr_matrix | None = None
     _mod2_sf_cache: np.ndarray | None = None
     _u_all_192_cache: np.ndarray | None = None
+    _overlapping_nhood_cache: sp.csr_matrix | None = None
+    _comet_cand_cache: np.ndarray | None = None
+    _mast_design_cache: np.ndarray | None = None
+    _nb_irls_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
     @property
     def name(self) -> str:
@@ -291,6 +295,151 @@ class DatasetBundle:
         W.sort_indices()
         self._spatial_graph_cache = W
         return W
+
+    def overlapping_nhood_matrix(self, nhoods_per_cell: int = 10) -> sp.csr_matrix:
+        """Deterministic sparse binary `A_T: float64[K_agg, N]` (`nnz(A_T) ≈ 10 * N`) for `linalg.overlapping_group_spgemm`.
+
+        Models overlapping `(neighborhood x group)` cell assignments (`miloDE` / `pertpy` / `SCEPTRE`), where
+        `K_agg = min(512, max(32, N // 25))` (clamped to `N` if `N < 32`) and each cell belongs to `~10`
+        distinct overlapping neighborhoods.
+        """
+        if self._overlapping_nhood_cache is not None:
+            return self._overlapping_nhood_cache
+        N = self.n_obs
+        if N <= 0:
+            self._overlapping_nhood_cache = sp.csr_matrix((0, 0), dtype=np.float64)
+            return self._overlapping_nhood_cache
+        k_agg = min(512, max(min(32, N), N // 25))
+        m_deg = min(max(1, int(nhoods_per_cell)), k_agg)
+        rng = np.random.default_rng(int(self.meta.get("seed", 2026)) + 42_101 + N)
+
+        order = np.lexsort(
+            (np.arange(N, dtype=np.int64), self.sample_block.astype(np.int64), self.cluster.astype(np.int64))
+        )
+        rank = np.empty(N, dtype=np.int64)
+        rank[order] = np.arange(N, dtype=np.int64)
+        base_k = (rank * k_agg) // max(N, 1)
+
+        if k_agg <= m_deg:
+            nhood_cols = np.broadcast_to(np.arange(k_agg, dtype=np.int32)[None, :], (N, k_agg)).copy()
+        elif k_agg == m_deg + 1:
+            nhood_cols = ((base_k[:, None] + np.arange(m_deg, dtype=np.int64)[None, :]) % k_agg).astype(np.int32)
+        else:
+            m_local = max(1, m_deg - 2)
+            loc_offs = np.arange(m_local, dtype=np.int64)[None, :]
+            rem_span = k_agg - m_local
+            if m_deg - m_local == 2 and rem_span >= 2:
+                mid = m_local + rem_span // 2
+                b1 = rng.integers(m_local, mid, size=(N, 1), dtype=np.int64)
+                b2 = rng.integers(mid, k_agg, size=(N, 1), dtype=np.int64)
+                all_offs = np.concatenate([ np.broadcast_to(loc_offs, (N, m_local)), b1, b2 ], axis=1)
+            else:
+                extra = np.arange(m_local, m_deg, dtype=np.int64)[None, :]
+                all_offs = np.broadcast_to(np.concatenate([loc_offs, extra], axis=1), (N, m_deg))
+            nhood_cols = ((base_k[:, None] + all_offs) % k_agg).astype(np.int32)
+
+        cell_ids = np.repeat(np.arange(N, dtype=np.int32), nhood_cols.shape[1])
+        grp_ids = nhood_cols.ravel()
+        vals = np.ones(len(grp_ids), dtype=np.float64)
+        A_T = sp.coo_matrix((vals, (grp_ids, cell_ids)), shape=(k_agg, N), dtype=np.float64).tocsr()
+        A_T.sum_duplicates()
+        A_T.data[:] = 1.0
+        A_T.sort_indices()
+        self._overlapping_nhood_cache = A_T
+        return A_T
+
+    def comet_candidate_indices(self, max_m: int = 256) -> np.ndarray:
+        """Return sorted `int64[M]` (`M = min(max_m, G)`) candidate marker/HVG indices for `de.combinatorial_bitmask_2gene`."""
+        if self._comet_cand_cache is not None and len(self._comet_cand_cache) == min(max_m, self.n_vars):
+            return self._comet_cand_cache
+        G = self.n_vars
+        m_eff = min(int(max_m), G)
+        if m_eff <= 0:
+            return np.zeros(0, dtype=np.int64)
+        # Prioritize marker_indices + evenly spaced hvg_indices so top candidates span markers & HVGs
+        mrk = np.unique(self.marker_indices)
+        if len(mrk) >= m_eff:
+            cand = np.sort(mrk[:m_eff]).astype(np.int64)
+        else:
+            rem_hvg = np.setdiff1d(self.hvg_indices, mrk, assume_unique=False)
+            need = m_eff - len(mrk)
+            if len(rem_hvg) >= need:
+                take_pos = np.linspace(0, len(rem_hvg) - 1, need, dtype=np.int64)
+                cand = np.sort(np.concatenate([mrk, rem_hvg[take_pos]])).astype(np.int64)
+            else:
+                base_u = np.union1d(mrk, rem_hvg)
+                still_need = m_eff - len(base_u)
+                other = np.setdiff1d(np.arange(G, dtype=np.int64), base_u, assume_unique=True)
+                take_o = np.linspace(0, len(other) - 1, still_need, dtype=np.int64)
+                cand = np.sort(np.concatenate([base_u, other[take_o]])).astype(np.int64)
+        self._comet_cand_cache = cand
+        return cand
+
+    def mast_design_matrix(self) -> np.ndarray:
+        """Return deterministic cell design matrix `Z: float64[N, 5]` (intercept, centered CDR, 3 cluster indicators)."""
+        if self._mast_design_cache is not None:
+            return self._mast_design_cache
+        N, G = self.n_obs, self.n_vars
+        indptr = np.load(self.root / "X.indptr.npy", mmap_mode="r")
+        try:
+            row_nnz = np.diff(np.asarray(indptr, dtype=np.int64)).astype(np.float64)
+        finally:
+            mm = getattr(indptr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+            del indptr
+        cdr = row_nnz / float(max(G, 1))
+        cdr_std = float(cdr.std())
+        cdr_c = (cdr - float(cdr.mean())) / (cdr_std if cdr_std > 1e-12 else 1.0)
+
+        c_cols: list[np.ndarray] = []
+        for cid in (1, 2, 3):
+            ind_c = (self.cluster == cid).astype(np.float64)
+            if not np.any(ind_c) and N > 0:
+                ind_c = ((np.arange(N) % (cid + 2)) == 0).astype(np.float64)
+            c_cols.append(ind_c)
+
+        Z = np.ascontiguousarray(np.column_stack([np.ones(N, dtype=np.float64), cdr_c, *c_cols]), dtype=np.float64)
+        self._mast_design_cache = Z
+        return Z
+
+    def nb_irls_inputs(
+        self, max_m: int = 512
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return deterministic `(cols_nb[M], Z_nb[N, 4], s_off[N], Beta0[4, M], alpha0[M])` for `de.nb_irls_weighted_step`."""
+        m_eff = min(int(max_m), len(self.hvg_indices))
+        if self._nb_irls_cache is not None and len(self._nb_irls_cache[0]) == m_eff:
+            return self._nb_irls_cache
+        N = self.n_obs
+        cols_nb = np.ascontiguousarray(self.hvg_indices[:m_eff], dtype=np.int64)
+        rng = np.random.default_rng(int(self.meta.get("seed", 2026)) + 77_512 + N + m_eff)
+
+        sf = np.asarray(self.size_factors, dtype=np.float64)
+        pos_sf = sf[sf > 0.0]
+        med_sf = float(np.median(pos_sf)) if len(pos_sf) > 0 else 1e4
+        s_off = np.ascontiguousarray(np.clip(sf / max(med_sf, 1.0), 0.05, 20.0), dtype=np.float64)
+
+        log_sf = np.log1p(np.maximum(sf, 0.0))
+        lsf_std = float(log_sf.std())
+        lsf_z = (log_sf - float(log_sf.mean())) / (lsf_std if lsf_std > 1e-12 else 1.0)
+        c0_ind = (self.cluster == 0).astype(np.float64)
+        cov_smooth = np.clip(rng.standard_normal(N), -3.5, 3.5)
+        Z_nb = np.ascontiguousarray(
+            np.column_stack([np.ones(N, dtype=np.float64), lsf_z, c0_ind, cov_smooth]),
+            dtype=np.float64,
+        )
+
+        Beta0 = np.empty((4, m_eff), dtype=np.float64)
+        Beta0[0] = -2.5
+        Beta0[1:] = rng.normal(loc=0.0, scale=0.2, size=(3, m_eff))
+        Beta0 = np.ascontiguousarray(Beta0, dtype=np.float64)
+        alpha0 = np.ascontiguousarray(rng.uniform(0.2, 1.2, size=m_eff), dtype=np.float64)
+
+        self._nb_irls_cache = (cols_nb, Z_nb, s_off, Beta0, alpha0)
+        return self._nb_irls_cache
 
     def wide_var_indices(self, max_features: int = 25_000) -> np.ndarray:
         """Return sorted top-`min(G, max_features)` variable feature indices for wide TF-IDF LSI / PCA."""

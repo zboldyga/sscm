@@ -27,7 +27,7 @@ from sscm_bench.registry import FAMILIES, OPERATIONS, SUITE_PRESETS, filter_oper
 from sscm_bench.report import compile_summary  # noqa: E402
 from sscm_bench.runner import BenchmarkConfig, evaluate_guardrails, run_benchmark  # noqa: E402
 
-EXPECTED_73_OPERATIONS = {
+EXPECTED_80_OPERATIONS = {
     # storage
     "storage.ingest_chunks",
     "storage.footprint_and_open",
@@ -75,6 +75,7 @@ EXPECTED_73_OPERATIONS = {
     "stats.grouped_clusters",
     "stats.grouped_pseudobulk_sum",
     "stats.grouped_markers_64",
+    "stats.grouped_cluster_medians",
     # linalg
     "linalg.spmm_right_all_64",
     "linalg.spmm_left_all_64",
@@ -87,6 +88,8 @@ EXPECTED_73_OPERATIONS = {
     "linalg.feature_rollup_sparse",
     "linalg.spatial_morans_i",
     "linalg.spmm_left_hvg_64",
+    "linalg.overlapping_group_spgemm",
+    "linalg.graph_minkowski_p3",
     # transforms
     "transforms.raw_spmm_64",
     "transforms.tfidf_spmm_64",
@@ -103,6 +106,10 @@ EXPECTED_73_OPERATIONS = {
     "de.wilcoxon_cluster_vs_rest",
     "de.wilcoxon_pert_vs_control",
     "de.wilcoxon_pert_vs_rest",
+    "de.combinatorial_bitmask_2gene",
+    "de.sparse_hist_split_256",
+    "de.hurdle_mast_ols",
+    "de.nb_irls_weighted_step",
     # feature_read
     "feature_read.single_high",
     "feature_read.single_med",
@@ -116,12 +123,12 @@ EXPECTED_73_OPERATIONS = {
 
 
 def test_registry_completeness_filtering_and_cli_listings(capsys: pytest.CaptureFixture[str]) -> None:
-    assert set(OPERATIONS.keys()) == EXPECTED_73_OPERATIONS
+    assert set(OPERATIONS.keys()) == EXPECTED_80_OPERATIONS
     for name, spec in OPERATIONS.items():
         assert "." in name
         assert spec.family in FAMILIES
     for preset_ops in SUITE_PRESETS.values():
-        assert set(preset_ops).issubset(EXPECTED_73_OPERATIONS)
+        assert set(preset_ops).issubset(EXPECTED_80_OPERATIONS)
 
     # Glob & tier filtering
     batch_and_pca = filter_operations(ops="batch.*,linalg.pca_hvg_50")
@@ -316,11 +323,11 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     bad = [r for r in recs if r["status"] in ("verify_failed", "error", "oom")]
     assert bad == [], f"Unexpected benchmark failures: {bad[:3]}"
 
-    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 64 CPU ops with `verified == True`!
+    # Every full-featured Python system (8 systems excluding companion `csr-gather`) must pass all 71 CPU ops with `verified == True`!
     full_systems = [s for s in python_systems if s != "csr-gather"]
     for sys_name in full_systems:
         ok_sys = [r for r in recs if r["system"] == sys_name and r["status"] == "ok"]
-        assert len(ok_sys) == 64, f"Expected 64 ok CPU ops for {sys_name}, got {len(ok_sys)}"
+        assert len(ok_sys) == 71, f"Expected 71 ok CPU ops for {sys_name}, got {len(ok_sys)}"
         assert all(r["verified"] is True for r in ok_sys), f"Unverified op in {sys_name}"
 
     # `csr-gather` must pass storage_lifecycle(3) + batch(5) + subset(10) + transforms.*_batch_hvg(2) + diagnostic.random_1pct_rows(1) = 21 ops
@@ -333,6 +340,7 @@ def test_end_to_end_all_python_systems_all_ops_verify_resume_and_summarize(tmp_p
     for sscm_sys in ("sscm-h5ad", "sscm-zarr"):
         assert by_key[(sscm_sys, "linalg.feature_rollup_sparse")]["execution_kind"] == "native"
         assert by_key[(sscm_sys, "linalg.spatial_morans_i")]["execution_kind"] == "native"
+        assert by_key[(sscm_sys, "linalg.graph_minkowski_p3")]["guardrail_passed"] is True
         assert by_key[(sscm_sys, "storage.footprint_and_open")]["guardrail_passed"] is True
         assert by_key[(sscm_sys, "storage.footprint_and_open")]["metrics"]["sscm_c_heap_bytes"] == 0
         assert by_key[(sscm_sys, "curation.view_and_compact_hvg")]["guardrail_passed"] is True

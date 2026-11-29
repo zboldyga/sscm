@@ -26,18 +26,23 @@ from scipy.stats import rankdata
 
 from .adapters.base import (
     BatchStreamOutput,
+    Combinatorial2GeneOutput,
     CurationOutput,
     FeatureBlocksOutput,
     FeatureReadOutput,
     FootprintOpenOutput,
     GPUOutput,
+    GraphMinkowskiOutput,
     GroupedStatsOutput,
+    HurdleMASTOutput,
     IngestOutput,
     MaterializeNormOutput,
     MeanVarOutput,
     MoransIOutput,
+    NBIRLSOutput,
     PCAOutput,
     RawQCOutput,
+    SparseHistSplitOutput,
     SparseMatrixOutput,
     SpMMOutput,
     SubsetOutput,
@@ -723,6 +728,23 @@ class ReferenceOracle:
                 ok = mr <= 1e-5 or ma <= 1e-6
                 return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "pseudobulk sum mismatch")
 
+            if output.mode == "norm_median":
+                assert output.median is not None
+                med_key = ("grouped_cluster_medians", holds_norm32)
+                if med_key not in self._ref_cache or cols is not None:
+                    sub_nrm_m = self.norm_csr(holds_norm32)[:, chk_cols]
+                    ref_med = np.zeros((n_groups, len(chk_cols)), dtype=np.float64)
+                    for g in range(n_groups):
+                        if int(ref_ncells[g]) > 0:
+                            ref_med[g] = np.median(sub_nrm_m[labels == g].toarray(), axis=0).astype(np.float64)
+                    if cols is None:
+                        self._ref_cache[med_key] = ref_med
+                else:
+                    ref_med = self._ref_cache[med_key]
+                ma, mr = _err_pair(output.median[:, col_pos], ref_med)
+                ok = _allclose_ok(output.median[:, col_pos], ref_med, rtol=2e-5, atol=1e-5)
+                return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "grouped median mismatch")
+
             assert output.mean is not None and output.var is not None and output.nnz is not None
             sub_nrm = self.norm_csr(holds_norm32)[:, chk_cols]
             step_g = max(1, n_groups // 40)
@@ -838,6 +860,48 @@ class ReferenceOracle:
             tol_a = 5e-4 if holds_norm32 else 1e-4
             ok = _allclose_ok(got_mi[cc], ref_mi, rtol=tol_r, atol=tol_a)
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "spatial_morans_i mismatch")
+
+        if op_name == "linalg.overlapping_group_spgemm":
+            assert isinstance(output, SpMMOutput)
+            A_T = b.overlapping_nhood_matrix()
+            exp_shape = (A_T.shape[0], b.n_vars)
+            if output.result.shape != exp_shape:
+                return VerificationResult(
+                    verified=False,
+                    message=f"overlapping_group_spgemm shape mismatch: {output.result.shape} vs {exp_shape}",
+                )
+            cc = self.check_cols
+            og_key = ("overlapping_group_spgemm",)
+            if og_key not in self._ref_cache:
+                self._ref_cache[og_key] = (A_T.astype(np.float64) @ self.csr_raw[:, cc].astype(np.float64)).toarray()
+            ref_og = self._ref_cache[og_key]
+            ma, mr = _err_pair(output.result[:, cc], ref_og, denom_floor=1e-4)
+            ok = _allclose_ok(output.result[:, cc], ref_og, rtol=1e-10, atol=1e-8)
+            return VerificationResult(
+                verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "overlapping_group_spgemm mismatch"
+            )
+
+        if op_name == "linalg.graph_minkowski_p3":
+            assert isinstance(output, GraphMinkowskiOutput)
+            got_d3 = np.asarray(output.scores, dtype=np.float64).reshape(-1)
+            if got_d3.shape != (b.n_vars,):
+                return VerificationResult(
+                    verified=False,
+                    message=f"graph_minkowski_p3 shape mismatch: {got_d3.shape} vs ({b.n_vars},)",
+                )
+            cc = self.check_cols
+            mk_key = ("graph_minkowski_p3", holds_norm32)
+            if mk_key not in self._ref_cache:
+                W = b.spatial_graph(k=10)
+                S_c = self.norm_csr(holds_norm32)[:, cc].toarray().astype(np.float64)
+                diff_c = S_c - (W @ S_c)
+                self._ref_cache[mk_key] = np.cbrt(np.sum(np.abs(diff_c) ** 3, axis=0))
+            ref_d3 = self._ref_cache[mk_key]
+            ma, mr = _err_pair(got_d3[cc], ref_d3, denom_floor=1e-4)
+            ok = _allclose_ok(got_d3[cc], ref_d3, rtol=5e-4, atol=5e-4)
+            return VerificationResult(
+                verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "graph_minkowski_p3 mismatch"
+            )
 
         if op_name == "linalg.pca_hvg_50":
             assert isinstance(output, PCAOutput)
@@ -1190,6 +1254,189 @@ class ReferenceOracle:
                     if ulp_ok and ma <= 5e-3:
                         ok = True
             return VerificationResult(verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else f"{op_name} mismatch")
+
+        if op_name == "de.combinatorial_bitmask_2gene":
+            assert isinstance(output, Combinatorial2GeneOutput)
+            from .de_kernels import hypergeom_enrichment_z
+
+            cand_c = b.comet_candidate_indices(256)
+            if not np.array_equal(output.cand_cols, cand_c):
+                return VerificationResult(verified=False, message="combinatorial_bitmask_2gene cand_cols mismatch")
+            cm_key = ("combinatorial_bitmask_2gene",)
+            if cm_key not in self._ref_cache:
+                y_bool = b.cluster == 0
+                if not np.any(y_bool) and b.n_obs > 0:
+                    y_bool = b.cluster == int(b.cluster[0])
+                B_bool = self.csr_raw[:, cand_c].toarray() > 0
+                B_i = B_bool.astype(np.int64)
+                By_i = (B_bool & y_bool[:, None]).astype(np.int64)
+                pos_mat = B_i.T @ B_i
+                tp_mat = By_i.T @ By_i
+                M_c = len(cand_c)
+                iu_a, iu_b = np.triu_indices(M_c, k=1)
+                ref_pos_pp = pos_mat[iu_a, iu_b].astype(np.int32)
+                ref_tp_pp = tp_mat[iu_a, iu_b].astype(np.int32)
+                t1 = np.diag(pos_mat).astype(np.int32)
+                c1 = np.diag(tp_mat).astype(np.int32)
+                K_c = int(y_bool.sum())
+                N_c = b.n_obs
+                z_pp = hypergeom_enrichment_z(ref_tp_pp, ref_pos_pp, N_c, K_c)
+                z_pm = hypergeom_enrichment_z(c1[iu_a] - ref_tp_pp, t1[iu_a] - ref_pos_pp, N_c, K_c)
+                z_mp = hypergeom_enrichment_z(c1[iu_b] - ref_tp_pp, t1[iu_b] - ref_pos_pp, N_c, K_c)
+                z_mm = hypergeom_enrichment_z(
+                    K_c - c1[iu_a] - c1[iu_b] + ref_tp_pp,
+                    N_c - t1[iu_a] - t1[iu_b] + ref_pos_pp,
+                    N_c,
+                    K_c,
+                )
+                ref_min_z = np.minimum(np.minimum(z_pp, z_pm), np.minimum(z_mp, z_mm))
+                self._ref_cache[cm_key] = (ref_tp_pp, ref_pos_pp, ref_min_z)
+            ref_tp_pp, ref_pos_pp, ref_min_z = self._ref_cache[cm_key]
+            if not (np.array_equal(output.tp_pp, ref_tp_pp) and np.array_equal(output.pos_pp, ref_pos_pp)):
+                ma_c, mr_c = _combine_errs([_err_pair(output.tp_pp, ref_tp_pp), _err_pair(output.pos_pp, ref_pos_pp)])
+                return VerificationResult(
+                    verified=False,
+                    max_abs_err=ma_c,
+                    max_rel_err=mr_c,
+                    message="combinatorial_bitmask_2gene exact contingency count mismatch",
+                )
+            ma, mr = _err_pair(output.min_z, ref_min_z, denom_floor=1e-6)
+            ok = _allclose_ok(output.min_z, ref_min_z, rtol=1e-10, atol=1e-10)
+            return VerificationResult(
+                verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "combinatorial_bitmask_2gene z mismatch"
+            )
+
+        if op_name == "de.sparse_hist_split_256":
+            assert isinstance(output, SparseHistSplitOutput)
+            from .de_kernels import MAX_LOG1P_1E4, gini_gain_from_hist_256
+
+            if not np.array_equal(output.cols, b.hvg_indices):
+                return VerificationResult(verified=False, message="sparse_hist_split_256 cols mismatch")
+            y_pos = b.cluster == 0
+            if not np.any(y_pos) and b.n_obs > 0:
+                y_pos = b.cluster == int(b.cluster[0])
+            n_pos = int(y_pos.sum())
+            if output.hist_cnt.shape != (len(b.hvg_indices), 256) or output.hist_pos.shape != (len(b.hvg_indices), 256):
+                return VerificationResult(verified=False, message="sparse_hist_split_256 histogram shape mismatch")
+            if not (
+                np.all(output.hist_cnt.sum(axis=1) == b.n_obs) and np.all(output.hist_pos.sum(axis=1) == n_pos)
+            ):
+                return VerificationResult(verified=False, message="sparse_hist_split_256 row totals mismatch")
+
+            hs_key = ("sparse_hist_split_256", holds_norm32)
+            if hs_key not in self._ref_cache:
+                csc_h = self.norm_hvg_csr(holds_norm32).tocsc()
+                G_h = csc_h.shape[1]
+                ref_cnt = np.zeros((G_h, 256), dtype=np.int64)
+                ref_pos = np.zeros((G_h, 256), dtype=np.int64)
+                scale_b = 255.0 / MAX_LOG1P_1E4
+                for j in range(G_h):
+                    p0, p1 = int(csc_h.indptr[j]), int(csc_h.indptr[j + 1])
+                    if p1 > p0:
+                        v_j = csc_h.data[p0:p1]
+                        r_j = csc_h.indices[p0:p1]
+                        pos_m = v_j > 0
+                        if np.any(pos_m):
+                            b_j = np.clip((v_j[pos_m] * scale_b).astype(np.int32) + 1, 1, 255)
+                            ref_cnt[j] = np.bincount(b_j, minlength=256)
+                            ref_pos[j] = np.bincount(b_j[y_pos[r_j[pos_m]]], minlength=256)
+                ref_cnt[:, 0] = b.n_obs - ref_cnt[:, 1:].sum(axis=1)
+                ref_pos[:, 0] = n_pos - ref_pos[:, 1:].sum(axis=1)
+                ref_gain = gini_gain_from_hist_256(ref_cnt, ref_pos, b.n_obs, n_pos)
+                self._ref_cache[hs_key] = (ref_cnt[:, 0].copy(), ref_pos[:, 0].copy(), ref_gain)
+            ref_c0, ref_p0, ref_gain = self._ref_cache[hs_key]
+            if not (np.array_equal(output.hist_cnt[:, 0], ref_c0) and np.array_equal(output.hist_pos[:, 0], ref_p0)):
+                return VerificationResult(verified=False, message="sparse_hist_split_256 zero-bin count mismatch")
+            ma, mr = _err_pair(output.gini_gain, ref_gain, denom_floor=1e-6)
+            ok = _allclose_ok(output.gini_gain, ref_gain, rtol=1e-4, atol=1e-5)
+            return VerificationResult(
+                verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "sparse_hist_split_256 gini_gain mismatch"
+            )
+
+        if op_name == "de.hurdle_mast_ols":
+            assert isinstance(output, HurdleMASTOutput)
+            from .de_kernels import MAST_OLS_RIDGE
+
+            if not np.array_equal(output.cols, b.hvg_indices):
+                return VerificationResult(verified=False, message="hurdle_mast_ols cols mismatch")
+            hm_key = ("hurdle_mast_ols", holds_norm32)
+            if hm_key not in self._ref_cache:
+                Z = b.mast_design_matrix()
+                p_cov = Z.shape[1]
+                csc_h = self.norm_hvg_csr(holds_norm32).tocsc()
+                G_h = csc_h.shape[1]
+                ref_s1 = np.zeros((G_h, p_cov), dtype=np.float64)
+                ref_b2 = np.zeros((G_h, p_cov), dtype=np.float64)
+                eye_r = MAST_OLS_RIDGE * np.eye(p_cov, dtype=np.float64)
+                for j in range(G_h):
+                    p0, p1 = int(csc_h.indptr[j]), int(csc_h.indptr[j + 1])
+                    if p1 > p0:
+                        r_j = csc_h.indices[p0:p1]
+                        y_j = csc_h.data[p0:p1].astype(np.float64)
+                        pos_m = y_j > 0.0
+                        if np.any(pos_m):
+                            z_sub = Z[r_j[pos_m]]
+                            y_sub = y_j[pos_m]
+                            ref_s1[j] = z_sub.sum(axis=0)
+                            if len(y_sub) > p_cov:
+                                ref_b2[j] = np.linalg.solve((z_sub.T @ z_sub) + eye_r, z_sub.T @ y_sub)
+                self._ref_cache[hm_key] = (ref_s1, ref_b2)
+            ref_s1, ref_b2 = self._ref_cache[hm_key]
+            ma, mr = _combine_errs(
+                [
+                    _err_pair(output.score_part1, ref_s1, denom_floor=1e-5),
+                    _err_pair(output.beta_part2, ref_b2, denom_floor=1e-4),
+                ]
+            )
+            ok = _allclose_ok(output.score_part1, ref_s1, rtol=1e-9, atol=1e-7) and _allclose_ok(
+                output.beta_part2, ref_b2, rtol=1e-4, atol=1e-4
+            )
+            return VerificationResult(
+                verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "hurdle_mast_ols mismatch"
+            )
+
+        if op_name == "de.nb_irls_weighted_step":
+            assert isinstance(output, NBIRLSOutput)
+            from scipy.special import digamma
+
+            cols_nb, Z_nb, s_off, Beta0, alpha0 = b.nb_irls_inputs(512)
+            if not np.array_equal(output.cols, cols_nb):
+                return VerificationResult(verified=False, message="nb_irls_weighted_step cols mismatch")
+            M_nb = len(cols_nb)
+            chk_j = (
+                np.arange(M_nb, dtype=np.int64)
+                if b.n_obs * M_nb <= 8_000_000
+                else np.unique(np.linspace(0, max(M_nb - 1, 0), min(64, M_nb), dtype=np.int64))
+            )
+            nb_key = ("nb_irls_weighted_step",)
+            if nb_key not in self._ref_cache:
+                raw_sub = self.csr_raw[:, cols_nb[chk_j]].toarray().astype(np.float64)
+                ref_gb = np.zeros((len(chk_j), Z_nb.shape[1]), dtype=np.float64)
+                ref_ts = np.zeros(len(chk_j), dtype=np.float64)
+                for loc_i, j_idx in enumerate(chk_j):
+                    y_col = raw_sub[:, loc_i]
+                    mu_col = s_off * np.exp(Z_nb @ Beta0[:, j_idx])
+                    ag = float(alpha0[j_idx])
+                    tg = 1.0 / ag
+                    denom_col = 1.0 + ag * mu_col
+                    ref_gb[loc_i] = Z_nb.T @ ((y_col - mu_col) / denom_col)
+                    ref_ts[loc_i] = float(
+                        np.sum(digamma(y_col + tg) - digamma(tg) - np.log1p(ag * mu_col) + (mu_col - y_col) / (tg + mu_col))
+                    )
+                self._ref_cache[nb_key] = (ref_gb, ref_ts)
+            ref_gb, ref_ts = self._ref_cache[nb_key]
+            ma, mr = _combine_errs(
+                [
+                    _err_pair(output.beta_grad[chk_j], ref_gb, denom_floor=1e-4),
+                    _err_pair(output.theta_score[chk_j], ref_ts, denom_floor=1e-4),
+                ]
+            )
+            ok = _allclose_ok(output.beta_grad[chk_j], ref_gb, rtol=1e-9, atol=1e-6) and _allclose_ok(
+                output.theta_score[chk_j], ref_ts, rtol=1e-9, atol=1e-6
+            )
+            return VerificationResult(
+                verified=ok, max_abs_err=ma, max_rel_err=mr, message="ok" if ok else "nb_irls_weighted_step mismatch"
+            )
 
         # ---- feature_read.* & diagnostic.all_features_blocks_256 ----
         if op_name.startswith("feature_read."):

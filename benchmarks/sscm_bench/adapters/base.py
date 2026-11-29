@@ -115,20 +115,57 @@ class MeanVarOutput:
 @dataclass
 class GroupedStatsOutput:
     n_cells: np.ndarray
-    mode: Literal["raw_sum", "norm_mean_var"]
+    mode: Literal["raw_sum", "norm_mean_var", "norm_median"]
     cols: np.ndarray | None = None
     sum: np.ndarray | None = None
     nnz: np.ndarray | None = None
     mean: np.ndarray | None = None
     var: np.ndarray | None = None
+    median: np.ndarray | None = None
 
 
 @dataclass
 class SpMMOutput:
     result: np.ndarray
-    orientation: Literal["right", "left", "left_subset", "pathway"]
+    orientation: Literal["right", "left", "left_subset", "pathway", "spgemm_left"]
     rows: np.ndarray | None = None
     cols: np.ndarray | None = None
+
+
+@dataclass
+class GraphMinkowskiOutput:
+    scores: np.ndarray  # float64[G]
+    p: float = 3.0
+
+
+@dataclass
+class Combinatorial2GeneOutput:
+    cand_cols: np.ndarray  # int64[M]
+    tp_pp: np.ndarray  # int32[M*(M-1)//2]
+    pos_pp: np.ndarray  # int32[M*(M-1)//2]
+    min_z: np.ndarray  # float64[M*(M-1)//2]
+
+
+@dataclass
+class SparseHistSplitOutput:
+    cols: np.ndarray  # int64[G_hvg]
+    gini_gain: np.ndarray  # float64[G_hvg]
+    hist_cnt: np.ndarray  # int64[G_hvg, 256]
+    hist_pos: np.ndarray  # int64[G_hvg, 256]
+
+
+@dataclass
+class HurdleMASTOutput:
+    cols: np.ndarray  # int64[G_hvg]
+    score_part1: np.ndarray  # float64[G_hvg, 5]
+    beta_part2: np.ndarray  # float64[G_hvg, 5]
+
+
+@dataclass
+class NBIRLSOutput:
+    cols: np.ndarray  # int64[M]
+    beta_grad: np.ndarray  # float64[M, 4]
+    theta_score: np.ndarray  # float64[M]
 
 
 @dataclass

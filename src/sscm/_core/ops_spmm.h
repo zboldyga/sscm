@@ -272,7 +272,7 @@ static int sscm_matmul(
             if (u_s <= 0) continue;
             const int32_t *tile_sos = NULL;
             if (!V->col_of_stored) {
-                int32_t *dst_sos = tile_sos_stk;
+                int32_t *dst_sos = tile_sos_heap ? tile_sos_heap : tile_sos_stk;
                 if ((size_t)u_s > tile_sos_cap) {
                     int32_t *nb = (int32_t *)realloc(tile_sos_heap, (size_t)u_s * sizeof(int32_t));
                     if (!nb) {

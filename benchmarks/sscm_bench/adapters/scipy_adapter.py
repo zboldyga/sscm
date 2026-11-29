@@ -39,18 +39,23 @@ from ..measure import total_rss_mb
 from .base import (
     AdapterCallResult,
     BatchStreamOutput,
+    Combinatorial2GeneOutput,
     CurationOutput,
     ExecutionKind,
     FeatureBlocksOutput,
     FeatureReadOutput,
     FootprintOpenOutput,
+    GraphMinkowskiOutput,
     GroupedStatsOutput,
+    HurdleMASTOutput,
     IngestOutput,
     MaterializeNormOutput,
     MeanVarOutput,
     MoransIOutput,
+    NBIRLSOutput,
     PCAOutput,
     RawQCOutput,
+    SparseHistSplitOutput,
     SparseMatrixOutput,
     SpMMOutput,
     SubsetOutput,
@@ -694,7 +699,10 @@ class _SciPyAnnDataBase(SystemAdapter):
             "stats.subset_0p1pct_raw",
             "stats.grouped_pseudobulk_sum",
             "linalg.feature_rollup_sparse",
+            "linalg.overlapping_group_spgemm",
             "transforms.raw_spmm_64",
+            "de.combinatorial_bitmask_2gene",
+            "de.nb_irls_weighted_step",
             "gpu_loader.dense_all_4096",
             "gpu_train.count_vae_epoch",
         )
@@ -1599,11 +1607,13 @@ class _SciPyAnnDataBase(SystemAdapter):
             "stats.grouped_clusters",
             "stats.grouped_pseudobulk_sum",
             "stats.grouped_markers_64",
+            "stats.grouped_cluster_medians",
         ):
             labels_g: np.ndarray = params["labels"]
             n_groups_g = int(params["n_groups"])
             cols_g = bundle.marker_indices if op_name == "stats.grouped_markers_64" else None
             is_raw_sum = op_name == "stats.grouped_pseudobulk_sum"
+            is_median = op_name == "stats.grouped_cluster_medians"
 
             a_base = self._get_loaded_adata("raw" if is_raw_sum else "norm")
             inc = np.flatnonzero((labels_g >= 0) & (labels_g < n_groups_g))
@@ -1629,6 +1639,18 @@ class _SciPyAnnDataBase(SystemAdapter):
                 return AdapterCallResult(
                     output=GroupedStatsOutput(n_cells=n_cells, mode="raw_sum", sum=full_s),
                     impl_detail="sc.get.aggregate(func='sum')",
+                )
+
+            if is_median:
+                agg = sc.get.aggregate(a_tmp, by="g", func="median")
+                gi = agg.obs["g"].astype(int).to_numpy() if "g" in agg.obs else agg.obs_names.astype(int).to_numpy()
+                v_med = agg.layers["median"]
+                arr_m = v_med.toarray() if sp.issparse(v_med) else np.asarray(v_med, dtype=np.float64)
+                full_med = np.zeros((n_groups_g, G_out), dtype=np.float64)
+                full_med[gi] = np.nan_to_num(arr_m, nan=0.0)
+                return AdapterCallResult(
+                    output=GroupedStatsOutput(n_cells=n_cells, mode="norm_median", median=full_med),
+                    impl_detail=f"sc.get.aggregate(func='median', {self.sparse_fmt.upper()} -> per-group csc_median_axis_0)",
                 )
 
             agg = sc.get.aggregate(a_tmp, by="g", func=["count_nonzero", "mean", "var"], dof=0)
@@ -1723,6 +1745,38 @@ class _SciPyAnnDataBase(SystemAdapter):
             return AdapterCallResult(
                 output=MoransIOutput(morans_i=mi, s0=s0),
                 impl_detail=f"W_graph @ AnnData.X ({self.sparse_fmt.upper()}) + exact Moran's I",
+            )
+
+        if op_name == "linalg.overlapping_group_spgemm":
+            M_raw = self._get_loaded_adata("raw").X
+            A_T = bundle.overlapping_nhood_matrix()
+            prod = A_T @ M_raw
+            P_og = prod.toarray().astype(np.float64, copy=False) if sp.issparse(prod) else np.asarray(prod, dtype=np.float64)
+            return AdapterCallResult(
+                output=SpMMOutput(result=P_og, orientation="spgemm_left"),
+                impl_detail=f"(A_T @ AnnData_raw.X ({self.sparse_fmt.upper()})).toarray()",
+                extra_metrics={"k_agg": int(A_T.shape[0]), "nhood_nnz": int(A_T.nnz)},
+            )
+
+        if op_name == "linalg.graph_minkowski_p3":
+            M_n = self._get_loaded_adata("norm").X
+            W_mk = bundle.spatial_graph(k=10)
+            N_mk, G_mk = M_n.shape
+            dt_mk = np.dtype("float32") if M_n.dtype == np.dtype("float32") else np.dtype("float64")
+            w_sp_mk = W_mk.astype(dt_mk, copy=False)
+            scores_mk = np.zeros(G_mk, dtype=np.float64)
+            slab_w = 256
+            for c0 in range(0, G_mk, slab_w):
+                c1 = min(G_mk, c0 + slab_w)
+                s_blk = M_n[:, c0:c1].toarray().astype(dt_mk, copy=False)
+                wx_mk = w_sp_mk @ s_blk
+                np.subtract(s_blk, wx_mk, out=wx_mk)
+                np.abs(wx_mk, out=wx_mk)
+                w64 = wx_mk.astype(np.float64)
+                scores_mk[c0:c1] = np.cbrt(np.sum(w64 * w64 * w64, axis=0))
+            return AdapterCallResult(
+                output=GraphMinkowskiOutput(scores=scores_mk, p=3.0),
+                impl_detail=f"256-col chunked {self.sparse_fmt.upper()} |X_norm - W_graph @ X_norm|^3^(1/3)",
             )
 
         if op_name == "linalg.pca_hvg_50":
@@ -2157,6 +2211,69 @@ class _SciPyAnnDataBase(SystemAdapter):
                 output=WilcoxonOutput(z_scores=z_out, u_stat=u_out, rank_precision="float32"),
                 execution_kind="non_native",
                 impl_detail="scipy_fallback (illico not installed)",
+            )
+
+        if op_name == "de.combinatorial_bitmask_2gene":
+            from ..de_kernels import eval_comet_2gene_bitmasks, pack_bool_cols_u64, pack_bool_vec_u64
+
+            M_raw = self._get_loaded_adata("raw").X
+            cand_m = bundle.comet_candidate_indices(256)
+            y_bool = bundle.cluster == 0
+            if not np.any(y_bool) and bundle.n_obs > 0:
+                y_bool = bundle.cluster == int(bundle.cluster[0])
+            bool_nm = M_raw[:, cand_m].toarray() > 0
+            masks_u64 = pack_bool_cols_u64(bool_nm)
+            c_mask_u64 = pack_bool_vec_u64(y_bool)
+            tp_pp, pos_pp, min_z = eval_comet_2gene_bitmasks(masks_u64, c_mask_u64, bundle.n_obs, int(y_bool.sum()))
+            return AdapterCallResult(
+                output=Combinatorial2GeneOutput(cand_cols=cand_m, tp_pp=tp_pp, pos_pp=pos_pp, min_z=min_z),
+                impl_detail=f"AnnData_raw.X[:, cand_M] ({self.sparse_fmt.upper()}) -> uint64[M, ceil(N/64)] AND + popcount (4 gates)",
+            )
+
+        if op_name == "de.sparse_hist_split_256":
+            from ..de_kernels import build_sparse_hist_256
+
+            hvg_hs = bundle.hvg_indices
+            M_hvg = self._get_loaded_adata("norm")[:, hvg_hs].X
+            y_pos_hs = bundle.cluster == 0
+            if not np.any(y_pos_hs) and bundle.n_obs > 0:
+                y_pos_hs = bundle.cluster == int(bundle.cluster[0])
+            hist_cnt, hist_pos, gain = build_sparse_hist_256(M_hvg, y_pos_hs)
+            return AdapterCallResult(
+                output=SparseHistSplitOutput(cols=hvg_hs, gini_gain=gain, hist_cnt=hist_cnt, hist_pos=hist_pos),
+                impl_detail=f"AnnData.X[:, hvg] ({self.sparse_fmt.upper()}) nonzero 256-bin histogram + O(1) zero-bin subtraction",
+            )
+
+        if op_name == "de.hurdle_mast_ols":
+            from ..de_kernels import build_mast_vech, solve_mast_ols_from_packed
+
+            hvg_hm = bundle.hvg_indices
+            M_hvg = self._get_loaded_adata("norm")[:, hvg_hm].X
+            Z_hm = bundle.mast_design_matrix()
+            U_vech, tri_i, tri_j = build_mast_vech(Z_hm)
+            cls_sp = sp.csr_matrix if sp.isspmatrix_csr(M_hvg) else sp.csc_matrix
+            B_ind = cls_sp(
+                (np.ones(len(M_hvg.data), dtype=np.float64), M_hvg.indices, M_hvg.indptr),
+                shape=M_hvg.shape,
+                copy=False,
+            )
+            G_packed = np.asarray(B_ind.T @ U_vech, dtype=np.float64)
+            B_rhs = np.asarray(M_hvg.T @ Z_hm, dtype=np.float64)
+            score_p1, beta_p2 = solve_mast_ols_from_packed(G_packed, B_rhs, tri_i, tri_j)
+            return AdapterCallResult(
+                output=HurdleMASTOutput(cols=hvg_hm, score_part1=score_p1, beta_part2=beta_p2),
+                impl_detail=f"vectorized {self.sparse_fmt.upper()} (X_hvg > 0).T @ vech(ZZ^T) + X_hvg.T @ Z + batched 5x5 solve",
+            )
+
+        if op_name == "de.nb_irls_weighted_step":
+            from ..de_kernels import nb_irls_scipy_sparse
+
+            cols_nb, Z_nb, s_off, Beta0, alpha0 = bundle.nb_irls_inputs(512)
+            M_sub_nb = self._get_loaded_adata("raw")[:, cols_nb].X
+            beta_grad, theta_score = nb_irls_scipy_sparse(M_sub_nb, Z_nb, s_off, Beta0, alpha0)
+            return AdapterCallResult(
+                output=NBIRLSOutput(cols=cols_nb, beta_grad=beta_grad, theta_score=theta_score),
+                impl_detail=f"4k-row blocked {self.sparse_fmt.upper()} zero/nonzero split + scipy.special.digamma on nonzeros",
             )
 
         # ---- feature_read.* & diagnostic.all_features_blocks_256 ----

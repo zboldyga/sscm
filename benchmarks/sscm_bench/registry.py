@@ -367,6 +367,14 @@ _SPECS: tuple[OperationSpec, ...] = (
         description="Grouped per-feature nnz, mean, var on 64 marker features across clusters/cell-types.",
         guardrails={"max_ratio_to_best": 2.0},
     ),
+    OperationSpec(
+        name="stats.grouped_cluster_medians",
+        tier="C",
+        description=(
+            "Exact per-cluster normalized feature medians Y[K, G] across clusters/cell-types "
+            "(NS-Forest Binary Expression Score & Spapros quantile constraints)."
+        ),
+    ),
     # ------------------------------------------------------------------ linalg.* (Tier B & C)
     OperationSpec(
         name="linalg.spmm_right_all_64",
@@ -445,6 +453,23 @@ _SPECS: tuple[OperationSpec, ...] = (
         tier="C",
         description="Variable-feature left dense product N_hvg.T @ U (K=64) on normalized 2,000 HVGs.",
         guardrails={"max_ratio_to_best": 2.0},
+    ),
+    OperationSpec(
+        name="linalg.overlapping_group_spgemm",
+        tier="C",
+        description=(
+            "Overlapping (neighborhood x group) left-multiply raw count aggregation P = A.T @ X_raw "
+            "(miloDE / SCEPTRE left SpGEMM, ~10 overlapping neighborhoods/cell)."
+        ),
+    ),
+    OperationSpec(
+        name="linalg.graph_minkowski_p3",
+        tier="C",
+        description=(
+            "All-feature Minkowski p=3 kNN neighborhood residual "
+            "D_3(g) = (sum_i |X_norm[i,g] - (W_graph @ X_norm)[i,g]|^3)^(1/3) across all features (geneBasis)."
+        ),
+        guardrails={"max_retained_working_mb": 256.0},
     ),
     # ------------------------------------------------------------------ transforms.* (Tier B & C)
     OperationSpec(
@@ -565,6 +590,38 @@ _SPECS: tuple[OperationSpec, ...] = (
         needs_perturbations=True,
         uncapped=True,
         guardrails={"max_peak_working_mb_at_1m": 2048.0, "max_retained_working_mb": 256.0, "max_sscm_pool_arena_mb": 64.0},
+    ),
+    OperationSpec(
+        name="de.combinatorial_bitmask_2gene",
+        tier="C",
+        description=(
+            "Binarize top M=min(256, G) HVG/marker features and compute exact 2-gene cluster-0 contingency counts "
+            "and minimum 4-gate hypergeometric z-score across all C(M,2) pairs (COMET)."
+        ),
+    ),
+    OperationSpec(
+        name="de.sparse_hist_split_256",
+        tier="C",
+        description=(
+            "Build exact 256-bin feature split histograms with implicit zero-bin subtraction on [0.0, max_log1p] "
+            "and return best per-feature Gini impurity gain across HVGs (NS-Forest / Spapros / CHOIR)."
+        ),
+    ),
+    OperationSpec(
+        name="de.hurdle_mast_ols",
+        tier="C",
+        description=(
+            "Exact two-part MAST Hurdle sufficient statistics S = I(X>0).T @ Z and positive-cell OLS coefficients "
+            "beta_g = G_g^-1 b_g across HVGs on cell design matrix Z in R^{N x 5}."
+        ),
+    ),
+    OperationSpec(
+        name="de.nb_irls_weighted_step",
+        tier="C",
+        description=(
+            "1-step non-separable Negative Binomial GLM working-weight score gradient and dispersion score across "
+            "top min(512, len(hvg)) HVGs (NEBULA-HL / tradeSeq / SCEPTRE Stage 1)."
+        ),
     ),
     # ------------------------------------------------------------------ feature_read.* (Tier C guardrails)
     OperationSpec(
