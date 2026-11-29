@@ -993,9 +993,11 @@ def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
     """
     import pandas as pd
     import scanpy as sc
+    from scanpy.get._aggregated import _aggregate
     from sklearn.utils.sparsefuncs import csc_median_axis_0
 
     sscm.scverse.register_all()
+    assert _aggregate.dispatch(sscm.SSCMMatrix) is sscm.scverse._aggregate_sscm_impl
     rng = np.random.default_rng(20261129)
 
     # Construct groups with BOTH odd and even sizes (1, 2, 3, 4, 5, 6, 15, 16) plus an empty group (size 0)!

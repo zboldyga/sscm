@@ -471,7 +471,7 @@ def register_scanpy() -> bool:
             x_log = np.log1p(x, out=out)
             return x_log if base is None else np.divide(x_log, np.log(base), out=out)
 
-    if SSCMMatrix not in _aggregate.registry:
+    if _aggregate.registry.get(SSCMMatrix) is not _aggregate_sscm_impl:
         _aggregate.register(SSCMMatrix)(_aggregate_sscm_impl)
 
     try:
