@@ -1772,15 +1772,16 @@ static int sscm_parse_layout(
     int G = 0, S = 0, ndense = 0, RG = 0, band = 0;
     unsigned long long max_val_ull = 0ULL;
     int pos_mode = 0, gene_nnz_exact = 0, has_row_order = 0, tr_shift = 0;
+    int sef_pct = 100, absef_pct = 80;
     PyObject *cuts_seq = NULL, *wm_seq = NULL, *wl_seq = NULL;
     PyObject *owned_cuts = NULL, *owned_wm = NULL, *owned_wl = NULL;
     PyObject *owned_src = NULL, *owned_st = NULL;
 
     if (PyTuple_Check(layout_obj)) {
-        if (!PyArg_ParseTuple(layout_obj, "iiiiiKiiiOOO|i",
+        if (!PyArg_ParseTuple(layout_obj, "iiiiiKiiiOOO|iii",
                               &G, &S, &ndense, &RG, &band, &max_val_ull,
                               &pos_mode, &gene_nnz_exact, &has_row_order,
-                              &cuts_seq, &wm_seq, &wl_seq, &tr_shift)) {
+                              &cuts_seq, &wm_seq, &wl_seq, &tr_shift, &sef_pct, &absef_pct)) {
             return -1;
         }
     } else {
@@ -1797,6 +1798,14 @@ static int sscm_parse_layout(
         }
         if (PyObject_HasAttrString(layout_obj, "tile_row_shift")) {
             if (sscm_getattr_i32(layout_obj, "tile_row_shift", &tr_shift) != 0) return -1;
+        }
+        if (PyObject_HasAttrString(layout_obj, "sef_guard_pct") &&
+            sscm_getattr_i32(layout_obj, "sef_guard_pct", &sef_pct) != 0) {
+            return -1;
+        }
+        if (PyObject_HasAttrString(layout_obj, "absef_guard_pct") &&
+            sscm_getattr_i32(layout_obj, "absef_guard_pct", &absef_pct) != 0) {
+            return -1;
         }
         owned_cuts = PyObject_GetAttrString(layout_obj, "tile_col_cuts");
         owned_wm = PyObject_GetAttrString(layout_obj, "wm");
@@ -1830,6 +1839,7 @@ static int sscm_parse_layout(
     if (G < 0 || S < 0 || S > SSCM_MAX_TILE_COLS || ndense < 0 || ndense > S ||
         RG <= 0 || band <= 0 || max_val_ull > 0xFFFFFFFFULL ||
         tr_shift < 0 || tr_shift > (int)SSCM_MAX_TILE_ROW_SHIFT ||
+        sef_pct < 1 || sef_pct > 10000 || absef_pct < 1 || absef_pct > 10000 ||
         ((uint64_t)(uint32_t)G << tr_shift) > 0x7FFFFFFFULL ||
         (G == 0 && S != 0)) {
         Py_XDECREF(owned_cuts); Py_XDECREF(owned_wm); Py_XDECREF(owned_wl);
@@ -1935,6 +1945,8 @@ static int sscm_parse_layout(
     L->tile_row_shift = (uint8_t)tr_shift;
     L->src_of_stored = *h_src ? (const int32_t *)b_src->buf : NULL;
     L->stored_of_src = *h_st ? (const int32_t *)b_st->buf : NULL;
+    L->sef_guard_pct = (uint16_t)sef_pct;
+    L->absef_guard_pct = (uint16_t)absef_pct;
     return 0;
 }
 

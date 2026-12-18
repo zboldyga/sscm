@@ -64,7 +64,7 @@ from ._io import (
 )
 from ._lib import HEADER_BYTES, M, PAD_BYTES
 from ._matrix import SSCMMatrix, _MultiPipelineState
-from ._plan import Layout, plan_layout, resolve_tile_rows
+from ._plan import CodecPreset, Layout, plan_layout, resolve_codec_preset, resolve_tile_rows
 from ._store import Store
 from ._threads import get_num_threads
 from ._transforms import (
@@ -1237,6 +1237,7 @@ def _stream_encode_to_sink(
     tile_rows: int | None,
     validate: bool,
     tmp_parent: Path,
+    codec_preset: CodecPreset = "balanced",
     final_pipe: TransformPipeline | None = None,
     final_multi: _MultiPipelineState | None = None,
 ) -> tuple[list[int], int, np.dtype, np.ndarray | None]:
@@ -1465,6 +1466,7 @@ def _stream_encode_to_sink(
         RG=RG,
         col_sumsq=gsumsq_s,
         dense_p=dense_p,
+        codec_preset=codec_preset,
         n_nonempty_rows=n_ne,
         n_nonempty_tile_rows=n_ne_tr,
         max_row_nnz=max_row_nnz,
@@ -2276,6 +2278,7 @@ def write(
     RG: int = 2048,
     band: int = 256,
     dense_p: float = 0.28,
+    codec_preset: CodecPreset | None = None,
     tile_rows: int | None = None,
     validate: bool = False,
 ) -> None:
@@ -2284,6 +2287,8 @@ def write(
         raise ValueError(f"join must be 'inner' or 'outer', got {join!r}")
     if int(chunk_rows) < 1:
         raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
+    eff_preset: CodecPreset = "balanced" if codec_preset is None else codec_preset
+    resolve_codec_preset(eff_preset)
 
     dst_path = Path(dst)
     if dst_path.exists() and not overwrite:
@@ -2322,7 +2327,11 @@ def write(
                     fin.copy(key, fout, name=key)
                 if "X" in fin:
                     x_obj = fin["X"]
-                    if str(x_obj.attrs.get("encoding-type", "")) == ENCODING_TYPE and tile_rows is None:
+                    if (
+                        str(x_obj.attrs.get("encoding-type", "")) == ENCODING_TYPE
+                        and tile_rows is None
+                        and codec_preset is None
+                    ):
                         fin.copy("X", fout, name="X")
                     else:
                         h5_sink = _H5StreamSink(fout, "X", single_chunk_hint=((s0.n_rows or 0) <= chunk_rows))
@@ -2337,6 +2346,7 @@ def write(
                             RG=RG,
                             band=band,
                             dense_p=dense_p,
+                            codec_preset=eff_preset,
                             tile_rows=tile_rows,
                             validate=validate,
                             tmp_parent=parent,
@@ -2382,8 +2392,16 @@ def write(
                     )
                 if adata_obj.X is not None and not isinstance(adata_obj.X, SSCMMatrix):
                     adata_obj.X = SSCMMatrix(
-                        adata_obj.X, RG=RG, band=band, dense_p=dense_p, tile_rows=tile_rows, validate=validate
+                        adata_obj.X,
+                        RG=RG,
+                        band=band,
+                        dense_p=dense_p,
+                        codec_preset=eff_preset,
+                        tile_rows=tile_rows,
+                        validate=validate,
                     )
+                elif isinstance(adata_obj.X, SSCMMatrix) and codec_preset is not None:
+                    adata_obj.X = adata_obj.X.copy(codec_preset=codec_preset)
                 _compact_anndata_sscm_inplace(adata_obj)
                 if validate and isinstance(adata_obj.X, SSCMMatrix):
                     adata_obj.X.store.validate_records()
@@ -2401,9 +2419,9 @@ def write(
             mat_obj = s0.in_mem_sscm if s0.in_mem_sscm is not None else s0.backed_mat.to_memory()  # type: ignore[union-attr]
             if shuffle:
                 perm = np.random.default_rng(seed).permutation(mat_obj.shape[0])
-                mat_obj = mat_obj[perm, :].copy()
-            elif mat_obj.is_view or mat_obj._store.has_row_order:
-                mat_obj = mat_obj.copy()
+                mat_obj = mat_obj[perm, :].copy(codec_preset=codec_preset)
+            elif mat_obj.is_view or mat_obj._store.has_row_order or codec_preset is not None:
+                mat_obj = mat_obj.copy(codec_preset=codec_preset)
             if validate:
                 mat_obj.store.validate_records()
 
@@ -2452,6 +2470,7 @@ def write(
                     RG=RG,
                     band=band,
                     dense_p=dense_p,
+                    codec_preset=eff_preset,
                     tile_rows=tile_rows,
                     validate=validate,
                     tmp_parent=parent,
@@ -2495,6 +2514,7 @@ def write(
                     RG=RG,
                     band=band,
                     dense_p=dense_p,
+                    codec_preset=eff_preset,
                     tile_rows=tile_rows,
                     validate=validate,
                     tmp_parent=parent,
@@ -2524,6 +2544,7 @@ def write(
                     RG=RG,
                     band=band,
                     dense_p=dense_p,
+                    codec_preset=eff_preset,
                     tile_rows=tile_rows,
                     validate=validate,
                     tmp_parent=parent,

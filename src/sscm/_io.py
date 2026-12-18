@@ -35,7 +35,7 @@ from ._h5_parallel import (
 )
 from ._lib import CorruptFormatError, HEADER_BYTES, M, PAD_BYTES
 from ._matrix import SSCMMatrix, _MultiPipelineState, _normalize_1d_indexer
-from ._plan import Layout
+from ._plan import CodecPreset, Layout, resolve_codec_preset
 from ._store import Store
 from ._threads import get_num_threads
 from ._transforms import (
@@ -1166,14 +1166,15 @@ def write_elem(
     mat: SSCMMatrix,
     *,
     dedup_stores: bool = True,
+    codec_preset: CodecPreset | None = None,
 ) -> Any:
     """Write `mat` into HDF5 or Zarr group (`parent_or_grp[key]` if `key` is given, else `parent_or_grp`)."""
     if not isinstance(mat, SSCMMatrix):
         raise TypeError(f"write_elem expects an SSCMMatrix, got {type(mat)!r}")
 
-    # Compact slice views before writing so disk files never store unreferenced parent rows/columns!
-    if mat.is_view or mat._store.has_row_order:
-        mat = mat.copy()
+    # Compact slice views (or transcode when `codec_preset` is given) before writing!
+    if codec_preset is not None or mat.is_view or mat._store.has_row_order:
+        mat = SSCMMatrix.copy(mat, codec_preset=codec_preset)
 
     if key is not None:
         if key in parent_or_grp:
@@ -2182,6 +2183,7 @@ def _stream_write_h5_sscm_elem(
     band: int,
     dense_p: float,
     tile_rows: int | None,
+    codec_preset: CodecPreset,
     validate: bool,
 ) -> None:
     """Encode `get_chunks` in 2 streaming passes and write `fout[key]` directly in `O(1 chunk)` RAM."""
@@ -2259,6 +2261,7 @@ def _stream_write_h5_sscm_elem(
         band=band,
         dense_p=dense_p,
         tile_rows=tile_rows,
+        codec_preset=codec_preset,
         validate=validate,
         payload_sink=_sink,
     )
@@ -2306,6 +2309,7 @@ def convert_h5ad(
     band: int = 256,
     dense_p: float = 0.28,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
 ) -> None:
     """Stream-convert an existing `.h5ad` file's raw count `X` (CSR or dense) into `sscm_matrix` format.
@@ -2316,6 +2320,8 @@ def convert_h5ad(
     """
     import shutil
     import h5py
+
+    resolve_codec_preset(codec_preset)
 
     step = max(1, int(chunk_rows))
     src = Path(src_path)
@@ -2358,6 +2364,7 @@ def convert_h5ad(
                         band=band,
                         dense_p=dense_p,
                         tile_rows=tile_rows,
+                        codec_preset=codec_preset,
                         validate=validate,
                     )
                 elif isinstance(x_obj, h5py.Dataset):
@@ -2375,6 +2382,7 @@ def convert_h5ad(
                         band=band,
                         dense_p=dense_p,
                         tile_rows=tile_rows,
+                        codec_preset=codec_preset,
                         validate=validate,
                     )
                 else:

@@ -29,7 +29,15 @@ import scipy.sparse as sp
 
 from . import _memory
 from ._lib import HEADER_BYTES, PAD_BYTES, M
-from ._plan import Layout, _tile_row_shift_of, compute_widths, plan_layout, resolve_tile_rows
+from ._plan import (
+    CodecPreset,
+    Layout,
+    _tile_row_shift_of,
+    compute_widths,
+    plan_layout,
+    resolve_codec_preset,
+    resolve_tile_rows,
+)
 from ._store import Store
 from ._threads import get_num_threads
 
@@ -157,9 +165,11 @@ def encode_csr(
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
 ) -> Store:
     """Encode a SciPy CSR count matrix (`csr_matrix` or `csr_array`) into an in-memory `Store`."""
+    resolve_codec_preset(codec_preset)
     if not (sp.issparse(csr) and csr.format == "csr"):
         csr = sp.csr_array(csr)
 
@@ -215,6 +225,7 @@ def encode_csr(
         gene_nnz_exact=True,
         has_row_order=ro is not None,
         tile_rows=eff_tr,
+        codec_preset=codec_preset,
     )
 
     Np = lay.n_tile_rows
@@ -310,6 +321,7 @@ def _stream_csr_chunks_core(
     max_tile_cols: int | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
     payload_sink: Callable[[Any, int], None] | None = None,
 ) -> tuple[Store | None, Any, Any, np.dtype, tuple[int, int]]:
@@ -322,6 +334,7 @@ def _stream_csr_chunks_core(
     """
     if sp.issparse(chunks) or (isinstance(chunks, np.ndarray) and chunks.ndim <= 2):
         raise TypeError("chunks must be an iterable or zero-arg callable of 2D CSR chunks, not a single matrix")
+    resolve_codec_preset(codec_preset)
 
     chunk_list: list[Any] | tuple[Any, ...] | None = None
     if isinstance(chunks, (list, tuple)):
@@ -350,6 +363,7 @@ def _stream_csr_chunks_core(
                 max_tile_cols=max_tile_cols,
                 pos_mode=pos_mode,
                 tile_rows=tile_rows,
+                codec_preset=codec_preset,
                 validate=validate,
             )
             return st0, None, None, np.dtype(c0.dtype), st0.shape
@@ -472,6 +486,7 @@ def _stream_csr_chunks_core(
         gene_nnz_exact=True,
         has_row_order=False,
         tile_rows=eff_tr,
+        codec_preset=codec_preset,
     )
     del gsum_s, gsumsq_s
 
@@ -639,6 +654,7 @@ def _encode_csr_chunks_impl(
     max_tile_cols: int | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
 ) -> tuple[Store, np.dtype]:
     """Internal implementation for `encode_csr_chunks` and `from_csr_chunks`, returning `(store, first_dtype)`."""
@@ -651,6 +667,7 @@ def _encode_csr_chunks_impl(
         max_tile_cols=max_tile_cols,
         pos_mode=pos_mode,
         tile_rows=tile_rows,
+        codec_preset=codec_preset,
         validate=validate,
         payload_sink=None,
     )
@@ -672,6 +689,7 @@ def encode_csr_chunks(
     max_tile_cols: int | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
 ) -> Store:
     """Encode a sequence, repeatable iterable, or zero-arg callable of CSR row chunks into a `Store`.
@@ -688,6 +706,7 @@ def encode_csr_chunks(
         max_tile_cols=max_tile_cols,
         pos_mode=pos_mode,
         tile_rows=tile_rows,
+        codec_preset=codec_preset,
         validate=validate,
     )
     return st
@@ -703,9 +722,11 @@ def encode_dense(
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
 ) -> Store:
     """Encode a 2D dense NumPy array into a `Store` using bounded row-panel CSR chunks."""
+    resolve_codec_preset(codec_preset)
     a = np.asarray(arr)
     if a.ndim != 2:
         raise ValueError(f"SSCMMatrix requires a 2D matrix, got {a.ndim}D array with shape {a.shape}")
@@ -721,6 +742,7 @@ def encode_dense(
             row_order=row_order,
             pos_mode=pos_mode,
             tile_rows=tile_rows,
+            codec_preset=codec_preset,
             validate=validate,
         )
 
@@ -800,6 +822,7 @@ def encode_dense(
         gene_nnz_exact=True,
         has_row_order=False,
         tile_rows=eff_tr,
+        codec_preset=codec_preset,
     )
     Np = lay.n_tile_rows
     rlen_all = np.zeros(Np, dtype=np.uint32)
@@ -866,13 +889,18 @@ def encode_any(
     row_order: np.ndarray | Sequence[int] | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset | None = None,
     validate: bool = False,
 ) -> Store:
     """Encode any CSR/CSC/COO sparse matrix or 2D dense array into a `Store`."""
+    if codec_preset is not None:
+        resolve_codec_preset(codec_preset)
     if isinstance(x, Store):
-        if tile_rows is not None and x.tile_rows != (1 << _tile_row_shift_of(tile_rows)):
-            return compact_store_subset(x, tile_rows=tile_rows, validate=validate)
+        need_tr = tile_rows is not None and x.tile_rows != (1 << _tile_row_shift_of(tile_rows))
+        if need_tr or codec_preset is not None:
+            return compact_store_subset(x, tile_rows=tile_rows, codec_preset=codec_preset, validate=validate)
         return x
+    eff_preset: CodecPreset = "balanced" if codec_preset is None else codec_preset
     if sp.issparse(x):
         if x.ndim != 2:
             raise ValueError(f"SSCMMatrix requires a 2D matrix, got {x.ndim}D sparse array")
@@ -887,6 +915,7 @@ def encode_any(
             row_order=row_order,
             pos_mode=pos_mode,
             tile_rows=tile_rows,
+            codec_preset=eff_preset,
             validate=validate,
         )
     arr = np.asarray(x)
@@ -899,6 +928,7 @@ def encode_any(
         row_order=row_order,
         pos_mode=pos_mode,
         tile_rows=tile_rows,
+        codec_preset=eff_preset,
         validate=validate,
     )
 
@@ -1039,6 +1069,7 @@ _LAST_COMPACT_CACHE: (
         int,
         float,
         int | None,
+        CodecPreset | None,
         bool,
         weakref.ReferenceType[Store],
     ]
@@ -1061,17 +1092,19 @@ def _compact_store_subset_uncached(
     bd: int,
     dense_p: float,
     tile_rows: int | None,
+    codec_preset: CodecPreset | None,
     validate: bool,
 ) -> Store:
     N, OldG = store.n_rows, store.n_cols
 
-    if cidx is None and store.tile_rows == 1 and (tile_rows is None or tile_rows == 1):
+    if codec_preset is None and cidx is None and store.tile_rows == 1 and (tile_rows is None or tile_rows == 1):
         if ridx is None:
             if not store.has_row_order:
                 return store
             return slice_store_rows(store, np.arange(N, dtype=np.int64), validate=validate)
         return slice_store_rows(store, ridx, validate=validate)
 
+    eff_preset: CodecPreset = "balanced" if codec_preset is None else codec_preset
     eff_cidx = np.arange(OldG, dtype=np.int64) if cidx is None else cidx
 
     if ridx is None:
@@ -1097,6 +1130,7 @@ def _compact_store_subset_uncached(
             max_value=0,
             pos_mode=store.pos_mode,
             tile_rows=1,
+            codec_preset=eff_preset,
         )
         rlen = np.zeros(M_out, dtype=np.uint32)
         cnnz = np.zeros(M_out, dtype=np.uint32)
@@ -1162,6 +1196,7 @@ def _compact_store_subset_uncached(
         gene_nnz_exact=True,
         has_row_order=False,
         tile_rows=tile_rows,
+        codec_preset=eff_preset,
     )
 
     # Build `new_st_of_old` (`int32[OldG]`) and optional duplicate-column tables
@@ -1227,6 +1262,7 @@ def compact_store_subset(
     band: int | None = None,
     dense_p: float = 0.28,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset | None = None,
     validate: bool = False,
 ) -> Store:
     """Compact a `(row_idx, col_idx)` view into a fresh self-owned `Store` without CSR materialization.
@@ -1241,6 +1277,8 @@ def compact_store_subset(
     bd = store.band if band is None else max(1, int(band))
     dp = float(dense_p)
     tr_req = None if tile_rows is None else (1 << _tile_row_shift_of(tile_rows))
+    if codec_preset is not None:
+        resolve_codec_preset(codec_preset)
 
     ridx: np.ndarray | None = None
     if row_idx is not None:
@@ -1262,14 +1300,27 @@ def compact_store_subset(
         if len(cidx) == OldG and np.array_equal(cidx, np.arange(OldG, dtype=np.int64)):
             cidx = None
 
-    if ridx is None and cidx is None and not store.has_row_order and (tr_req is None or tr_req == store.tile_rows):
+    if (
+        codec_preset is None
+        and ridx is None
+        and cidx is None
+        and not store.has_row_order
+        and (tr_req is None or tr_req == store.tile_rows)
+    ):
         return store
 
     with _COMPACT_CACHE_LOCK:
         entry = _LAST_COMPACT_CACHE
     if entry is not None:
-        src_ref, c_ridx, c_cidx, c_rg, c_bd, c_dp, c_bsh, c_val, out_ref = entry
-        if src_ref() is store and c_rg == rg and c_bd == bd and c_dp == dp and c_bsh == tr_req:
+        src_ref, c_ridx, c_cidx, c_rg, c_bd, c_dp, c_bsh, c_preset, c_val, out_ref = entry
+        if (
+            src_ref() is store
+            and c_rg == rg
+            and c_bd == bd
+            and c_dp == dp
+            and c_bsh == tr_req
+            and c_preset == codec_preset
+        ):
             out_st = out_ref()
             if out_st is not None:
                 r_eq = (ridx is None and c_ridx is None) or (
@@ -1285,7 +1336,15 @@ def compact_store_subset(
                         return out_st
 
     new_st = _compact_store_subset_uncached(
-        store, ridx, cidx, rg=rg, bd=bd, dense_p=dp, tile_rows=tr_req, validate=validate
+        store,
+        ridx,
+        cidx,
+        rg=rg,
+        bd=bd,
+        dense_p=dp,
+        tile_rows=tr_req,
+        codec_preset=codec_preset,
+        validate=validate,
     )
     if new_st is not store:
         r_copy = None if ridx is None else ridx.copy()
@@ -1298,7 +1357,7 @@ def compact_store_subset(
             s_ref = weakref.ref(store, _clear_compact_cache)
             o_ref = weakref.ref(new_st, _clear_compact_cache)
             with _COMPACT_CACHE_LOCK:
-                _LAST_COMPACT_CACHE = (s_ref, r_copy, c_copy, rg, bd, dp, tr_req, bool(validate), o_ref)
+                _LAST_COMPACT_CACHE = (s_ref, r_copy, c_copy, rg, bd, dp, tr_req, codec_preset, bool(validate), o_ref)
         except TypeError:
             pass
     return new_st
@@ -1327,6 +1386,7 @@ def concat_stores(
     band: int = 256,
     dense_p: float = 0.28,
     pos_mode: int = 0,
+    codec_preset: CodecPreset | None = None,
     validate: bool = False,
 ) -> Store:
     """Concatenate `K` compressed `Store`s along axis 0 (`W4`) without materializing CSR.
@@ -1339,9 +1399,17 @@ def concat_stores(
         Optional per-shard `int32[sh.n_cols]` mapping from shard logical column `c` to output column
         in `0..n_cols - 1` (or `-1` to drop column `c`). When `None`, all stores must have identical `n_cols`.
     """
+    if codec_preset is not None:
+        resolve_codec_preset(codec_preset)
+    eff_preset: CodecPreset = "balanced" if codec_preset is None else codec_preset
     if not stores:
         raise ValueError("stores must be non-empty")
-    if len(stores) == 1 and shard_cols is None and (n_cols is None or n_cols == stores[0].n_cols):
+    if (
+        codec_preset is None
+        and len(stores) == 1
+        and shard_cols is None
+        and (n_cols is None or n_cols == stores[0].n_cols)
+    ):
         st0 = stores[0]
         if not st0.has_row_order:
             return st0
@@ -1359,7 +1427,11 @@ def concat_stores(
         nonempty_sh = [sh for sh in stores if sh.n_rows > 0]
         tr0 = stores[0].tile_rows
         aligned_tr = tr0 == 1 or all((sh.n_rows % tr0) == 0 for sh in nonempty_sh[:-1])
-        if aligned_tr and all(_layouts_compatible_for_raw_concat(stores[0], sh) for sh in stores[1:]):
+        if (
+            codec_preset is None
+            and aligned_tr
+            and all(_layouts_compatible_for_raw_concat(stores[0], sh) for sh in stores[1:])
+        ):
             s0 = stores[0]
             N_u = sum(sh.n_rows for sh in stores)
             rlen_parts = []
@@ -1534,6 +1606,7 @@ def concat_stores(
         pos_mode=pos_mode,
         gene_nnz_exact=True,
         has_row_order=False,
+        codec_preset=eff_preset,
     )
     nonempty_sh_all = [sh for sh in stores if sh.n_rows > 0]
     need_final_tr_repack = dst_lay.tile_rows > 1 and any(
@@ -1557,6 +1630,7 @@ def concat_stores(
             gene_nnz_exact=True,
             has_row_order=False,
             tile_rows=1,
+            codec_preset=eff_preset,
         )
 
     Np_u = dst_lay.n_tile_rows
@@ -1625,7 +1699,15 @@ def concat_stores(
     )
     st_out = Store(framed_data, aux, verify_checksum=validate and not need_final_tr_repack, validate_records=validate and not need_final_tr_repack)
     if need_final_tr_repack and total_nnz > 0:
-        return compact_store_subset(st_out, RG=RG, band=band, dense_p=dense_p, tile_rows=target_tile_rows, validate=validate)
+        return compact_store_subset(
+            st_out,
+            RG=RG,
+            band=band,
+            dense_p=dense_p,
+            tile_rows=target_tile_rows,
+            codec_preset=codec_preset,
+            validate=validate,
+        )
     return st_out
 
 

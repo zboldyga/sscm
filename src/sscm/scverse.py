@@ -238,8 +238,8 @@ def register_anndata() -> bool:
     if hasattr(_as_view_disp, "registry") and SSCMMatrix not in _as_view_disp.registry:
 
         class SSCMMatrixView(_ViewMixin, SSCMMatrix):
-            def copy(self) -> SSCMMatrix:
-                return SSCMMatrix.copy(self)
+            def copy(self, *, codec_preset: Any = None) -> SSCMMatrix:
+                return SSCMMatrix.copy(self, codec_preset=codec_preset)
 
         @_as_view_disp.register(SSCMMatrix)
         def _as_view_sscm(mtx: SSCMMatrix, view_args, **kwargs):

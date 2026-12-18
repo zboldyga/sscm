@@ -170,6 +170,8 @@ typedef struct {
     uint8_t wl[SSCM_MAX_TILE_COLS];
     const int32_t *src_of_stored; /* [G] stored col -> logical source col (NULL in Pure SEF mode) */
     const int32_t *stored_of_src; /* [G] encoder-only logical source col -> stored col (NULL on open) */
+    uint16_t sef_guard_pct;       /* encoder-only: SEF-64 iff 100*sb < sef_guard_pct*bmb (0/100 -> 1.00) */
+    uint16_t absef_guard_pct;     /* encoder-only: ABSEF-64 iff 100*ab <= absef_guard_pct*bmb (0/80 -> 0.80) */
 } sscm_layout;
 
 typedef struct {

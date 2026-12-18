@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -34,6 +35,21 @@ _N_VAL_OCT = SSCM_MAX_K + 3
 _K_CANDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, SSCM_MAX_K)
 _TILE_DECODE_AMORT_BITS = 6.0
 _TR_SPLIT_NNZ_FLOOR = 640.0
+
+CodecPreset = Literal["compact", "balanced", "fast"]
+CODEC_PRESETS: dict[str, tuple[int, int, float]] = {
+    "compact": (100, 100, 0.28),
+    "balanced": (100, 80, 0.28),
+    "fast": (74, 50, 0.19),
+}
+
+
+def resolve_codec_preset(codec_preset: CodecPreset = "balanced") -> tuple[int, int, float]:
+    """Return `(sef_guard_pct, absef_guard_pct, default_dense_p)` for a named `codec_preset`."""
+    if not isinstance(codec_preset, str) or codec_preset not in CODEC_PRESETS:
+        valid = ", ".join(repr(k) for k in CODEC_PRESETS)
+        raise ValueError(f"codec_preset must be one of {{{valid}}}, got {codec_preset!r}")
+    return CODEC_PRESETS[codec_preset]
 
 
 def _bw(x: int) -> int:
@@ -97,6 +113,8 @@ def compute_widths(
     max_cell_excess: int | None = None,
     *,
     tile_rows: int = 1,
+    sef_guard_pct: int = 100,
+    absef_guard_pct: int = 80,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute provably safe, tight store-wide `(wm[n_tc], wl[n_tc])` bit widths for Tile Row headers."""
     cuts_arr = np.asarray(tile_col_cuts, dtype=np.int64)
@@ -110,6 +128,8 @@ def compute_widths(
     vmax = max(1, int(max_value)) if max_value is not None else (1 << 30)
     emax = max(0, int(max_cell_excess)) if max_cell_excess is not None else (m_row * max(vmax - 1, 0))
     tr_sh = _tile_row_shift_of(tile_rows)
+    sg = int(sef_guard_pct)
+    ag = int(absef_guard_pct)
     base_cap = 1 << SSCM_MAX_K
 
     for s in range(n_tc):
@@ -122,10 +142,19 @@ def compute_widths(
         bm_max = U + bm_cp
         if s < ndense:
             pos_max = bm_max
-        else:
+        elif sg == 100 and ag <= 100:
             bw_u1 = _bw(max(U - 1, 1))
             sef_ub = M * bw_u1 + ncp_m * bw_u1
             pos_max = min(bm_max, sef_ub)
+        else:
+            bw_u1 = _bw(max(U - 1, 1))
+            m_sef = min(M, U >> 1)
+            ncp_sef = ((m_sef - 1) >> 6) if m_sef > 64 else 0
+            sef_ub_m = m_sef * bw_u1 + ncp_sef * bw_u1
+            sef_max = min(sef_ub_m, U + ncp_sef * bw_u1, max(0, sg * bm_max - 1) // 100) if m_sef >= 1 else 0
+            absef_max = min(U + (((U - 2) >> 6) if U >= 66 else 0) * bw_u1, (ag * bm_max) // 100) if 2 * M > U else 0
+            can_bm = (sef_ub_m * 100 >= sg * U) or (2 * M > U)
+            pos_max = max(bm_max if can_bm else 0, sef_max, absef_max)
 
         if vmax <= 1:
             val_max = 1
@@ -191,6 +220,8 @@ class Layout:
     gene_nnz_exact: bool = True
     has_row_order: bool = False
     tile_rows: int = 1
+    sef_guard_pct: int = 100
+    absef_guard_pct: int = 80
 
     def __post_init__(self) -> None:
         self.RG = max(1, int(self.RG))
@@ -198,12 +229,21 @@ class Layout:
         self.max_value = max(0, int(self.max_value))
         _ = _tile_row_shift_of(self.tile_rows)
         self.tile_rows = int(self.tile_rows)
+        self.sef_guard_pct = int(self.sef_guard_pct)
+        self.absef_guard_pct = int(self.absef_guard_pct)
+        if not (1 <= self.sef_guard_pct <= 10000 and 1 <= self.absef_guard_pct <= 10000):
+            raise ValueError("Layout guard percentages must be in 1..10000")
         self.tile_col_cuts = np.ascontiguousarray(self.tile_col_cuts, dtype=np.int32)
         self.src_of_stored = np.ascontiguousarray(self.src_of_stored, dtype=np.int32)
         self.stored_of_src = np.ascontiguousarray(self.stored_of_src, dtype=np.int32)
         if self.wm is None or self.wl is None:
             wm, wl = compute_widths(
-                self.tile_col_cuts, self.ndense, max_value=max(1, self.max_value), tile_rows=self.tile_rows
+                self.tile_col_cuts,
+                self.ndense,
+                max_value=max(1, self.max_value),
+                tile_rows=self.tile_rows,
+                sef_guard_pct=self.sef_guard_pct,
+                absef_guard_pct=self.absef_guard_pct,
             )
             if self.wm is None:
                 self.wm = wm
@@ -253,6 +293,8 @@ class Layout:
             tuple(int(x) for x in self.wl),
         )
         tr_sh = self.tile_row_shift
+        if self.sef_guard_pct != 100 or self.absef_guard_pct != 80:
+            return (*base, int(tr_sh), int(self.sef_guard_pct), int(self.absef_guard_pct))
         return (*base, int(tr_sh)) if tr_sh > 0 else base
 
 
@@ -406,6 +448,8 @@ def _tile_cost_matrix(
     max_tc: int = MAX_TILE_COLS,
     max_mu: float = 1.0,
     enforce_tile_caps: bool = True,
+    sef_pct: int = 100,
+    absef_pct: int = 80,
 ) -> np.ndarray:
     """Upper-triangular expected bit cost `C[a, b]` evaluated strictly on valid `(va, vb)` transitions."""
     INF = np.inf
@@ -471,9 +515,13 @@ def _tile_cost_matrix(
     aef_cp = np.where(m_act > 64.0, ncp_m * bw_u, 0.0)
     ab_sef = np.minimum(Z * bw_u, Z * lz + np.where(max_hq_z >= 1.0, ncp_z * pcw_z + Z + max_hq_z, 0.0))
     ab_raw = np.where(Z < 0.5, 0.0, aef_cp + ab_sef)
-    c_aef = np.where(ab_raw * float(ABSEF_GUARD_NUM) <= c_bm * float(ABSEF_GUARD_DEN), ab_raw, INF)
-
-    pos_act = np.where(2.0 * m_act <= Uf, np.minimum(c_bm, c_sef), np.minimum(c_bm, c_aef))
+    if sef_pct == 100 and absef_pct == 80:
+        c_aef = np.where(ab_raw * float(ABSEF_GUARD_NUM) <= c_bm * float(ABSEF_GUARD_DEN), ab_raw, INF)
+        pos_act = np.where(2.0 * m_act <= Uf, np.minimum(c_bm, c_sef), np.minimum(c_bm, c_aef))
+    else:
+        pos_lo = np.where(c_sef * 100.0 < c_bm * float(sef_pct), c_sef, c_bm)
+        pos_hi = np.where(ab_raw * 100.0 <= c_bm * float(absef_pct), ab_raw, c_bm)
+        pos_act = np.where(2.0 * m_act <= Uf, pos_lo, pos_hi)
     val_act = _active_value_bits(P_oct, va, vb, 1.0 / p_safe, m_act, vmax)
 
     M_ub = np.minimum(Ui, max(1, m_row)).astype(np.float64)
@@ -520,9 +568,12 @@ def plan_layout(
     gene_nnz_exact: bool = True,
     has_row_order: bool = False,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
 ) -> Layout:
     """Plan Tile Rows and adaptive Tile Columns in a single pass via scale-aware backward DP."""
     _ = D_step
+    sef_pct, absef_pct, preset_dp = resolve_codec_preset(codec_preset)
+    eff_dp = preset_dp if (dense_p is None or dense_p == 0.28) else dense_p
     if gene_sum is None and col_sum is not None:
         gene_sum = col_sum
     gene_nnz_arr = np.asarray(gene_nnz, dtype=np.int64)
@@ -554,7 +605,14 @@ def plan_layout(
     def _build_layout(t_cuts: np.ndarray, col_order: np.ndarray, nd_val: int) -> Layout:
         order_s, inv_s = _enforce_intratile_ascending(col_order, t_cuts, G)
         wm, wl = compute_widths(
-            t_cuts, nd_val, max_row_nnz=eff_max_m, max_value=vmax, max_cell_excess=eff_max_exc, tile_rows=eff_tr
+            t_cuts,
+            nd_val,
+            max_row_nnz=eff_max_m,
+            max_value=vmax,
+            max_cell_excess=eff_max_exc,
+            tile_rows=eff_tr,
+            sef_guard_pct=sef_pct,
+            absef_guard_pct=absef_pct,
         )
         return Layout(
             n_rows=int(n_rows),
@@ -572,6 +630,8 @@ def plan_layout(
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
             tile_rows=eff_tr,
+            sef_guard_pct=sef_pct,
+            absef_guard_pct=absef_pct,
         )
 
     if G == 0:
@@ -591,6 +651,8 @@ def plan_layout(
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
             tile_rows=1,
+            sef_guard_pct=sef_pct,
+            absef_guard_pct=absef_pct,
         )
 
     act = np.flatnonzero(gene_nnz_arr > 0).astype(np.int32)
@@ -616,6 +678,8 @@ def plan_layout(
             gene_nnz_exact=gene_nnz_exact,
             has_row_order=has_row_order,
             tile_rows=1,
+            sef_guard_pct=sef_pct,
+            absef_guard_pct=absef_pct,
         )
 
     # 1. Column statistics & closed-form Negative Binomial count-octave moments
@@ -659,7 +723,7 @@ def plan_layout(
         has_scale = int(scale_tier.max()) > int(scale_tier.min())
 
     # 2. Occupancy & scale-aware column ordering (with HVG/marker cohort isolation on wide matrices)
-    dp_thr = float(np.clip(dense_p, 1e-6, 0.83))
+    dp_thr = float(np.clip(eff_dp, 1e-6, 0.83))
     is_top_marker = np.zeros(Gnz, dtype=bool)
     is_sparse_var = np.zeros(Gnz, dtype=bool)
     if has_scale and eff_b == 0 and Gnz >= 16384 and gsum_act is not None:
@@ -866,6 +930,8 @@ def plan_layout(
         max_tc=max_tc,
         max_mu=max_mu,
         enforce_tile_caps=True,
+        sef_pct=sef_pct,
+        absef_pct=absef_pct,
     )
     dp_rev, nxt_arg = _solve_dp(C_full)
     if not np.any(np.isfinite(dp_rev[1 : max_tc + 1, 0])):
@@ -882,6 +948,8 @@ def plan_layout(
             max_tc=max_tc,
             max_mu=max_mu,
             enforce_tile_caps=False,
+            sef_pct=sef_pct,
+            absef_pct=absef_pct,
         )
         dp_rev, nxt_arg = _solve_dp(C_fb)
 

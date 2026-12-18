@@ -1282,3 +1282,292 @@ def test_unified_succinct_aux_zero_heap_modes_and_ram_eq_disk(tmp_path, monkeypa
         sscm.SSCMMatrix(st_dp, dtype=np.uint32)[:, [5, 0, 318, 17]].toarray(),
         arr[:, [5, 0, 318, 17]],
     )
+
+
+def test_codec_presets_wire_compat_wl_bounds_and_io_roundtrip(tmp_path):
+    """Verify `codec_preset` in `{'compact', 'balanced', 'fast'}`:
+    - Exact bit-for-bit parity of `'balanced'` with default v1.0 output
+    - Expected container crossover transitions (`SEF-64` / `Bitmap-64` / `Absent-SEF-64`)
+    - Adversarial `U=1024, m=508..516` `wl[s]` bounds across all presets and extreme custom `Layout` guards
+    - `tile_rows > 1`, `.h5ad` (`write_elem`, `read_rows`, `convert_h5ad`), `.zarr`, `compact_store_subset`, and `concat_stores`
+    - Strict `ValueError` on unsupported preset names.
+    """
+    import h5py
+    import zarr
+    import sscm
+    from sscm._plan import Layout, compute_widths, plan_layout
+
+    assert set(sscm.CODEC_PRESETS) == {"compact", "balanced", "fast"}
+
+    # 1. Container tag transitions on a single `U = 1000, ndense = 0` sparse tile at p in {0.25, 0.80, 0.90}
+    U = 1000
+    rng = np.random.default_rng(202612)
+    rows_arr = np.zeros((3, U), dtype=np.uint32)
+    for r_i, m_i in enumerate((250, 800, 900)):
+        cols_i = np.sort(rng.choice(U, size=m_i, replace=False))
+        rows_arr[r_i, cols_i] = rng.integers(1, 9, size=m_i, dtype=np.uint32)
+    csr_3 = sp.csr_array(rows_arr)
+    src_id = np.arange(U, dtype=np.int32)
+
+    tags_by_preset: dict[str, tuple[int, int, int]] = {}
+    for preset, (sg, ag, _) in sscm.CODEC_PRESETS.items():
+        lay = Layout(
+            n_rows=3,
+            G=U,
+            tile_col_cuts=np.array([0, U], dtype=np.int32),
+            src_of_stored=src_id,
+            stored_of_src=src_id,
+            max_value=int(rows_arr.max()),
+            ndense=0,
+            sef_guard_pct=sg,
+            absef_guard_pct=ag,
+        )
+        rlen = np.zeros(3, dtype=np.uint32)
+        cnnz = np.zeros(3, dtype=np.uint32)
+        ctot = np.zeros(3, dtype=np.uint64)
+        pay, st_dict = M.encode_csr_payload(
+            lay,
+            src_id,
+            src_id,
+            3,
+            csr_3.indptr.astype(np.int32),
+            0,
+            csr_3.indices.astype(np.int32),
+            0,
+            csr_3.data,
+            M.IN_U32,
+            None,
+            1,
+            rlen,
+            cnnz,
+            ctot,
+            True,
+        )
+        tags_by_preset[preset] = (int(st_dict["n_bitmap64"]), int(st_dict["n_sef64"]), int(st_dict["n_absef64"]))
+        fd = M.frame_data_chunks(lay, src_id, src_id, 3, int(csr_3.nnz), (pay,))
+        ax = M.build_aux(
+            lay, src_id, src_id, 3, int(csr_3.nnz), rlen, cnnz, ctot, (rows_arr > 0).sum(axis=0).astype(np.uint64), None
+        )
+        st_p = sscm.Store(fd, ax, verify_checksum=True, validate_records=True)
+        np.testing.assert_array_equal(decode_store_ref(st_p.framed_data_view(), st_p.framed_aux_view()).csr.toarray(), rows_arr)
+
+    # Row 0 (25%): SEF under compact/balanced, Bitmap under fast
+    # Row 1 (80%): ABSEF under compact, Bitmap under balanced/fast
+    # Row 2 (90%): ABSEF under compact/balanced, Bitmap under fast
+    assert tags_by_preset["compact"] == (0, 1, 2)
+    assert tags_by_preset["balanced"] == (1, 1, 1)
+    assert tags_by_preset["fast"] == (3, 0, 0)
+
+    # 2. Adversarial `U = 1024, m = 508..516` `wl[s]` bounds across presets and extreme custom guards
+    u_adv = 1024
+    src_adv = np.arange(u_adv, dtype=np.int32)
+    cuts_adv = np.array([0, u_adv], dtype=np.int32)
+    adv_rows = np.zeros((9, u_adv), dtype=np.uint32)
+    for r_i, m_i in enumerate(range(508, 517)):
+        # Clustered / strided positions maximize SEF-64 / ABSEF-64 bit cost (`1094` / `1174` > `U = 1024`)
+        cols_i = np.sort(rng.choice(u_adv, size=m_i, replace=False))
+        adv_rows[r_i, cols_i] = 1 + (np.arange(m_i, dtype=np.uint32) % 4)
+    csr_adv = sp.csr_array(adv_rows)
+
+    for vmax_adv in (1, 4, (1 << M.MAX_K) + 7):
+        dat_adv = np.ones_like(csr_adv.data) if vmax_adv == 1 else csr_adv.data.copy()
+        if vmax_adv > 4:
+            dat_adv[0] = np.uint32(vmax_adv)
+        csr_v = sp.csr_array((dat_adv, csr_adv.indices.copy(), csr_adv.indptr.copy()), shape=csr_adv.shape)
+        exp_v = csr_v.toarray()
+        emax_v = int((exp_v[exp_v > 0].astype(np.uint64) - 1).sum())
+        for sg, ag in ((100, 100), (100, 80), (74, 50), (1, 1), (200, 200), (10000, 10000)):
+            wm, wl = compute_widths(
+                cuts_adv,
+                0,
+                max_row_nnz=516,
+                max_value=vmax_adv,
+                max_cell_excess=emax_v,
+                sef_guard_pct=sg,
+                absef_guard_pct=ag,
+            )
+            lay_adv = Layout(
+                n_rows=9,
+                G=u_adv,
+                tile_col_cuts=cuts_adv,
+                src_of_stored=src_adv,
+                stored_of_src=src_adv,
+                max_value=vmax_adv,
+                ndense=0,
+                wm=wm,
+                wl=wl,
+                sef_guard_pct=sg,
+                absef_guard_pct=ag,
+            )
+            rlen = np.zeros(9, dtype=np.uint32)
+            cnnz = np.zeros(9, dtype=np.uint32)
+            ctot = np.zeros(9, dtype=np.uint64)
+            pay = M.encode_csr_payload(
+                lay_adv.c_tuple(),
+                src_adv,
+                src_adv,
+                9,
+                csr_v.indptr.astype(np.int32),
+                0,
+                csr_v.indices.astype(np.int32),
+                0,
+                csr_v.data,
+                M.IN_U32,
+                None,
+                1,
+                rlen,
+                cnnz,
+                ctot,
+            )
+            fd = M.frame_data_chunks(lay_adv, src_adv, src_adv, 9, int(csr_v.nnz), (pay,))
+            ax = M.build_aux(
+                lay_adv,
+                src_adv,
+                src_adv,
+                9,
+                int(csr_v.nnz),
+                rlen,
+                cnnz,
+                ctot,
+                (exp_v > 0).sum(axis=0).astype(np.uint64),
+                None,
+            )
+            st_adv = sscm.Store(fd, ax, verify_checksum=True, validate_records=True)
+            np.testing.assert_array_equal(
+                decode_store_ref(st_adv.framed_data_view(), st_adv.framed_aux_view()).csr.toarray(), exp_v
+            )
+
+    # 3. End-to-end public entrypoints, bit-for-bit `'balanced'` parity, `tile_rows=8`, `.h5ad`, and `.zarr`
+    N, G = 192, 768
+    p_cols = np.concatenate([np.full(256, 0.05), np.full(256, 0.25), np.full(128, 0.80), np.full(128, 0.90)])
+    mat_arr = np.where(
+        rng.random((N, G)) < p_cols[None, :],
+        rng.integers(1, 15, size=(N, G), dtype=np.uint32),
+        0,
+    ).astype(np.uint32)
+    mat_csr = sp.csr_matrix(mat_arr)
+
+    st_def = sscm.encode_csr(mat_csr, band=64, RG=64, validate=True)
+    st_bal = sscm.encode_csr(mat_csr, band=64, RG=64, codec_preset="balanced", validate=True)
+    assert bytes(st_def.framed_data_view()) == bytes(st_bal.framed_data_view())
+    assert bytes(st_def.framed_aux_view()) == bytes(st_bal.framed_aux_view())
+
+    src_h5ad = tmp_path / "raw_csr.h5ad"
+    with h5py.File(src_h5ad, "w") as f:
+        gx = f.create_group("X")
+        gx.attrs["encoding-type"] = "csr_matrix"
+        gx.attrs["encoding-version"] = "0.1.0"
+        gx.attrs["shape"] = [N, G]
+        gx.create_dataset("data", data=mat_csr.data)
+        gx.create_dataset("indices", data=mat_csr.indices)
+        gx.create_dataset("indptr", data=mat_csr.indptr)
+
+    marker_cols = np.array([0, 17, 260, 520, 650, 767], dtype=np.int64)
+    v_rhs = rng.standard_normal(G)
+
+    for preset in ("compact", "balanced", "fast"):
+        for tr in (1, 8):
+            X_p = sscm.SSCMMatrix(mat_csr, band=64, RG=64, tile_rows=tr, codec_preset=preset, validate=True, dtype=np.float64)
+            assert X_p.store.tile_rows == tr
+            X_p.store.validate_records()
+            ref_p = decode_store_ref(X_p.store.framed_data_view(), X_p.store.framed_aux_view())
+            np.testing.assert_array_equal(ref_p.csr.toarray(), mat_arr)
+            np.testing.assert_array_equal(X_p.toarray(), mat_arr.astype(np.float64))
+            np.testing.assert_array_equal(X_p[:, marker_cols].tocsc().toarray(), mat_arr[:, marker_cols].astype(np.float64))
+            np.testing.assert_allclose(X_p @ v_rhs, mat_arr.astype(np.float64) @ v_rhs, rtol=1e-12, atol=1e-12)
+            np.testing.assert_array_equal(X_p.to_device("emu").toarray(), mat_arr.astype(np.float32))
+
+            X_chk = sscm.from_csr_chunks(
+                [mat_csr[:70], mat_csr[70:135], mat_csr[135:]],
+                band=64,
+                RG=64,
+                tile_rows=tr,
+                codec_preset=preset,
+                validate=True,
+                dtype=np.float64,
+            )
+            assert bytes(X_chk.store.framed_data_view()) == bytes(X_p.store.framed_data_view())
+
+            st_dn = sscm.encode_dense(mat_arr, band=64, RG=64, tile_rows=tr, codec_preset=preset, validate=True)
+            assert bytes(st_dn.framed_data_view()) == bytes(X_p.store.framed_data_view())
+
+            h5_out = tmp_path / f"elem_{preset}_tr{tr}.h5ad"
+            sscm.write(h5_out, X_p, validate=True)
+            np.testing.assert_array_equal(sscm.read(h5_out).X.toarray(), mat_arr.astype(np.float64))
+            np.testing.assert_array_equal(sscm.read(h5_out, backed=True)[[3, 19, 120], :].to_memory().X.toarray(), mat_arr[[3, 19, 120]].astype(np.float64))
+
+            z_out = tmp_path / f"elem_{preset}_tr{tr}.zarr"
+            sscm.write(z_out, X_p, validate=True)
+            np.testing.assert_array_equal(sscm.read(z_out).X.toarray(), mat_arr.astype(np.float64))
+            np.testing.assert_array_equal(sscm.read(z_out, backed=True)[10:35, :].to_memory().X.toarray(), mat_arr[10:35].astype(np.float64))
+
+            conv_out = tmp_path / f"conv_{preset}_tr{tr}.h5ad"
+            sscm.write(conv_out, src_h5ad, chunk_rows=64, band=64, RG=64, tile_rows=tr, codec_preset=preset, validate=True)
+            with h5py.File(conv_out, "r") as f:
+                X_conv = sscm._io.read_elem(f["X"])
+                X_conv.store.validate_records()
+                np.testing.assert_array_equal(X_conv.toarray(), mat_arr.astype(np.float64))
+
+            dir_out = tmp_path / f"dir_{preset}_tr{tr}.sscm"
+            sscm.write(dir_out, src_h5ad, chunk_rows=64, band=64, RG=64, tile_rows=tr, codec_preset=preset, validate=True)
+            np.testing.assert_array_equal(sscm.read(dir_out).toarray(), mat_arr.astype(np.float64))
+
+        # Verify transcoding between presets via `compact_store_subset`, `SSCMMatrix`, `sscm.write`, and `concat_stores`
+        st_tr = sscm.compact_store_subset(st_def, codec_preset=preset, validate=True)
+        np.testing.assert_array_equal(
+            decode_store_ref(st_tr.framed_data_view(), st_tr.framed_aux_view()).csr.toarray(), mat_arr
+        )
+        st_cat = sscm.concat_stores([st_def[:96] if hasattr(st_def, "__getitem__") else sscm.slice_store_rows(st_def, range(96)), sscm.slice_store_rows(st_def, range(96, N))], band=64, RG=64, codec_preset=preset, validate=True)
+        np.testing.assert_array_equal(
+            decode_store_ref(st_cat.framed_data_view(), st_cat.framed_aux_view()).csr.toarray(), mat_arr
+        )
+
+    # Transcoding between presets via `sscm.write`, `_io.write_elem`, and `SSCMMatrix(X_fst, codec_preset="balanced")`
+    X_cmp = sscm.SSCMMatrix(mat_csr, band=64, RG=64, codec_preset="compact", validate=True)
+    X_fst = sscm.SSCMMatrix(mat_csr, band=64, RG=64, codec_preset="fast", validate=True)
+    assert X_cmp.store.data_bytes < st_bal.data_bytes < X_fst.store.data_bytes
+    assert sscm.SSCMMatrix(X_fst, codec_preset="balanced").store.data_bytes == st_bal.data_bytes
+
+    sscm_tr = tmp_path / "write_transcode.sscm"
+    sscm.write(sscm_tr, X_cmp, codec_preset="fast", validate=True)
+    X_disk_fst = sscm.read(sscm_tr)
+    assert X_disk_fst.store.data_bytes == X_fst.store.data_bytes
+    np.testing.assert_array_equal(X_disk_fst.toarray(), mat_arr)
+
+    h5_tr = tmp_path / "write_transcode.h5"
+    with h5py.File(h5_tr, "w") as f:
+        sscm._io.write_elem(f, "X", X_cmp, codec_preset="fast")
+    with h5py.File(h5_tr, "r") as f:
+        X_h5_fst = sscm._io.read_elem(f["X"])
+        assert X_h5_fst.store.data_bytes == X_fst.store.data_bytes
+        np.testing.assert_array_equal(X_h5_fst.toarray(), mat_arr)
+
+    # 4. Invalid preset names must raise `ValueError` on every entrypoint
+    for bad in ("ultra_fast", "all_ef", "all_bitmap", "", 123):
+        with pytest.raises(ValueError, match="codec_preset"):
+            plan_layout(np.ones(8, dtype=np.int64), n_rows=8, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.SSCMMatrix(mat_csr, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.SSCMMatrix(st_def, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            X_cmp.copy(codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.from_csr_chunks([mat_csr], codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.encode_csr(mat_csr, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.encode_csr_chunks([mat_csr], codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.encode_dense(mat_arr, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.encode_any(mat_csr, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.compact_store_subset(st_def, codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.concat_stores([st_def], codec_preset=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="codec_preset"):
+            sscm.write(tmp_path / "never.h5ad", src_h5ad, codec_preset=bad)  # type: ignore[arg-type]
+        with h5py.File(tmp_path / "bad_write.h5", "w") as f, pytest.raises(ValueError, match="codec_preset"):
+            sscm._io.write_elem(f, "X", X_cmp, codec_preset=bad)  # type: ignore[arg-type]
+

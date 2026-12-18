@@ -37,7 +37,7 @@ from ._matrix_ufunc import (
     _MultiPipelineState,
     _promote_arith_dtype,
 )
-from ._plan import plan_layout
+from ._plan import CodecPreset, plan_layout, resolve_codec_preset
 from ._store import Store
 from ._threads import get_num_threads
 from ._transforms import (
@@ -198,10 +198,13 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         row_order: np.ndarray | Sequence[int] | None = None,
         pos_mode: int = 0,
         tile_rows: int | None = None,
+        codec_preset: CodecPreset | None = None,
         validate: bool = False,
     ) -> None:
+        if codec_preset is not None:
+            resolve_codec_preset(codec_preset)
         if isinstance(data, SSCMMatrix):
-            src = data.copy() if copy else data
+            src = SSCMMatrix.copy(data, codec_preset=codec_preset) if (copy or codec_preset is not None) else data
             self._assign_from(src)
             if dtype is not None and np.dtype(dtype) != self.dtype:
                 self._assign_from(self.astype(dtype))
@@ -212,8 +215,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if in_dt.kind not in ("b", "i", "u", "f"):
                 raise NonCountInputError(f"Unsupported SSCMMatrix dtype {in_dt!r}")
             st = (
-                compact_store_subset(data, tile_rows=tile_rows, validate=validate)
-                if (copy or (tile_rows is not None and data.tile_rows != int(tile_rows)))
+                compact_store_subset(data, tile_rows=tile_rows, codec_preset=codec_preset, validate=validate)
+                if (copy or codec_preset is not None or (tile_rows is not None and data.tile_rows != int(tile_rows)))
                 else data
             )
             self._init_raw(st, in_dt)
@@ -241,6 +244,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             row_order=row_order,
             pos_mode=pos_mode,
             tile_rows=tile_rows,
+            codec_preset=codec_preset,
             validate=validate,
         )
         self._init_raw(st, target_dt)
@@ -530,14 +534,16 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     # Compaction `.copy()` & Chunk Iteration
     # ------------------------------------------------------------------
 
-    def copy(self) -> SSCMMatrix:
+    def copy(self, *, codec_preset: CodecPreset | None = None) -> SSCMMatrix:
         """Return an independent `SSCMMatrix`, compacting `Store`, `DictVec`, and pipeline views into self-owned buffers."""
+        if codec_preset is not None:
+            resolve_codec_preset(codec_preset)
         if self._multi is not None:
             base_ridx = np.empty(self._base_rows, dtype=np.int64)
             for p_idx in range(self._multi.n_pipes):
                 out_r = self._multi.formula_out_rows[p_idx]
                 base_ridx[out_r] = self._multi.formula_store_rows[p_idx]
-            new_st = compact_store_subset(self._store, base_ridx, self._col_idx)
+            new_st = compact_store_subset(self._store, base_ridx, self._col_idx, codec_preset=codec_preset)
             new_f_store = tuple(out_r.copy() for out_r in self._multi.formula_out_rows)
             for a in new_f_store:
                 a.setflags(write=False)
@@ -556,10 +562,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return SSCMMatrix._from_parts(new_st, comp_pipes[0], transposed=self._T, multi=new_multi)
 
         comp_pipe = self._pipe.compact()
-        if self._row_idx is None and self._col_idx is None and not self._store.has_row_order:
+        if codec_preset is None and self._row_idx is None and self._col_idx is None and not self._store.has_row_order:
             return SSCMMatrix._from_parts(self._store, comp_pipe, transposed=self._T)
 
-        new_st = compact_store_subset(self._store, self._row_idx, self._col_idx)
+        new_st = compact_store_subset(self._store, self._row_idx, self._col_idx, codec_preset=codec_preset)
         return SSCMMatrix._from_parts(new_st, comp_pipe, transposed=self._T)
 
     def chunk_ranges(
@@ -2183,6 +2189,7 @@ def from_csr_chunks(
     max_tile_cols: int | None = None,
     pos_mode: int = 0,
     tile_rows: int | None = None,
+    codec_preset: CodecPreset = "balanced",
     validate: bool = False,
 ) -> SSCMMatrix:
     """Stream an iterable or zero-arg callable of CSR row blocks directly into a compressed `SSCMMatrix`."""
@@ -2200,6 +2207,7 @@ def from_csr_chunks(
         max_tile_cols=max_tile_cols,
         pos_mode=pos_mode,
         tile_rows=tile_rows,
+        codec_preset=codec_preset,
         validate=validate,
     )
     out_dt = inferred_dt if dtype is None else np.dtype(dtype)

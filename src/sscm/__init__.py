@@ -17,6 +17,7 @@ from ._memory import (
     pool_arena_bytes,
     set_decode_limit,
 )
+from ._plan import CODEC_PRESETS, CodecPreset
 from ._store import Store
 from ._threads import get_num_threads, num_threads, set_num_threads, usable_cpus
 from ._transforms import CompositeOffset, GroupOffset, LowRankOffset, TransformPipeline
@@ -37,6 +38,8 @@ __all__ = [
     "__version__",
     "ENCODING_TYPE",
     "ENCODING_VERSION",
+    "CODEC_PRESETS",
+    "CodecPreset",
     "SSCMMatrix",
     "Matrix",
     "Store",

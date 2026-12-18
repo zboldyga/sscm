@@ -1109,7 +1109,8 @@ static int sscm_encode_row_from_sorted_st(
             P->pos_bits = bmb;
         } else if (2ULL * (uint64_t)m <= (uint64_t)U) {
             uint64_t sb = sscm_sef_bits(m, U);
-            if (sb < bmb) {
+            uint64_t sg = L->sef_guard_pct ? (uint64_t)L->sef_guard_pct : 100ULL;
+            if (sb * 100ULL < bmb * sg) {
                 P->tag = SSCM_TAG_SEF64;
                 P->pos_bits = sb;
             } else {
@@ -1118,7 +1119,8 @@ static int sscm_encode_row_from_sorted_st(
             }
         } else {
             uint64_t ab = sscm_absef64_bits(m, U);
-            if (ab * (uint64_t)SSCM_ABSEF_GUARD_NUM <= bmb * (uint64_t)SSCM_ABSEF_GUARD_DEN) {
+            uint64_t ag = L->absef_guard_pct ? (uint64_t)L->absef_guard_pct : 80ULL;
+            if (ab * 100ULL <= bmb * ag) {
                 P->tag = SSCM_TAG_ABSEF64;
                 P->pos_bits = ab;
             } else {
