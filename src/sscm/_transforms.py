@@ -42,6 +42,8 @@ OP_FLOOR = M.OP_FLOOR
 OP_CEIL = M.OP_CEIL
 OP_RINT = M.OP_RINT
 OP_TRUNC = M.OP_TRUNC
+OP_BOOL = M.OP_BOOL
+OP_INT_CAST = M.OP_INT_CAST
 
 OP_NAMES: dict[int, str] = {
     OP_ROWMUL: "rowmul",
@@ -60,8 +62,32 @@ OP_NAMES: dict[int, str] = {
     OP_CEIL: "ceil",
     OP_RINT: "rint",
     OP_TRUNC: "trunc",
+    OP_BOOL: "bool",
+    OP_INT_CAST: "int_cast",
 }
 NAME_TO_OP: dict[str, int] = {v: k for k, v in OP_NAMES.items()}
+
+_INT_CAST_CODE: dict[np.dtype, float] = {
+    np.dtype("int8"): 1.0,
+    np.dtype("uint8"): 2.0,
+    np.dtype("int16"): 3.0,
+    np.dtype("uint16"): 4.0,
+    np.dtype("int32"): 5.0,
+    np.dtype("uint32"): 6.0,
+    np.dtype("int64"): 7.0,
+    np.dtype("uint64"): 8.0,
+}
+
+_INT_RAW_MAX: dict[np.dtype, int] = {
+    np.dtype("int8"): 127,
+    np.dtype("uint8"): 255,
+    np.dtype("int16"): 32767,
+    np.dtype("uint16"): 65535,
+    np.dtype("int32"): 2147483647,
+    np.dtype("uint32"): 4294967295,
+    np.dtype("int64"): 9223372036854775807,
+    np.dtype("uint64"): 18446744073709551615,
+}
 
 EVAL_MODE_NAMES: dict[int, str] = {
     M.EVAL_RAW: "TIER_RAW",
@@ -85,6 +111,13 @@ def _ro_f64(v: Any) -> np.ndarray:
     a = np.ascontiguousarray(v, dtype=np.float64)
     a.setflags(write=False)
     return a
+
+
+def _center_2pass(arr: np.ndarray, axis: int) -> np.ndarray:
+    """Two-pass Sterbenz-compensated mean subtraction so `+1e9` shifts leave `< 1e-15` residual sum."""
+    m0 = arr.mean(axis=axis, keepdims=True)
+    c = arr - m0
+    return c - c.mean(axis=axis, keepdims=True)
 
 
 _SVEC_MODE_NAMES = ("const", "fixed", "dac2", "dac3")
@@ -496,9 +529,108 @@ def _ops_guarantee_nonneg_finite(ops: Sequence[NonzeroOp]) -> bool:
             if not (op.arg >= 0.0 and math.isfinite(op.arg) and op.arg2 >= 0.0):
                 return False
         elif op.code == OP_POW:
-            if not (math.isfinite(op.arg) and 0.0 < op.arg <= 16.0):
+            # Exponents `> 1` can overflow finite values (e.g. `x**16` chained -> `+inf`), whereas `0 < p <= 1`
+            # satisfies `0 <= v^p <= max(1, v)` for all finite `v >= 0`.
+            if not (math.isfinite(op.arg) and 0.0 < op.arg <= 1.0):
+                return False
+        elif op.code == OP_EXPM1:
+            return False
+        elif op.code == OP_INT_CAST:
+            if int(op.arg) not in (2, 4, 6, 8):
                 return False
     return True
+
+
+def _vec_min_abs(vec: RowVec | np.ndarray) -> float | None:
+    vals = vec.dict_vals if isinstance(vec, DictVec) else vec
+    if len(vals) == 0:
+        return 1.0
+    if not bool(np.all(np.isfinite(vals))):
+        return None
+    return float(np.min(np.abs(vals)))
+
+
+def _vec_min_pos(vec: RowVec | np.ndarray) -> float | None:
+    vals = vec.dict_vals if isinstance(vec, DictVec) else vec
+    if len(vals) == 0:
+        return 1.0
+    if not bool(np.all((vals > 0.0) & np.isfinite(vals))):
+        return None
+    return float(np.min(vals))
+
+
+def _pipe_guarantees_strictly_nonzero(pipe: TransformPipeline) -> bool:
+    """Return True only when every stored nonzero `x >= 1` is guaranteed to evaluate to `!= 0` (including f32 rounding)."""
+    min_floor = 1e-37 if pipe.dtype == np.dtype("float32") else 1e-300
+    min_val = 1.0
+    strictly_pos = True
+    for op in pipe.ops:
+        c = op.code
+        if c == OP_MUL:
+            if not (math.isfinite(op.arg) and op.arg != 0.0):
+                return False
+            min_val *= abs(op.arg)
+            if op.arg < 0.0:
+                strictly_pos = False
+        elif c == OP_ROWMUL:
+            if not strictly_pos or op.vec is None:
+                return False
+            mp = _vec_min_pos(op.vec)
+            if mp is None:
+                return False
+            min_val *= mp
+        elif c == OP_COLMUL:
+            if not strictly_pos or op.vec is None:
+                return False
+            mp = _vec_min_pos(op.vec)
+            if mp is None:
+                return False
+            min_val *= mp
+        elif c == OP_LOG1P:
+            if not strictly_pos or min_val <= 0.0:
+                return False
+            min_val = math.log1p(min_val)
+            if op.arg == 2.0:
+                min_val /= math.log(2.0)
+            elif op.arg == 10.0:
+                min_val /= math.log(10.0)
+        elif c == OP_SQRT:
+            if not strictly_pos or min_val <= 0.0:
+                return False
+            min_val = math.sqrt(min_val)
+        elif c == OP_ASINH:
+            if not strictly_pos or min_val <= 0.0:
+                return False
+            min_val = math.asinh(min_val)
+        elif c == OP_GT:
+            if not (strictly_pos and op.vec is None and op.arg == 0.0 and min_val > 0.0):
+                return False
+            min_val = 1.0
+        elif c == OP_ABS:
+            if min_val <= 0.0:
+                return False
+            strictly_pos = True
+        elif c == OP_SIGN:
+            if min_val <= 0.0:
+                return False
+            min_val = 1.0
+            strictly_pos = False
+        else:
+            return False
+        if not math.isfinite(min_val) or min_val < min_floor:
+            return False
+
+    if pipe.r_post is not None:
+        ma_r = _vec_min_abs(pipe.r_post)
+        if ma_r is None or ma_r == 0.0:
+            return False
+        min_val *= ma_r
+    if pipe.c_post is not None:
+        ma_c = _vec_min_abs(pipe.c_post)
+        if ma_c is None or ma_c == 0.0:
+            return False
+        min_val *= ma_c
+    return bool(math.isfinite(min_val) and min_val >= min_floor)
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +749,22 @@ class LowRankOffset:
     def col_sums(self) -> np.ndarray:
         return self.v @ self.u.sum(axis=0)
 
+    def shifted_col_means(self, c_ref: np.ndarray) -> np.ndarray:
+        """Return `mean_rows(O - c_ref)` without `+1e9` cancellation when `O` shares a global column shift `c_ref`."""
+        N, G = self.shape
+        if N == 0 or G == 0:
+            return np.zeros(G, dtype=np.float64)
+        if self.rank == 0:
+            return -c_ref
+        c_const = self.is_constant_across_rows()
+        if c_const is not None:
+            return c_const - c_ref
+        u_m = self.u.mean(axis=0)
+        u_c = _center_2pass(self.u, axis=0)
+        # Include 2nd-pass mean correction `mean(u - u_m - u_c)` for exact 2-pass column mean
+        u_bar = u_m + (self.u - u_m[None, :] - u_c).mean(axis=0)
+        return (self.v @ u_bar) - c_ref
+
     def col_sumsq_and_cross(self, z_rmatmul_fn, z_group_sum_fn=None) -> tuple[np.ndarray, np.ndarray]:
         """Return `(sum_i O[i, g]^2, sum_i Z[i, g] * O[i, g])` without `N x G` allocation."""
         _ = z_group_sum_fn
@@ -629,6 +777,25 @@ class LowRankOffset:
         o2 = ((self.v @ utu) * self.v).sum(axis=1)
         return o2, cross
 
+    def centered_col_ss_and_cross(
+        self, z_rmatmul_fn, z_group_sum_fn=None, z_col_sum: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(sum_i dO[i, g]^2, sum_i Z[i, g] * dO[i, g])` where `dO = O - mean_rows(O)` (shift-invariant!)."""
+        _ = z_group_sum_fn, z_col_sum
+        N, G = self.shape
+        if self.rank == 0 or N <= 1 or G == 0 or self.is_constant_across_rows() is not None:
+            z = np.zeros(G, dtype=np.float64)
+            return z, z
+        u_c = _center_2pass(self.u, axis=0)
+        if not np.any(u_c):
+            z = np.zeros(G, dtype=np.float64)
+            return z, z
+        zt_uc = np.asarray(z_rmatmul_fn(u_c), dtype=np.float64).reshape(G, self.rank)
+        cross = (zt_uc * self.v).sum(axis=1)
+        uct_uc = u_c.T @ u_c
+        do2 = ((self.v @ uct_uc) * self.v).sum(axis=1)
+        return do2, cross
+
     def row_sumsq_and_cross(self, z_matmul_fn) -> tuple[np.ndarray, np.ndarray]:
         """Return `(sum_g O[i, g]^2, sum_g Z[i, g] * O[i, g])` without `N x G` allocation."""
         if self.rank == 0 or self.shape[0] == 0 or self.shape[1] == 0:
@@ -639,6 +806,25 @@ class LowRankOffset:
         vtv = self.v.T @ self.v  # [r, r]
         o2 = ((self.u @ vtv) * self.u).sum(axis=1)
         return o2, cross
+
+    def centered_row_ss_and_cross(
+        self, z_matmul_fn, z_row_sum: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(sum_g dO[i, g]^2, sum_g Z[i, g] * dO[i, g])` where `dO = O - mean_cols(O)` (shift-invariant!)."""
+        _ = z_row_sum
+        N, G = self.shape
+        if self.rank == 0 or N == 0 or G <= 1 or np.all(self.v == self.v[0:1, :]):
+            z = np.zeros(N, dtype=np.float64)
+            return z, z
+        v_c = _center_2pass(self.v, axis=0)
+        if not np.any(v_c):
+            z = np.zeros(N, dtype=np.float64)
+            return z, z
+        z_vc = np.asarray(z_matmul_fn(v_c), dtype=np.float64).reshape(N, self.rank)
+        cross = (z_vc * self.u).sum(axis=1)
+        vct_vc = v_c.T @ v_c
+        do2 = ((self.u @ vct_vc) * self.u).sum(axis=1)
+        return do2, cross
 
     def gram_terms(self, z_rmatmul_fn, z_group_sum_fn=None) -> np.ndarray:
         """Return `Z.T @ O + O.T @ Z + O.T @ O` (`float64[G, G]`)."""
@@ -904,6 +1090,20 @@ class GroupOffset:
         wb = self._bucket_weights(self.row_scale)
         return wb @ self.table
 
+    def shifted_col_means(self, c_ref: np.ndarray) -> np.ndarray:
+        """Return `mean_rows(O - c_ref)` subtracting `c_ref` from `table` before row weighting."""
+        N, G = self.shape
+        if N == 0 or G == 0:
+            return np.zeros(G, dtype=np.float64)
+        if self.n_groups == 0:
+            return -c_ref
+        if self.row_scale is None:
+            cnt_b = self._bucket_weights(None)
+            n_inv = N - int(np.sum(self.group_id >= 0))
+            return (cnt_b @ (self.table - c_ref[None, :]) - float(n_inv) * c_ref) / float(N)
+        wb = self._bucket_weights(np.asarray(self.row_scale, dtype=np.float64))
+        return (wb @ (self.table - c_ref[None, :]) + (float(wb.sum()) - float(N)) * c_ref) / float(N)
+
     def col_sumsq_and_cross(self, z_rmatmul_fn, z_group_sum_fn=None) -> tuple[np.ndarray, np.ndarray]:
         _ = z_rmatmul_fn
         N, G = self.shape
@@ -919,6 +1119,72 @@ class GroupOffset:
         grp_sum = z_group_sum_fn(self.group_id, B, rs_f64)  # [B, G]
         cross = (grp_sum * self.table).sum(axis=0)
         return o2, cross
+
+    def centered_col_ss_and_cross(
+        self, z_rmatmul_fn, z_group_sum_fn=None, z_col_sum: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(sum_i dO[i, g]^2, sum_i Z[i, g] * dO[i, g])` where `dO = O - mean_rows(O)` without cancellation."""
+        _ = z_rmatmul_fn
+        N, G = self.shape
+        B = self.n_groups
+        if N <= 1 or G == 0 or B == 0:
+            z = np.zeros(G, dtype=np.float64)
+            return z, z
+        assert z_group_sum_fn is not None
+        mu_off = self.col_sums() / float(N)
+        cnt_b = self._bucket_weights(None)  # [B]
+        n_inv = N - int(np.sum(self.group_id >= 0))
+
+        if self.row_scale is None:
+            tab_c = self.table - mu_off[None, :]
+            resid = (cnt_b @ tab_c - float(n_inv) * mu_off) / float(N)
+            tab_c = tab_c - resid[None, :]
+            mu_off = mu_off + resid
+            if not np.any(tab_c) and (n_inv == 0 or not np.any(mu_off)):
+                z = np.zeros(G, dtype=np.float64)
+                return z, z
+            do2 = cnt_b @ (tab_c * tab_c) + float(n_inv) * (mu_off * mu_off)
+            grp_sum = z_group_sum_fn(self.group_id, B, None)
+            cross = (grp_sum * tab_c).sum(axis=0)
+            if n_inv > 0 and z_col_sum is not None:
+                z_inv = z_col_sum - grp_sum.sum(axis=0)
+                cross = cross - mu_off * z_inv
+            return do2, cross
+
+        rs_f64 = np.asarray(self.row_scale, dtype=np.float64)
+        w1_b = self._bucket_weights(rs_f64)
+        m_b = np.where(cnt_b > 0.0, w1_b / np.maximum(cnt_b, 1.0), 0.0)
+        valid = self.group_id >= 0
+        rs_dev = np.zeros(N, dtype=np.float64)
+        if np.any(valid):
+            rs_dev[valid] = rs_f64[valid] - m_b[self.group_id[valid]]
+            resid_rs = np.where(cnt_b > 0.0, self._bucket_weights(rs_dev) / np.maximum(cnt_b, 1.0), 0.0)
+            rs_dev[valid] = rs_dev[valid] - resid_rs[self.group_id[valid]]
+            m_b = m_b + resid_rs
+        has_dev = bool(np.any(rs_dev))
+        v_b = self._bucket_weights(rs_dev * rs_dev) if has_dev else np.zeros(B, dtype=np.float64)
+        mean_tab_c = m_b[:, None] * self.table - mu_off[None, :]
+        resid_mt = (cnt_b @ mean_tab_c - float(n_inv) * mu_off) / float(N)
+        mean_tab_c = mean_tab_c - resid_mt[None, :]
+        mu_off = mu_off + resid_mt
+        if not has_dev and not np.any(mean_tab_c) and (n_inv == 0 or not np.any(mu_off)):
+            z = np.zeros(G, dtype=np.float64)
+            return z, z
+        do2 = (
+            (v_b @ (self.table * self.table) if has_dev else 0.0)
+            + cnt_b @ (mean_tab_c * mean_tab_c)
+            + float(n_inv) * (mu_off * mu_off)
+        )
+
+        grp_sum_1 = z_group_sum_fn(self.group_id, B, None)
+        cross = (grp_sum_1 * mean_tab_c).sum(axis=0)
+        if has_dev:
+            grp_sum_dev = z_group_sum_fn(self.group_id, B, rs_dev)
+            cross = cross + (grp_sum_dev * self.table).sum(axis=0)
+        if n_inv > 0 and z_col_sum is not None:
+            z_inv = z_col_sum - grp_sum_1.sum(axis=0)
+            cross = cross - mu_off * z_inv
+        return do2, cross
 
     def row_sumsq_and_cross(self, z_matmul_fn) -> tuple[np.ndarray, np.ndarray]:
         N, G = self.shape
@@ -946,6 +1212,21 @@ class GroupOffset:
         if rs_f64 is not None:
             cross *= rs_f64
         return o2, cross
+
+    def centered_row_ss_and_cross(
+        self, z_matmul_fn, z_row_sum: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        N, G = self.shape
+        B = self.n_groups
+        if N == 0 or G <= 1 or B == 0:
+            z = np.zeros(N, dtype=np.float64)
+            return z, z
+        _ = z_row_sum
+        tab_c = _center_2pass(self.table, axis=1)
+        if not np.any(tab_c):
+            z = np.zeros(N, dtype=np.float64)
+            return z, z
+        return GroupOffset(self.group_id, tab_c, self.row_scale).row_sumsq_and_cross(z_matmul_fn)
 
     def gram_terms(self, z_rmatmul_fn, z_group_sum_fn=None) -> np.ndarray:
         _ = z_rmatmul_fn
@@ -1046,6 +1327,26 @@ class CompositeOffset:
             res = res + t.col_sums()
         return res
 
+    def shifted_col_means(self, c_ref: np.ndarray) -> np.ndarray:
+        N, G = self.shape
+        if N == 0 or G == 0:
+            return np.zeros(G, dtype=np.float64)
+        # Subtract `c_ref[j]` from whichever term has the largest column-mean magnitude on column `j`,
+        # preventing `1e-7 - 1e9 + 1e9` cancellation when the large shift resides in `terms[1:]`!
+        raw_means = np.stack([np.abs(t.col_sums() / float(N)) for t in self.terms], axis=0)
+        owner = np.argmax(raw_means, axis=0)
+        z_zero = np.zeros(G, dtype=np.float64)
+        res = np.zeros(G, dtype=np.float64)
+        for idx_t, t in enumerate(self.terms):
+            m_mask = owner == idx_t
+            if not np.any(m_mask):
+                res = res + t.col_sums() / float(N)
+            elif bool(np.all(m_mask)):
+                res = res + t.shifted_col_means(c_ref)
+            else:
+                res = res + t.shifted_col_means(np.where(m_mask, c_ref, z_zero))
+        return res
+
     def dense_block(self, r0: int, r1: int) -> np.ndarray:
         res = self.terms[0].dense_block(r0, r1)
         for t in self.terms[1:]:
@@ -1115,6 +1416,180 @@ class CompositeOffset:
                             pair *= tb.row_scale
                 o2 += 2.0 * pair
         return o2, cross
+
+    @staticmethod
+    def _centered_group_lowrank_col_cross(go: GroupOffset, lr: LowRankOffset, mu_go: np.ndarray) -> np.ndarray:
+        N, G = go.shape
+        u_c = _center_2pass(lr.u, axis=0)
+        if lr.rank == 0 or not np.any(u_c) or go.n_groups == 0:
+            return np.zeros(G, dtype=np.float64)
+        valid = go.group_id >= 0
+        if go.row_scale is None:
+            go_c = GroupOffset(go.group_id, go.table - mu_go[None, :], None)
+            pair = (np.asarray(go_c.rmatmat(u_c), dtype=np.float64).reshape(G, lr.rank) * lr.v).sum(axis=1)
+        else:
+            rs = np.asarray(go.row_scale, dtype=np.float64)
+            cnt_b = go._bucket_weights(None)
+            m_b = np.where(cnt_b > 0.0, go._bucket_weights(rs) / np.maximum(cnt_b, 1.0), 0.0)
+            rs_dev = np.zeros(N, dtype=np.float64)
+            if np.any(valid):
+                rs_dev[valid] = rs[valid] - m_b[go.group_id[valid]]
+            mean_tab_c = m_b[:, None] * go.table - mu_go[None, :]
+            g1 = GroupOffset(go.group_id, mean_tab_c, None).rmatmat(u_c)
+            g2 = GroupOffset(go.group_id, go.table, rs_dev).rmatmat(u_c)
+            pair = (np.asarray(g1 + g2, dtype=np.float64).reshape(G, lr.rank) * lr.v).sum(axis=1)
+        if not bool(np.all(valid)):
+            pair = pair - mu_go * (lr.v @ u_c[~valid].sum(axis=0))
+        return pair
+
+    @classmethod
+    def _centered_group_pair_col_cross(
+        cls, ta: GroupOffset, tb: GroupOffset, mu_a: np.ndarray, mu_b: np.ndarray
+    ) -> np.ndarray:
+        N, G = ta.shape
+        va = ta.group_id >= 0
+        vb = tb.group_id >= 0
+        if ta.row_scale is None:
+            ma_c = ta.table - mu_a[None, :]
+            dev_a = None
+        else:
+            rsa = np.asarray(ta.row_scale, dtype=np.float64)
+            cnt_a = ta._bucket_weights(None)
+            m_a = np.where(cnt_a > 0.0, ta._bucket_weights(rsa) / np.maximum(cnt_a, 1.0), 0.0)
+            dev_a = np.zeros(N, dtype=np.float64)
+            if np.any(va):
+                dev_a[va] = rsa[va] - m_a[ta.group_id[va]]
+            ma_c = m_a[:, None] * ta.table - mu_a[None, :]
+
+        if tb.row_scale is None:
+            mb_c = tb.table - mu_b[None, :]
+            dev_b = None
+        else:
+            rsb = np.asarray(tb.row_scale, dtype=np.float64)
+            cnt_b = tb._bucket_weights(None)
+            m_b = np.where(cnt_b > 0.0, tb._bucket_weights(rsb) / np.maximum(cnt_b, 1.0), 0.0)
+            dev_b = np.zeros(N, dtype=np.float64)
+            if np.any(vb):
+                dev_b[vb] = rsb[vb] - m_b[tb.group_id[vb]]
+            mb_c = m_b[:, None] * tb.table - mu_b[None, :]
+
+        if ta.n_groups > 0 and tb.n_groups > 0:
+            w11 = cls._pair_group_weights(GroupOffset(ta.group_id, ma_c, None), GroupOffset(tb.group_id, mb_c, None))
+            pair = ((w11 @ mb_c) * ma_c).sum(axis=0)
+            if dev_a is not None:
+                wd1 = cls._pair_group_weights(GroupOffset(ta.group_id, ta.table, dev_a), GroupOffset(tb.group_id, mb_c, None))
+                pair = pair + ((wd1 @ mb_c) * ta.table).sum(axis=0)
+            if dev_b is not None:
+                w1d = cls._pair_group_weights(GroupOffset(ta.group_id, ma_c, None), GroupOffset(tb.group_id, tb.table, dev_b))
+                pair = pair + ((w1d @ tb.table) * ma_c).sum(axis=0)
+            if dev_a is not None and dev_b is not None:
+                wdd = cls._pair_group_weights(GroupOffset(ta.group_id, ta.table, dev_a), GroupOffset(tb.group_id, tb.table, dev_b))
+                pair = pair + ((wdd @ tb.table) * ta.table).sum(axis=0)
+        else:
+            pair = np.zeros(G, dtype=np.float64)
+
+        if not bool(np.all(vb)) and ta.n_groups > 0:
+            m_ab_inv = va & (~vb)
+            if np.any(m_ab_inv):
+                cnt_ai = np.bincount(ta.group_id[m_ab_inv], minlength=ta.n_groups)[: ta.n_groups].astype(np.float64)
+                pair = pair - mu_b * (cnt_ai @ ma_c)
+                if dev_a is not None:
+                    w_ai = np.bincount(ta.group_id[m_ab_inv], weights=dev_a[m_ab_inv], minlength=ta.n_groups)[: ta.n_groups]
+                    pair = pair - mu_b * (w_ai @ ta.table)
+        if not bool(np.all(va)) and tb.n_groups > 0:
+            m_ba_inv = (~va) & vb
+            if np.any(m_ba_inv):
+                cnt_bi = np.bincount(tb.group_id[m_ba_inv], minlength=tb.n_groups)[: tb.n_groups].astype(np.float64)
+                pair = pair - mu_a * (cnt_bi @ mb_c)
+                if dev_b is not None:
+                    w_bi = np.bincount(tb.group_id[m_ba_inv], weights=dev_b[m_ba_inv], minlength=tb.n_groups)[: tb.n_groups]
+                    pair = pair - mu_a * (w_bi @ tb.table)
+        if not (bool(np.all(va)) and bool(np.all(vb))):
+            n_both_inv = int(np.sum((~va) & (~vb)))
+            if n_both_inv > 0:
+                pair = pair + float(n_both_inv) * mu_a * mu_b
+        return pair
+
+    def centered_col_ss_and_cross(
+        self, z_rmatmul_fn, z_group_sum_fn=None, z_col_sum: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        N, G = self.shape
+        if N <= 1 or G == 0:
+            z = np.zeros(G, dtype=np.float64)
+            return z, z
+        do2 = np.zeros(G, dtype=np.float64)
+        cross = np.zeros(G, dtype=np.float64)
+        active_terms: list[LowRankOffset | GroupOffset] = []
+        for t in self.terms:
+            if isinstance(t, LowRankOffset) and t.is_constant_across_rows() is not None:
+                continue
+            active_terms.append(t)
+        for idx_a, ta in enumerate(active_terms):
+            o2_a, cr_a = ta.centered_col_ss_and_cross(z_rmatmul_fn, z_group_sum_fn, z_col_sum)
+            do2 += o2_a
+            cross += cr_a
+            mu_a = ta.col_sums() / float(N)
+            for tb in active_terms[idx_a + 1 :]:
+                mu_b = tb.col_sums() / float(N)
+                if isinstance(ta, LowRankOffset):
+                    if isinstance(tb, LowRankOffset):
+                        ua_c = _center_2pass(ta.u, axis=0)
+                        ub_c = _center_2pass(tb.u, axis=0)
+                        pair = ((tb.v @ (ub_c.T @ ua_c)) * ta.v).sum(axis=1)
+                    else:
+                        pair = self._centered_group_lowrank_col_cross(tb, ta, mu_b)
+                elif isinstance(tb, LowRankOffset):
+                    pair = self._centered_group_lowrank_col_cross(ta, tb, mu_a)
+                else:
+                    pair = self._centered_group_pair_col_cross(ta, tb, mu_a, mu_b)
+                do2 += 2.0 * pair
+        return do2, cross
+
+    def centered_row_ss_and_cross(
+        self, z_matmul_fn, z_row_sum: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        N, G = self.shape
+        if N == 0 or G <= 1:
+            z = np.zeros(N, dtype=np.float64)
+            return z, z
+        do2 = np.zeros(N, dtype=np.float64)
+        cross = np.zeros(N, dtype=np.float64)
+        active_terms: list[LowRankOffset | GroupOffset] = []
+        for t in self.terms:
+            if isinstance(t, LowRankOffset) and np.all(t.v == t.v[0:1, :]):
+                continue
+            active_terms.append(t)
+        for idx_a, ta in enumerate(active_terms):
+            o2_a, cr_a = ta.centered_row_ss_and_cross(z_matmul_fn, z_row_sum)
+            do2 += o2_a
+            cross += cr_a
+            for tb in active_terms[idx_a + 1 :]:
+                ta_c = (
+                    LowRankOffset(ta.u, ta.v - ta.v.mean(axis=0, keepdims=True))
+                    if isinstance(ta, LowRankOffset)
+                    else GroupOffset(ta.group_id, ta.table - ta.table.mean(axis=1, keepdims=True), ta.row_scale)
+                )
+                tb_c = (
+                    LowRankOffset(tb.u, tb.v - tb.v.mean(axis=0, keepdims=True))
+                    if isinstance(tb, LowRankOffset)
+                    else GroupOffset(tb.group_id, tb.table - tb.table.mean(axis=1, keepdims=True), tb.row_scale)
+                )
+                if isinstance(ta_c, LowRankOffset):
+                    pair = (np.asarray(tb_c.matmat(ta_c.v), dtype=np.float64).reshape(N, ta_c.rank) * ta_c.u).sum(axis=1)
+                elif isinstance(tb_c, LowRankOffset):
+                    pair = (np.asarray(ta_c.matmat(tb_c.v), dtype=np.float64).reshape(N, tb_c.rank) * tb_c.u).sum(axis=1)
+                else:
+                    valid = (ta_c.group_id >= 0) & (tb_c.group_id >= 0)
+                    pair = np.zeros(N, dtype=np.float64)
+                    if np.any(valid):
+                        dots = ta_c.table @ tb_c.table.T
+                        pair[valid] = dots[ta_c.group_id[valid], tb_c.group_id[valid]]
+                        if ta_c.row_scale is not None:
+                            pair *= ta_c.row_scale
+                        if tb_c.row_scale is not None:
+                            pair *= tb_c.row_scale
+                do2 += 2.0 * pair
+        return do2, cross
 
     def gram_terms(self, z_rmatmul_fn, z_group_sum_fn=None) -> np.ndarray:
         G = self.shape[1]
@@ -1197,6 +1672,15 @@ def canonicalize_ops(
                 if lo <= 0.0 <= hi:
                     folded[-1] = NonzeroOp(OP_CLIP, lo, hi)
                     continue
+            elif prev.code == OP_INT_CAST and op.code == OP_INT_CAST:
+                if int(prev.arg) == 9 and int(op.arg) == 9:
+                    continue
+                if int(prev.arg) <= 8 and int(op.arg) <= 8:
+                    b_prev = (int(prev.arg) + 1) // 2
+                    b_cur = (int(op.arg) + 1) // 2
+                    if b_cur <= b_prev:
+                        folded[-1] = op
+                        continue
             elif (
                 prev.code == OP_LOG1P
                 and op.code == OP_EXPM1
@@ -1296,7 +1780,9 @@ class TransformPipeline:
         return self.offset is not None
 
     def effective_eval_mode(self, max_value: int = 0) -> int:
-        vt = vt_for_dtype(self.dtype) if self.offset is None else M.VT_F64
+        vt = vt_for_dtype(self.dtype)
+        if self.offset is not None and vt == M.VT_F32:
+            vt = M.VT_F64
         if (
             len(self.ops) == 0
             and self.r_post is None
@@ -1344,8 +1830,66 @@ class TransformPipeline:
             return self
         return TransformPipeline(ops_c, rp_c, cp_c, off_c, self.dtype)
 
-    def with_dtype(self, dtype) -> TransformPipeline:
-        return TransformPipeline(self.ops, self.r_post, self.c_post, self.offset, np.dtype(dtype))
+    def _materialize_quantization(self, *, max_value: int | None = None) -> TransformPipeline:
+        """Bake `bool` (`!= 0`) or target-width integer modular quantization into `ops`."""
+        if self.offset is not None:
+            return self
+        if self.dtype == np.dtype("bool"):
+            if (
+                len(self.ops) > 0
+                and self.ops[-1].code in (OP_GT, OP_BOOL)
+                and self.r_post is None
+                and self.c_post is None
+            ):
+                return self
+            op_b = (
+                NonzeroOp(OP_GT, 0.0)
+                if (self.r_post is None and self.c_post is None and _ops_guarantee_nonneg_finite(self.ops))
+                else NonzeroOp(OP_BOOL)
+            )
+            return self._append_nonzero_op_raw(op_b, self.dtype)
+        if self.dtype.kind in ("i", "u"):
+            code_f = _INT_CAST_CODE.get(self.dtype, 7.0 if self.dtype.kind == "i" else 8.0)
+            raw_max = _INT_RAW_MAX.get(self.dtype, 0xFFFFFFFF)
+            if (
+                len(self.ops) == 0
+                and self.r_post is None
+                and self.c_post is None
+                and (max_value is None or int(max_value) <= raw_max)
+            ):
+                return self
+            if (
+                len(self.ops) > 0
+                and self.r_post is None
+                and self.c_post is None
+                and (
+                    (self.ops[-1].code == OP_INT_CAST and self.ops[-1].arg == code_f)
+                    or self.ops[-1].code in (OP_GT, OP_BOOL)
+                    or (self.ops[-1].code == OP_SIGN and self.dtype.kind == "i")
+                )
+            ):
+                return self
+            return self._append_nonzero_op_raw(NonzeroOp(OP_INT_CAST, code_f), self.dtype)
+        return self
+
+    def with_dtype(self, dtype, *, max_value: int | None = None) -> TransformPipeline:
+        target = np.dtype(dtype)
+        if self.offset is not None and (target == np.dtype("bool") or target.kind in ("i", "u")):
+            raise ValueError(
+                f"Cannot lazily cast an SSCMMatrix with a non-zero additive offset to {target} because background "
+                f"zeros are non-zero; decode a slice or cast before adding an offset."
+            )
+        if target == np.dtype("bool") and self.offset is None and _pipe_guarantees_strictly_nonzero(self):
+            return TransformPipeline((NonzeroOp(OP_GT, 0.0),), None, None, None, np.dtype("bool"))
+        base = self._materialize_quantization(max_value=max_value)
+        if (
+            base.dtype == np.dtype("float32")
+            and (target == np.dtype("bool") or target.kind in ("i", "u"))
+            and (len(base.ops) > 0 or base.r_post is not None or base.c_post is not None)
+        ):
+            base = base._append_nonzero_op_raw(NonzeroOp(OP_INT_CAST, 9.0), np.dtype("float32"))
+        res = TransformPipeline(base.ops, base.r_post, base.c_post, base.offset, target)
+        return res._materialize_quantization(max_value=max_value)
 
     def slice_pipeline(
         self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None, *, trusted: bool = False
@@ -1369,6 +1913,7 @@ class TransformPipeline:
         return TransformPipeline(ops_s, rp_s, cp_s, off_s, self.dtype)
 
     def scale_scalar(self, alpha: float, out_dtype: np.dtype) -> TransformPipeline:
+        self = self._materialize_quantization()
         a = float(alpha)
         off_new = None if self.offset is None else self.offset.scale_scalar(a)
         if a == 1.0:
@@ -1393,6 +1938,7 @@ class TransformPipeline:
         return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
 
     def scale_rows(self, r: RowVec, out_dtype: np.dtype) -> TransformPipeline:
+        self = self._materialize_quantization()
         rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
         off_new = None if self.offset is None else self.offset.scale_rows(rv)
         if self.r_post is None:
@@ -1410,6 +1956,7 @@ class TransformPipeline:
         return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
 
     def scale_cols(self, c: np.ndarray, out_dtype: np.dtype) -> TransformPipeline:
+        self = self._materialize_quantization()
         cv = _ro_f64(np.asarray(c, dtype=np.float64).reshape(-1))
         off_new = None if self.offset is None else self.offset.scale_cols(cv)
         if self.c_post is None:
@@ -1425,8 +1972,7 @@ class TransformPipeline:
         ops_c, rp_c, cp_c = canonicalize_ops(seq, None, cv)
         return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
 
-    def append_nonzero_op(self, op: NonzeroOp, out_dtype: np.dtype) -> TransformPipeline:
-        """Append a zero-preserving `NonzeroOp` (`op(0) == 0`), checking guarded commutation rules."""
+    def _append_nonzero_op_raw(self, op: NonzeroOp, out_dtype: np.dtype) -> TransformPipeline:
         if self.offset is not None:
             name = OP_NAMES.get(op.code, str(op.code))
             raise ValueError(
@@ -1491,8 +2037,14 @@ class TransformPipeline:
             raise ValueError(f"Transform pipeline exceeds maximum depth ({M.MAX_OPS} ops)")
         return TransformPipeline(ops_c, rp_c, cp_c, None, out_dtype)
 
+    def append_nonzero_op(self, op: NonzeroOp, out_dtype: np.dtype) -> TransformPipeline:
+        """Append a zero-preserving `NonzeroOp` (`op(0) == 0`), checking guarded commutation rules."""
+        base = self._materialize_quantization()
+        return base._append_nonzero_op_raw(op, out_dtype)._materialize_quantization()
+
     def add_offset_term(self, term: OffsetTerm, out_dtype: np.dtype) -> TransformPipeline:
-        return TransformPipeline(self.ops, self.r_post, self.c_post, add_offsets(self.offset, term), out_dtype)
+        base = self._materialize_quantization()
+        return TransformPipeline(base.ops, base.r_post, base.c_post, add_offsets(base.offset, term), out_dtype)
 
     def build_core_view(
         self,
@@ -1506,7 +2058,9 @@ class TransformPipeline:
         max_value: int | None = None,
     ):
         """Construct a `sscm._lib.CoreView` for Layer 1 (`Diag(r_post) * phi_core(X) * Diag(c_post)`)."""
-        vt = M.VT_F64 if (force_f64 or self.offset is not None) else vt_for_dtype(self.dtype)
+        vt = vt_for_dtype(self.dtype)
+        if (force_f64 or self.offset is not None) and vt == M.VT_F32:
+            vt = M.VT_F64
         nops = len(self.ops)
         if (
             nops == 0
@@ -1751,6 +2305,7 @@ def coalesce_stacked_pipelines(
     formula_rows : tuple[int64[n_p], ...] | None
         Cached sorted row index arrays per unique formula when `P > 1`, else `None`.
     """
+    pipelines = [p._materialize_quantization() for p in pipelines]
     keys = [_core_coalesce_key(p) for p in pipelines]
     unique_keys: dict[tuple, int] = {}
     sec_pipe_id: list[int] = []
@@ -1791,7 +2346,7 @@ def coalesce_stacked_pipelines(
             rp_merged = None
 
         off_merged = _merge_section_offsets([sp.offset for sp in sub_pipes], sub_counts, n_cols)
-        return TransformPipeline(tuple(merged_ops), rp_merged, p0.c_post, off_merged, out_dtype)
+        return TransformPipeline(tuple(merged_ops), rp_merged, p0.c_post, off_merged, out_dtype)._materialize_quantization()
 
     if P == 1:
         unified = _build_group_pipeline(list(range(len(pipelines))))

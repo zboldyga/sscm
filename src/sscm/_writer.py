@@ -958,9 +958,42 @@ def slice_store_rows(
             dst_gnnz_st = np.minimum(store.gene_nnz_stored * np.uint64(max_mult), np.uint64(M_out))
             gene_nnz_exact = False
 
-    # If total_nnz == 0 on a non-zero-G slice, keep parent's tile layout (valid since gene_nnz_exact=False
-    # or n_tile_cols=0 if parent had n_tile_cols=0); when total_nnz == 0 and gene_nnz_exact=True, validate.c requires g >= tile_col_cuts[n_tile_cols]
-    # or ow->gene_nnz_st == 0 (which holds since dst_gnnz_st is all zeros and sum == 0 == total_nnz!).
+    nt = get_num_threads()
+    if total_nnz == 0:
+        z_rlen = np.zeros(M_out, dtype=np.uint32)
+        z_cnnz = np.zeros(M_out, dtype=np.uint32)
+        z_ctot = np.zeros(M_out, dtype=np.uint64)
+        dst_lay = Layout(
+            n_rows=M_out,
+            G=G,
+            tile_col_cuts=np.array([0], dtype=np.int32),
+            src_of_stored=store.src_of_stored,
+            stored_of_src=store.stored_of_src,
+            RG=store.RG,
+            band=store.band,
+            max_value=0,
+            ndense=0,
+            wm=np.zeros(0, dtype=np.uint8),
+            wl=np.zeros(0, dtype=np.uint8),
+            pos_mode=store.pos_mode,
+            gene_nnz_exact=True,
+            has_row_order=False,
+        )
+        framed_data = M.frame_data_chunks(dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, M_out, 0, ())
+        aux = M.build_aux(
+            dst_lay,
+            dst_lay.src_of_stored,
+            dst_lay.stored_of_src,
+            M_out,
+            0,
+            z_rlen,
+            z_cnnz,
+            z_ctot,
+            dst_gnnz_st,
+            None,
+        )
+        return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
+
     dst_lay = Layout(
         n_rows=M_out,
         G=G,
@@ -969,7 +1002,7 @@ def slice_store_rows(
         stored_of_src=store.stored_of_src,
         RG=store.RG,
         band=store.band,
-        max_value=0 if total_nnz == 0 else store.max_value,
+        max_value=store.max_value,
         ndense=store.ndense,
         wm=np.array(store.wm, dtype=np.uint8),
         wl=np.array(store.wl, dtype=np.uint8),
@@ -977,7 +1010,6 @@ def slice_store_rows(
         gene_nnz_exact=gene_nnz_exact,
         has_row_order=False,
     )
-    nt = get_num_threads()
 
     framed_data = M.shuffle_frame_rows(
         dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, total_nnz, store.core, None, st_idx, dst_off, nt
@@ -1351,6 +1383,36 @@ def concat_stores(
             cnnz_u = np.concatenate(cnnz_parts) if cnnz_parts else np.zeros(0, dtype=np.uint32)
             ctot_u = np.concatenate(ctot_parts) if ctot_parts else np.zeros(0, dtype=np.uint64)
             total_nnz = int(cnnz_u.sum(dtype=np.uint64))
+            if total_nnz == 0:
+                z_r = np.zeros(N_u, dtype=np.uint32)
+                z_t = np.zeros(N_u, dtype=np.uint64)
+                z_g = np.zeros(G_u, dtype=np.uint64)
+                dst_lay = Layout(
+                    n_rows=N_u,
+                    G=G_u,
+                    tile_col_cuts=np.array([0], dtype=np.int32),
+                    src_of_stored=s0.src_of_stored,
+                    stored_of_src=s0.stored_of_src,
+                    RG=s0.RG,
+                    band=s0.band,
+                    max_value=0,
+                    ndense=0,
+                    wm=np.zeros(0, dtype=np.uint8),
+                    wl=np.zeros(0, dtype=np.uint8),
+                    pos_mode=s0.pos_mode,
+                    gene_nnz_exact=True,
+                    has_row_order=False,
+                    tile_rows=1,
+                )
+                del payload_views, kept_refs
+                framed_data = M.frame_data_chunks(
+                    dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, 0, ()
+                )
+                aux = M.build_aux(
+                    dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_u, 0, z_r, z_r, z_t, z_g, None
+                )
+                return Store(framed_data, aux, verify_checksum=validate, validate_records=validate)
+
             exact_all = all(sh.gene_nnz_exact for sh in stores)
             gnnz_st = np.zeros(G_u, dtype=np.uint64)
             for sh in stores:
@@ -1668,10 +1730,16 @@ def load_store(
                 raise OSError("Unexpected EOF reading aux.bin")
             pos += got
 
+    d_logical = d_size
+    if d_size >= HEADER_BYTES and bytes(data_arr[:8]) == b"SSCMDAT\x01":
+        cand_logical = HEADER_BYTES + int.from_bytes(data_arr[40:48], "little")
+        if d_size == cand_logical + PAD_BYTES:
+            d_logical = cand_logical
+
     return Store(
         data_arr,
         aux_arr,
-        data_logical_len=d_size,
+        data_logical_len=d_logical,
         aux_logical_len=a_size,
         verify_checksum=verify_checksum,
         validate_records=validate_records,

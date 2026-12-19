@@ -84,7 +84,9 @@ def _gram_layer1_single(
         return gram, col_sum
 
     nt = get_num_threads()
-    z_pipe = TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64"))
+    z_pipe = TransformPipeline(
+        sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype
+    )._materialize_quantization().with_dtype(np.dtype("float64"))
     cv = z_pipe.build_core_view(sub._store.core, nr, G, sub._row_idx, sub._col_idx, force_f64=True)
 
     # Estimate submatrix density from stored `gene_nnz` (`O(G)`) or <= 512 stride-sampled rows
@@ -490,6 +492,7 @@ def _tile_grouped_col_slabs(
     b_max: int,
     *,
     max_slab_nnz: int | None = None,
+    hard_slab_nnz: int | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Partition `0..G-1` into slabs `(out_positions, col_selector)` aligned to SSCM Tile Columns.
 
@@ -498,7 +501,7 @@ def _tile_grouped_col_slabs(
     across the full Moran's I pass while minimizing `O(N + W.nnz)` per-slab graph passes.
     """
     G = X.shape[1]
-    if X._T or G == 0:
+    if X._T or X._multi is not None or G == 0:
         return [(np.arange(c0, min(c0 + b_max, G), dtype=np.int64), np.arange(c0, min(c0 + b_max, G), dtype=np.int64)) for c0 in range(0, G, b_max)]
 
     st = X._store
@@ -517,7 +520,7 @@ def _tile_grouped_col_slabs(
             est_nnz = (
                 int(col_nnz_st[lo:hi].sum() * row_frac)
                 if col_nnz_st is not None
-                else int(st.total_nnz * (hi - lo) * row_frac // max(st.n_cols, 1))
+                else int(st.nnz * (hi - lo) * row_frac // max(st.n_cols, 1))
             )
             tile_buckets.append((cols_s, max(0, est_nnz)))
     else:
@@ -534,7 +537,7 @@ def _tile_grouped_col_slabs(
             est_nnz = (
                 int(col_nnz_st[sids[pos]].sum() * row_frac)
                 if col_nnz_st is not None
-                else int(st.total_nnz * len(pos) * row_frac // max(st.n_cols, 1))
+                else int(st.nnz * len(pos) * row_frac // max(st.n_cols, 1))
             )
             tile_buckets.append((pos, max(0, est_nnz)))
 
@@ -554,10 +557,13 @@ def _tile_grouped_col_slabs(
         cur_nnz = 0
 
     for arr, b_nnz in tile_buckets:
-        if len(arr) > b_max:
+        eff_b = b_max
+        if hard_slab_nnz is not None and b_nnz > hard_slab_nnz and len(arr) > 1:
+            eff_b = max(1, min(b_max, int((len(arr) * hard_slab_nnz) // max(b_nnz, 1))))
+        if len(arr) > eff_b:
             _flush()
-            for p in range(0, len(arr), b_max):
-                sub = np.ascontiguousarray(arr[p : p + b_max], dtype=np.int64)
+            for p in range(0, len(arr), eff_b):
+                sub = np.ascontiguousarray(arr[p : p + eff_b], dtype=np.int64)
                 slabs.append((sub, sub))
             continue
         if cur_cols > 0 and (
@@ -616,6 +622,7 @@ def morans_i(
         b_dense_max = max(1, min(int(slab_cols) if slab_cols is not None else 256, int(max_by_lim), G))
         b_sparse_max = b_dense_max
         max_slab_nnz: int | None = max(1, lim // 24)
+        hard_slab_nnz: int | None = max_slab_nnz
     else:
         _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
         chunk_b = _memory.chunk_bytes(128 << 20)
@@ -625,9 +632,11 @@ def morans_i(
             req_sp = 32768 if slab_cols is None else min(int(slab_cols), 32768)
             b_sparse_max = max(1, min(req_sp, max(b_dense_max, chunk_b // max(68 * (nt + 2), 1)), G))
             max_slab_nnz = max(65536, min(393216, chunk_b // 24)) if slab_cols is None else None
+            hard_slab_nnz = 32_000_000 if slab_cols is None else None
         else:
             b_sparse_max = b_dense_max
             max_slab_nnz = None
+            hard_slab_nnz = None
 
     ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
     idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
@@ -651,7 +660,7 @@ def morans_i(
     )
     flat_buf: np.ndarray | None = None
     w_checked = False
-    slabs = _tile_grouped_col_slabs(X, b_sparse_max, max_slab_nnz=max_slab_nnz)
+    slabs = _tile_grouped_col_slabs(X, b_sparse_max, max_slab_nnz=max_slab_nnz, hard_slab_nnz=hard_slab_nnz)
 
     for out_pos, sel_cols in slabs:
         b = len(out_pos)
@@ -684,7 +693,10 @@ def morans_i(
 
         valid = den_s > 0.0
         vals = np.full(b, np.nan, dtype=np.float64)
-        vals[valid] = scale * (num_s[valid] / den_s[valid])
+        if np.isfinite(scale) and abs(scale) >= 1e-290:
+            vals[valid] = scale * (num_s[valid] / den_s[valid])
+        else:
+            vals[valid] = float(N) * ((num_s[valid] / s0) / den_s[valid])
         out[out_pos] = vals
 
     return out

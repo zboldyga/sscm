@@ -12,9 +12,33 @@ from typing import Any
 
 import numpy as np
 
-from ._lib import CoreStore, SscmBytes, M
+from ._lib import CoreStore, PAD_BYTES, SscmBytes, M
 from ._plan import Layout
 from ._threads import get_num_threads
+
+
+def _reconstruct_store_mmap(path: Any) -> Store:
+    from pathlib import Path
+
+    from ._backed import _open_sscm_dir_mmap_store
+
+    _, st = _open_sscm_dir_mmap_store(Path(path), verify_checksum=False)
+    return st
+
+
+def _reconstruct_store_buffers(
+    data_buf: Any,
+    aux_buf: Any,
+    data_logical_len: int,
+    aux_logical_len: int,
+) -> Store:
+    return Store(
+        data_buf,
+        aux_buf,
+        data_logical_len=data_logical_len,
+        aux_logical_len=aux_logical_len,
+        verify_checksum=False,
+    )
 
 
 class Store:
@@ -53,6 +77,71 @@ class Store:
         self._aux_buf = aux_buf
         self._aux_len = int(self._info["aux_bytes"])
         self._data_logical_len = int(data_logical_len)
+        self._mmap_path: Any = None
+
+    def _share_torch_memory_inplace(self) -> None:
+        """Promote in-RAM framed buffers to POSIX shared-memory `torch.uint8` tensors (`c_heap_bytes == 0`).
+
+        Allows `spawn` / `forkserver` PyTorch `DataLoader` workers to map the exact same physical pages (`1x` RAM)
+        via file-descriptor passing with zero payload copy over IPC pipes. No-op for `mmap`-backed `.sscm` stores.
+        """
+        if self._mmap_path is not None:
+            return
+        try:
+            import torch
+        except ImportError:
+            return
+        if isinstance(self._data_buf, torch.Tensor) and self._data_buf.is_shared():
+            return
+        try:
+            d_len = self._data_logical_len
+            a_len = self._aux_len
+            t_data = torch.empty(d_len + PAD_BYTES, dtype=torch.uint8)
+            t_data[d_len:] = 0
+            if d_len > 0:
+                t_data[:d_len].numpy()[:] = np.frombuffer(self.framed_data_view(), dtype=np.uint8)
+            t_data.share_memory_()
+
+            t_aux = torch.empty(a_len + PAD_BYTES, dtype=torch.uint8)
+            t_aux[a_len:] = 0
+            if a_len > 0:
+                t_aux[:a_len].numpy()[:] = np.frombuffer(self.framed_aux_view(), dtype=np.uint8)
+            t_aux.share_memory_()
+
+            new_core = CoreStore(t_data, d_len, t_aux, False, a_len)
+            self._core = new_core
+            self._info = new_core.info()
+            self._data_buf = t_data
+            self._aux_buf = t_aux
+        except Exception:
+            # Fall back silently if POSIX `/dev/shm` is unavailable in restricted containers
+            return
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        if self._mmap_path is not None:
+            return (_reconstruct_store_mmap, (str(self._mmap_path),))
+        d_len = self._data_logical_len
+        a_len = self._aux_len
+        # Preserve shared-memory `torch.Tensor` directly so `ForkingPickler` passes an FD with 0 byte copy!
+        d_mv_full = memoryview(self._data_buf).cast("B")
+        a_mv_full = memoryview(self._aux_buf).cast("B")
+        if type(self._data_buf).__module__.startswith("torch") and len(d_mv_full) >= d_len + PAD_BYTES:
+            d_arg: Any = self._data_buf
+        else:
+            d_arr = np.empty(d_len + PAD_BYTES, dtype=np.uint8)
+            d_arr[d_len:] = 0
+            if d_len > 0:
+                d_arr[:d_len] = np.frombuffer(d_mv_full[:d_len], dtype=np.uint8)
+            d_arg = d_arr
+        if type(self._aux_buf).__module__.startswith("torch") and len(a_mv_full) >= a_len + PAD_BYTES:
+            a_arg: Any = self._aux_buf
+        else:
+            a_arr = np.empty(a_len + PAD_BYTES, dtype=np.uint8)
+            a_arr[a_len:] = 0
+            if a_len > 0:
+                a_arr[:a_len] = np.frombuffer(a_mv_full[:a_len], dtype=np.uint8)
+            a_arg = a_arr
+        return (_reconstruct_store_buffers, (d_arg, a_arg, d_len, a_len))
 
     @property
     def core(self) -> CoreStore:
@@ -299,13 +388,20 @@ class Store:
 
     @cached_property
     def col_nnz(self) -> np.ndarray:
-        """Per-column nonzero count in logical source column order (`uint64[G]`)."""
+        """Exact per-column nonzero count in logical source column order (`uint64[G]`)."""
         G = self.n_cols
         if G == 0:
             out = np.empty(0, dtype=np.uint64)
-        else:
+        elif self.nnz == 0:
+            out = np.zeros(G, dtype=np.uint64)
+        elif self.gene_nnz_exact:
             out = np.empty(G, dtype=np.uint64)
             out[self.src_of_stored] = self.col_nnz_stored
+        else:
+            cv = M.CoreView(self._core, self.n_rows, G, None, None, M.VT_F64, None, None, None, None, None, None)
+            cnt_i64 = np.zeros(G, dtype=np.int64)
+            M.reduce(cv, nz_only=False, nthreads=get_num_threads(), col_nnz=cnt_i64)
+            out = cnt_i64.view(np.uint64)
         out.setflags(write=False)
         return out
 

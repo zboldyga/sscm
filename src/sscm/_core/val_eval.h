@@ -28,8 +28,10 @@
 #define SSCM_OP_FLOOR  13  /* floor(v) */
 #define SSCM_OP_CEIL   14  /* ceil(v) */
 #define SSCM_OP_RINT   15  /* rint(v) */
-#define SSCM_OP_TRUNC  16  /* trunc(v) */
-#define SSCM_OP_MAX    16
+#define SSCM_OP_TRUNC    16  /* trunc(v) */
+#define SSCM_OP_BOOL     17  /* (v != 0.0) ? 1.0 : 0.0 (including NaN != 0.0 -> 1.0) */
+#define SSCM_OP_INT_CAST 18  /* C/NumPy modular integer cast: arg in {1:i8,2:u8,3:i16,4:u16,5:i32,6:u32,7:i64,8:u64} */
+#define SSCM_OP_MAX      18
 
 /* Evaluation tiers */
 #define SSCM_EVAL_RAW     0  /* nops == 0, r_post == NULL, c_post == NULL, vt != BOOL, vt != F32 */
@@ -103,6 +105,43 @@ SSCM_INLINE double sscm_rpost_at(const sscm_view *V, int64_t ro) {
     return p[sscm_svec_get((const sscm_svec *)V->r_post_codes, ro)];
 }
 
+SSCM_INLINE uint64_t sscm_f64_to_u64_mod(double v) {
+    if (!isfinite(v)) return 0ULL;
+    double t = trunc(v);
+    if (t >= 0.0 && t < 18446744073709551616.0) {
+        return (t < 9223372036854775808.0)
+            ? (uint64_t)(int64_t)t
+            : ((uint64_t)(int64_t)(t - 9223372036854775808.0) + 9223372036854775808ULL);
+    }
+    if (t < 0.0 && t >= -9223372036854775808.0) {
+        return (uint64_t)(int64_t)t;
+    }
+    double rem = fmod(t, 18446744073709551616.0);
+    if (rem < 0.0) rem += 18446744073709551616.0;
+    if (rem >= 18446744073709551616.0) return 0ULL;
+    return (rem < 9223372036854775808.0)
+        ? (uint64_t)(int64_t)rem
+        : ((uint64_t)(int64_t)(rem - 9223372036854775808.0) + 9223372036854775808ULL);
+}
+
+SSCM_INLINE double sscm_int_cast_f64(double v, int mode, int keep_tc64) {
+    if (mode == 9) return (double)(float)v;
+    uint64_t u = sscm_f64_to_u64_mod(v);
+    switch (mode) {
+    case 1: return (double)(int8_t)(uint8_t)u;
+    case 2: return (double)(uint8_t)u;
+    case 3: return (double)(int16_t)(uint16_t)u;
+    case 4: return (double)(uint16_t)u;
+    case 5: return (double)(int32_t)(uint32_t)u;
+    case 6: return (double)(uint32_t)u;
+    case 7: return (double)(int64_t)u;
+    default:
+        /* When `uint64` (`mode == 8`) is the terminal op of an integer view (`keep_tc64`), carry `[2^63, 2^64)`
+           via exact signed `(double)(int64_t)u` so `sscm_f64_to_u64_mod` recovers all 64 bits losslessly! */
+        return (keep_tc64 && u >= 9223372036854775808ULL) ? (double)(int64_t)u : (double)u;
+    }
+}
+
 /* Evaluate `phi_core(x; ro, co, sid)` WITHOUT `r_post` / `c_post` / final `vt` cast.
    Uses `vmath_scalar_*_f64` so scalar fallbacks and SIMD chunk evaluations are 0-ULP bit-identical. */
 SSCM_INLINE double sscm_eval_core_only(const sscm_view *V, int64_t ro, int32_t co, int32_t sid, uint32_t x) {
@@ -168,6 +207,14 @@ SSCM_INLINE double sscm_eval_core_only(const sscm_view *V, int64_t ro, int32_t c
         case SSCM_OP_TRUNC:
             v = trunc(v);
             break;
+        case SSCM_OP_BOOL:
+            v = (v != 0.0) ? 1.0 : 0.0;
+            break;
+        case SSCM_OP_INT_CAST: {
+            int tc64 = (i + 1 == V->nops && !V->r_post && !V->c_post && V->vt == SSCM_VT_INT);
+            v = sscm_int_cast_f64(v, (int)a, tc64);
+            break;
+        }
         default:
             break;
         }
@@ -252,6 +299,15 @@ SSCM_NOINLINE void sscm_eval_core_vec_f64(
         case SSCM_OP_TRUNC:
             vmath_trunc_f64(buf, buf, n);
             break;
+        case SSCM_OP_BOOL:
+            for (size_t j = 0u; j < n; j++) buf[j] = (buf[j] != 0.0) ? 1.0 : 0.0;
+            break;
+        case SSCM_OP_INT_CAST: {
+            int im = (int)a;
+            int tc64 = (i + 1 == V->nops && !V->r_post && !V->c_post && V->vt == SSCM_VT_INT);
+            for (size_t j = 0u; j < n; j++) buf[j] = sscm_int_cast_f64(buf[j], im, tc64);
+            break;
+        }
         default:
             break;
         }
@@ -905,6 +961,15 @@ SSCM_NOINLINE void sscm_eval_tile_inline_chunk_f64(
         case SSCM_OP_TRUNC:
             vmath_trunc_f64(out, out, e);
             break;
+        case SSCM_OP_BOOL:
+            for (unsigned j = 0u; j < e; j++) out[j] = (out[j] != 0.0) ? 1.0 : 0.0;
+            break;
+        case SSCM_OP_INT_CAST: {
+            int im = (int)a;
+            int tc64 = (i + 1 == V->nops && !V->r_post && !V->c_post && V->vt == SSCM_VT_INT);
+            for (unsigned j = 0u; j < e; j++) out[j] = sscm_int_cast_f64(out[j], im, tc64);
+            break;
+        }
         default:
             break;
         }

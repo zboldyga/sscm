@@ -36,8 +36,8 @@ SSCM_INLINE uint32_t sscm_pack_u32_bits(uint32_t u, int out_kind) {
 
 SSCM_INLINE uint32_t sscm_pack_val32_bits(double vd, int out_kind) {
     if (out_kind == SSCM_OK_F32) return sscm_pack_f32_bits((float)vd);
-    if (out_kind == SSCM_OK_I32) return (uint32_t)(int32_t)vd;
-    if (out_kind == SSCM_OK_U32) return (uint32_t)(vd >= 0.0 ? vd : 0.0);
+    if (out_kind == SSCM_OK_I32) return (uint32_t)(int32_t)(uint32_t)sscm_f64_to_u64_mod(vd);
+    if (out_kind == SSCM_OK_U32) return (uint32_t)sscm_f64_to_u64_mod(vd);
     return (uint32_t)(vd != 0.0);
 }
 
@@ -57,8 +57,7 @@ SSCM_INLINE uint64_t sscm_pack_val64_bits(double vd, int out_kind) {
         memcpy(&b, &vd, sizeof(uint64_t));
         return b;
     }
-    if (out_kind == SSCM_OK_I64) return (uint64_t)(int64_t)vd;
-    return (uint64_t)(vd >= 0.0 ? vd : 0.0);
+    return sscm_f64_to_u64_mod(vd);
 }
 
 /* Sort `uint64_t` keys `((uint64_t)co << 32) | payload32` by high 32-bit `co`.
@@ -1322,12 +1321,46 @@ static int sscm_to_csr(
     return rc;
 }
 
-/* Single-pass C packer converting CSR `(indptr, indices, data_f32)` into `[B, width]` padded token arrays. */
-static void sscm_pack_csr_tokens(
+typedef struct {
+    float val;
+    int32_t col;
+} sscm_tok_pair;
+
+static inline int sscm_tok_better(sscm_tok_pair a, sscm_tok_pair b) {
+    int na = isnan(a.val), nb = isnan(b.val);
+    if (na != nb) return nb; /* non-NaN before NaN */
+    if (a.val > b.val) return 1;
+    if (a.val < b.val) return 0;
+    return a.col < b.col;
+}
+
+static void sscm_tok_sort_desc(sscm_tok_pair *arr, size_t n) {
+    for (size_t g = n >> 1; g > 0u; g >>= 1) {
+        for (size_t i = g; i < n; i++) {
+            sscm_tok_pair tmp = arr[i];
+            size_t j = i;
+            while (j >= g && sscm_tok_better(tmp, arr[j - g])) {
+                arr[j] = arr[j - g];
+                j -= g;
+            }
+            arr[j] = tmp;
+        }
+    }
+}
+
+/* Single-pass C packer converting CSR `(indptr, indices, data_f32)` into `[B, width]` padded token arrays.
+   When `raw_len > width` and `rank_top != 0`, selects the top `width` tokens ranked by `(value desc, col_id asc)`
+   so `max_tokens` never silently biases toward low column indices! */
+static int sscm_pack_csr_tokens(
     int64_t B, int64_t width, const int64_t *SSCM_RESTRICT indptr,
     const int32_t *SSCM_RESTRICT indices, const float *SSCM_RESTRICT data_f32,
+    int rank_top,
     int32_t *SSCM_RESTRICT out_ids, float *SSCM_RESTRICT out_vals, int32_t *SSCM_RESTRICT out_lens
 ) {
+    sscm_tok_pair stk_buf[512];
+    sscm_tok_pair *heap_buf = NULL;
+    size_t heap_cap = 0u;
+
     for (int64_t b = 0; b < B; b++) {
         int64_t s0 = indptr[b];
         int64_t raw_len = indptr[b + 1] - s0;
@@ -1338,13 +1371,41 @@ static void sscm_pack_csr_tokens(
             int32_t *SSCM_RESTRICT row_i = out_ids + b * width;
             float *SSCM_RESTRICT row_v = out_vals + b * width;
             if (L > 0) {
-                memcpy(row_i, indices + s0, (size_t)L * sizeof(int32_t));
-                memcpy(row_v, data_f32 + s0, (size_t)L * sizeof(float));
+                if (raw_len > width && rank_top) {
+                    size_t nr = (size_t)raw_len;
+                    sscm_tok_pair *buf = stk_buf;
+                    if (nr > 512u) {
+                        if (nr > heap_cap) {
+                            sscm_tok_pair *nb = (sscm_tok_pair *)realloc(heap_buf, nr * sizeof(sscm_tok_pair));
+                            if (!nb) {
+                                free(heap_buf);
+                                return SSCM_ENOMEM;
+                            }
+                            heap_buf = nb;
+                            heap_cap = nr;
+                        }
+                        buf = heap_buf;
+                    }
+                    for (size_t j = 0u; j < nr; j++) {
+                        buf[j].val = data_f32[s0 + (int64_t)j];
+                        buf[j].col = indices[s0 + (int64_t)j];
+                    }
+                    sscm_tok_sort_desc(buf, nr);
+                    for (int64_t j = 0; j < L; j++) {
+                        row_i[j] = buf[j].col;
+                        row_v[j] = buf[j].val;
+                    }
+                } else {
+                    memcpy(row_i, indices + s0, (size_t)L * sizeof(int32_t));
+                    memcpy(row_v, data_f32 + s0, (size_t)L * sizeof(float));
+                }
             }
             for (int64_t j = L; j < width; j++) row_i[j] = -1;
             if (L < width) memset(row_v + L, 0, (size_t)(width - L) * sizeof(float));
         }
     }
+    free(heap_buf);
+    return SSCM_OK;
 }
 
 /* ---------------------------------------------------------------- 2. CSC Conversion (`sscm_to_csc`) */

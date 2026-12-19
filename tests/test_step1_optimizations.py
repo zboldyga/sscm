@@ -16,6 +16,7 @@ import zarr
 
 import sscm
 import sscm._io as _io_mod
+from sscm._io import read_rows, write_elem
 import sscm._writer as _writer_mod
 
 
@@ -145,10 +146,10 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
     target = tmp_path / f"contig.{fmt}"
     if fmt == "h5ad":
         with h5py.File(target, "w") as f:
-            sscm.write_elem(f, "X", X)
+            write_elem(f, "X", X)
     else:
         root = zarr.open_group(str(target), mode="w")
-        sscm.write_elem(root, "X", X)
+        write_elem(root, "X", X)
         # Confirm `data` actually has multiple Zarr chunks so slices straddle chunk boundaries!
         assert int(root["X/data"].shape[0]) > 512 * 3
 
@@ -173,14 +174,20 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
         slice(0, N),           # full matrix fast return
         slice(None, None, 1),  # explicit step=1 full matrix
     ]:
-        sub = sscm.read_rows(target, sl, elem_path="X")
+        sub = read_rows(target, sl, elem_path="X")
         np.testing.assert_allclose(sub.toarray(), dense_ref[sl], rtol=1e-6, atol=1e-6)
 
     assert unique_calls == 0, f"Expected 0 np.unique calls on step-1 slices, got {unique_calls}"
 
-    # Step=2 slice cleanly falls back to general coalesced reader
-    sub_step2 = sscm.read_rows(target, slice(5, 85, 2), elem_path="X")
+    # Positive-step slice also uses monotonic fast path without `np.unique`
+    sub_step2 = read_rows(target, slice(5, 85, 2), elem_path="X")
     np.testing.assert_allclose(sub_step2.toarray(), dense_ref[5:85:2], rtol=1e-6, atol=1e-6)
+    assert unique_calls == 0
+
+    # Non-monotonic / duplicate index array cleanly falls back to general coalesced reader (`np.unique`)
+    idx_nonmono = np.array([25, 5, 25, 10], dtype=np.int64)
+    sub_nonmono = read_rows(target, idx_nonmono, elem_path="X")
+    np.testing.assert_allclose(sub_nonmono.toarray(), dense_ref[idx_nonmono], rtol=1e-6, atol=1e-6)
     assert unique_calls >= 1
 
     # Also test `has_row_order=True` (`stored_of_row is not None`): must return exact logical rows!
@@ -210,7 +217,7 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
         _io_mod._zarr_create_u8_1d(g, "data", st_ro.framed_data_view(), chunk_len=512)
         _io_mod._zarr_create_u8_1d(g, "aux", st_ro.framed_aux_view(), chunk_len=512)
 
-    got_ro_slice = sscm.read_rows(target_ro, slice(13, 79), elem_path="X")
+    got_ro_slice = read_rows(target_ro, slice(13, 79), elem_path="X")
     np.testing.assert_array_equal(got_ro_slice.toarray(), csr.toarray()[13:79])
 
 
@@ -288,7 +295,7 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
         assert rt_h5.X.store is rt_h5.layers["counts"].store
         assert rt_zr.X.store is rt_zr.layers["counts"].store
         np.testing.assert_array_equal(rt_zr.layers["counts"].toarray(), obj.layers["counts"].toarray())
-        sub_rr = sscm.read_rows(zr_both, slice(5, 35), elem_path="layers/counts")
+        sub_rr = read_rows(zr_both, slice(5, 35), elem_path="layers/counts")
         np.testing.assert_array_equal(sub_rr.toarray(), obj.layers["counts"].toarray()[5:35])
 
     # Verify weakref cleanup: deleting `adata_sub` evicts `_LAST_COMPACT_CACHE` without leaking index arrays

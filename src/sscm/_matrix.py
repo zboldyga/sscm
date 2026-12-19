@@ -247,7 +247,9 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
     def _init_raw(self, store: Store, dtype: np.dtype) -> None:
         self._store: Store = store
-        self._pipe: TransformPipeline = TransformPipeline(dtype=np.dtype(dtype))
+        self._pipe: TransformPipeline = TransformPipeline(dtype=np.dtype(dtype))._materialize_quantization(
+            max_value=int(store.max_value)
+        )
         self._row_idx: np.ndarray | None = None
         self._col_idx: np.ndarray | None = None
         self._T: bool = False
@@ -291,6 +293,27 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         self._cached_core_view_f64 = other._cached_core_view_f64
         self._cached_nnz = other._cached_nnz
         return self
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "_store": self._store,
+            "_pipe": self._pipe,
+            "_row_idx": self._row_idx,
+            "_col_idx": self._col_idx,
+            "_T": self._T,
+            "_multi": self._multi,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._store = state["_store"]
+        self._pipe = state["_pipe"]
+        self._row_idx = state["_row_idx"]
+        self._col_idx = state["_col_idx"]
+        self._T = state["_T"]
+        self._multi = state["_multi"]
+        self._cached_core_view = None
+        self._cached_core_view_f64 = None
+        self._cached_nnz = None
 
     # ------------------------------------------------------------------
     # Explicit Duck-Typing Guards for Scverse / SciPy / NumPy
@@ -455,7 +478,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
     def _core_view(self, *, force_f64: bool = False):
         assert self._multi is None
-        same_vt = self.dtype == np.dtype("float64") or self.has_offset
+        same_vt = self.dtype != np.dtype("float32") or self.has_offset
         if force_f64:
             if self._cached_core_view_f64 is not None:
                 return self._cached_core_view_f64
@@ -577,6 +600,24 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         step = max(1, min(max_rows, _memory.chunk_bytes(64 << 20) // max(self.shape[1 - ax] * 8, 1)))
         return [(i, min(i + step, n)) for i in range(0, n, step)]
+
+    def column_slabs(self, max_cols: int = 256, *, max_nnz: int | None = None) -> list[np.ndarray]:
+        """Partition columns `0..shape[1]-1` into index slabs aligned to SSCM Tile Columns.
+
+        Each returned 1D `int64` array selects columns belonging to one or more complete SSCM Tile Columns
+        (bounded by ``max_cols`` and optional ``max_nnz``), so streaming column-wise kernels over
+        ``for cols in X.iter_column_slabs(max_cols): sub = X[:, cols]`` decode each compressed Tile Column
+        at most once instead of revisiting overlapping tiles across arbitrary contiguous column slices.
+        """
+        if max_cols < 1:
+            raise ValueError(f"max_cols must be >= 1, got {max_cols}")
+        from .linalg import _tile_grouped_col_slabs
+
+        return [cols for cols, _ in _tile_grouped_col_slabs(self, int(max_cols), max_slab_nnz=max_nnz)]
+
+    def iter_column_slabs(self, max_cols: int = 256, *, max_nnz: int | None = None) -> Iterator[np.ndarray]:
+        """Yield disjoint 1D `int64` column index arrays aligned to SSCM Tile Columns (up to ``max_cols`` wide)."""
+        yield from self.column_slabs(max_cols=max_cols, max_nnz=max_nnz)
 
     # ------------------------------------------------------------------
     # Indexing (`__getitem__`, `__setitem__`, `reindex`)
@@ -1038,18 +1079,19 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if target == self.dtype and not copy:
             return self
         base = self.copy() if copy else self
+        mv = int(base._store.max_value)
         if base._multi is not None:
             return SSCMMatrix._from_parts(
                 base._store,
-                base._pipe.with_dtype(target),
+                base._pipe.with_dtype(target, max_value=mv),
                 row_idx=base._row_idx,
                 col_idx=base._col_idx,
                 transposed=base._T,
-                multi=base._multi.with_dtype(target),
+                multi=base._multi.with_dtype(target, max_value=mv),
             )
         return SSCMMatrix._from_parts(
             base._store,
-            base._pipe.with_dtype(target),
+            base._pipe.with_dtype(target, max_value=mv),
             row_idx=base._row_idx,
             col_idx=base._col_idx,
             transposed=base._T,

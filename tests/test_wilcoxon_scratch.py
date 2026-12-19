@@ -72,7 +72,7 @@ def _wilcoxon_oracle(dense: np.ndarray, gid: np.ndarray, K: int, ref_group: int,
         if ref_group >= 0 and k == ref_group:
             continue
         m1 = gid == k
-        m2 = (gid != k) if ref_group < 0 else (gid == ref_group)
+        m2 = ((gid >= 0) & (gid != k)) if ref_group < 0 else (gid == ref_group)
         n1, n2 = int(m1.sum()), int(m2.sum())
         if n1 == 0 or n2 == 0:
             continue

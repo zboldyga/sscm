@@ -121,7 +121,9 @@ SSCM_DEV sscm_lane_mask_t sscm_lane_lt_mask(int lane) {
 #define SSCM_OP_FLOOR  13
 #define SSCM_OP_CEIL   14
 #define SSCM_OP_RINT   15
-#define SSCM_OP_TRUNC  16
+#define SSCM_OP_TRUNC    16
+#define SSCM_OP_BOOL     17
+#define SSCM_OP_INT_CAST 18
 
 #define SSCM_EVAL_RAW     0
 #define SSCM_EVAL_LUT16   1
@@ -314,6 +316,41 @@ SSCM_DEV i64 warp_reduce_sum_i64(i64 v) {
  * 2. Unified Layer-1 `SSCMGpuPipe` Value Evaluator
  * ============================================================================ */
 
+SSCM_DEV u64 gpu_f64_to_u64_mod(double v) {
+    if (!isfinite(v)) return 0ull;
+    double t = trunc(v);
+    if (t >= 0.0 && t < 18446744073709551616.0) {
+        return (t < 9223372036854775808.0)
+            ? (u64)(i64)t
+            : ((u64)(i64)(t - 9223372036854775808.0) + 9223372036854775808ull);
+    }
+    if (t < 0.0 && t >= -9223372036854775808.0) {
+        return (u64)(i64)t;
+    }
+    double rem = fmod(t, 18446744073709551616.0);
+    if (rem < 0.0) rem += 18446744073709551616.0;
+    if (rem >= 18446744073709551616.0) return 0ull;
+    return (rem < 9223372036854775808.0)
+        ? (u64)(i64)rem
+        : ((u64)(i64)(rem - 9223372036854775808.0) + 9223372036854775808ull);
+}
+
+SSCM_DEV double gpu_int_cast_f64(double v, int mode, int keep_tc64) {
+    if (mode == 9) return (double)(float)v;
+    u64 u = gpu_f64_to_u64_mod(v);
+    switch (mode) {
+    case 1: return (double)(signed char)(u8)u;
+    case 2: return (double)(u8)u;
+    case 3: return (double)(short)(u16)u;
+    case 4: return (double)(u16)u;
+    case 5: return (double)(i32)(u32)u;
+    case 6: return (double)(u32)u;
+    case 7: return (double)(i64)u;
+    default:
+        return (keep_tc64 && u >= 9223372036854775808ull) ? (double)(i64)u : (double)u;
+    }
+}
+
 SSCM_DEV double gpu_finish_vt(i32 vt, double v) {
     if (vt == SSCM_VT_F32) v = (double)(float)v;
     else if (vt == SSCM_VT_BOOL) v = (v != 0.0) ? 1.0 : 0.0;
@@ -503,6 +540,14 @@ SSCM_DEV double gpu_eval_core_only(
         case SSCM_OP_TRUNC:
             v = trunc(v);
             break;
+        case SSCM_OP_BOOL:
+            v = (v != 0.0) ? 1.0 : 0.0;
+            break;
+        case SSCM_OP_INT_CAST: {
+            const int tc64 = (i + 1 == nops && P->r_post == 0ull && P->c_post_st == 0ull && P->vt == SSCM_VT_INT);
+            v = gpu_int_cast_f64(v, (int)a, tc64);
+            break;
+        }
         default:
             break;
         }

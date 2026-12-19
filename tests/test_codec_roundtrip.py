@@ -1185,14 +1185,17 @@ def test_unified_succinct_aux_zero_heap_modes_and_ram_eq_disk(tmp_path, monkeypa
     assert sec_lens_bin[2] == 32
 
     # `.h5ad`, `.zarr`, and `save_store`/`load_store` all pin `data` + `aux` zero-copy (`c_heap_bytes == 0`) with `RAM == Disk`!
+    from sscm._io import read_elem, write_elem
+    from sscm._writer import load_store, save_store
+
     X = sscm.SSCMMatrix(st, dtype=np.float64)
     h5_p = tmp_path / "unified.h5"
     with h5py.File(h5_p, "w") as f:
-        sscm.write_elem(f, "X", X)
+        write_elem(f, "X", X)
     with h5py.File(h5_p, "r") as f:
         disk_aux_h5 = bytes(f["X"]["aux"][:])
         disk_data_h5 = bytes(f["X"]["data"][:])
-        X_h5 = sscm.read_elem(f["X"])
+        X_h5 = read_elem(f["X"])
         assert X_h5.store.c_heap_bytes == 0
         assert bytes(X_h5.store.framed_aux_view()) == disk_aux_h5 == bytes(st.framed_aux_view())
         assert bytes(X_h5.store.framed_data_view()) == disk_data_h5 == bytes(st.framed_data_view())
@@ -1200,16 +1203,16 @@ def test_unified_succinct_aux_zero_heap_modes_and_ram_eq_disk(tmp_path, monkeypa
 
     z_p = tmp_path / "unified.zarr"
     zg = zarr.open_group(str(z_p), mode="w")
-    sscm.write_elem(zg, "X", X)
+    write_elem(zg, "X", X)
     zg_r = zarr.open_group(str(z_p), mode="r")
-    X_z = sscm.read_elem(zg_r["X"])
+    X_z = read_elem(zg_r["X"])
     assert X_z.store.c_heap_bytes == 0
     assert bytes(X_z.store.framed_aux_view()) == bytes(st.framed_aux_view())
     np.testing.assert_array_equal(X_z.toarray(), arr.astype(np.float64))
 
     dir_p = tmp_path / "standalone_store"
-    sscm.save_store(st, dir_p)
-    st_dir = sscm.load_store(dir_p, validate_records=True)
+    save_store(st, dir_p)
+    st_dir = load_store(dir_p, validate_records=True)
     assert st_dir.c_heap_bytes == 0
     assert bytes(st_dir.framed_aux_view()) == (dir_p / "aux.bin").read_bytes() == bytes(st.framed_aux_view())
 

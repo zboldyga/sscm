@@ -105,11 +105,10 @@ def _scipy_wilcoxon_oracle(
         if ref_group >= 0 and k == ref_group:
             continue
         if ref_group < 0:
-            # vs-rest: unselected observations (`gid == -1`) remain part of the `'rest'` reference pool,
-            # matching `sscm_wilcoxon` (`ops_impl.h`) and `scanpy.tl.rank_genes_groups(..., reference='rest')`.
+            # vs-rest: unselected observations (`gid == -1`) are excluded consistently with `group_reduce` & `illico`.
             sub_d = dense
             m1 = gid == k
-            m2 = gid != k
+            m2 = (gid >= 0) & (gid != k)
         else:
             sub_d = dense
             m1 = gid == k

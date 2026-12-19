@@ -400,23 +400,29 @@ def _scanpy_wilcoxon_ref(X: np.ndarray, group_id: np.ndarray, K: int, ref_group:
     N, G = X.shape
     out = np.zeros((K, G), dtype=np.float64)
     if ref_group < 0:
-        # vs_rest across ALL N rows (`scanpy/tools/_rank_genes_groups.py` lines 102-116, 519-560)
+        # vs_rest across valid (`group_id >= 0`) rows, excluding `group_id == -1` consistently with `group_reduce` & `illico`
+        valid_m = group_id >= 0
+        X_v = X[valid_m]
+        gid_v = group_id[valid_m]
+        N_v = X_v.shape[0]
+        if N_v < 2:
+            return out
         for j in range(G):
-            col = X[:, j]
+            col = X_v[:, j]
             ranks = sp_stats.rankdata(col, method="average")
             _, counts = np.unique(col, return_counts=True)
-            denom_n = N**3 - N
+            denom_n = N_v**3 - N_v
             tc = (1.0 - np.sum(counts**3 - counts) / denom_n) if (tie_correct and denom_n > 0) else 1.0
             for g in range(K):
-                mask_g = group_id == g
+                mask_g = gid_v == g
                 n1 = int(mask_g.sum())
-                n2 = N - n1
+                n2 = N_v - n1
                 if n1 == 0 or n2 == 0:
                     out[g, j] = 0.0
                     continue
                 w = float(ranks[mask_g].sum())
-                var = tc * n1 * n2 * (N + 1) / 12.0
-                out[g, j] = (w - n1 * (N + 1) / 2.0) / np.sqrt(var) if var > 0.0 else 0.0
+                var = tc * n1 * n2 * (N_v + 1) / 12.0
+                out[g, j] = (w - n1 * (N_v + 1) / 2.0) / np.sqrt(var) if var > 0.0 else 0.0
     else:
         # vs_reference pairwise over `g U ref_group`
         mask_r = group_id == ref_group

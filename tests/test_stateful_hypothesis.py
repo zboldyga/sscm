@@ -24,6 +24,7 @@ import scipy.sparse as sp
 import zarr
 
 import sscm
+from sscm._io import read_elem, write_elem
 from sscm._transforms import LowRankOffset
 
 
@@ -124,13 +125,13 @@ def _step_transition(
     if step_id % 2 == 0:
         p = Path(tmpdir) / f"rt_{step_id}.h5ad"
         with h5py.File(p, "w") as f:
-            sscm.write_elem(f, "X", mat)
+            write_elem(f, "X", mat)
         with h5py.File(p, "r") as f:
-            return sscm.read_elem(f["X"]), ora
+            return read_elem(f["X"]), ora
     p = Path(tmpdir) / f"rt_{step_id}.zarr"
     g = zarr.open_group(str(p), mode="w")
-    sscm.write_elem(g, "X", mat)
-    return sscm.read_elem(g["X"]), ora
+    write_elem(g, "X", mat)
+    return read_elem(g["X"]), ora
 
 
 @pytest.mark.parametrize("traj_seed", range(20))

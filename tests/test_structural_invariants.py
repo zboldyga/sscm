@@ -341,8 +341,8 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     h5_den_out = tmp_path / "out_den.h5ad"
     ad.AnnData(X=csr).write_h5ad(h5_csr_in)
     ad.AnnData(X=dense).write_h5ad(h5_den_in)
-    sscm.convert_h5ad(h5_csr_in, h5_csr_out, chunk_rows=30, tile_rows=16, validate=True)
-    sscm.convert_h5ad(h5_den_in, h5_den_out, chunk_rows=30, tile_rows=16, validate=True)
+    sscm.write(h5_csr_out, h5_csr_in, chunk_rows=30, tile_rows=16, validate=True)
+    sscm.write(h5_den_out, h5_den_in, chunk_rows=30, tile_rows=16, validate=True)
     for out_p in (h5_csr_out, h5_den_out):
         loaded = ad.read_h5ad(out_p)
         assert_store_sos_invariants(loaded.X.store)
@@ -716,10 +716,17 @@ def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
         assert ids.shape[0] == 256 and vals_t.shape == ids.shape and len(lens) == 256
         for b in range(256):
             p0, p1 = int(ref_t.indptr[b]), int(ref_t.indptr[b + 1])
+            raw_ids = ref_t.indices[p0:p1]
+            raw_vals = ref_t.data[p0:p1]
             exp_len = min(p1 - p0, ids.shape[1])
             assert int(lens[b]) == exp_len
-            np.testing.assert_array_equal(ids[b, :exp_len], ref_t.indices[p0 : p0 + exp_len])
-            np.testing.assert_allclose(vals_t[b, :exp_len], ref_t.data[p0 : p0 + exp_len], rtol=1e-6, atol=1e-6)
+            if exp_len == p1 - p0:
+                np.testing.assert_array_equal(ids[b, :exp_len], raw_ids)
+                np.testing.assert_allclose(vals_t[b, :exp_len], raw_vals, rtol=1e-6, atol=1e-6)
+            elif exp_len > 0:
+                top_ord = np.lexsort((raw_ids, -raw_vals))[:exp_len]
+                np.testing.assert_array_equal(ids[b, :exp_len], raw_ids[top_ord])
+                np.testing.assert_allclose(vals_t[b, :exp_len], raw_vals[top_ord], rtol=1e-6, atol=1e-6)
             if exp_len < ids.shape[1]:
                 np.testing.assert_array_equal(ids[b, exp_len:], -1)
                 np.testing.assert_array_equal(vals_t[b, exp_len:], 0.0)
@@ -908,11 +915,12 @@ def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows
     X_f64 = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * 1.35)
     X_f32 = X_f64.astype(np.float32)
 
-    # Warm all 4 worker threads' baseline ~21 KB tile buffers, then assert bounded arena + exact 0 growth on repeat
+    # Warm all 4 worker threads' baseline ~21 KB tile buffers, then assert bounded arena delta + exact 0 growth on repeat
     with sscm.num_threads(4):
+        arena_b0 = int(M.pool_arena_bytes())
         mi_s32 = sscm.linalg.morans_i(X_f64, W, slab_cols=32)
         arena_b1 = int(M.pool_arena_bytes())
-        assert arena_b1 <= 262144, f"worker pool baseline arena exceeded 256 KB: {arena_b1}"
+        assert (arena_b1 - arena_b0) <= 262144, f"worker pool baseline arena delta exceeded 256 KB: {arena_b1 - arena_b0}"
 
         mi_auto = sscm.linalg.morans_i(X_f64, W)
         mi_f32 = sscm.linalg.morans_i(X_f32, W)

@@ -82,9 +82,9 @@ class _MultiPipelineState:
     def dtype(self) -> np.dtype:
         return self.pipes[0].dtype
 
-    def with_dtype(self, dt: np.dtype) -> _MultiPipelineState:
+    def with_dtype(self, dt: np.dtype, *, max_value: int | None = None) -> _MultiPipelineState:
         return _MultiPipelineState(
-            tuple(p.with_dtype(dt) for p in self.pipes),
+            tuple(p.with_dtype(dt, max_value=max_value) for p in self.pipes),
             self.pipe_of_row,
             self.local_row,
             self.formula_store_rows,
@@ -461,9 +461,19 @@ class SSCMUfuncMixin:
         return (-self) >= (-np.asarray(other))
 
     def __ne__(self: Any, other):  # type: ignore[override]
-        if isinstance(other, (int, float, np.number)) and float(other) == 0.0 and not self.has_offset:
-            return self.astype(bool)
-        return False if not isinstance(other, SSCMUfuncMixin) else (self is not other)
+        if isinstance(other, SSCMUfuncMixin):
+            return not self.__eq__(other)
+        if isinstance(other, (int, float, np.number, np.ndarray)):
+            arr = np.asarray(other)
+            if arr.ndim == 0 or arr.size == 1:
+                val = float(arr.reshape(-1)[0])
+                if val == 0.0 and not self.has_offset:
+                    return self.astype(bool)
+                raise ValueError(
+                    "Lazy '!=' on SSCMMatrix requires scalar 0 without additive offset so structural zeros evaluate to False."
+                )
+            raise ValueError("Lazy '!=' on SSCMMatrix only supports scalar 0 without additive offset.")
+        return True
 
     def __eq__(self: Any, other):  # type: ignore[override]
         if isinstance(other, SSCMUfuncMixin):
@@ -549,6 +559,8 @@ class SSCMUfuncMixin:
                 res = self.__lt__(b)
             elif name == "less_equal" and a is self:
                 res = self.__le__(b)
+            elif name == "not_equal":
+                res = self.__ne__(b) if a is self else self.__ne__(a)
         elif len(inputs) == 3 and name == "clip" and inputs[0] is self:
             res = self.clip(inputs[1], inputs[2])
 

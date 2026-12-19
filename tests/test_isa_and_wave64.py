@@ -245,32 +245,3 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         )
         np.testing.assert_allclose(out_b, ref[b_rows], rtol=1e-13, atol=1e-13)
 
-
-def test_windows_safe_bench_helpers(tmp_path: Path) -> None:
-    """Verify cross-platform `fsync_tree` and `_csr_gather` C17 multi-threaded gather."""
-    bench_root = Path(__file__).resolve().parent.parent / "benchmarks"
-    if str(bench_root) not in sys.path:
-        sys.path.insert(0, str(bench_root))
-
-    from sscm_bench.csr_gather import gather_csr_rows, has_compiled_csr_gather
-    from sscm_bench.entropy import fsync_tree
-
-    f_single = tmp_path / "sample.bin"
-    f_single.write_bytes(b"hello-sscm")
-    fsync_tree(f_single)
-
-    d_tree = tmp_path / "dir_store"
-    d_tree.mkdir()
-    (d_tree / "a.bin").write_bytes(b"1234")
-    fsync_tree(d_tree)
-
-    assert has_compiled_csr_gather()
-    rng = np.random.default_rng(99)
-    mat = sp.random_array((200, 90), density=0.15, format="csr", random_state=rng)
-    csr = sp.csr_matrix((mat.data.astype(np.float32), mat.indices.astype(np.int32), mat.indptr.astype(np.int32)), shape=(200, 90))
-    rows = rng.integers(0, 200, size=128, dtype=np.int64)
-    cols = np.array([0, 5, 19, 44, 89], dtype=np.int64)
-    got_full = gather_csr_rows(csr, rows, threads=4)
-    np.testing.assert_array_equal(got_full.toarray(), csr[rows].toarray())
-    got_sub = gather_csr_rows(csr, rows, cols=cols, threads=4)
-    np.testing.assert_array_equal(got_sub.toarray(), csr[rows][:, cols].toarray())

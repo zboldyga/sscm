@@ -337,8 +337,13 @@ def test_dataloader_csr_dense_and_token_pack_parity() -> None:
                 raw_vals = exp_sub.data[s0:s1]
                 L = min(len(raw_ids), max_tok) if max_tok is not None else len(raw_ids)
                 assert int(lengths[b]) == L
-                np.testing.assert_array_equal(tok_ids[b, :L], raw_ids[:L])
-                np.testing.assert_allclose(tok_vals[b, :L], raw_vals[:L], rtol=1e-6, atol=1e-6)
+                if L == len(raw_ids):
+                    np.testing.assert_array_equal(tok_ids[b, :L], raw_ids)
+                    np.testing.assert_allclose(tok_vals[b, :L], raw_vals, rtol=1e-6, atol=1e-6)
+                elif L > 0:
+                    top_ord = np.lexsort((raw_ids, -raw_vals))[:L]
+                    np.testing.assert_array_equal(tok_ids[b, :L], raw_ids[top_ord])
+                    np.testing.assert_allclose(tok_vals[b, :L], raw_vals[top_ord], rtol=1e-6, atol=1e-6)
                 if L < W:
                     assert np.all(tok_ids[b, L:] == -1)
                     assert np.all(tok_vals[b, L:] == 0.0)

@@ -21,16 +21,16 @@ SSCM_INLINE void sscm_write_val(void *out, int out_kind, int64_t idx, double v) 
         ((float *)out)[idx] = (float)v;
         break;
     case SSCM_OK_I64:
-        ((int64_t *)out)[idx] = (int64_t)v;
+        ((int64_t *)out)[idx] = (int64_t)sscm_f64_to_u64_mod(v);
         break;
     case SSCM_OK_U64:
-        ((uint64_t *)out)[idx] = (uint64_t)(v >= 0.0 ? v : 0.0);
+        ((uint64_t *)out)[idx] = sscm_f64_to_u64_mod(v);
         break;
     case SSCM_OK_I32:
-        ((int32_t *)out)[idx] = (int32_t)v;
+        ((int32_t *)out)[idx] = (int32_t)(uint32_t)sscm_f64_to_u64_mod(v);
         break;
     case SSCM_OK_U32:
-        ((uint32_t *)out)[idx] = (uint32_t)(v >= 0.0 ? v : 0.0);
+        ((uint32_t *)out)[idx] = (uint32_t)sscm_f64_to_u64_mod(v);
         break;
     case SSCM_OK_BOOL:
         ((uint8_t *)out)[idx] = (uint8_t)(v != 0.0);

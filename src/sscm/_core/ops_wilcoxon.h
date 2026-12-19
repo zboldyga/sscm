@@ -82,7 +82,10 @@ static void sscm_wcx_sort(sscm_wcx_ent *a, sscm_wcx_ent *tmp, size_t n) {
     if (src != a) memcpy(a, src, sizeof(sscm_wcx_ent) * n);
 }
 
+#define SSCM_F64_NAN_KEY (~0ULL)
+
 static inline uint64_t sscm_f64_order_key(double y) {
+    if (isnan(y)) return SSCM_F64_NAN_KEY;
     if (y == 0.0) y = 0.0;
     uint64_t u = 0ULL;
     memcpy(&u, &y, 8u);
@@ -135,9 +138,8 @@ static void sscm_wcx_row_pass(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *sc) 
 
     for (int64_t ro = r0; ro < r1; ro++) {
         int32_t g = ctx->group_id[ro];
-        if (g >= ctx->K) g = -1;
-        /* In `vs_reference`, rows outside `0..K-1` never participate in any `(g, ref)` pair! */
-        if (ctx->ref_group >= 0 && g < 0) continue;
+        /* Rows outside `0..K-1` (`g == -1`) are excluded in both `vs_rest` and `vs_reference`! */
+        if (g < 0 || g >= ctx->K) continue;
 
         int64_t sr = sscm_view_stored_row(St, V, ro);
         sscm_rec R;
@@ -361,6 +363,29 @@ static void sscm_wcx_score_col(sscm_wcx_ctx *ctx, int32_t w, sscm_scratch *sc) {
         sscm_wcx_sort(arr, NULL, nnz);
     }
 
+    size_t nnz_all = nnz;
+    while (nnz > 0u && arr[nnz - 1u].key == SSCM_F64_NAN_KEY) nnz--;
+    if (nnz < nnz_all) {
+        if (ctx->ref_group < 0) {
+            for (int32_t g = 0; g < K; g++) ctx->out_z[(size_t)g * (size_t)G_out + (size_t)col] = NAN;
+            return;
+        }
+        int ref_has_nan = 0;
+        for (size_t u = nnz; u < nnz_all; u++) {
+            if (arr[u].grp == ctx->ref_group) {
+                ref_has_nan = 1;
+                break;
+            }
+        }
+        if (ref_has_nan) {
+            for (int32_t g = 0; g < K; g++) {
+                ctx->out_z[(size_t)g * (size_t)G_out + (size_t)col] =
+                    (g == ctx->ref_group || ctx->grp_n[g] == 0) ? 0.0 : NAN;
+            }
+            return;
+        }
+    }
+
     if (ctx->ref_group < 0) {
         /* One-vs-Rest across all `N = ctx->total_ranked_rows` rows */
         const int64_t N = ctx->total_ranked_rows;
@@ -572,6 +597,14 @@ static void sscm_wcx_score_col(sscm_wcx_ctx *ctx, int32_t w, sscm_scratch *sc) {
             }
             ctx->out_z[(size_t)g * (size_t)G_out + (size_t)col] = z;
         }
+        if (nnz < nnz_all) {
+            for (size_t u = nnz; u < nnz_all; u++) {
+                int32_t g = arr[u].grp;
+                if (g >= 0 && g < K && g != ref && n_r > 0) {
+                    ctx->out_z[(size_t)g * (size_t)G_out + (size_t)col] = NAN;
+                }
+            }
+        }
 
         if (!use_slot) {
             free(U_gr);
@@ -602,16 +635,27 @@ static int sscm_wilcoxon(
 ) {
     const int64_t N_out = V->n_out_rows;
     const int64_t G_out = V->n_out_cols;
-    if (K <= 0) return SSCM_EINVAL;
+    if (K <= 0 || ref_group < -1 || ref_group >= K) return SSCM_EINVAL;
     if (G_out > 0) memset(out_z, 0, sizeof(double) * (size_t)K * (size_t)G_out);
-    if (N_out == 0 || G_out == 0 || St->total_nnz == 0ULL || V->want_mask == 0ULL) return SSCM_OK;
-    if (ref_group >= K) return SSCM_EINVAL;
+    if (N_out == 0 || G_out == 0) return SSCM_OK;
 
     int64_t *grp_n = (int64_t *)calloc((size_t)K, sizeof(int64_t));
     if (!grp_n) return SSCM_ENOMEM;
+    int64_t N_valid = 0;
     for (int64_t ro = 0; ro < N_out; ro++) {
         int32_t g = group_id[ro];
-        if (g >= 0 && g < K) grp_n[g]++;
+        if (g < -1 || g >= K) {
+            free(grp_n);
+            return SSCM_EINVAL;
+        }
+        if (g >= 0) {
+            grp_n[g]++;
+            N_valid++;
+        }
+    }
+    if (N_valid == 0 || St->total_nnz == 0ULL || V->want_mask == 0ULL) {
+        free(grp_n);
+        return SSCM_OK;
     }
 
     int nt = nthreads < 1 ? 1 : (nthreads > SSCM_MAXT ? SSCM_MAXT : nthreads);
@@ -714,7 +758,7 @@ static int sscm_wilcoxon(
 
         memset(blk_cnt, 0, (size_t)n_blocks * (size_t)M_win * sizeof(uint32_t));
         sscm_wcx_ctx ctx = {
-            St, V, group_id, K, ref_group, tie_correct, N_out, grp_n,
+            St, V, group_id, K, ref_group, tie_correct, N_valid, grp_n,
             by_sid, &mono, (int32_t)c0, M_win, win_mask, block_rows, n_blocks,
             blk_cnt, col_off, blk_cur, NULL, n_slots, slot_bufs, slot_caps, 0, out_z, 0
         };

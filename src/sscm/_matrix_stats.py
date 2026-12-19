@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any, Literal
 
 import numpy as np
+import scipy.sparse as sp
 
 from . import _memory
 from ._lib import M
@@ -58,7 +60,9 @@ class SSCMStatsMixin:
         assert not sub_mat._T and sub_mat._multi is None
         if n_groups == 0 or sub_mat._base_rows == 0 or sub_mat._base_cols == 0:
             return np.zeros((n_groups, sub_mat._base_cols), dtype=np.float64)
-        p_z = TransformPipeline(sub_mat._pipe.ops, sub_mat._pipe.r_post, sub_mat._pipe.c_post, None, np.dtype("float64"))
+        p_z = TransformPipeline(
+            sub_mat._pipe.ops, sub_mat._pipe.r_post, sub_mat._pipe.c_post, None, sub_mat._pipe.dtype
+        )._materialize_quantization().with_dtype(np.dtype("float64"))
         if row_scale is not None:
             p_z = p_z.scale_rows(row_scale, np.dtype("float64"))
         cv = p_z.build_core_view(
@@ -127,7 +131,7 @@ class SSCMStatsMixin:
                 if base_ax == 1 and (base._store.tile_rows == 1 or "row_nnz_stored" in base._store.__dict__):
                     cn = base._store.cell_nnz if base._row_idx is None else base._store.cell_nnz[base._row_idx]
                     return cn.astype(np.int64)
-                if base_ax == 0 and base._row_idx is None and base._store.gene_nnz_exact:
+                if base_ax == 0 and base._row_idx is None:
                     return base._store.gene_nnz.astype(np.int64)
             cv = base._core_view()
             nz_only = base._pipe.eval_mode != M.EVAL_RAW
@@ -338,27 +342,45 @@ class SSCMStatsMixin:
         nt = get_num_threads()
         tgt_dt = np.dtype(dtype) if dtype is not None else self._default_sum_dtype()
 
-        # Match NumPy semantics when summing floating values into an explicit integer accumulator (`np.sum(f, dtype=int64)`
-        # truncates each element to `tgt_dt` before summing!)
-        if dtype is not None and tgt_dt.kind in ("i", "u") and self.dtype.kind == "f" and not base.is_identity:
+        def _cast_scalar_int(val: int | np.integer, dt_i: np.dtype):
+            if dt_i == np.dtype("bool"):
+                return np.bool_(bool(val))
+            return np.array(int(val) & 0xFFFFFFFFFFFFFFFF, dtype=np.uint64).astype(dt_i)[()]
+
+        def _cast_arr_out(arr: np.ndarray, dt_o: np.dtype) -> np.ndarray:
+            if arr.dtype == dt_o:
+                return arr
+            if dt_o.kind in ("i", "u") and arr.dtype.kind == "f":
+                return np.trunc(arr).astype(np.int64).astype(dt_o)
+            return arr.astype(dt_o, copy=False)
+
+        # Match NumPy modular integer accumulation whenever summing non-raw values into an integer/unsigned `tgt_dt`
+        # (keeping `(X != 0).sum()` on the fast C11 `M.reduce` path since `bool -> int64` is non-negative `0/1`).
+        if tgt_dt.kind in ("i", "u") and not base.is_raw and not (self.dtype == np.dtype("bool") and tgt_dt == np.dtype("int64")):
             if ax is None:
-                tot_i = tgt_dt.type(0)
+                acc_u64 = np.uint64(0)
                 if not base.has_offset:
                     for r0, r1 in base.chunk_ranges(axis=0):
-                        d = base[r0:r1].tocsr().data.astype(tgt_dt)
-                        tot_i = tgt_dt.type(tot_i + d.sum(dtype=tgt_dt))
+                        d = _cast_arr_out(base[r0:r1].tocsr().data, tgt_dt)
+                        acc_u64 = np.uint64(acc_u64 + d.astype(np.uint64).sum(dtype=np.uint64))
                 else:
                     for r0, r1 in base.chunk_ranges(axis=0):
-                        tot_i = tgt_dt.type(tot_i + np.sum(base[r0:r1].toarray(), dtype=tgt_dt))
-                return self._wrap_axis_result(tot_i, None, (R, C), keepdims, out)
+                        blk_t = _cast_arr_out(base[r0:r1].toarray(), tgt_dt)
+                        acc_u64 = np.uint64(acc_u64 + blk_t.astype(np.uint64).sum(dtype=np.uint64))
+                return self._wrap_axis_result(np.array(acc_u64, dtype=np.uint64).astype(tgt_dt)[()], None, (R, C), keepdims, out)
             base_ax = (1 - ax) if self._T else ax
             acc = np.zeros(bR if base_ax == 1 else bC, dtype=tgt_dt)
             for r0, r1 in base.chunk_ranges(axis=0):
                 if not base.has_offset:
-                    csr_b = base[r0:r1].tocsr().astype(tgt_dt)
-                    s_b = np.asarray(csr_b.sum(axis=base_ax, dtype=tgt_dt)).reshape(-1)
+                    csr_b = base[r0:r1].tocsr()
+                    csr_t = sp.csr_matrix(
+                        (_cast_arr_out(csr_b.data, tgt_dt), csr_b.indices, csr_b.indptr),
+                        shape=csr_b.shape,
+                        copy=False,
+                    )
+                    s_b = np.asarray(csr_t.sum(axis=base_ax, dtype=tgt_dt)).reshape(-1)
                 else:
-                    s_b = np.sum(base[r0:r1].toarray(), axis=base_ax, dtype=tgt_dt)
+                    s_b = np.sum(_cast_arr_out(base[r0:r1].toarray(), tgt_dt), axis=base_ax, dtype=tgt_dt)
                 if base_ax == 1:
                     acc[r0:r1] = s_b
                 else:
@@ -377,12 +399,14 @@ class SSCMStatsMixin:
                     if (base._store.tile_rows > 1 and "row_sum_stored" not in base._store.__dict__)
                     else int(base._store.cell_total.sum(dtype=np.uint64))
                 )
-                return self._wrap_axis_result(tgt_dt.type(tot), None, (R, C), keepdims, out)
+                s_val = _cast_scalar_int(tot, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(tot)
+                return self._wrap_axis_result(s_val, None, (R, C), keepdims, out)
             if base._store.tile_rows == 1 or "row_sum_stored" in base._store.__dict__:
                 ct = base._store.cell_total if base._row_idx is None else base._store.cell_total[base._row_idx]
                 if ax is None:
                     tot = int(ct.sum(dtype=np.uint64))
-                    return self._wrap_axis_result(tgt_dt.type(tot), None, (R, C), keepdims, out)
+                    s_val = _cast_scalar_int(tot, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(tot)
+                    return self._wrap_axis_result(s_val, None, (R, C), keepdims, out)
                 base_ax = (1 - ax) if self._T else ax
                 if base_ax == 1:
                     return self._wrap_axis_result(ct.astype(tgt_dt), ax, (R, C), keepdims, out)
@@ -392,7 +416,8 @@ class SSCMStatsMixin:
             if ax is None:
                 rs = np.zeros(bR, dtype=np.uint64)
                 M.reduce_u64(cv, nthreads=nt, row_sum=rs)
-                val_s = tgt_dt.type(rs.sum(dtype=np.uint64))
+                tot_u = int(rs.sum(dtype=np.uint64))
+                val_s = _cast_scalar_int(tot_u, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(tot_u)
                 return self._wrap_axis_result(val_s, None, (R, C), keepdims, out)
             base_ax = (1 - ax) if self._T else ax
             if base_ax == 1:
@@ -406,7 +431,12 @@ class SSCMStatsMixin:
         # Transformed or offset-bearing float64 accumulation
         if ax is None:
             r_sums = self.sum(axis=1, dtype=np.float64)
-            val_f = tgt_dt.type(r_sums.sum(dtype=np.float64))
+            s_tot_f = float(r_sums.sum(dtype=np.float64))
+            val_f = (
+                _cast_scalar_int(int(round(s_tot_f)), tgt_dt)
+                if tgt_dt.kind in ("b", "i", "u") and math.isfinite(s_tot_f)
+                else tgt_dt.type(s_tot_f)
+            )
             return self._wrap_axis_result(val_f, None, (R, C), keepdims, out)
 
         base_ax = (1 - ax) if self._T else ax
@@ -514,60 +544,100 @@ class SSCMStatsMixin:
         nt = get_num_threads()
 
         if base_ax == 0:
-            # Per-column moments across `bR` rows (`[bC]`)
-            s1 = np.zeros(base._base_cols, dtype=np.float64)
-            s2 = np.zeros(base._base_cols, dtype=np.float64)
-            for sub, _ in base._iter_partitions():
+            # Per-column moments across `bR` rows (`[bC]`) using shift-invariant centered accumulation + Chan merge
+            parts_list = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
+            c_ref: np.ndarray | None = None
+            if len(parts_list) > 1 and any(sub._pipe.offset is not None for sub, _ in parts_list):
+                for sub_p, out_p in parts_list:
+                    if sub_p._pipe.offset is not None:
+                        c_ref = sub_p._pipe.offset.col_sums() / float(len(out_p))
+                        break
+            mean = np.zeros(base._base_cols, dtype=np.float64)
+            ss_centered = np.zeros(base._base_cols, dtype=np.float64)
+            n_acc = 0
+            for sub, out_r in parts_list:
+                nr = len(out_r)
                 cv = sub._core_view(force_f64=True)
-                cs = np.zeros(base._base_cols, dtype=np.float64)
-                css = np.zeros(base._base_cols, dtype=np.float64)
-                M.reduce(cv, nz_only=False, nthreads=nt, col_sum=cs, col_sumsq=css)
+                z_s1 = np.zeros(base._base_cols, dtype=np.float64)
+                z_s2 = np.zeros(base._base_cols, dtype=np.float64)
+                M.reduce(cv, nz_only=False, nthreads=nt, col_sum=z_s1, col_sumsq=z_s2)
+                z_mean = z_s1 / float(nr)
+                part_ss = np.maximum(z_s2 - z_s1 * z_mean, 0.0)
                 if sub._pipe.offset is not None:
                     off = sub._pipe.offset
-                    cs += off.col_sums()
-                    z_only = self._from_parts(
-                        sub._store,
-                        TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64")),
-                        row_idx=sub._row_idx,
-                        col_idx=sub._col_idx,
+                    part_mean = (
+                        z_mean + off.shifted_col_means(c_ref)
+                        if c_ref is not None
+                        else (z_s1 + off.col_sums()) / float(nr)
                     )
-                    o2, cross = off.col_sumsq_and_cross(
-                        z_only._layer1_rmatmul,
-                        lambda gid, B, rs, _z=z_only: self._layer1_group_col_sums(_z, gid, B, rs),
-                    )
-                    css += o2 + 2.0 * cross
-                s1 += cs
-                s2 += css
-        else:
-            # Per-row moments across `bC` columns (`[bR]`)
-            s1 = np.zeros(base._base_rows, dtype=np.float64)
-            s2 = np.zeros(base._base_rows, dtype=np.float64)
-            for sub, out_r in base._iter_partitions():
-                cv = sub._core_view(force_f64=True)
-                rs = np.zeros(len(out_r), dtype=np.float64)
-                rss = np.zeros(len(out_r), dtype=np.float64)
-                M.reduce(cv, nz_only=False, nthreads=nt, row_sum=rs, row_sumsq=rss)
-                if sub._pipe.offset is not None:
-                    off = sub._pipe.offset
-                    rs += off.row_sums()
-                    z_only = self._from_parts(
-                        sub._store,
-                        TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64")),
-                        row_idx=sub._row_idx,
-                        col_idx=sub._col_idx,
-                    )
-                    o2, cross = off.row_sumsq_and_cross(z_only._layer1_matmul)
-                    rss += o2 + 2.0 * cross
-                s1[out_r] = rs
-                s2[out_r] = rss
+                    if nr > 1:
+                        p_z = (
+                            TransformPipeline(
+                                sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype
+                            )
+                            ._materialize_quantization(max_value=int(sub._store.max_value))
+                            .with_dtype(np.dtype("float64"), max_value=int(sub._store.max_value))
+                        )
+                        z_only = self._from_parts(sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx)
+                        do2, cross_c = off.centered_col_ss_and_cross(
+                            z_only._layer1_rmatmul,
+                            lambda gid, B, rs, _z=z_only: self._layer1_group_col_sums(_z, gid, B, rs),
+                            z_s1,
+                        )
+                        part_ss = np.maximum(part_ss + do2 + 2.0 * cross_c, 0.0)
+                else:
+                    part_mean = (z_mean - c_ref) if c_ref is not None else z_mean
 
-        mean = s1 / denom_n
+                if n_acc == 0:
+                    mean = part_mean
+                    ss_centered = part_ss
+                    n_acc = nr
+                else:
+                    n_new = n_acc + nr
+                    delta = part_mean - mean
+                    mean = mean + delta * (float(nr) / float(n_new))
+                    ss_centered = ss_centered + part_ss + (delta * delta) * (float(n_acc) * float(nr) / float(n_new))
+                    n_acc = n_new
+            if c_ref is not None and n_acc > 0:
+                mean = mean + c_ref
+        else:
+            # Per-row moments across `bC` columns (`[bR]`) using shift-invariant centered accumulation
+            mean = np.zeros(base._base_rows, dtype=np.float64)
+            ss_centered = np.zeros(base._base_rows, dtype=np.float64)
+            bC_f = float(base._base_cols)
+            for sub, out_r in base._iter_partitions():
+                nr = len(out_r)
+                if nr == 0:
+                    continue
+                cv = sub._core_view(force_f64=True)
+                z_rs = np.zeros(nr, dtype=np.float64)
+                z_rss = np.zeros(nr, dtype=np.float64)
+                M.reduce(cv, nz_only=False, nthreads=nt, row_sum=z_rs, row_sumsq=z_rss)
+                z_rmean = z_rs / bC_f
+                part_rss = np.maximum(z_rss - z_rs * z_rmean, 0.0)
+                if sub._pipe.offset is not None:
+                    off = sub._pipe.offset
+                    part_rmean = (z_rs + off.row_sums()) / bC_f
+                    if base._base_cols > 1:
+                        p_z = (
+                            TransformPipeline(
+                                sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype
+                            )
+                            ._materialize_quantization()
+                            .with_dtype(np.dtype("float64"))
+                        )
+                        z_only = self._from_parts(sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx)
+                        do2_r, cross_r = off.centered_row_ss_and_cross(z_only._layer1_matmul, z_rs)
+                        part_rss = np.maximum(part_rss + do2_r + 2.0 * cross_r, 0.0)
+                else:
+                    part_rmean = z_rmean
+                mean[out_r] = part_rmean
+                ss_centered[out_r] = part_rss
+
         dof = denom_n - float(correction)
         if dof <= 0.0:
             var = np.full(out_len, np.nan, dtype=np.float64)
         else:
-            # Numerically stable `sum((y - mean)^2) = s2 - s1 * mean`
-            ss_centered = np.maximum(s2 - s1 * mean, 0.0)
             var = ss_centered / dof
         return mean, var
 
@@ -582,15 +652,77 @@ class SSCMStatsMixin:
         R, C = self.shape
         tgt_dt = np.dtype(dtype) if dtype is not None else np.dtype("float64")
         if axis is None:
+            if self._T:
+                val_t = self.T.var(axis=None, dtype=tgt_dt, ddof=ddof, keepdims=False)
+                return self._wrap_axis_result(tgt_dt.type(val_t), None, (R, C), keepdims, out)
             n_tot = R * C
             dof = n_tot - float(ddof)
             if n_tot == 0 or dof <= 0:
                 return self._wrap_axis_result(tgt_dt.type(np.nan), None, (R, C), keepdims, out)
             m_row, v_row = self.mean_var(axis=1, correction=0)
-            s1 = m_row.sum() * C
-            s2 = (v_row + m_row * m_row).sum() * C
-            mean_all = s1 / n_tot
-            val = tgt_dt.type(max(s2 - s1 * mean_all, 0.0) / dof)
+            if self.has_offset:
+                # Separate `Z` and `O` row means relative to a common reference shift `c_ref` so `+1e9` shifts
+                # suffer zero cancellation across single-pipeline, `GroupOffset`, `CompositeOffset`, and `vstack`!
+                from ._transforms import CompositeOffset, GroupOffset, LowRankOffset, _center_2pass
+
+                def _term_shifted_rmean(term, nr_t: int, t_ref: float) -> np.ndarray:
+                    if isinstance(term, LowRankOffset):
+                        c_c = term.is_constant_across_rows()
+                        if c_c is not None:
+                            return np.full(nr_t, float((c_c - t_ref).mean()), dtype=np.float64)
+                        if term.rank == 0:
+                            return np.full(nr_t, -t_ref, dtype=np.float64)
+                        v_bar = term.v.mean(axis=0)
+                        u_m = term.u.mean(axis=0)
+                        u_c = _center_2pass(term.u, axis=0)
+                        u_bar = u_m + (term.u - u_m[None, :] - u_c).mean(axis=0)
+                        return (u_c @ v_bar) + (float(u_bar @ v_bar) - t_ref)
+                    assert isinstance(term, GroupOffset)
+                    if term.n_groups == 0:
+                        return np.full(nr_t, -t_ref, dtype=np.float64)
+                    val_g = term.group_id >= 0
+                    tab_rm = (term.table - t_ref).mean(axis=1)
+                    if term.row_scale is None:
+                        return np.where(val_g, tab_rm[np.maximum(term.group_id, 0)], -t_ref)
+                    rs_f = np.asarray(term.row_scale, dtype=np.float64)
+                    return np.where(
+                        val_g,
+                        rs_f * tab_rm[np.maximum(term.group_id, 0)] + (rs_f - 1.0) * t_ref,
+                        -t_ref,
+                    )
+
+                parts_v = [(sub, out_r) for sub, out_r in self._iter_partitions() if len(out_r) > 0]
+                c_ref_s = 0.0
+                for sub_p, out_p in parts_v:
+                    if sub_p._pipe.offset is not None:
+                        c_ref_s = float(sub_p._pipe.offset.col_sums().sum()) / float(len(out_p) * C)
+                        break
+                nt = get_num_threads()
+                shifted_mr = np.zeros(R, dtype=np.float64)
+                for sub_p, out_p in parts_v:
+                    nr_p = len(out_p)
+                    cv_p = sub_p._core_view(force_f64=True)
+                    z_rs_p = np.zeros(nr_p, dtype=np.float64)
+                    M.reduce(cv_p, nz_only=False, nthreads=nt, row_sum=z_rs_p)
+                    z_rm_p = z_rs_p / float(C)
+                    off_p = sub_p._pipe.offset
+                    if off_p is None:
+                        o_rm_p = np.full(nr_p, -c_ref_s, dtype=np.float64)
+                    elif isinstance(off_p, CompositeOffset):
+                        k_dom = int(np.argmax([abs(float(t.col_sums().sum())) for t in off_p.terms]))
+                        o_rm_p = np.zeros(nr_p, dtype=np.float64)
+                        for idx_t, t_sub in enumerate(off_p.terms):
+                            o_rm_p = o_rm_p + _term_shifted_rmean(t_sub, nr_p, c_ref_s if idx_t == k_dom else 0.0)
+                    else:
+                        o_rm_p = _term_shifted_rmean(off_p, nr_p, c_ref_s)
+                    shifted_mr[out_p] = z_rm_p + o_rm_p
+                d_mr = _center_2pass(shifted_mr, axis=0)
+                ss_between = float((d_mr * d_mr).sum() * C)
+            else:
+                mean_all = float(m_row.mean())
+                ss_between = float(((m_row - mean_all) ** 2).sum() * C)
+            ss_all = float(v_row.sum() * C) + ss_between
+            val = tgt_dt.type(max(ss_all, 0.0) / dof)
             return self._wrap_axis_result(val, None, (R, C), keepdims, out)
         _, v = self.mean_var(axis=axis, correction=ddof)
         return self._wrap_axis_result(v.astype(tgt_dt, copy=False), axis, (R, C), keepdims, out)
@@ -797,8 +929,12 @@ class SSCMStatsMixin:
                 else None
             )
             if off_cur is not None and clip_arr is None and not want_nnz and (c_const is not None or not want_sumsq):
-                p_z = TransformPipeline(
-                    self._pipe.ops, self._pipe.r_post, self._pipe.c_post, None, np.dtype("float64")
+                p_z = (
+                    TransformPipeline(
+                        self._pipe.ops, self._pipe.r_post, self._pipe.c_post, None, self._pipe.dtype
+                    )
+                    ._materialize_quantization()
+                    .with_dtype(np.dtype("float64"))
                 )
                 cv = p_z.build_core_view(
                     self._store.core, R, C, self._row_idx, self._col_idx, force_f64=True
@@ -903,6 +1039,76 @@ class SSCMStatsMixin:
             nan_m = np.full((K, C), np.nan, dtype=np.float64)
             return nan_m, nan_m.copy(), counts
 
+        if self._T:
+            return self.copy().group_mean_var(c_arr, K, correction=correction)
+
+        if self.has_offset:
+            if self._multi is not None:
+                mean = np.full((K, C), np.nan, dtype=np.float64)
+                var = np.full((K, C), np.nan, dtype=np.float64)
+                for g in range(K):
+                    if counts[g] > 0:
+                        rows_g = np.flatnonzero(c_arr == g)
+                        mean[g], var[g] = self[rows_g].mean_var(axis=0, correction=correction)
+                return mean, var, counts
+
+            off_cur = self._pipe.offset
+            assert off_cur is not None
+            mv_s = int(self._store.max_value)
+            p_z = (
+                TransformPipeline(
+                    self._pipe.ops, self._pipe.r_post, self._pipe.c_post, None, self._pipe.dtype
+                )
+                ._materialize_quantization(max_value=mv_s)
+                .with_dtype(np.dtype("float64"), max_value=mv_s)
+            )
+            z_only = self._from_parts(self._store, p_z, row_idx=self._row_idx, col_idx=self._col_idx)
+            c_const = off_cur.is_constant_across_rows() if hasattr(off_cur, "is_constant_across_rows") else None
+            if c_const is not None:
+                # Exact shift-invariance: `Var_g(Z + c) == Var_g(Z)` and `Mean_g(Z + c) == Mean_g(Z) + c`!
+                z_mean, z_var, _ = z_only.group_mean_var(c_arr, K, correction=correction)
+                c_row = np.asarray(c_const, dtype=np.float64)[None, :]
+                mean = np.where(counts[:, None] > 0, z_mean + c_row, np.nan)
+                return mean, z_var, counts
+
+            # Exact shift-invariant per-group decomposition without materializing any dense `N x C` blocks:
+            # 1 parallel C11 pass for `z_only` group moments + analytical `centered_col_ss_and_cross` per group `g`!
+            red_z = z_only.group_reduce(c_arr, K, sum=True, sumsq=True)
+            z_s1 = red_z["sum"]
+            z_s2 = red_z["sumsq"]
+            mean = np.full((K, C), np.nan, dtype=np.float64)
+            var = np.full((K, C), np.nan, dtype=np.float64)
+            from ._transforms import CompositeOffset, GroupOffset
+
+            for g in range(K):
+                ng = int(counts[g])
+                if ng == 0:
+                    continue
+                rows_g = np.flatnonzero(c_arr == g)
+                off_g = (
+                    off_cur.slice(rows_g, None, trusted=True)
+                    if isinstance(off_cur, GroupOffset | CompositeOffset)
+                    else off_cur.slice(rows_g, None)
+                )
+                ng_f = float(ng)
+                z_mg = z_s1[g] / ng_f
+                mean[g] = z_mg + off_g.col_sums() / ng_f
+                dof_g = ng_f - float(correction)
+                if dof_g <= 0.0:
+                    continue
+                if ng == 1:
+                    var[g] = 0.0
+                    continue
+                ss_g = np.maximum(z_s2[g] - z_s1[g] * z_mg, 0.0)
+                z_g = z_only[rows_g]
+                do2_g, cross_g = off_g.centered_col_ss_and_cross(
+                    z_g._layer1_rmatmul,
+                    lambda gid, B, rs, _zg=z_g: self._layer1_group_col_sums(_zg, gid, B, rs),
+                    z_s1[g],
+                )
+                var[g] = np.maximum(ss_g + do2_g + 2.0 * cross_g, 0.0) / dof_g
+            return mean, var, counts
+
         red = self.group_reduce(c_arr, K, sum=True, sumsq=True)
         s1 = red["sum"]
         s2 = red["sumsq"]
@@ -938,98 +1144,135 @@ class SSCMStatsMixin:
             raise ValueError("wilcoxon requires an un-transposed SSCMMatrix (rows = observations)")
         R, C = self.shape
         K = int(n_groups)
+        if K < 0:
+            raise ValueError(f"n_groups must be >= 0, got {K}")
+        ref_i = int(ref_group)
+        if ref_i < -1 or (K > 0 and ref_i >= K) or (K == 0 and ref_i >= 0):
+            raise ValueError(f"ref_group must be -1 or in [0, {K}), got {ref_group}")
         gid = np.ascontiguousarray(group_id, dtype=np.int32)
         if gid.ndim != 1 or len(gid) != R:
             raise ValueError(f"group_id must be 1D of length {R}, got {gid.shape}")
+        if R > 0 and (int(gid.min()) < -1 or int(gid.max()) >= K):
+            raise ValueError(f"group_id entries must be in [-1, {K}), got [{int(gid.min())}, {int(gid.max())}]")
         out_z = np.zeros((K, C), dtype=np.float64)
         if R == 0 or C == 0 or K == 0:
             return out_z
 
         force_f64 = rank_dtype == "float64"
-        # Check if single-pipeline AND either no offset or a constant-across-rows column offset
-        # (note: under `rank_dtype="view"` with `float32`, adding a nonzero column offset before `float32` rounding
-        # can alter `float32` tie boundaries, so only skip the offset when `force_f64` or `self.dtype == float64`!)
+        # Check if single-pipeline AND either no offset or a finite constant-across-rows column offset
+        # (note: non-finite column offsets `+NaN` / `±Inf` turn columns into `NaN` / all-tied `±Inf`, and under
+        # `rank_dtype="view"` with `float32`, adding a nonzero column offset before `float32` rounding can alter ties).
+        c_const_w = (
+            self._pipe.offset.is_constant_across_rows()
+            if (self._multi is None and isinstance(self._pipe.offset, LowRankOffset))
+            else None
+        )
         can_direct_c = self._multi is None and (
             not self.has_offset
             or (
                 (force_f64 or self.dtype == np.dtype("float64"))
-                and isinstance(self._pipe.offset, LowRankOffset)
-                and self._pipe.offset.is_constant_across_rows() is not None
+                and c_const_w is not None
+                and bool(np.all(np.isfinite(c_const_w)))
             )
         )
         if can_direct_c:
-            view_dt = np.dtype("float64") if force_f64 else self.dtype
-            z_pipe = TransformPipeline(self._pipe.ops, self._pipe.r_post, self._pipe.c_post, None, view_dt)
+            mv_w = int(self._store.max_value)
+            z_pipe = TransformPipeline(
+                self._pipe.ops, self._pipe.r_post, self._pipe.c_post, None, self._pipe.dtype
+            )._materialize_quantization(max_value=mv_w)
+            if force_f64:
+                z_pipe = z_pipe.with_dtype(np.dtype("float64"), max_value=mv_w)
             cv = z_pipe.build_core_view(self._store.core, R, C, self._row_idx, self._col_idx, force_f64=force_f64)
-            M.wilcoxon(cv, gid, K, int(ref_group), bool(tie_correct), get_num_threads(), out_z)
+            M.wilcoxon(cv, gid, K, ref_i, bool(tie_correct), get_num_threads(), out_z)
             return out_z
 
-        # Fallback when row-varying offsets (`GroupOffset`) or multi-formula pipelines alter cross-row ranks:
+        # Fallback when row-varying / non-finite offsets or multi-formula pipelines alter cross-row ranks:
         # evaluate exact Mann-Whitney U z-scores in bounded column chunks without full dense allocation!
-        if int(gid.min(initial=0)) < -1 or int(gid.max(initial=0)) >= K:
-            raise ValueError(f"group_id entries must be in [-1, {K}), got [{int(gid.min())}, {int(gid.max())}]")
-        n_tot = R
-        if n_tot < 2:
+        pos_mask = gid >= 0
+        gid_v = gid[pos_mask]
+        n_tot = int(len(gid_v))
+        if n_tot == 0:
             return out_z
 
         eval_mat = self.astype(np.float64) if force_f64 else self
         col_step = max(1, min(256, _memory.chunk_bytes(64 << 20) // max(R * 8 * 2, 1)))
         from scipy.stats import rankdata
 
-        pos_mask = gid >= 0
-        grp_counts = np.bincount(gid[pos_mask], minlength=K)[:K].astype(np.float64)
+        grp_counts = np.bincount(gid_v, minlength=K)[:K].astype(np.float64)
         for c0 in range(0, C, col_step):
             c1 = min(c0 + col_step, C)
-            blk = eval_mat[:, c0:c1].toarray().astype(np.float64, copy=False)
-            if ref_group < 0:
-                ranks = rankdata(blk, axis=0, method="average")
-                tie_term = np.zeros(c1 - c0, dtype=np.float64)
+            blk_all = eval_mat[:, c0:c1].toarray().astype(np.float64, copy=False)
+            blk = blk_all[pos_mask]
+            if ref_i < 0:
+                nan_cols = np.isnan(blk).any(axis=0)
+                if np.all(nan_cols):
+                    out_z[:, c0:c1] = np.nan
+                    continue
+                ok_cols = np.flatnonzero(~nan_cols)
+                blk_ok = blk[:, ok_cols]
+                w_ok = len(ok_cols)
+                ranks = rankdata(blk_ok, axis=0, method="average")
+                tie_term = np.zeros(w_ok, dtype=np.float64)
                 if tie_correct:
-                    s_blk = np.sort(blk, axis=0)
-                    for j in range(c1 - c0):
+                    s_blk = np.sort(blk_ok, axis=0)
+                    for j in range(w_ok):
                         _, cnts = np.unique(s_blk[:, j], return_counts=True)
                         ties = cnts[cnts > 1].astype(np.float64)
                         if len(ties) > 0:
                             tie_term[j] = np.sum(ties**3 - ties)
                 N_f = float(n_tot)
                 denom_tie = N_f * (N_f - 1.0)
+                z_sub = np.zeros((K, w_ok), dtype=np.float64)
                 for k in range(K):
                     n1 = grp_counts[k]
                     n2 = N_f - n1
                     if n1 == 0.0 or n2 == 0.0:
                         continue
-                    r_sum = ranks[gid == k].sum(axis=0)
+                    r_sum = ranks[gid_v == k].sum(axis=0)
                     u1 = r_sum - n1 * (n1 + 1.0) * 0.5
                     mu = 0.5 * n1 * n2
                     var_u = (n1 * n2 / 12.0) * ((N_f + 1.0) - (tie_term / denom_tie if denom_tie > 0 else 0.0))
-                    out_z[k, c0:c1] = np.where(var_u > 0.0, (u1 - mu) / np.sqrt(np.maximum(var_u, 1e-300)), 0.0)
+                    z_sub[k] = np.where(var_u > 0.0, (u1 - mu) / np.sqrt(np.maximum(var_u, 1e-300)), 0.0)
+                out_z[:, c0:c1][:, ok_cols] = z_sub
+                if np.any(nan_cols):
+                    out_z[:, c0:c1][:, nan_cols] = np.nan
             else:
-                ref_mask = gid == ref_group
+                ref_mask = gid_v == ref_i
                 n2 = float(np.count_nonzero(ref_mask))
-                if n2 == 0.0:
-                    continue
-                for k in range(K):
-                    if k == ref_group or grp_counts[k] == 0.0:
-                        continue
-                    pair_mask = (gid == k) | ref_mask
-                    sub_b = blk[pair_mask]
-                    sub_is_k = gid[pair_mask] == k
-                    n1 = grp_counts[k]
-                    N_p = n1 + n2
-                    ranks = rankdata(sub_b, axis=0, method="average")
-                    tie_term = np.zeros(c1 - c0, dtype=np.float64)
-                    if tie_correct:
-                        s_sub = np.sort(sub_b, axis=0)
-                        for j in range(c1 - c0):
-                            _, cnts = np.unique(s_sub[:, j], return_counts=True)
-                            ties = cnts[cnts > 1].astype(np.float64)
-                            if len(ties) > 0:
-                                tie_term[j] = np.sum(ties**3 - ties)
-                    r_sum = ranks[sub_is_k].sum(axis=0)
-                    u1 = r_sum - n1 * (n1 + 1.0) * 0.5
-                    mu = 0.5 * n1 * n2
-                    var_u = (n1 * n2 / 12.0) * ((N_p + 1.0) - tie_term / (N_p * (N_p - 1.0)))
-                    out_z[k, c0:c1] = np.where(var_u > 0.0, (u1 - mu) / np.sqrt(np.maximum(var_u, 1e-300)), 0.0)
+                if n2 > 0.0:
+                    w_blk = c1 - c0
+                    z_sub = np.zeros((K, w_blk), dtype=np.float64)
+                    for k in range(K):
+                        if k == ref_i or grp_counts[k] == 0.0:
+                            continue
+                        pair_mask = (gid_v == k) | ref_mask
+                        sub_b = blk[pair_mask]
+                        nan_pair = np.isnan(sub_b).any(axis=0)
+                        if np.all(nan_pair):
+                            z_sub[k] = np.nan
+                            continue
+                        ok_p = np.flatnonzero(~nan_pair)
+                        sub_ok = sub_b[:, ok_p]
+                        sub_is_k = gid_v[pair_mask] == k
+                        n1 = grp_counts[k]
+                        N_p = n1 + n2
+                        ranks = rankdata(sub_ok, axis=0, method="average")
+                        tie_term = np.zeros(len(ok_p), dtype=np.float64)
+                        if tie_correct:
+                            s_sub = np.sort(sub_ok, axis=0)
+                            for j in range(len(ok_p)):
+                                _, cnts = np.unique(s_sub[:, j], return_counts=True)
+                                ties = cnts[cnts > 1].astype(np.float64)
+                                if len(ties) > 0:
+                                    tie_term[j] = np.sum(ties**3 - ties)
+                        r_sum = ranks[sub_is_k].sum(axis=0)
+                        u1 = r_sum - n1 * (n1 + 1.0) * 0.5
+                        mu = 0.5 * n1 * n2
+                        var_u = (n1 * n2 / 12.0) * ((N_p + 1.0) - tie_term / (N_p * (N_p - 1.0)))
+                        z_sub[k, ok_p] = np.where(var_u > 0.0, (u1 - mu) / np.sqrt(np.maximum(var_u, 1e-300)), 0.0)
+                        if np.any(nan_pair):
+                            z_sub[k, nan_pair] = np.nan
+                    out_z[:, c0:c1] = z_sub
         return out_z
 
     def scan_raw(self: Any, col_mask: np.ndarray | None = None) -> dict[str, np.ndarray]:

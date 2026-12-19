@@ -1494,7 +1494,7 @@ static int sscm_cmp_i32_asc_spgemm(const void *pa, const void *pb) {
 
 static inline void sscm_sort_spa_cols(int32_t *cols, int32_t *tmp, int32_t n, int32_t max_col_excl) {
     if (n <= 1) return;
-    if (n <= 48 || !tmp) {
+    if (n <= 48) {
         for (int32_t i = 1; i < n; i++) {
             int32_t key = cols[i];
             int32_t j = i - 1;
@@ -1504,6 +1504,10 @@ static inline void sscm_sort_spa_cols(int32_t *cols, int32_t *tmp, int32_t n, in
             }
             cols[j + 1] = key;
         }
+        return;
+    }
+    if (!tmp) {
+        qsort(cols, (size_t)n, sizeof(int32_t), sscm_cmp_i32_asc_spgemm);
         return;
     }
     if (max_col_excl <= 65536) {
@@ -1526,6 +1530,35 @@ static inline void sscm_sort_spa_cols(int32_t *cols, int32_t *tmp, int32_t n, in
             uint32_t u = (uint32_t)tmp[i];
             cols[c1[(u >> 8) & 0xFFu]++] = (int32_t)u;
         }
+        return;
+    }
+    if (max_col_excl <= 16777216) {
+        uint32_t c0[256] = {0}, c1[256] = {0}, c2[256] = {0};
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t u = (uint32_t)cols[i];
+            c0[u & 0xFFu]++;
+            c1[(u >> 8) & 0xFFu]++;
+            c2[(u >> 16) & 0xFFu]++;
+        }
+        uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+        for (int b = 0; b < 256; b++) {
+            uint32_t t0 = c0[b]; c0[b] = p0; p0 += t0;
+            uint32_t t1 = c1[b]; c1[b] = p1; p1 += t1;
+            uint32_t t2 = c2[b]; c2[b] = p2; p2 += t2;
+        }
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t u = (uint32_t)cols[i];
+            tmp[c0[u & 0xFFu]++] = (int32_t)u;
+        }
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t u = (uint32_t)tmp[i];
+            cols[c1[(u >> 8) & 0xFFu]++] = (int32_t)u;
+        }
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t u = (uint32_t)cols[i];
+            tmp[c2[(u >> 16) & 0xFFu]++] = (int32_t)u;
+        }
+        memcpy(cols, tmp, sizeof(int32_t) * (size_t)n);
         return;
     }
     qsort(cols, (size_t)n, sizeof(int32_t), sscm_cmp_i32_asc_spgemm);
@@ -1775,7 +1808,7 @@ static void sscm_spgemm_carve_spa(
     *acc = (double *)p; p += b_acc;
     *mark = (uint32_t *)p; p += b_mrk;
     *nz_cols = (int32_t *)p; p += b_col;
-    *nz_tmp = (K > 48 && K <= 65536) ? (int32_t *)p : NULL;
+    *nz_tmp = (K > 48) ? (int32_t *)p : NULL;
     memset(*mark, 0, sizeof(uint32_t) * (size_t)K);
 }
 
@@ -1784,7 +1817,7 @@ static size_t sscm_spgemm_spa_extra_bytes(int32_t K) {
     size_t b_acc = (((size_t)K * sizeof(double)) + 63u) & ~(size_t)63u;
     size_t b_mrk = (((size_t)K * sizeof(uint32_t)) + 63u) & ~(size_t)63u;
     size_t b_col = (((size_t)K * sizeof(int32_t)) + 63u) & ~(size_t)63u;
-    size_t b_tmp = (K > 48 && K <= 65536) ? b_col : 0u;
+    size_t b_tmp = (K > 48) ? b_col : 0u;
     return b_acc + b_mrk + b_col + b_tmp;
 }
 
@@ -2591,25 +2624,25 @@ static void sscm_moran_lag_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 
     if (ctx->is_f32) {
         const float *S = (const float *)ctx->slab;
-        float *SSCM_RESTRICT lag = (float *)sc->extra;
+        double *SSCM_RESTRICT lag = (double *)sc->extra;
         for (int64_t i = r0; i < r1; i++) {
             int64_t p0 = ctx->w_indptr[i], p1 = ctx->w_indptr[i + 1];
             if (p0 >= p1) continue;
             const float *SSCM_RESTRICT zi = S + (size_t)i * (size_t)B;
             int64_t p = p0;
             {
-                float w0 = (float)ctx->w_data[p];
+                double w0 = ctx->w_data[p];
                 const float *SSCM_RESTRICT z0 = S + (size_t)ctx->w_indices[p] * (size_t)B;
-                for (int32_t c = 0; c < B; c++) lag[c] = w0 * z0[c];
+                for (int32_t c = 0; c < B; c++) lag[c] = w0 * (double)z0[c];
                 p++;
             }
             for (; p < p1; p++) {
-                float wij = (float)ctx->w_data[p];
+                double wij = ctx->w_data[p];
                 const float *SSCM_RESTRICT zj = S + (size_t)ctx->w_indices[p] * (size_t)B;
-                for (int32_t c = 0; c < B; c++) lag[c] += wij * zj[c];
+                for (int32_t c = 0; c < B; c++) lag[c] += wij * (double)zj[c];
             }
             for (int32_t c = 0; c < B; c++) {
-                lnum[c] += (double)zi[c] * (double)lag[c];
+                lnum[c] += (double)zi[c] * lag[c];
             }
             if ((i & 255) == 0 && sscm_job_stop_often(sc)) return;
         }
@@ -2719,7 +2752,7 @@ static int sscm_csr_morans_slab(
         rc = sscm_parallel_for(n_blocks, nt, sscm_moran_center_item, &ctx, NULL);
     }
     if (rc == SSCM_OK && used_nnz > 0) {
-        size_t lag_bytes = (((size_t)B_cols * (is_f32 ? sizeof(float) : sizeof(double))) + 63u) & ~(size_t)63u;
+        size_t lag_bytes = (((size_t)B_cols * sizeof(double)) + 63u) & ~(size_t)63u;
         sscm_scratch_spec spec = {0u, lag_bytes};
         rc = sscm_parallel_for(n_blocks, nt, sscm_moran_lag_item, &ctx, &spec);
     }

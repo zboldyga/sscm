@@ -33,6 +33,7 @@ from .._transforms import (
     LowRankOffset,
     OffsetTerm,
     TransformPipeline,
+    _pipe_guarantees_strictly_nonzero,
     vt_for_dtype,
 )
 from ._backend import (
@@ -63,11 +64,13 @@ def _build_col_mapping(
     G: int,
     n_tile_cols: int,
     col_idx_h: np.ndarray | None,
+    *,
+    src_of_stored_dev: Any = None,
 ) -> _ColMapping:
     if col_idx_h is None:
         return _ColMapping(
             ncol=G,
-            colmap=backend.asarray(src_of_stored_h, dtype=np.int32),
+            colmap=(src_of_stored_dev if src_of_stored_dev is not None else backend.asarray(src_of_stored_h, dtype=np.int32)),
             tile_col_keep=None,
             dup_ptr=None,
             dup_cols=None,
@@ -151,6 +154,9 @@ def _choose_warps_and_split(nslot: int, est_nnz_per_cell: float) -> tuple[int, i
     return nw, split
 
 
+_TRIVIAL_PIPE_CACHE: dict[tuple[int, int, int, bool], tuple[Any, Any]] = {}
+
+
 def _prepare_pipe_struct(
     backend: CupyBackend | EmuBackend,
     pipe: TransformPipeline,
@@ -164,14 +170,47 @@ def _prepare_pipe_struct(
 
     Returns `(pipe_dev_buf, keepalive_list, nz_only)`.
     """
-    vt = M.VT_F64 if (force_f64_vt or pipe.offset is not None) else vt_for_dtype(pipe.dtype)
-    is_raw = len(pipe.ops) == 0 and pipe.r_post is None and pipe.c_post is None and vt not in (M.VT_BOOL, M.VT_F32)
-    if is_raw:
+    vt = vt_for_dtype(pipe.dtype)
+    if (force_f64_vt or pipe.offset is not None) and vt == M.VT_F32:
+        vt = M.VT_F64
+    is_no_ops = len(pipe.ops) == 0 and pipe.r_post is None and pipe.c_post is None
+    if is_no_ops and vt not in (M.VT_BOOL, M.VT_F32):
         return None, [], False
 
     has_colmul = any(op.code == OP_COLMUL for op in pipe.ops)
     eval_mode = M.EVAL_INLINE if has_colmul else M.EVAL_LUT16
     per_slot = row_sel_h is not None
+
+    if is_no_ops:
+        ck = (id(backend), int(getattr(backend, "device_id", -1)), int(vt), bool(per_slot))
+        cached = _TRIVIAL_PIPE_CACHE.get(ck)
+        if cached is not None and cached[0] is backend:
+            p_dev = cached[1]
+            return p_dev, [p_dev], False
+        raw_triv = pack_gpu_pipe_bytes(
+            op_codes=[],
+            op_args=[],
+            op_args2=[],
+            op_vec_ptrs=[],
+            op_vec_code_ptrs=[],
+            op_vec_kinds=[],
+            op_vec_row_offs=[],
+            op_vec_row_idxs=[],
+            r_post_ptr=0,
+            r_post_code_ptr=0,
+            r_post_kind=0,
+            r_post_row_off=0,
+            r_post_row_idx=0,
+            c_post_ptr=0,
+            eval_mode=eval_mode,
+            vt=vt,
+            per_slot_row=per_slot,
+        )
+        p_dev = backend.asarray(raw_triv, dtype=np.uint8)
+        if len(_TRIVIAL_PIPE_CACHE) >= 32:
+            _TRIVIAL_PIPE_CACHE.clear()
+        _TRIVIAL_PIPE_CACHE[ck] = (backend, p_dev)
+        return p_dev, [p_dev], False
 
     keepalive: list[Any] = []
     op_codes: list[int] = []
@@ -286,7 +325,7 @@ def _prepare_pipe_struct(
     )
     pipe_dev = backend.asarray(raw_struct, dtype=np.uint8)
     keepalive.append(pipe_dev)
-    nz_only = any(op.code in (OP_GT, OP_COLMUL, OP_ROWMUL) for op in pipe.ops) or pipe.r_post is not None or pipe.c_post is not None
+    nz_only = not _pipe_guarantees_strictly_nonzero(pipe)
     return pipe_dev, keepalive, nz_only
 
 
@@ -736,8 +775,20 @@ class DeviceSSCMMatrix:
         ncol = C_full if col_sel is None else len(col_sel)
 
         tgt_dt = np.dtype(self.dtype if dtype is None else dtype)
-        use_f64 = tgt_dt == np.dtype("float64")
+        use_f64 = tgt_dt == np.dtype("float64") or (tgt_dt.kind in ("i", "u") and tgt_dt.itemsize >= 4)
         kern_dt = np.float64 if use_f64 else np.float32
+
+        def _cast_dev(arr: Any) -> Any:
+            if tgt_dt == kern_dt:
+                return arr
+            if tgt_dt == np.dtype("uint64"):
+                xp_loc = self.backend.xp
+                neg_u = xp_loc.minimum(arr, 0).astype(np.int64).astype(np.uint64)
+                pos_u = xp_loc.maximum(arr, 0).astype(np.uint64)
+                return xp_loc.where(arr < 0, neg_u, pos_u)
+            if tgt_dt.kind == "u":
+                return arr.astype(np.int64).astype(tgt_dt)
+            return arr.astype(tgt_dt)
 
         with self.backend.stream_context(stream):
             out = self.backend.zeros((nslot, ncol), dtype=kern_dt)
@@ -757,7 +808,7 @@ class DeviceSSCMMatrix:
                     )
                     pos_d = self.backend.asarray(out_pos, dtype=np.int64)
                     out[pos_d] = part_dense
-                return out if tgt_dt == kern_dt else out.astype(tgt_dt)
+                return _cast_dev(out)
 
             # Single-pipeline fast path
             base = self._cpu
@@ -778,7 +829,7 @@ class DeviceSSCMMatrix:
                 base,
                 col_sel,
                 pipe_row_sel,
-                force_f64_vt=use_f64 and base.dtype == np.dtype("float64"),
+                force_f64_vt=tgt_dt == np.dtype("float64") and base.dtype == np.dtype("float64"),
             )
             est_nnz = ds.mean_nnz * (ncol / max(ds.n_cols, 1))
             nw, split = _choose_warps_and_split(nslot, est_nnz)
@@ -825,7 +876,7 @@ class DeviceSSCMMatrix:
                 err_val = int(self.backend.to_numpy(err_d)[0])
                 raise_if_kernel_error(err_val)
 
-            return out if tgt_dt == kern_dt else out.astype(tgt_dt)
+            return _cast_dev(out)
 
     def read_csr(
         self,
@@ -852,8 +903,20 @@ class DeviceSSCMMatrix:
         ncol = C_full if col_sel is None else len(col_sel)
 
         tgt_dt = np.dtype(self.dtype if dtype is None else dtype)
-        use_f64 = tgt_dt == np.dtype("float64")
+        use_f64 = tgt_dt == np.dtype("float64") or (tgt_dt.kind in ("i", "u") and tgt_dt.itemsize >= 4)
         kern_dt = np.float64 if use_f64 else np.float32
+
+        def _cast_dev(arr: Any) -> Any:
+            if tgt_dt == kern_dt:
+                return arr
+            if tgt_dt == np.dtype("uint64"):
+                xp_loc = self.backend.xp
+                neg_u = xp_loc.minimum(arr, 0).astype(np.int64).astype(np.uint64)
+                pos_u = xp_loc.maximum(arr, 0).astype(np.uint64)
+                return xp_loc.where(arr < 0, neg_u, pos_u)
+            if tgt_dt.kind == "u":
+                return arr.astype(np.int64).astype(tgt_dt)
+            return arr.astype(tgt_dt)
         xp = self.backend.xp
 
         with self.backend.stream_context(stream):
@@ -896,10 +959,11 @@ class DeviceSSCMMatrix:
                 base,
                 col_sel,
                 pipe_row_sel,
-                force_f64_vt=use_f64 and base.dtype == np.dtype("float64"),
+                force_f64_vt=tgt_dt == np.dtype("float64") and base.dtype == np.dtype("float64"),
             )
 
-            full_unfiltered = base._col_idx is None and col_sel is None and not any(op.code == OP_GT for op in pipe_for_cols.ops)
+            full_unfiltered = base._col_idx is None and col_sel is None and not nz_only
+            _ = pipe_for_cols
 
             if full_unfiltered:
                 # Exact O(1) per-cell nnz via multi-CTA GPU prefix sum (`xp.cumsum` — zero `grid=(1,)` bottleneck!)
@@ -1021,7 +1085,7 @@ class DeviceSSCMMatrix:
             if err_d is not None:
                 raise_if_kernel_error(int(self.backend.to_numpy(err_d)[0]))
 
-            val_cast = out_val if tgt_dt == kern_dt else out_val.astype(tgt_dt)
+            val_cast = _cast_dev(out_val)
             if sort_indices and tot_nnz > 0:
                 if self.backend.is_gpu:
                     import cupyx.scipy.sparse as cpx_sp
@@ -1113,12 +1177,35 @@ class DeviceSSCMMatrix:
             tok_vals = self.backend.empty((nslot, width), dtype=np.float32)
             lengths = self.backend.empty(nslot, dtype=np.int32)
 
-            _, pipe_d, keepalive, _ = self._get_or_build_col_pipe(
+            _, pipe_d, keepalive, nz_only_tok = self._get_or_build_col_pipe(
                 base,
                 None,
                 pipe_row_sel,
                 force_f64_vt=False,
             )
+            if nz_only_tok:
+                ip_c, idx_c, dat_c = self.read_csr(rows=rows, sort_indices=True, stream=stream, check_errors=check_errors)
+                ip_h = self.backend.to_numpy(ip_c)
+                idx_h = self.backend.to_numpy(idx_c).astype(np.int32, copy=False)
+                dat_h = self.backend.to_numpy(dat_c).astype(np.float32, copy=False)
+                raw_l = ip_h[1:] - ip_h[:-1]
+                eff_w = max(1, int(raw_l.max(initial=0))) if max_tokens is None else max(0, int(max_tokens))
+                if eff_w == 0:
+                    return (
+                        self.backend.empty((nslot, 0), dtype=np.int32),
+                        self.backend.empty((nslot, 0), dtype=np.float32),
+                        self.backend.zeros(nslot, dtype=np.int32),
+                    )
+                t_ids_h = np.full((nslot, eff_w), -1, dtype=np.int32)
+                t_vals_h = np.zeros((nslot, eff_w), dtype=np.float32)
+                lens_h = np.minimum(raw_l, eff_w).astype(np.int32)
+                for bi in range(nslot):
+                    L = int(lens_h[bi])
+                    if L > 0:
+                        s0 = int(ip_h[bi])
+                        t_ids_h[bi, :L] = idx_h[s0 : s0 + L]
+                        t_vals_h[bi, :L] = dat_h[s0 : s0 + L]
+                return self.backend.asarray(t_ids_h), self.backend.asarray(t_vals_h), self.backend.asarray(lens_h)
             nw, split = _choose_warps_and_split(nslot, ds.mean_nnz)
             self.backend.launch(
                 f"sscm_tok_{nw}w_f32",
@@ -1209,7 +1296,11 @@ class DeviceSSCMMatrix:
         rows_d = None if sub._row_idx is None else self.backend.asarray(sub._row_idx, dtype=np.int32)
         pipe_row_sel = None if sub._row_idx is None else np.arange(nr, dtype=np.int64)
         cmap = ds.col_mapping(sub._col_idx)
-        z_pipe = TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64"))
+        z_pipe = (
+            TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype)
+            ._materialize_quantization(max_value=int(sub._store.max_value))
+            .with_dtype(np.dtype("float64"), max_value=int(sub._store.max_value))
+        )
         pipe_d, keepalive, nz_only = _prepare_pipe_struct(
             self.backend, z_pipe, ds.src_of_stored_h, cmap, pipe_row_sel, force_f64_vt=True
         )
@@ -1269,7 +1360,11 @@ class DeviceSSCMMatrix:
         rows_d = None if sub._row_idx is None else self.backend.asarray(sub._row_idx, dtype=np.int32)
         pipe_row_sel = None if sub._row_idx is None else np.arange(nr, dtype=np.int64)
         cmap = ds.col_mapping(sub._col_idx)
-        z_pipe = TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype(dt))
+        z_pipe = (
+            TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype)
+            ._materialize_quantization(max_value=int(sub._store.max_value))
+            .with_dtype(np.dtype(dt), max_value=int(sub._store.max_value))
+        )
         pipe_d, keepalive, _ = _prepare_pipe_struct(
             self.backend, z_pipe, ds.src_of_stored_h, cmap, pipe_row_sel, force_f64_vt=use_f64
         )
@@ -1323,7 +1418,11 @@ class DeviceSSCMMatrix:
         rows_d = None if sub._row_idx is None else self.backend.asarray(sub._row_idx, dtype=np.int32)
         pipe_row_sel = None if sub._row_idx is None else np.arange(nr, dtype=np.int64)
         cmap = ds.col_mapping(sub._col_idx)
-        z_pipe = TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, np.dtype("float64"))
+        z_pipe = (
+            TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype)
+            ._materialize_quantization(max_value=int(sub._store.max_value))
+            .with_dtype(np.dtype("float64"), max_value=int(sub._store.max_value))
+        )
         pipe_d, keepalive, _ = _prepare_pipe_struct(
             self.backend, z_pipe, ds.src_of_stored_h, cmap, pipe_row_sel, force_f64_vt=True
         )
@@ -1589,7 +1688,9 @@ def decode_packed_batch(
     Used by `sscm.torch.SSCMDataLoader(residence='stream')` for zero-host-decode pinned-memory H2D streaming!
     """
     with backend.stream_context(stream):
-        cmap = _build_col_mapping(backend, src_of_stored_h, tile_col_cuts_h, G, n_tile_cols, cols_h)
+        cmap = _build_col_mapping(
+            backend, src_of_stored_h, tile_col_cuts_h, G, n_tile_cols, cols_h, src_of_stored_dev=src_of_stored
+        )
         pipe_cols = pipe if cols_h is None else pipe.slice_pipeline(None, cols_h)
         tgt_dt = np.dtype(pipe_cols.dtype if dtype is None else dtype)
         use_f64 = tgt_dt == np.dtype("float64")

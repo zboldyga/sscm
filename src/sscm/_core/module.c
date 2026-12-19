@@ -4432,7 +4432,8 @@ static PyObject *py_to_csr(PyObject *Py_UNUSED(self), PyObject *args) {
 static PyObject *py_pack_csr_tokens(PyObject *Py_UNUSED(self), PyObject *args) {
     long long B_ll = 0, width_ll = 0;
     PyObject *o_ip = NULL, *o_idx = NULL, *o_dat = NULL, *o_tids = NULL, *o_tvals = NULL, *o_tlens = NULL;
-    if (!PyArg_ParseTuple(args, "LLOOOOOO", &B_ll, &width_ll, &o_ip, &o_idx, &o_dat, &o_tids, &o_tvals, &o_tlens)) {
+    int rank_top = 1;
+    if (!PyArg_ParseTuple(args, "LLOOOOOO|p", &B_ll, &width_ll, &o_ip, &o_idx, &o_dat, &o_tids, &o_tvals, &o_tlens, &rank_top)) {
         return NULL;
     }
     if (B_ll < 0 || width_ll < 0) {
@@ -4442,6 +4443,7 @@ static PyObject *py_pack_csr_tokens(PyObject *Py_UNUSED(self), PyObject *args) {
     size_t B = (size_t)B_ll, W = (size_t)width_ll;
     Py_buffer b_ip, b_idx, b_dat, b_tids, b_tvals, b_tlens;
     int h_ip = 0, h_idx = 0, h_dat = 0, h_tids = 0, h_tvals = 0, h_tlens = 0;
+    int rc = SSCM_OK;
 
     if (sscm_get_opt_ro_buf(o_ip, &b_ip, &h_ip, (B + 1u) * 8u, "indptr") != 0) goto done;
     int64_t nnz = ((const int64_t *)b_ip.buf)[B];
@@ -4458,10 +4460,11 @@ static PyObject *py_pack_csr_tokens(PyObject *Py_UNUSED(self), PyObject *args) {
     }
 
     SSCM_BEGIN_NOGIL(ts);
-    sscm_pack_csr_tokens((int64_t)B, (int64_t)W, (const int64_t *)b_ip.buf,
-                         (const int32_t *)b_idx.buf, (const float *)b_dat.buf,
-                         (int32_t *)b_tids.buf, (float *)b_tvals.buf, (int32_t *)b_tlens.buf);
+    rc = sscm_pack_csr_tokens((int64_t)B, (int64_t)W, (const int64_t *)b_ip.buf,
+                              (const int32_t *)b_idx.buf, (const float *)b_dat.buf, rank_top,
+                              (int32_t *)b_tids.buf, (float *)b_tvals.buf, (int32_t *)b_tlens.buf);
     SSCM_END_NOGIL(ts);
+    if (rc != SSCM_OK) (void)sscm_raise_rc(rc, "pack_csr_tokens");
 
 done:
     sscm_rel_buf(&b_ip, h_ip);
@@ -4971,6 +4974,8 @@ static int sscm_mod_exec(PyObject *m) {
     MCONST("OP_CEIL", SSCM_OP_CEIL);
     MCONST("OP_RINT", SSCM_OP_RINT);
     MCONST("OP_TRUNC", SSCM_OP_TRUNC);
+    MCONST("OP_BOOL", SSCM_OP_BOOL);
+    MCONST("OP_INT_CAST", SSCM_OP_INT_CAST);
 
     MCONST("EVAL_RAW", SSCM_EVAL_RAW);
     MCONST("EVAL_LUT16", SSCM_EVAL_LUT16);

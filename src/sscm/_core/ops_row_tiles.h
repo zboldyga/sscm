@@ -3486,8 +3486,7 @@ static void sscm_wcx_row_pass_tr(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *s
 
     for (int64_t ro = r0; ro < r1; ro++) {
         int32_t g = ctx->group_id[ro];
-        if (g >= ctx->K) g = -1;
-        if (ctx->ref_group >= 0 && g < 0) continue;
+        if (g < 0 || g >= ctx->K) continue;
 
         int64_t sr = sscm_view_stored_row(St, V, ro);
         if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init(&lut, V, ro);
@@ -3496,8 +3495,7 @@ static void sscm_wcx_row_pass_tr(sscm_wcx_ctx *ctx, int64_t blk, sscm_scratch *s
         int share = 0;
         for (int64_t nxt = ro + 1; nxt < r1; nxt++) {
             int32_t ng = ctx->group_id[nxt];
-            if (ng >= ctx->K) ng = -1;
-            if (ctx->ref_group >= 0 && ng < 0) continue;
+            if (ng < 0 || ng >= ctx->K) continue;
             share = ((sscm_view_stored_row(St, V, nxt) >> tr_shift) == (sr >> tr_shift));
             break;
         }

@@ -34,6 +34,7 @@ import scipy.sparse as sp
 import zarr
 
 import sscm
+from sscm._io import read_elem, write_elem
 from sscm._lib import M
 from sscm._transforms import DictVec
 
@@ -112,17 +113,17 @@ def test_disk_equals_ram_zero_c_heap_inflation_across_geometries(tmp_path: Path)
     h5_p = tmp_path / "wide52k.h5ad"
     zarr_p = tmp_path / "wide52k.zarr"
     with h5py.File(h5_p, "w") as f:
-        sscm.write_elem(f, "X", sscm.SSCMMatrix(st_tr16, dtype=np.int32))
+        write_elem(f, "X", sscm.SSCMMatrix(st_tr16, dtype=np.int32))
     with h5py.File(h5_p, "r") as f:
         disk_bytes_h5 = int(f["X"]["data"].nbytes + f["X"]["aux"].nbytes)
-        st_h5 = sscm.read_elem(f["X"]).store
+        st_h5 = read_elem(f["X"]).store
     mb_h5 = st_h5.memory_breakdown()
     assert mb_h5["c_heap_bytes"] == 0
     assert mb_h5["total_bytes"] == disk_bytes_h5
 
     zg = zarr.open_group(str(zarr_p), mode="w")
-    sscm.write_elem(zg, "X", sscm.SSCMMatrix(st_tr1, dtype=np.int32))
-    st_z = sscm.read_elem(zarr.open_group(str(zarr_p), mode="r")["X"]).store
+    write_elem(zg, "X", sscm.SSCMMatrix(st_tr1, dtype=np.int32))
+    st_z = read_elem(zarr.open_group(str(zarr_p), mode="r")["X"]).store
     mb_z = st_z.memory_breakdown()
     assert mb_z["c_heap_bytes"] == 0
     assert mb_z["total_bytes"] == st_tr1.nbytes
@@ -263,13 +264,13 @@ def test_streaming_ingest_convert_h5ad_memory_guardrails_and_5way_sha256(tmp_pat
     h5_den_dst = tmp_path / "dst_den.h5ad"
     ad.AnnData(X=csr_id).write_h5ad(h5_csr_src)
     ad.AnnData(X=dense_id).write_h5ad(h5_den_src)
-    sscm.convert_h5ad(h5_csr_src, h5_csr_dst, chunk_rows=80, RG=128, band=64)
-    sscm.convert_h5ad(h5_den_src, h5_den_dst, chunk_rows=80, RG=128, band=64)
+    sscm.write(h5_csr_dst, h5_csr_src, chunk_rows=80, RG=128, band=64)
+    sscm.write(h5_den_dst, h5_den_src, chunk_rows=80, RG=128, band=64)
 
     with h5py.File(h5_csr_dst, "r") as f4:
-        st_4 = sscm.read_elem(f4["X"]).store
+        st_4 = read_elem(f4["X"]).store
     with h5py.File(h5_den_dst, "r") as f5:
-        st_5 = sscm.read_elem(f5["X"]).store
+        st_5 = read_elem(f5["X"]).store
 
     ref_sha = _sha256_pair(st_1)
     for idx_s, st_other in ((2, st_2), (3, st_3), (4, st_4), (5, st_5)):
@@ -311,7 +312,7 @@ def test_streaming_ingest_convert_h5ad_memory_guardrails_and_5way_sha256(tmp_pat
     gc.collect()
     tracemalloc.start()
     try:
-        sscm.convert_h5ad(big_h5_src, big_h5_dst, chunk_rows=1_000)
+        sscm.write(big_h5_dst, big_h5_src, chunk_rows=1_000)
         _, peak_py_conv = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()

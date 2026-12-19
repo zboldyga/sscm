@@ -20,7 +20,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from typing import Literal
 
-__all__ = ["SSCMMemoryError", "available_memory", "chunk_bytes", "decode_limit", "get_decode_limit", "set_decode_limit"]
+__all__ = [
+    "SSCMMemoryError",
+    "available_memory",
+    "chunk_bytes",
+    "decode_limit",
+    "get_decode_limit",
+    "pool_arena_bytes",
+    "set_decode_limit",
+]
 
 _MIN_AUTO_CHECK = 64 << 20
 
@@ -320,3 +328,11 @@ def check(nbytes: int, what: Callable[[], str], advice: str = DECODE_ADVICE) -> 
         return
     msg = f"{what()} needs about {_fmt(nbytes)}, whereas {_fmt(cap)} {source}.{_caller()} {advice} {_OFF}"
     raise SSCMMemoryError(msg)
+
+
+def pool_arena_bytes() -> int:
+    """Return total byte capacity currently held by C11 worker and spare arenas."""
+    from ._lib import M
+
+    fn = getattr(M, "pool_arena_bytes", None)
+    return int(fn()) if fn is not None else 0
