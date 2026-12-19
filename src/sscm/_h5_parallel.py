@@ -33,7 +33,7 @@ import warnings
 import zlib
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from itertools import batched, pairwise, product
+from itertools import pairwise, product
 from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 
 import numpy as np
@@ -428,7 +428,11 @@ def _coalesce_adjacent_chunks(metas: Sequence[Any]) -> list[_Extent]:
 
 def _split_extents_for_workers(extents: Sequence[_Extent], n_workers: int, n_chunks: int) -> list[_Extent]:
     step = max(1, math.ceil(n_chunks / max(1, n_workers)))
-    return [_Extent.from_members(sub) for extent in extents for sub in batched(extent.members, step)]
+    return [
+        _Extent.from_members(extent.members[i : i + step])
+        for extent in extents
+        for i in range(0, len(extent.members), step)
+    ]
 
 
 def _assert_expected_chunks(

@@ -15,6 +15,7 @@ import scipy.sparse as sp
 
 import sscm
 from sscm import _h5_parallel as h5p
+from sscm._io import read_elem, read_rows, write_elem
 
 
 @pytest.fixture
@@ -180,25 +181,25 @@ def test_sscm_h5ad_full_and_selective_read_rows_use_parallel_handles(tmp_path: P
 
     h5_path = tmp_path / "mat.h5ad"
     with h5py.File(h5_path, "w") as f:
-        sscm.write_elem(f, "X", mat)
+        write_elem(f, "X", mat)
 
     # Full `read_elem` engages `_do_parallel_read_into`
     full_calls = _spy(monkeypatch, "_do_parallel_read_into")
     with h5py.File(h5_path, "r") as f:
-        loaded = sscm.read_elem(f["X"])
+        loaded = read_elem(f["X"])
     assert len(full_calls) >= 1
     np.testing.assert_array_equal(loaded.toarray(), X.toarray())
 
     # Contiguous `read_rows(slice)` engages `_Handles` + `_read_pieces_into_view`
     slice_calls = _spy(monkeypatch, "_read_pieces_into_view")
-    sub_slice = sscm.read_rows(h5_path, slice(50, 210))
+    sub_slice = read_rows(h5_path, slice(50, 210))
     assert len(slice_calls) == 1
     np.testing.assert_array_equal(sub_slice.toarray(), X[50:210].toarray())
 
     # Scattered `read_rows(idx)` engages `_Handles` + `_read_exact`
     exact_calls = _spy(monkeypatch, "_read_exact")
     idx = np.array([500, 3, 250, 3, 19], dtype=np.int64)
-    sub_idx = sscm.read_rows(h5_path, idx)
+    sub_idx = read_rows(h5_path, idx)
     assert len(exact_calls) >= 1
     np.testing.assert_array_equal(sub_idx.toarray(), X[idx].toarray())
 

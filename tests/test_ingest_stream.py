@@ -616,11 +616,11 @@ def test_sha256_identity_across_full_chunks_stream_and_convert_h5ad(tmp_path, ti
 
     for cr in (113, 1024):
         dst_h5 = tmp_path / f"dst_csr_{tile_rows}_{cr}.h5ad"
-        sscm.convert_h5ad(src_csr_h5, dst_h5, chunk_rows=cr, tile_rows=tile_rows, validate=True)
+        sscm.write(dst_h5, src_csr_h5, chunk_rows=cr, tile_rows=tile_rows, validate=True)
         with h5py.File(dst_h5, "r") as f:
             assert hashlib.sha256(f["X/data"][:].tobytes()).hexdigest() == sha_data
             assert hashlib.sha256(f["X/aux"][:].tobytes()).hexdigest() == sha_aux
-            X_loaded = sscm.read_elem(f["X"], verify_checksum=True)
+            X_loaded = sscm._io.read_elem(f["X"], verify_checksum=True)
         np.testing.assert_array_equal(X_loaded.toarray(), dense)
 
     # Convert from dense .h5ad (`chunk_rows=113`)
@@ -628,7 +628,7 @@ def test_sha256_identity_across_full_chunks_stream_and_convert_h5ad(tmp_path, ti
     dst_dense_h5 = tmp_path / f"dst_dense_{tile_rows}.h5ad"
     with h5py.File(src_dense_h5, "w") as f:
         f.create_dataset("X", data=dense)
-    sscm.convert_h5ad(src_dense_h5, dst_dense_h5, chunk_rows=113, tile_rows=tile_rows, validate=True)
+    sscm.write(dst_dense_h5, src_dense_h5, chunk_rows=113, tile_rows=tile_rows, validate=True)
     with h5py.File(dst_dense_h5, "r") as f:
         assert hashlib.sha256(f["X/data"][:].tobytes()).hexdigest() == sha_data
         assert hashlib.sha256(f["X/aux"][:].tobytes()).hexdigest() == sha_aux
@@ -659,7 +659,7 @@ def test_convert_h5ad_parallel_pread_fast_path_and_selective_rows(tmp_path, monk
         xg.create_dataset("indices", data=csr.indices)
         xg.create_dataset("indptr", data=csr.indptr)
 
-    sscm.convert_h5ad(src_h5, dst_h5, chunk_rows=128)
+    sscm.write(dst_h5, src_h5, chunk_rows=128)
 
     pread_calls: list[int] = []
     orig_pieces = h5p._read_pieces_into_view
@@ -672,13 +672,13 @@ def test_convert_h5ad_parallel_pread_fast_path_and_selective_rows(tmp_path, monk
     sscm._io._H5_READ_CACHE.clear()
     with h5py.File(dst_h5, "r") as f:
         assert f["X/data"].chunks is not None
-        X1 = sscm.read_elem(f["X"])
-        X2 = sscm.read_elem(f["X"])
+        X1 = sscm._io.read_elem(f["X"])
+        X2 = sscm._io.read_elem(f["X"])
         assert X1.store is X2.store  # weakref cache hit via h5o.get_info(ds.id).addr!
     assert len(pread_calls) >= 1
     np.testing.assert_array_equal(X1.toarray(), csr.toarray())
 
-    sub = sscm.read_rows(dst_h5, np.array([999, 0, 513, 128, 513], dtype=np.int64))
+    sub = sscm._io.read_rows(dst_h5, np.array([999, 0, 513, 128, 513], dtype=np.int64))
     np.testing.assert_array_equal(sub.toarray(), csr[[999, 0, 513, 128, 513]].toarray())
 
 
@@ -730,7 +730,7 @@ def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> No
         "import resource, sys, tracemalloc, h5py, sscm\n"
         "tracemalloc.start()\n"
         "rss0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
-        "sscm.convert_h5ad(sys.argv[1], sys.argv[2], chunk_rows=1024, overwrite=True)\n"
+        "sscm.write(sys.argv[2], sys.argv[1], chunk_rows=1024, overwrite=True)\n"
         "_, py_peak = tracemalloc.get_traced_memory()\n"
         "rss1 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "scale = 1 if sys.platform == 'darwin' else 1024\n"

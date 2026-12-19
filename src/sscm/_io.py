@@ -77,6 +77,12 @@ def _get_store_uid(store: Store) -> str:
     return uid
 
 
+def clear_read_cache() -> None:
+    """Clear session-scoped HDF5 and Zarr shared-`Store` deduplication read caches."""
+    _H5_READ_CACHE.clear()
+    _ZARR_READ_CACHE.clear()
+
+
 # ---------------------------------------------------------------------------
 # Low-level HDF5 & Zarr Dataset Read/Write Primitives
 # ---------------------------------------------------------------------------
@@ -1306,13 +1312,16 @@ def read_elem(grp: Any, *, verify_checksum: bool = True) -> SSCMMatrix:
     transposed = bool(grp.attrs.get("transposed", False))
     dt = np.dtype(str(grp.attrs.get("dtype", "uint32")))
 
+    mv_st = int(st.max_value)
     if "pipeline" not in grp:
-        return SSCMMatrix._from_parts(st, TransformPipeline(dtype=dt), transposed=transposed)
+        return SSCMMatrix._from_parts(
+            st, TransformPipeline(dtype=dt)._materialize_quantization(max_value=mv_st), transposed=transposed
+        )
 
     p_grp = grp["pipeline"]
     n_pipes = int(p_grp.attrs.get("n_pipes", 1))
     if n_pipes == 1:
-        pipe = _read_single_pipeline(p_grp)
+        pipe = _read_single_pipeline(p_grp)._materialize_quantization(max_value=mv_st)
         return SSCMMatrix._from_parts(st, pipe, transposed=transposed)
 
     por = _read_array(p_grp, "pipe_of_row").astype(np.int32, copy=False)
@@ -1322,7 +1331,7 @@ def read_elem(grp: Any, *, verify_checksum: bool = True) -> SSCMMatrix:
     local_row = np.empty(len(por), dtype=np.int64)
     for pid in range(n_pipes):
         sub_p = p_grp[f"pipe_{pid}"]
-        pipes.append(_read_single_pipeline(sub_p))
+        pipes.append(_read_single_pipeline(sub_p)._materialize_quantization(max_value=mv_st))
         fr = _read_array(sub_p, "formula_rows").astype(np.int64, copy=False)
         fr.setflags(write=False)
         local_row[fr] = np.arange(len(fr), dtype=np.int64)
@@ -1412,6 +1421,33 @@ def _parse_aux_for_selective_rows(aux_bytes: bytes | np.ndarray) -> dict[str, An
     }
 
 
+_READ_ROWS_AUX_CACHE: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+_READ_ROWS_AUX_LOCK = threading.Lock()
+
+
+def _aux_cache_key(src_grp: Any, is_zarr: bool, a_len: int) -> tuple[str, str, int, int] | None:
+    try:
+        if is_zarr:
+            src_dir = _resolve_local_zarr_node_dir(src_grp)
+            if src_dir is None:
+                return None
+            aux_dir = src_dir / "aux"
+            meta_f = aux_dir / "zarr.json" if (aux_dir / "zarr.json").is_file() else (aux_dir / ".zarray")
+            c0 = aux_dir / "c" / "0" if (aux_dir / "c" / "0").is_file() else (aux_dir / "0")
+            mt = int(meta_f.stat().st_mtime_ns) ^ (int(c0.stat().st_mtime_ns) if c0.is_file() else 0)
+            return ("zarr", str(aux_dir.resolve()), mt, int(a_len))
+        h5_fn = getattr(getattr(src_grp, "file", None), "filename", None)
+        if not h5_fn:
+            return None
+        hp = Path(os.fsdecode(h5_fn))
+        if not hp.is_file():
+            return None
+        st = hp.stat()
+        return ("h5", f"{hp.resolve()}::{getattr(src_grp, 'name', '')}", int(st.st_mtime_ns) ^ int(st.st_size), int(a_len))
+    except Exception:
+        return None
+
+
 def read_rows(
     source: str | os.PathLike[str] | Any,
     rows: slice | np.ndarray | Sequence[int] | Sequence[bool],
@@ -1453,10 +1489,26 @@ def read_rows(
     ds_aux = src_grp["aux"]
     ds_data = src_grp["data"]
     a_len = int(ds_aux.shape[0])
-    aux_arr = np.empty(a_len, dtype=np.uint8)
-    if a_len > 0 and not (is_zarr and _read_zarr_u8_slice_into(ds_aux, 0, a_len, aux_arr, min_parallel_bytes=_PREAD_MIN_BYTES)):
-        aux_arr[:] = np.asarray(ds_aux[:], dtype=np.uint8)
-    meta = _parse_aux_for_selective_rows(aux_arr)
+    ck_aux = _aux_cache_key(src_grp, is_zarr, a_len)
+    meta: dict[str, Any] | None = None
+    if ck_aux is not None:
+        with _READ_ROWS_AUX_LOCK:
+            meta = _READ_ROWS_AUX_CACHE.get(ck_aux)
+    if meta is None:
+        aux_arr = np.empty(a_len, dtype=np.uint8)
+        if a_len > 0 and not (
+            is_zarr and _read_zarr_u8_slice_into(ds_aux, 0, a_len, aux_arr, min_parallel_bytes=_PREAD_MIN_BYTES)
+        ):
+            aux_arr[:] = np.asarray(ds_aux[:], dtype=np.uint8)
+        meta = _parse_aux_for_selective_rows(aux_arr)
+        if ck_aux is not None:
+            for v in meta.values():
+                if isinstance(v, np.ndarray):
+                    v.setflags(write=False)
+            with _READ_ROWS_AUX_LOCK:
+                if len(_READ_ROWS_AUX_CACHE) >= 4:
+                    _READ_ROWS_AUX_CACHE.pop(next(iter(_READ_ROWS_AUX_CACHE)))
+                _READ_ROWS_AUX_CACHE[ck_aux] = meta
 
     N = meta["N"]
     G = meta["G"]
@@ -1829,6 +1881,7 @@ def read_rows(
         total_nnz = int(dst_cnnz.sum(dtype=np.uint64))
 
         # Assemble payload bytes for `st_idx` by coalescing sorted unique non-empty row spans!
+        st_strictly_inc = M_out <= 1 or bool(np.all(st_idx[1:] > st_idx[:-1]))
         payload = np.empty(out_payload_bytes, dtype=np.uint8)
         if out_payload_bytes > 0 and total_nnz > 0:
             dst_off = np.empty(M_out + 1, dtype=np.uint64)
@@ -1837,7 +1890,12 @@ def read_rows(
 
             nonempty = np.flatnonzero(row_len > 0)
             ne_st = st_idx[nonempty]
-            u_st, inv = np.unique(ne_st, return_inverse=True)
+            ne_strictly_inc = st_strictly_inc or len(ne_st) <= 1 or bool(np.all(ne_st[1:] > ne_st[:-1]))
+            if ne_strictly_inc:
+                u_st = ne_st
+                inv = None
+            else:
+                u_st, inv = np.unique(ne_st, return_inverse=True)
             u_s = rbo[u_st]
             u_e = rbo[u_st + 1]
 
@@ -1868,21 +1926,35 @@ def read_rows(
             else:
                 span_buffers = [np.asarray(ds_data[slo:shi], dtype=np.uint8) for slo, shi in row_byte_spans]
 
-            # Map each unique stored row `ui` to `(span_idx, offset_in_span, length)` and scatter into `payload`
-            u_buf_slice: list[memoryview] = [memoryview(b"")] * len(u_st)
-            for si, (blo, _, ulo, uhi) in enumerate(spans):
-                bmv = memoryview(span_buffers[si])
-                for ui in range(ulo, uhi):
-                    rel_s = int(u_s[ui]) - blo
-                    rel_e = int(u_e[ui]) - blo
-                    u_buf_slice[ui] = bmv[rel_s:rel_e]
-
             pmv = memoryview(payload)
-            for k_pos, out_i in enumerate(nonempty):
-                ui = int(inv[k_pos])
-                d0 = int(dst_off[out_i])
-                d1 = int(dst_off[out_i + 1])
-                pmv[d0:d1] = u_buf_slice[ui]
+            if ne_strictly_inc:
+                # Contiguous sub-run slice copy (e.g. 8 memcpy slices per 32k-row block window instead of 32k loops!)
+                for si, (blo, _, ulo, uhi) in enumerate(spans):
+                    bmv = memoryview(span_buffers[si])
+                    sub_brks = np.flatnonzero(u_s[ulo + 1 : uhi] != u_e[ulo : uhi - 1]) + 1
+                    r_starts = (0, *(int(b) for b in sub_brks))
+                    r_ends = (*(int(b) for b in sub_brks), uhi - ulo)
+                    for a_rel, b_rel in zip(r_starts, r_ends, strict=True):
+                        u0 = ulo + a_rel
+                        u1 = ulo + b_rel - 1
+                        d0 = int(dst_off[int(nonempty[u0])])
+                        d1 = int(dst_off[int(nonempty[u1]) + 1])
+                        pmv[d0:d1] = bmv[int(u_s[u0]) - blo : int(u_e[u1]) - blo]
+            else:
+                assert inv is not None
+                u_buf_slice: list[memoryview] = [memoryview(b"")] * len(u_st)
+                for si, (blo, _, ulo, uhi) in enumerate(spans):
+                    bmv = memoryview(span_buffers[si])
+                    for ui in range(ulo, uhi):
+                        rel_s = int(u_s[ui]) - blo
+                        rel_e = int(u_e[ui]) - blo
+                        u_buf_slice[ui] = bmv[rel_s:rel_e]
+
+                for k_pos, out_i in enumerate(nonempty):
+                    ui = int(inv[k_pos])
+                    d0 = int(dst_off[out_i])
+                    d1 = int(dst_off[out_i + 1])
+                    pmv[d0:d1] = u_buf_slice[ui]
 
         # Build Layout & framed Store for the selected `M_out` rows
         if G == 0:
@@ -1892,7 +1964,7 @@ def read_rows(
             dst_gnnz_st = np.zeros(G, dtype=np.uint64)
             exact = True
         else:
-            max_mult = int(np.bincount(st_idx).max()) if len(np.unique(st_idx)) != M_out else 1
+            max_mult = 1 if st_strictly_inc else (int(np.bincount(st_idx).max()) if len(np.unique(st_idx)) != M_out else 1)
             dst_gnnz_st = np.minimum(meta["gnnz_st"] * np.uint64(max_mult), np.uint64(M_out))
             exact = False
         row_sel_obj = r_norm
@@ -1941,14 +2013,17 @@ def read_rows(
         )
         sub_store = Store(framed_data, aux_out, verify_checksum=False)
 
+    mv_sub = int(sub_store.max_value)
     dt = np.dtype(str(grp.attrs.get("dtype", "uint32")))
     if "pipeline" not in grp:
-        return SSCMMatrix._from_parts(sub_store, TransformPipeline(dtype=dt))
+        return SSCMMatrix._from_parts(sub_store, TransformPipeline(dtype=dt)._materialize_quantization(max_value=mv_sub))
 
     p_grp = grp["pipeline"]
     n_pipes = int(p_grp.attrs.get("n_pipes", 1))
     if n_pipes == 1:
-        pipe = _read_single_pipeline(p_grp, row_sel=row_sel_obj, max_gap_bytes=max_gap_bytes)
+        pipe = _read_single_pipeline(p_grp, row_sel=row_sel_obj, max_gap_bytes=max_gap_bytes)._materialize_quantization(
+            max_value=mv_sub
+        )
         return SSCMMatrix._from_parts(sub_store, pipe)
 
     # Multi-pipeline selective row slicing (reads ONLY active pipelines and their touched row blocks!)
@@ -1956,7 +2031,7 @@ def read_rows(
     if M_out == 0:
         p0_empty = _read_single_pipeline(
             p_grp["pipe_0"], row_sel=np.zeros(0, dtype=np.int64), max_gap_bytes=max_gap_bytes
-        )
+        )._materialize_quantization(max_value=mv_sub)
         return SSCMMatrix._from_parts(sub_store, p0_empty)
 
     if r_norm is None:
@@ -1976,7 +2051,9 @@ def read_rows(
     if len(active) == 1:
         p0 = active[0]
         loc_sel = _map_local_rows(p0, r_norm)
-        pipe_s = _read_single_pipeline(p_grp[f"pipe_{p0}"], row_sel=loc_sel, max_gap_bytes=max_gap_bytes)
+        pipe_s = _read_single_pipeline(
+            p_grp[f"pipe_{p0}"], row_sel=loc_sel, max_gap_bytes=max_gap_bytes
+        )._materialize_quantization(max_value=mv_sub)
         return SSCMMatrix._from_parts(sub_store, pipe_s)
 
     new_por = np.empty(M_out, dtype=np.int32)
@@ -1991,7 +2068,11 @@ def read_rows(
         new_por[o_p] = new_pid
         new_loc[o_p] = np.arange(hi - lo, dtype=np.int64)
         loc_sel = _map_local_rows(old_pid, g_r)
-        new_pipes.append(_read_single_pipeline(p_grp[f"pipe_{old_pid}"], row_sel=loc_sel, max_gap_bytes=max_gap_bytes))
+        new_pipes.append(
+            _read_single_pipeline(
+                p_grp[f"pipe_{old_pid}"], row_sel=loc_sel, max_gap_bytes=max_gap_bytes
+            )._materialize_quantization(max_value=mv_sub)
+        )
         new_f_rows.append(o_p)
     new_por.setflags(write=False)
     new_loc.setflags(write=False)
@@ -2307,3 +2388,8 @@ def convert_h5ad(
             except OSError:
                 shutil.rmtree(tmp, ignore_errors=True)
         raise
+
+
+from ._backed import BackedAnnData, BackedSSCMMatrix  # noqa: E402
+from ._unified_io import read, write  # noqa: E402
+

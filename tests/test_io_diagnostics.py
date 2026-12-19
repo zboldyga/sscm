@@ -12,6 +12,8 @@ import zarr
 
 import sscm
 import sscm._io as _io_mod
+from sscm._io import read_elem, read_rows, write_elem
+from sscm._writer import load_store, save_store
 
 
 def _make_csr(seed: int, shape: tuple[int, int], density: float = 0.16) -> sp.csr_matrix:
@@ -26,21 +28,21 @@ def test_standalone_save_and_load_store_atomic(tmp_path: Path):
     st = sscm.encode_csr(csr, validate=True)
     dst = tmp_path / "my_store.sscm"
 
-    sscm.save_store(st, dst)
+    save_store(st, dst)
     assert (dst / "data.bin").is_file()
     assert (dst / "aux.bin").is_file()
 
     with pytest.raises(FileExistsError):
-        sscm.save_store(st, dst, overwrite=False)
+        save_store(st, dst, overwrite=False)
 
-    loaded = sscm.load_store(dst, verify_checksum=True, validate_records=True)
+    loaded = load_store(dst, verify_checksum=True, validate_records=True)
     np.testing.assert_array_equal(sscm.SSCMMatrix(loaded).toarray(), csr.toarray())
 
     # Overwrite atomically with a new store
     csr2 = _make_csr(11, (60, 40))
     st2 = sscm.encode_csr(csr2)
-    sscm.save_store(st2, dst, overwrite=True)
-    loaded2 = sscm.load_store(dst, validate_records=True)
+    save_store(st2, dst, overwrite=True)
+    loaded2 = load_store(dst, validate_records=True)
     np.testing.assert_array_equal(sscm.SSCMMatrix(loaded2).toarray(), csr2.toarray())
     # Verify no leftover temp dirs
     assert [p.name for p in tmp_path.iterdir()] == ["my_store.sscm"]
@@ -85,34 +87,34 @@ def test_container_roundtrip_pipelines_dedup_and_selective_read_rows(
     target = tmp_path / f"container.{fmt}"
     if fmt == "h5ad":
         with h5py.File(target, "w") as f:
-            sscm.write_elem(f, "X", X_norm)
+            write_elem(f, "X", X_norm)
             layers = f.create_group("layers")
-            sscm.write_elem(layers, "counts", X_raw)
-            sscm.write_elem(layers, "multi", X_multi)
-            sscm.write_elem(layers, "transposed", X_raw.T)
+            write_elem(layers, "counts", X_raw)
+            write_elem(layers, "multi", X_multi)
+            write_elem(layers, "transposed", X_raw.T)
             # Verify HDF5 hard-link deduplication: `X/data` and `layers/counts/data` share the exact file offset!
             f.flush()
             assert f["X/data"].id.get_offset() > 0
             assert f["X/data"].id.get_offset() == f["layers/counts/data"].id.get_offset()
 
         with h5py.File(target, "r") as f:
-            got_norm = sscm.read_elem(f["X"])
-            got_raw = sscm.read_elem(f["layers/counts"])
-            got_multi = sscm.read_elem(f["layers/multi"])
-            got_t = sscm.read_elem(f["layers/transposed"])
+            got_norm = read_elem(f["X"])
+            got_raw = read_elem(f["layers/counts"])
+            got_multi = read_elem(f["layers/multi"])
+            got_t = read_elem(f["layers/transposed"])
     else:
         root = zarr.open_group(str(target), mode="w")
-        sscm.write_elem(root, "X", X_norm)
+        write_elem(root, "X", X_norm)
         layers = root.create_group("layers")
-        sscm.write_elem(layers, "counts", X_raw)
-        sscm.write_elem(layers, "multi", X_multi)
-        sscm.write_elem(layers, "transposed", X_raw.T)
+        write_elem(layers, "counts", X_raw)
+        write_elem(layers, "multi", X_multi)
+        write_elem(layers, "transposed", X_raw.T)
 
         root_r = zarr.open_group(str(target), mode="r")
-        got_norm = sscm.read_elem(root_r["X"])
-        got_raw = sscm.read_elem(root_r["layers/counts"])
-        got_multi = sscm.read_elem(root_r["layers/multi"])
-        got_t = sscm.read_elem(root_r["layers/transposed"])
+        got_norm = read_elem(root_r["X"])
+        got_raw = read_elem(root_r["layers/counts"])
+        got_multi = read_elem(root_r["layers/multi"])
+        got_t = read_elem(root_r["layers/transposed"])
 
     # Verify in-memory `Store` deduplication across `X` and `layers/counts`!
     assert got_norm.store is got_raw.store
@@ -123,12 +125,12 @@ def test_container_roundtrip_pipelines_dedup_and_selective_read_rows(
 
     # Selective `read_rows` (non-contiguous + duplicate rows, single & multi-formula, without loading full store!)
     sel_rows = np.array([145, 3, 77, 3, 0, 112], dtype=np.int64)
-    sub_norm = sscm.read_rows(target, sel_rows, elem_path="X", max_gap_bytes=0)
+    sub_norm = read_rows(target, sel_rows, elem_path="X", max_gap_bytes=0)
     assert sub_norm.shape == (len(sel_rows), G)
     np.testing.assert_allclose(sub_norm.toarray(), X_norm.toarray()[sel_rows], rtol=1e-12, atol=1e-12)
 
     sel_multi = np.array([110, 5, 55, 42, 12, 95], dtype=np.int64)
-    sub_multi = sscm.read_rows(target, sel_multi, elem_path="layers/multi", max_gap_bytes=0)
+    sub_multi = read_rows(target, sel_multi, elem_path="layers/multi", max_gap_bytes=0)
     np.testing.assert_allclose(sub_multi.toarray(), X_multi.toarray()[sel_multi], rtol=1e-12, atol=1e-12)
 
 
@@ -148,11 +150,11 @@ def test_convert_h5ad_streaming(tmp_path: Path):
         obs = f.create_group("obs")
         obs.create_dataset("_index", data=np.arange(130, dtype=np.int64))
 
-    sscm.convert_h5ad(src_csr, dst_csr, chunk_rows=32)
+    sscm.write(dst_csr, src_csr, chunk_rows=32)
     with h5py.File(dst_csr, "r") as f:
         assert f["X"].attrs["encoding-type"] == "sscm_matrix"
         assert "_index" in f["obs"]
-        X_conv = sscm.read_elem(f["X"])
+        X_conv = read_elem(f["X"])
     assert X_conv.dtype == np.dtype("float32")
     np.testing.assert_array_equal(X_conv.toarray(), csr.toarray())
 
@@ -286,20 +288,20 @@ def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
     dst = tmp_path / f"compact_{u_card}_{tile_rows}.{fmt}"
     if fmt == "h5ad":
         with h5py.File(dst, "w") as f:
-            sscm.write_elem(f, "X", X_norm)
+            write_elem(f, "X", X_norm)
             assert f["X/pipeline/op_vec_0"].attrs["sscm_vec_encoding"] == "svec_dac_v1"
             blob_bytes = int(f["X/pipeline/op_vec_0"].shape[0])
             assert blob_bytes == X_norm.pipeline.ops[0].vec.nbytes  # 100% IDENTICAL bytes in RAM and on disk!
             assert blob_bytes < N * 3
         with h5py.File(dst, "r") as f:
-            loaded = sscm.read_elem(f["X"])
+            loaded = read_elem(f["X"])
     else:
         zg = zarr.open_group(str(dst), mode="w")
-        sscm.write_elem(zg, "X", X_norm)
+        write_elem(zg, "X", X_norm)
         assert zg["X/pipeline/op_vec_0"].attrs["sscm_vec_encoding"] == "svec_dac_v1"
         assert int(zg["X/pipeline/op_vec_0"].shape[0]) == X_norm.pipeline.ops[0].vec.nbytes
         zg_r = zarr.open_group(str(dst), mode="r")
-        loaded = sscm.read_elem(zg_r["X"])
+        loaded = read_elem(zg_r["X"])
 
     assert isinstance(loaded.pipeline.ops[0].vec, DictVec)
     assert isinstance(loaded.pipeline.r_post, DictVec)
@@ -307,11 +309,11 @@ def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
     np.testing.assert_array_equal(loaded.toarray(), X_norm.toarray())
 
     # Contiguous slice & scattered/duplicate random-row `read_rows` across superblock boundaries
-    sub_slice = sscm.read_rows(dst, slice(900, 2250), elem_path="X")
+    sub_slice = read_rows(dst, slice(900, 2250), elem_path="X")
     np.testing.assert_array_equal(sub_slice.toarray(), X_norm.toarray()[900:2250])
 
     rand_rows = np.array([3199, 0, 1023, 1024, 1025, 2048, 512, 1024, 17], dtype=np.int64)
-    sub_rand = sscm.read_rows(dst, rand_rows, elem_path="X", max_gap_bytes=0)
+    sub_rand = read_rows(dst, rand_rows, elem_path="X", max_gap_bytes=0)
     np.testing.assert_array_equal(sub_rand.toarray(), X_norm.toarray()[rand_rows])
 
     # Unaligned byte-view construction remains 8-byte aligned & 0-ULP exact
@@ -326,15 +328,15 @@ def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
     if fmt == "h5ad":
         leg = tmp_path / "legacy.h5ad"
         with h5py.File(leg, "w") as f:
-            sscm.write_elem(f, "X", X_norm)
+            write_elem(f, "X", X_norm)
             del f["X/pipeline/op_vec_0"]
             del f["X/pipeline/r_post"]
             f["X/pipeline"].create_dataset("op_vec_0", data=sf)
             f["X/pipeline"].create_dataset("r_post", data=rp)
         with h5py.File(leg, "r") as f:
-            leg_full = sscm.read_elem(f["X"])
+            leg_full = read_elem(f["X"])
         np.testing.assert_array_equal(leg_full.toarray(), X_norm.toarray())
-        leg_sub = sscm.read_rows(leg, rand_rows, elem_path="X")
+        leg_sub = read_rows(leg, rand_rows, elem_path="X")
         np.testing.assert_array_equal(leg_sub.toarray(), X_norm.toarray()[rand_rows])
 
 
@@ -349,14 +351,14 @@ def test_corrupt_large_svec_selective_read_raises_cleanly(tmp_path: Path):
 
     p = tmp_path / "large_svec.h5ad"
     with h5py.File(p, "w") as f:
-        sscm.write_elem(f, "X", Xn)
+        write_elem(f, "X", Xn)
         assert int(f["X/pipeline/op_vec_0"].shape[0]) > 131_072
 
-    sub = sscm.read_rows(p, np.array([264_999, 0, 777, 131_072, 777], dtype=np.int64), elem_path="X")
+    sub = read_rows(p, np.array([264_999, 0, 777, 131_072, 777], dtype=np.int64), elem_path="X")
     np.testing.assert_allclose(sub.toarray(), Xn[[264_999, 0, 777, 131_072, 777]].toarray(), rtol=1e-6, atol=1e-6)
 
     # Corrupt b0 in header -> must raise CorruptFormatError (never KeyError)
     with h5py.File(p, "r+") as f:
         f["X/pipeline/op_vec_0"][21] = 7
     with pytest.raises(sscm.CorruptFormatError):
-        sscm.read_rows(p, np.array([0, 100], dtype=np.int64), elem_path="X")
+        read_rows(p, np.array([0, 100], dtype=np.int64), elem_path="X")

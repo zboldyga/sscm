@@ -15,6 +15,7 @@ import zarr
 
 import sscm
 import sscm._io as _io_mod
+from sscm._io import read_elem, read_rows, write_elem
 from sscm._plan import plan_layout
 from sscm._transforms import DictVec
 
@@ -52,7 +53,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
 
     z_small = tmp_path / "small.zarr"
     g_w = zarr.open_group(str(z_small), mode="w")
-    sscm.write_elem(g_w, "X", X_small)
+    write_elem(g_w, "X", X_small)
 
     assert _count_zarr_chunk_files(z_small / "X" / "data") == 1
     assert _count_zarr_chunk_files(z_small / "X" / "aux") == 1
@@ -63,7 +64,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
     assert _io_mod._read_zarr_u8_slice_into(g_r["X/data"], 0, X_small.store.data_bytes, probe_dst) is True
     np.testing.assert_array_equal(probe_dst, np.frombuffer(X_small.store.framed_data_view(), dtype=np.uint8))
 
-    loaded_small = sscm.read_elem(g_r["X"])
+    loaded_small = read_elem(g_r["X"])
     np.testing.assert_array_equal(
         np.frombuffer(loaded_small.store.framed_data_view(), dtype=np.uint8),
         np.frombuffer(X_small.store.framed_data_view(), dtype=np.uint8),
@@ -84,7 +85,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
 
     z_big = tmp_path / "big.zarr"
     gb_w = zarr.open_group(str(z_big), mode="w")
-    sscm.write_elem(gb_w, "X", X_big)
+    write_elem(gb_w, "X", X_big)
     assert _count_zarr_chunk_files(z_big / "X" / "data") == exp_chunks
     assert _count_zarr_chunk_files(z_big / "X" / "aux") == 1
     disk_data_bytes = sum(
@@ -98,7 +99,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
 
     _io_mod._ZARR_READ_CACHE.clear()
     gb_r = zarr.open_group(str(z_big), mode="r")
-    loaded_big = sscm.read_elem(gb_r["X"])
+    loaded_big = read_elem(gb_r["X"])
     np.testing.assert_array_equal(
         np.frombuffer(loaded_big.store.framed_data_view(), dtype=np.uint8),
         np.frombuffer(X_big.store.framed_data_view(), dtype=np.uint8),
@@ -107,11 +108,11 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
     np.testing.assert_array_equal(loaded_big[:16].toarray(), dense_big[:16])
     np.testing.assert_array_equal(loaded_big[-16:].toarray(), dense_big[-16:])
 
-    sub_mid = sscm.read_rows(z_big, slice(2800, 5900), elem_path="X")
+    sub_mid = read_rows(z_big, slice(2800, 5900), elem_path="X")
     np.testing.assert_array_equal(sub_mid.toarray(), dense_big[2800:5900])
 
     scat_idx = np.array([6199, 0, 5800, 3100, 5800, 12], dtype=np.int64)
-    sub_scat = sscm.read_rows(z_big, scat_idx, elem_path="X", max_gap_bytes=0)
+    sub_scat = read_rows(z_big, scat_idx, elem_path="X", max_gap_bytes=0)
     np.testing.assert_array_equal(sub_scat.toarray(), dense_big[scat_idx])
 
 
@@ -123,7 +124,7 @@ def test_zarr_v2_and_v3_local_pread_and_chunk_key_encodings(tmp_path: Path, zarr
 
     z_path = tmp_path / f"fmt_v{zarr_format}.zarr"
     grp_w = zarr.open_group(str(z_path), mode="w", zarr_format=zarr_format)
-    sscm.write_elem(grp_w, "X", X)
+    write_elem(grp_w, "X", X)
 
     if zarr_format == 2:
         assert (z_path / "X" / "data" / ".zarray").is_file()
@@ -136,11 +137,11 @@ def test_zarr_v2_and_v3_local_pread_and_chunk_key_encodings(tmp_path: Path, zarr
     grp_r = zarr.open_group(str(z_path), mode="r")
     info = _io_mod._resolve_local_zarr_u8_1d(grp_r["X/data"])
     assert info is not None
-    loaded = sscm.read_elem(grp_r["X"])
+    loaded = read_elem(grp_r["X"])
     np.testing.assert_allclose(loaded.toarray(), X.toarray(), rtol=1e-6, atol=1e-6)
 
     sel = np.array([319, 0, 128, 64, 128], dtype=np.int64)
-    sub = sscm.read_rows(z_path, sel, elem_path="X", max_gap_bytes=0)
+    sub = read_rows(z_path, sel, elem_path="X", max_gap_bytes=0)
     np.testing.assert_allclose(sub.toarray(), X.toarray()[sel], rtol=1e-6, atol=1e-6)
 
     # Also test Zarr v3 alternative `v2` chunk key encoding (`0`, `1`) and `.` separator (`c.0`, `c.1`)
@@ -175,13 +176,13 @@ def test_zarr_safety_fallbacks_missing_chunk_truncated_compressed_and_memory_sto
     # 1. `zarr.storage.MemoryStore` fallback
     mem_store = zarr.storage.MemoryStore()
     mg = zarr.open_group(store=mem_store, mode="w")
-    sscm.write_elem(mg, "X", X)
+    write_elem(mg, "X", X)
     _io_mod._ZARR_READ_CACHE.clear()
     mg_r = zarr.open_group(store=mem_store, mode="r")
     assert _io_mod._resolve_local_zarr_u8_1d(mg_r["X/data"]) is None
-    loaded_mem = sscm.read_elem(mg_r["X"])
+    loaded_mem = read_elem(mg_r["X"])
     np.testing.assert_array_equal(loaded_mem.toarray(), csr.toarray())
-    sub_mem = sscm.read_rows(mg_r, slice(10, 90), elem_path="X")
+    sub_mem = read_rows(mg_r, slice(10, 90), elem_path="X")
     np.testing.assert_array_equal(sub_mem.toarray(), csr[10:90].toarray())
 
     # 2. Missing (zero-elided) chunk file on disk -> `_read_zarr_u8_slice_into` & `_read_zarr_u8_coalesced_spans`
@@ -210,7 +211,7 @@ def test_zarr_safety_fallbacks_missing_chunk_truncated_compressed_and_memory_sto
     # 4. Compressed Zarr array (`compressors != ()`) is rejected by `_resolve_local_zarr_u8_1d` and read via Zarr
     z_comp = tmp_path / "compressed.zarr"
     cg = zarr.open_group(str(z_comp), mode="w", zarr_format=3)
-    sscm.write_elem(cg, "X", X)
+    write_elem(cg, "X", X)
     # Re-encode `X/data` with default Zstd compressor
     raw_d = np.asarray(cg["X/data"][:], dtype=np.uint8)
     del cg["X/data"]
@@ -221,7 +222,7 @@ def test_zarr_safety_fallbacks_missing_chunk_truncated_compressed_and_memory_sto
     _io_mod._ZARR_READ_CACHE.clear()
     cg_r = zarr.open_group(str(z_comp), mode="r")
     assert _io_mod._resolve_local_zarr_u8_1d(cg_r["X/data"]) is None
-    loaded_comp = sscm.read_elem(cg_r["X"])
+    loaded_comp = read_elem(cg_r["X"])
     np.testing.assert_array_equal(loaded_comp.toarray(), csr.toarray())
 
 
@@ -254,7 +255,7 @@ def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Pat
 
     z_path = tmp_path / f"svec_tr{tile_rows}.zarr"
     zg = zarr.open_group(str(z_path), mode="w")
-    sscm.write_elem(zg, "X", X_norm)
+    write_elem(zg, "X", X_norm)
 
     # Single contiguous chunk for SSCMSV01 blob (<= 32 MiB)!
     assert _count_zarr_chunk_files(z_path / "X" / "pipeline" / "op_vec_0") == 1
@@ -262,17 +263,17 @@ def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Pat
 
     _io_mod._ZARR_READ_CACHE.clear()
     zg_r = zarr.open_group(str(z_path), mode="r")
-    loaded = sscm.read_elem(zg_r["X"])
+    loaded = read_elem(zg_r["X"])
     assert isinstance(loaded.pipeline.ops[0].vec, DictVec)
     np.testing.assert_array_equal(loaded.pipeline.ops[0].vec.blob, vec0.blob)
 
     # Selective `read_rows` (contiguous slice + scattered duplicate indices)
     sl = slice(10_010, 10_290)
-    sub_sl = sscm.read_rows(z_path, sl, elem_path="X")
+    sub_sl = read_rows(z_path, sl, elem_path="X")
     np.testing.assert_allclose(sub_sl.toarray(), X_norm[sl].toarray(), rtol=1e-6, atol=1e-6)
 
     r_sel = np.array([269_999, 0, 131_072, 4096, 131_072, 77_777, 15], dtype=np.int64)
-    sub_scat = sscm.read_rows(z_path, r_sel, elem_path="X", max_gap_bytes=0)
+    sub_scat = read_rows(z_path, r_sel, elem_path="X", max_gap_bytes=0)
     np.testing.assert_allclose(sub_scat.toarray(), X_norm[r_sel].toarray(), rtol=1e-6, atol=1e-6)
 
 
@@ -304,9 +305,9 @@ def test_convert_h5ad_repeatable_iterables_csr_dense_and_empty(tmp_path: Path) -
         np.testing.assert_array_equal(pass2, dense)
 
     h5_dst_csr = tmp_path / "out_csr.h5ad"
-    sscm.convert_h5ad(h5_src_csr, h5_dst_csr, chunk_rows=25, validate=True)
+    sscm.write(h5_dst_csr, h5_src_csr, chunk_rows=25, validate=True)
     with h5py.File(h5_dst_csr, "r") as f:
-        np.testing.assert_array_equal(sscm.read_elem(f["X"]).toarray(), dense)
+        np.testing.assert_array_equal(read_elem(f["X"]).toarray(), dense)
 
     # 2. Dense `.h5ad` roundtrip + repeatable `_H5DenseChunkIterable`
     h5_src_dn = tmp_path / "in_dense.h5ad"
@@ -320,10 +321,10 @@ def test_convert_h5ad_repeatable_iterables_csr_dense_and_empty(tmp_path: Path) -
         np.testing.assert_array_equal(sp.vstack([c for c in it_dn]).toarray(), dense)
 
     h5_dst_dn = tmp_path / "out_dense.h5ad"
-    sscm.convert_h5ad(h5_src_dn, h5_dst_dn, chunk_rows=32, validate=True)
+    sscm.write(h5_dst_dn, h5_src_dn, chunk_rows=32, validate=True)
     with h5py.File(h5_dst_dn, "r") as f:
         assert "_index" in f["var"]
-        np.testing.assert_array_equal(sscm.read_elem(f["X"]).toarray(), dense)
+        np.testing.assert_array_equal(read_elem(f["X"]).toarray(), dense)
 
     # 3. `N == 0` empty CSR & dense `.h5ad` conversion
     for kind in ("csr", "dense"):
@@ -339,9 +340,9 @@ def test_convert_h5ad_repeatable_iterables_csr_dense_and_empty(tmp_path: Path) -
                 g.create_dataset("indptr", data=np.zeros(1, dtype=np.int32))
             else:
                 f.create_dataset("X", data=np.zeros((0, 30), dtype=np.int32))
-        sscm.convert_h5ad(p_in, p_out, chunk_rows=16, validate=True)
+        sscm.write(p_out, p_in, chunk_rows=16, validate=True)
         with h5py.File(p_out, "r") as f:
-            m0 = sscm.read_elem(f["X"])
+            m0 = read_elem(f["X"])
             assert m0.shape == (0, 30) and m0.nnz == 0
 
 
