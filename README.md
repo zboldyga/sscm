@@ -1,8 +1,12 @@
 # `sscm` — Succinct Sparse Count Matrix (`v1.0.0`)
 
-`sscm` (`SSCMMatrix` / `Matrix`) is a succinct sparse non-negative integer count matrix format and compute runtime for Python, `AnnData`, `Scanpy`, CuPy, and PyTorch.
+`sscm` (`SSCMMatrix`) is a succinct sparse non-negative integer count matrix format and compute runtime for Python, `AnnData`, `Scanpy`, CuPy, and PyTorch.
+
+**Documentation:** [**Overview & Guides**](./docs/index.md) · [**Dtypes & Numerical Semantics**](./docs/concepts/dtypes-and-numerics.md) · [**Binary Format Spec (`v1.0`)**](./spec/FORMAT.md) · [**Python API**](./docs/api/python/matrix.md) · [**C Extension ABI & C11 Core**](./docs/api/c/c_api.md)
 
 ## Count types
+
+> Full reference: [**Dtypes & Numerical Semantics**](./docs/concepts/dtypes-and-numerics.md).
 
 New matrices, including streamed and on-disk conversions, return raw counts as `uint32` by default. Signed and floating inputs are accepted when their values are finite, nonnegative integers in range. SSCM logs these conversions at `INFO`. COO, CSR and CSC inputs may contain unsorted or repeated coordinates. SSCM checks each value before adding duplicates. Sums above 4,294,967,295 raise `OverflowError`.
 

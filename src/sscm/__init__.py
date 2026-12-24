@@ -1,8 +1,16 @@
-"""sscm: Succinct Sparse Count Matrix format and compute runtime (v1.0)."""
+"""sscm: Succinct Sparse Count Matrix format and compute runtime (v1.0).
+
+Provides compressed non-negative integer count stores (`Store`), lazy two-layer matrix
+views (`SSCMMatrix`), unified `.h5ad` / `.zarr` / `.sscm` streaming and backed I/O
+(`read`, `write`, `BackedSSCMMatrix`, `BackedAnnData`), compressed sparse linear algebra
+(`sscm.linalg`), warp-synchronous CUDA/HIP execution (`sscm.cuda`), and a zero-overhead
+row-cursor C extension ABI (`get_include()`).
+"""
 
 from __future__ import annotations
 
 from importlib import import_module as _import_module
+from pathlib import Path as _Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any
 
 __version__ = "1.0.0"
@@ -45,6 +53,11 @@ def __dir__() -> list[str]:
     return sorted(set(globals().keys()) | set(__all__))
 
 
+def get_include() -> str:
+    """Return the directory path containing SSCM's public C header (`c_api.h`)."""
+    return str(_Path(__file__).resolve().parent / "_core")
+
+
 __all__ = [
     "__version__",
     "SSCMMatrix",
@@ -80,4 +93,5 @@ __all__ = [
     "usable_cpus",
     "active_isa",
     "cpu_features",
+    "get_include",
 ]
