@@ -88,6 +88,7 @@ from ._transforms import (
 )
 from ._writer import (
     _COUNT_ADVICE,
+    _as_count_csr,
     _fsync_dir_best_effort,
     _grid_row_stats_from_row_arrays,
     _log_count_inputs,
@@ -1205,7 +1206,7 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D sparse matrix, got {raw.ndim}D")
         _, _ = _resolve_in_data(raw.data[:0] if raw.data.size else raw.data)
-        csr_m = raw if raw.format == "csr" else raw.tocsr()
+        csr_m = _as_count_csr(raw)
         R_s, C_s = int(csr_m.shape[0]), int(csr_m.shape[1])
 
         def _iter_sp(step: int, m: Any = csr_m) -> Iterator[Any]:
@@ -1464,7 +1465,7 @@ def _build_transcode_tables(
 
 
 def _reindex_csr_chunk(csr_in: sp.spmatrix | sp.sparray, col_map: np.ndarray | None, G_out: int) -> sp.csr_array:
-    csr = csr_in if (sp.issparse(csr_in) and csr_in.format == "csr") else sp.csr_array(csr_in)
+    csr = _as_count_csr(csr_in)
     if col_map is None:
         if int(csr.shape[1]) != G_out:
             raise ValueError(f"CSR chunk has {csr.shape[1]} columns, expected {G_out}")
@@ -1683,7 +1684,7 @@ def _stream_encode_to_sink(
             assert src.csr_iter_fn is not None
             seen_r = 0
             for raw_c in src.csr_iter_fn(step):
-                csr_raw = raw_c if (sp.issparse(raw_c) and raw_c.format == "csr") else sp.csr_array(raw_c)
+                csr_raw = _as_count_csr(raw_c)
                 input_dtypes.add(csr_raw.dtype)
                 raw_c = None
                 if csr_raw.ndim != 2:

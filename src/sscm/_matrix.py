@@ -59,7 +59,6 @@ from ._transforms import (
 )
 from ._types import TokenBatch
 from ._writer import (
-    _validate_raw_count_values_1d,
     compact_store_subset,
     concat_stores,
     encode_any,
@@ -464,13 +463,9 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 r0, c0 = _validate_shape_arg(data)
                 data = sp.csr_array((r0, c0), dtype=np.uint32)
             elif len(data) == 2 and isinstance(data[1], (tuple, list)) and len(data[1]) == 2:
-                vals_arr = np.asarray(data[0])
-                _validate_raw_count_values_1d(vals_arr)
-                data = sp.coo_matrix((vals_arr, (data[1][0], data[1][1])), shape=exp_shape)
+                data = sp.coo_matrix(data, shape=exp_shape)
             elif len(data) == 3 and exp_shape is not None:
-                vals_arr = np.asarray(data[0])
-                _validate_raw_count_values_1d(vals_arr)
-                data = sp.csr_matrix((vals_arr, data[1], data[2]), shape=exp_shape)
+                data = sp.csr_matrix(data, shape=exp_shape)
 
         if isinstance(data, SSCMMatrix):
             if exp_shape is not None and data.shape != exp_shape:

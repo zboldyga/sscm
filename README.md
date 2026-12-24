@@ -4,7 +4,7 @@
 
 ## Count types
 
-New matrices, including streamed and on-disk conversions, return raw counts as `uint32` by default. Signed and floating inputs are accepted when their values are finite, nonnegative integers in range. SSCM logs these conversions at `INFO`. Duplicate sums must also fit in `uint32`.
+New matrices, including streamed and on-disk conversions, return raw counts as `uint32` by default. Signed and floating inputs are accepted when their values are finite, nonnegative integers in range. SSCM logs these conversions at `INFO`. COO, CSR and CSC inputs may contain unsorted or repeated coordinates. SSCM checks each value before adding duplicates. Sums above 4,294,967,295 raise `OverflowError`.
 
 For example, two `uint8` entries of 200 and 100 at the same coordinate produce 300. To request a different output type, pass `dtype=` or use `.astype(...)`. Explicit casts can narrow counts or round them (`float32` represents every integer only through 16,777,216). Saved SSCM views keep their recorded dtype. Arithmetic has its own promotion rules. For example, `np.log1p(X)` on raw counts returns `float64`, while `np.log1p(X.astype(np.float32))` returns `float32`.
 

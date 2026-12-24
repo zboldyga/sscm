@@ -18,6 +18,7 @@ from pathlib import Path
 import struct
 import sys
 
+from hypothesis import given, settings, strategies as stg
 import mpmath as mp
 import numpy as np
 import pytest
@@ -152,14 +153,13 @@ def test_property1_canonicalization_token_f32_contract_and_wl_overflow_guard() -
     `TokenBatch` IEEE-754 `float32` rounding/ordering/padding contract, and `wl[s]` bit-length overflow guard.
     """
     # 1. Canonicalization: unsorted duplicates summed, explicit zeros stripped, sum > UINT32_MAX rejected
-    rows = np.array([0, 0, 0, 1, 1, 2], dtype=np.int32)
     cols = np.array([3, 1, 3, 2, 0, 1], dtype=np.int32)
     vals = np.array([10, 0, 25, 0xFFFFFFFE, 7, 0], dtype=np.uint32)
-    coo = sp.coo_matrix((vals, (rows, cols)), shape=(3, 4), dtype=np.uint32)
     csr_dup = sp.csr_matrix((vals, cols, [0, 3, 5, 6]), shape=(3, 4), dtype=np.uint32)
     st = sscm.Store.from_csr(csr_dup, validate=True)
     assert st.nnz == 3
-    np.testing.assert_array_equal(sscm.SSCMMatrix(st, dtype=np.uint32).toarray(), coo.toarray())
+    expected = np.array([[0, 0, 0, 35], [7, 0, 0xFFFFFFFE, 0], [0, 0, 0, 0]], dtype=np.uint32)
+    np.testing.assert_array_equal(sscm.SSCMMatrix(st).toarray(), expected, strict=True)
 
     # Duplicate sum exceeding UINT32_MAX (`0xFFFFFFFE + 5 > 0xFFFFFFFF`) must raise OverflowError (`SSCM_EOVERFLOW`)
     csr_ovf = sp.csr_matrix(
@@ -454,3 +454,68 @@ def test_default_count_dtype_disk_and_mixed_chunks(tmp_path, streaming):
     path = tmp_path / "explicit.sscm"
     sscm.write(path, sscm.SSCMMatrix(small, dtype=np.float32), streaming=streaming)
     assert sscm.read(path).dtype == np.float32
+
+
+@pytest.mark.parametrize(
+    "dtype,pair", [(np.bool_, [1, 1]), (np.uint8, [200, 100]), (np.float32, [2**24, 1]), (np.uint32, [2**32 - 2, 1])]
+)
+def test_coo_preserves_individual_counts_before_merging(tmp_path, dtype, pair):
+    # Unsorted rows, a nonadjacent duplicate, an empty row and an explicit zero.
+    rows, cols = [2, 0, 2, 2, 0], [3, 1, 0, 3, 0]
+    values = np.array([pair[0], 1, 1, pair[1], 0], dtype=dtype)
+    expected = np.array([[0, 1, 0, 0], [0, 0, 0, 0], [1, 0, 0, sum(pair)]], dtype=np.uint32)
+    raw = (values, (rows, cols))
+    coo = sp.coo_array(raw, shape=expected.shape)
+    for x in (
+        sscm.SSCMMatrix(coo),
+        sscm.SSCMMatrix(sp.coo_matrix(coo)),
+        sscm.SSCMMatrix(raw, shape=expected.shape),
+        sscm.SSCMMatrix(sscm.Store.from_csr(coo, validate=True)),
+        sscm.SSCMMatrix.from_csr_chunks([coo]),
+        sscm.SSCMMatrix.from_csr_chunks(lambda: iter([coo])),
+    ):
+        np.testing.assert_array_equal(x.toarray(), expected, strict=True)
+        assert x.nnz == 3
+    for name, source, options in (
+        ("eager", coo, dict(streaming=False)),
+        ("stream", coo, dict(streaming=True, chunk_rows=1)),
+        ("chunks", lambda: iter([coo]), dict(streaming=True, row_order=[2, 0, 1])),
+    ):
+        path = tmp_path / f"{name}.sscm"
+        sscm.write(path, source, **options)
+        np.testing.assert_array_equal(sscm.read(path).toarray(), expected, strict=True)
+    assert coo.nnz == len(values)
+
+
+@pytest.mark.parametrize("pathway", ["memory", "chunks", "disk", "disk_chunks"])
+@pytest.mark.parametrize(
+    "dtype,pair,error",
+    [
+        (np.uint32, [2**32 - 1, 1], OverflowError),
+        (np.int32, [-1, 2], sscm.NonCountInputError),
+        (np.float64, [0.5, 0.5], sscm.NonCountInputError),
+    ],
+)
+def test_coo_never_hides_invalid_counts_or_overflow(tmp_path, pathway, dtype, pair, error):
+    coo = sp.coo_matrix((np.array(pair, dtype=dtype), ([0, 0], [1, 1])), shape=(2, 3))
+    with pytest.raises(error):
+        if pathway == "memory":
+            sscm.SSCMMatrix(coo)
+        elif pathway == "chunks":
+            sscm.SSCMMatrix.from_csr_chunks([coo, coo])
+        else:
+            source = coo if pathway == "disk" else lambda: iter([coo])
+            sscm.write(tmp_path / "bad.sscm", source, streaming=True)
+
+
+@settings(max_examples=80, deadline=None)
+@given(stg.lists(stg.tuples(stg.integers(0, 3), stg.integers(0, 4), stg.integers(0, 255)), max_size=80))
+def test_coo_grouping_against_integer_sums(triples):
+    # Never use SciPy's own duplicate summation as the reference.
+    counts = [[0] * 5 for _ in range(4)]
+    for r, c, v in triples:
+        counts[r][c] += v
+    rows, cols, data = zip(*triples, strict=True) if triples else ([], [], [])
+    coo = sp.coo_array((np.asarray(data, dtype=np.uint8), (rows, cols)), shape=(4, 5))
+    x = sscm.SSCMMatrix(coo, validate=True)
+    np.testing.assert_array_equal(x.toarray(), np.asarray(counts, dtype=np.uint32), strict=True)

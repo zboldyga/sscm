@@ -3,7 +3,8 @@
  *      and `use_slot_hist == 0` (`G == 4`, via `-DSSCM_HIST_SLOT_MAX_BYTES=240u`), unsorted/duplicate/zero
  *      rows, and negative/non-int/NaN/overflow/OOB-col rejection across all 11 input dtypes
  *      (catches `SSCM_CANARY_BUG_7`!).
- *   2. `harness_val_eval_4tier_parity`: `0-ULP` bit-identity and `-0.0 -> +0.0` canonicalization across
+ *   2. `harness_dedup_uint32`: full-width duplicate addition and transition to the next column.
+ *   3. `harness_val_eval_4tier_parity`: `0-ULP` bit-identity and `-0.0 -> +0.0` canonicalization across
  *      all 4 `val_eval.h` evaluation tiers (`SSCM_EVAL_RAW`, 64-entry `< 64` `SSCM_EVAL_LUT`,
  *      hybrid `< 64` + `>= 64` outlier splitter, and `SSCM_EVAL_INLINE`, including `is_scale_log1p`).
  */
@@ -32,8 +33,32 @@
 #include "cbmc_common.h"
 
 void harness_scan_csr_rollback(void);
+void harness_dedup_uint32(void);
 void harness_val_eval_4tier_parity(void);
 void harness_vmath_fastpath_identities(void);
+
+/* A valid running total and the next count can each span all 32 bits.
+ * Include a subsequent column to check that flushing a sum preserves its key
+ * and leaves the next count independent. No source-dtype restriction here. */
+void harness_dedup_uint32(void) {
+    uint32_t a = nondet_u32(), b = nondet_u32(), next = nondet_u32();
+    const uint64_t key = 1ULL << 32;
+    const uint64_t other = (2ULL << 32) | next;
+    uint64_t kv[] = {key | a, key | b, other};
+    uint32_t n = 0;
+    uint64_t sum = (uint64_t)a + (uint64_t)b;
+    int rc = sscm_dedup_kv64(kv, 3u, &n);
+
+    SSCM_ASSERT(rc == (sum > UINT32_MAX ? SSCM_EOVERFLOW : SSCM_OK),
+                "Duplicate addition rejects exactly the sums outside uint32");
+    if (rc == SSCM_OK) {
+        SSCM_ASSERT(n == 2u && kv[0] == (key | sum) && kv[1] == other,
+                    "Duplicate addition preserves both columns and exact counts");
+    }
+    SSCM_COVER(a <= 255u && b <= 255u && sum > 255u);
+    SSCM_COVER(sum == UINT32_MAX);
+    SSCM_COVER(sum > UINT32_MAX);
+}
 
 static void pack_int_input(int kind, const int64_t *raw_i, int n, void *dst) {
     for (int i = 0; i < n; i++) {
@@ -856,6 +881,7 @@ void harness_vmath_fastpath_identities(void) {
 #ifndef __CPROVER__
 int main(void) {
     CBMC_RUN_HARNESS(harness_scan_csr_rollback, 6000ULL);
+    CBMC_RUN_HARNESS(harness_dedup_uint32, 50000ULL);
     CBMC_RUN_HARNESS(harness_val_eval_4tier_parity, 6000ULL);
     CBMC_RUN_HARNESS(harness_vmath_fastpath_identities, 10000ULL);
     return CBMC_FINISH_CONCRETE();

@@ -30,7 +30,7 @@ To keep specifications stable as codecs, dispatch thresholds, and hardware backe
 $$\operatorname{Decode}(\operatorname{Encode}(X)) = \operatorname{Canonicalize}(X)$$
 - **Independent Definition of $\operatorname{Canonicalize}(X)$:** Given any sparse (CSR/CSC/COO) or 2D dense input $X$ of shape $(N, G)$:
   1. Every input value must be a finite integer $\ge 0$ (`SSCM_ENEG` / `NonCountInputError` if $< 0$; `SSCM_ENONINT` / `NonCountInputError` if fractional, `NaN`, or `±Inf`).
-  2. Duplicate coordinates `(r, c)` are summed; if any merged coordinate exceeds $2^{32}-1$, encoding fails cleanly with `SSCM_EOVERFLOW` (`OverflowError`).
+  2. COO entries are grouped into CSR rows without merging. Each original value is checked before addition. Duplicate coordinates `(r, c)` are summed in a wider integer type; if any merged coordinate exceeds $2^{32}-1$, encoding fails cleanly with `SSCM_EOVERFLOW` (`OverflowError`).
   3. Explicit zero entries ($v = 0$) are stripped, yielding a unique canonical sparse count matrix $X_{\text{can}} \in \{0, \dots, 2^{32}-1\}^{N \times G}$.
   4. If a single physical tile's compressed bit length reaches $\ge 2^{32}$ bits (exceeding the 32-bit header width ceiling `wl[s] <= 32`), encoding fails cleanly with `SSCM_EOVERFLOW` rather than truncating bit lengths.
 - **Output-Representation Contract:**
@@ -261,6 +261,7 @@ Every `CBMC` harness is executed by `verify/cbmc/run_cbmc.py` in **two separate 
    - Proves `LFOR-64` (`aux_codec.h:25-260`), `PFOR-64` (`aux_codec.h:265-720`), `SOS` (`RAW_I32`, `SEF64`, `SEF64_DEAD_PACKED`, plus `narrow == wide` subset inversion at `aux_codec.h:1417`), `SSCMAUX\x01` 472B layout table + Section 6 `provenance` framing (`472 + sum(sec_len[0..6]) == aux.payload_bytes`, `reserved2 == {0,0}`, `sec_len[6] % 8 == 0`, `<= 65536`, canonical `0..7` trailing NULs at `validate.c:186-205`), `col_nnz_exact` overflow-safe header bounds (`validate.c:338-347`), and `SSCMSV01` (`CONST`, `FIXED`, `DAC2`, `DAC3`, single-pass == chunked `add_lo` patching at `svec.h:1297`, hash == array re-encoding).
 
 6. **`proof_scan_and_val_eval.c` (Level 1e — Optimistic CSR Scan Rollback & `val_eval.h` 4-Tier Parity):**
+   - `harness_dedup_uint32` checks the C merge step with two arbitrary 32-bit counts and a distinct following column. It asserts exact output or overflow against a 64-bit sum. Python COO grouping is checked separately against integer sums and disk round trips in `tests/test_verification_contracts.py`.
    - Proves `sscm_scan_csr_chunk` (`encode.c:210-445`) optimistic rollback zero-residue on unsorted/duplicate/zero/invalid rows across all 11 input dtypes, and proves **0-ULP equivalence** across all 4 `val_eval.h` evaluation tiers (`SSCM_EVAL_RAW`, 64-entry `SSCM_EVAL_LUT`, hybrid `< 64` + `>= 64` splitter, and `SSCM_EVAL_INLINE`).
 
 7. **`proof_matrix_indexing.c` (Level 2a — 2D Views, `tile_height -> 1` Transcode, `c_api.h` Cursor & Complete Validator Soundness):**

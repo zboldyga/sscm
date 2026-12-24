@@ -93,39 +93,29 @@ def _resolve_in_data(arr: np.ndarray) -> tuple[np.ndarray, int]:
     return arr, kind
 
 
-def _validate_raw_count_values_1d(arr: np.ndarray) -> None:
-    """Validate 1D count array before SciPy sums duplicate COO/CSR entries (so `-1 + 1` never cancels)."""
-    vals, _ = _resolve_in_data(arr)
-    n = int(vals.size)
-    if n == 0:
-        return
-    dt = vals.dtype
-    if dt.kind == "b" or dt in (np.dtype("uint8"), np.dtype("uint16"), np.dtype("uint32")):
-        return
-    if dt.kind in ("i", "u"):
-        mn = int(vals.min())
-        mx = int(vals.max())
-        if mn < 0:
-            raise NonCountInputError(
-                f"SSCM stores non-negative integer counts; negative value encountered. {_COUNT_ADVICE}"
-            )
-        if mx > 0xFFFFFFFF:
-            raise OverflowError("Count exceeds uint32 maximum (4294967295)")
-        return
-    if not bool(np.all(np.isfinite(vals))):
-        raise NonCountInputError(
-            f"SSCM stores exact integer counts; non-integer or NaN/Inf float encountered. {_COUNT_ADVICE}"
-        )
-    if bool(np.any(vals < 0.0)) or bool(np.any(np.signbit(vals) & (vals != 0.0))):
-        raise NonCountInputError(
-            f"SSCM stores non-negative integer counts; negative value encountered. {_COUNT_ADVICE}"
-        )
-    if bool(np.any(np.floor(vals) != vals)):
-        raise NonCountInputError(
-            f"SSCM stores exact integer counts; non-integer or NaN/Inf float encountered. {_COUNT_ADVICE}"
-        )
-    if float(vals.max()) > float(0xFFFFFFFF):
-        raise OverflowError("Count exceeds uint32 maximum (4294967295)")
+def _as_count_csr(x: Any) -> sp.csr_array | sp.csr_matrix:
+    """Group entries by row without doing arithmetic in the input dtype."""
+    if not sp.issparse(x):
+        return sp.csr_array(x)
+    if x.ndim != 2:
+        raise ValueError(f"SSCMMatrix requires a 2D matrix, got {x.ndim}D sparse array")
+    if x.format == "csr":
+        return x
+    if x.format == "csc":
+        # SciPy's compressed-to-compressed conversion keeps duplicate slots.
+        return x.tocsr()
+    coo = x if x.format == "coo" else x.tocoo(copy=False)
+    # COO.tocsr() sums duplicates in the source dtype, which can wrap,
+    # round or hide invalid inputs. Let the checked CSR scan do the sums.
+    rows = coo.row
+    indptr = np.empty(coo.shape[0] + 1, dtype=np.int64)
+    indptr[0] = 0
+    np.cumsum(np.bincount(rows, minlength=coo.shape[0]), dtype=np.int64, out=indptr[1:])
+    data, cols = coo.data, coo.col
+    if np.any(rows[1:] < rows[:-1]):
+        order = np.argsort(rows, kind="stable")
+        data, cols = data[order], cols[order]
+    return sp.csr_array((data, cols, indptr), shape=coo.shape)
 
 
 def _prep_csr_buffers(
@@ -250,8 +240,7 @@ def encode_csr(
 ) -> Store:
     """Encode a SciPy CSR count matrix (`csr_matrix` or `csr_array`) into an in-memory `Store`."""
     resolve_codec_preset(codec_preset)
-    if not (sp.issparse(csr) and csr.format == "csr"):
-        csr = sp.csr_array(csr)
+    csr = _as_count_csr(csr)
 
     N, G, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr)
     ro = _validate_row_order(row_order, N)
@@ -471,7 +460,7 @@ def encode_csr_chunks(
     it1 = iter(get_iter())
     idx_chunk = 0
     for c in it1:
-        csr_c = c if (sp.issparse(c) and c.format == "csr") else sp.csr_array(c)
+        csr_c = _as_count_csr(c)
         c = None
         if csr_c.ndim != 2:
             nd = csr_c.ndim
@@ -634,7 +623,7 @@ def encode_csr_chunks(
             raise ValueError(
                 f"Non-deterministic chunks iterable: Pass 2 yielded more than {len(chunk_rows)} chunks"
             )
-        csr_c = c if (sp.issparse(c) and c.format == "csr") else sp.csr_array(c)
+        csr_c = _as_count_csr(c)
         c = None
         nr2, gc2 = int(csr_c.shape[0]), int(csr_c.shape[1])
         exp_nr = chunk_rows[seen_chunks]
@@ -853,15 +842,8 @@ def encode_any(
         )
 
     if sp.issparse(x):
-        if x.ndim != 2:
-            raise ValueError(f"SSCMMatrix requires a 2D matrix, got {x.ndim}D sparse array")
-        if x.format != "csr":
-            _validate_raw_count_values_1d(x.data)
-        else:
-            _, _ = _resolve_in_data(x.data[:0] if x.data.size else x.data)
-        csr = x if x.format == "csr" else x.tocsr()
         return encode_csr(
-            csr,
+            x,
             codec_preset=eff_preset,
             tile_height=tile_height,
             row_order=row_order,

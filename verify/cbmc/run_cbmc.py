@@ -1816,6 +1816,7 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
             "SSCM_RADIX_PASSES64=4",
         ),
         harnesses=(
+            HarnessSpec("harness_dedup_uint32", unwind=4, fast_pr=True),
             HarnessSpec(
                 "harness_scan_csr_rollback",
                 unwind=5,
