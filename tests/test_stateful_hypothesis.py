@@ -203,6 +203,18 @@ def _step_transition(
             ]
             if compat_h:
                 m2, o2 = compat_h[int(rng.integers(0, len(compat_h)))]
+                # Column concatenation supports raw counts, column scales and
+                # low-rank offsets. Other lazy pipelines must be rejected.
+                if any(
+                    m.is_multi_pipeline
+                    or m.pipeline.ops
+                    or m.pipeline.r_post is not None
+                    or (m.has_offset and not isinstance(m.pipeline.offset, LowRankOffset))
+                    for m in (mat, m2)
+                ):
+                    with pytest.raises(ValueError, match="hstack requires raw count matrices"):
+                        sscm.hstack([mat, m2])
+                    return mat, ora
                 return sscm.hstack([mat, m2]), np.hstack([ora, o2])
         return mat.copy(), ora.copy()
 
@@ -221,9 +233,10 @@ def _step_transition(
     # Action 15: `.h5ad` or `.zarr` persistence round-trip (`sscm.io`)
     if step_id % 3 == 0 and not mat._T and not mat.has_offset and np.all(ora >= 0.0) and np.all(ora == np.floor(ora)):
         p_ad = Path(tmpdir) / f"adata_{step_id}.h5ad"
-        adata = ad.AnnData(X=sp.csr_matrix(ora.astype(np.int32)))
+        adata = ad.AnnData(X=sp.csr_matrix(ora))
         sscm.write(p_ad, adata, codec_preset="balanced", validate=True)
         ad_back = sscm.read(p_ad, backed=False, validate=True)
+        assert ad_back.X.dtype == np.uint32
         return ad_back.X.astype(np.float64), ora
     if step_id % 2 == 0:
         p = Path(tmpdir) / f"rt_{step_id}.h5ad"

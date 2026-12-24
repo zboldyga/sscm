@@ -82,8 +82,9 @@ def test_frozen_v1_0_wire_corpus_cpu_ref_warp32_and_wave64() -> None:
 
         X_u32 = sscm.SSCMMatrix(st)
         assert X_u32.dtype == np.uint32
-        dense_cpu = np.ascontiguousarray(X_u32.toarray(), dtype="<u4")
-        assert hashlib.sha256(dense_cpu.tobytes()).hexdigest() == item["dense_u32_sha256"]
+        dense_cpu = X_u32.toarray()
+        assert dense_cpu.dtype == np.uint32
+        assert hashlib.sha256(dense_cpu.astype("<u4", copy=False).tobytes()).hexdigest() == item["dense_u32_sha256"]
         assert _canonical_csr_sha256(X_u32.tocsr()) == item["canonical_csr_sha256"]
         assert _canonical_csr_sha256(X_u32.tocsc().tocsr()) == item["canonical_csr_sha256"]
 
@@ -428,6 +429,7 @@ def test_raw_duplicate_sum_is_exact_in_every_default_output(dtype, pair):
     expected = sum(int(v) for v in pair)
     for x in (
         sscm.SSCMMatrix(raw),
+        sscm.SSCMMatrix(sp.csc_array((values, [0, 0], [0, 2]), shape=(1, 1))),
         sscm.SSCMMatrix((values, [0, 0], [0, 2]), shape=(1, 1)),
         sscm.SSCMMatrix.from_csr_chunks([raw]),
     ):
@@ -435,6 +437,10 @@ def test_raw_duplicate_sum_is_exact_in_every_default_output(dtype, pair):
         assert x.dtype == np.uint32
         for out in (x.toarray(), x.tocsr().data, x.tocsc().data):
             assert out.dtype == np.uint32 and out.item() == expected
+    for device in ("emu", "emu64"):
+        dev = sscm.SSCMMatrix(raw).to(device)
+        for out in (dev.toarray(), dev.read_csr()[2]):
+            assert out.dtype == np.uint32 and dev.backend.to_numpy(out).item() == expected
 
 
 @pytest.mark.parametrize("streaming", [True, False])
