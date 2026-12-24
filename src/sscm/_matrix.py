@@ -52,9 +52,7 @@ from ._transforms import (
     OffsetTerm,
     TransformPipeline,
     _make_row_vec,
-    _ops_guarantee_nonneg_finite,
     _ro_f64,
-    _vec_all_finite,
     coalesce_stacked_pipelines,
 )
 from ._types import TokenBatch
@@ -224,22 +222,6 @@ def _parse_device_specifier(device: Any, *, allow_cpu: bool) -> tuple[str, int]:
     raise ValueError(
         f"Unsupported device specifier {device!r}; expected 'cpu', 'cuda', 'cuda:<id>', 'gpu', 'hip', 'emu', or 'emu64'"
     )
-
-
-def _offset_guarantees_finite(off: OffsetTerm) -> bool:
-    if isinstance(off, LowRankOffset):
-        return bool(
-            np.all(np.isfinite(off.u))
-            and np.all(np.isfinite(off.v))
-            and np.all(np.isfinite(off.col_sums()))
-        )
-    if isinstance(off, GroupOffset):
-        return bool(
-            np.all(np.isfinite(off.table))
-            and (off.row_scale is None or _vec_all_finite(off.row_scale))
-            and np.all(np.isfinite(off.col_sums()))
-        )
-    return all(_offset_guarantees_finite(t) for t in off.terms)
 
 
 def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
@@ -747,13 +729,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     @property
     def guarantees_finite_values(self) -> bool:
         pipes_m = self._multi.pipes if self._multi is not None else (self._pipe,)
-        return all(
-            _ops_guarantee_nonneg_finite(p.ops)
-            and (p.r_post is None or _vec_all_finite(p.r_post))
-            and (p.c_post is None or bool(np.all(np.isfinite(p.c_post))))
-            and (p.offset is None or _offset_guarantees_finite(p.offset))
-            for p in pipes_m
-        )
+        return all(p.guarantees_finite_values() for p in pipes_m)
 
     def shallow_copy(self) -> SSCMMatrix:
         """Return an `O(1)` wrapper clone sharing `self._store` and immutable pipeline/index views."""

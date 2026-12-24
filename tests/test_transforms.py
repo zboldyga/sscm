@@ -39,21 +39,21 @@ def test_trailing_scales_hoist_to_lut_tier():
     np.testing.assert_allclose(Y.tocsr().toarray(), ref, rtol=1e-13, atol=1e-13)
 
 
-def test_colmul_commutation_positive_vs_ieee754_nonpositive_guards():
+def test_column_weights_stay_before_nonlinear_transforms():
     csr = _make_counts(seed=3, shape=(64, 48), density=0.2)
     _, G = csr.shape
     rng = np.random.default_rng(4)
     X = sscm.SSCMMatrix(csr, dtype=np.float64)
     dense = csr.toarray().astype(np.float64)
 
-    # 1. Strictly positive finite column weights commute past sqrt and pow(p) -> stays on EVAL_LUT!
+    # 1. Even positive weights can change the intermediate range and rounding.
     w_pos = rng.uniform(0.1, 4.0, size=(1, G))
     Y_sqrt = np.sqrt(X * w_pos)
-    assert Y_sqrt.pipeline.eval_mode == M.EVAL_LUT
+    assert Y_sqrt.pipeline.eval_mode == M.EVAL_INLINE
     np.testing.assert_allclose(Y_sqrt.toarray(), np.sqrt(dense * w_pos), rtol=1e-13, atol=1e-13)
 
     Y_pow = (X * w_pos) ** 1.75
-    assert Y_pow.pipeline.eval_mode == M.EVAL_LUT
+    assert Y_pow.pipeline.eval_mode == M.EVAL_INLINE
     np.testing.assert_allclose(Y_pow.toarray(), (dense * w_pos) ** 1.75, rtol=1e-13, atol=1e-13)
 
     # 2. Negative column weights MUST NOT commute past sqrt (sqrt(-x) -> NaN on nonzeros, 0 on structural zeros!)
@@ -85,20 +85,19 @@ def test_colmul_commutation_positive_vs_ieee754_nonpositive_guards():
     np.testing.assert_allclose(Y_log.toarray(), np.log1p(dense * w_pos), rtol=1e-13, atol=1e-13)
 
 
-def test_adjacent_folding_and_log1p_expm1_cancellation():
+def test_float_operations_stay_ordered_and_adjacent_clips_fold():
     csr = _make_counts(seed=7, shape=(50, 40))
     N, _ = csr.shape
     X = sscm.SSCMMatrix(csr, dtype=np.float64)
     dense = csr.toarray().astype(np.float64)
 
-    # Adjacent scalar muls, row muls, clips, and log1p -> expm1 cancellation
+    # Keep both scale and transcendental operations in execution order.
     r1 = np.linspace(0.5, 2.0, N)[:, None]
     r2 = np.linspace(1.2, 0.4, N)[:, None]
     Y = np.expm1(np.log1p((X * 2.0) * 3.5 * r1 * r2))
-    # log1p + expm1 canceled; trailing row scales hoisted into `r_post`!
-    assert len(Y.pipeline.ops) == 0
-    assert Y.pipeline.r_post is not None
-    np.testing.assert_allclose(Y.toarray(), dense * 7.0 * r1 * r2, rtol=1e-12, atol=1e-12)
+    assert [op.code for op in Y.pipeline.ops] == [M.OP_MUL, M.OP_MUL, M.OP_ROWMUL, M.OP_ROWMUL, M.OP_LOG1P, M.OP_EXPM1]
+    expected = np.expm1(np.log1p(dense * 2.0 * 3.5 * r1 * r2))
+    np.testing.assert_allclose(Y.toarray(), expected, rtol=1e-12, atol=1e-12)
 
     # Negative inputs before log1p MUST NOT cancel expm1(log1p(-2)) (since log1p(-2) is NaN!)
     dense_neg = dense.copy()
@@ -216,3 +215,64 @@ def test_layer2_offsets_exact_algebra_without_full_decode(offset_mode: str):
     # Nonlinear zero-preserving op AFTER non-zero offset is cleanly rejected
     with pytest.raises(ValueError, match="additive offset"):
         _ = np.log1p(Y)
+
+
+@pytest.mark.parametrize("shape", [(2, 1), (1, 2)])
+def test_scale_before_power_avoids_spurious_overflow(shape, tmp_path):
+    counts = np.array([[65536, 0], [65536, 65536]], dtype=np.uint32)
+    scale = np.full(shape, 2.0**-15)
+    # (65536 * 2**-15)**64 == 2**64, but 65536**64 overflows binary64.
+    y = (sscm.SSCMMatrix(counts) * scale) ** 64
+    expected = (counts * scale) ** 64
+    np.testing.assert_array_equal(y.toarray(), expected)
+    np.testing.assert_array_equal(y.T.tocsr().toarray(), expected.T)
+    assert y[1, 1] == 2**64
+    path = tmp_path / "power.sscm"
+    sscm.write(path, y)
+    np.testing.assert_array_equal(sscm.read(path).toarray(), expected)
+    for device in ("emu", "emu64"):
+        dev = y.to(device)
+        np.testing.assert_array_equal(dev.backend.to_numpy(dev.toarray()), expected)
+
+
+@pytest.mark.parametrize("shape", [(2, 1), (1, 2)])
+def test_scale_before_sqrt_respects_rounding_and_actual_overflow(shape):
+    x = sscm.SSCMMatrix(np.full((2, 2), 2, dtype=np.uint32))
+    y = np.sqrt(x * np.full(shape, 0.5))
+    np.testing.assert_array_equal((y > 1).toarray(), False)
+    # The user's product overflows. Taking the square roots first hides that.
+    np.testing.assert_array_equal(np.sqrt(x * np.full(shape, 2.0**1023)).toarray(), np.inf)
+
+
+@pytest.mark.parametrize("shape", [(), (2, 1), (1, 2)])
+def test_sequential_scales_keep_representable_subnormals_and_real_overflow(shape):
+    x = sscm.SSCMMatrix(np.full((2, 2), 4, dtype=np.uint32))
+    # The product of the two coefficients alone rounds to zero.
+    tiny = (x * np.full(shape, 2.0**-600)) * np.full(shape, 2.0**-476)
+    np.testing.assert_array_equal(tiny.toarray(), 2.0**-1074)
+    huge = x * np.full(shape, 2.0**1022)
+    assert not huge.guarantees_finite_values
+    np.testing.assert_array_equal((huge * np.full(shape, 0.25)).toarray(), np.inf)
+    np.testing.assert_array_equal((huge * 0.0).toarray(), np.nan)
+    np.testing.assert_array_equal((huge * 0.0).astype(bool).toarray(), True)
+
+
+def test_column_scale_before_row_scale_keeps_finite_result():
+    x = sscm.SSCMMatrix(np.full((2, 2), 4, dtype=np.uint32))
+    y = x * np.full((1, 2), 2.0**-100) * np.full((2, 1), 2.0**1022)
+    np.testing.assert_array_equal(y.toarray(), 2.0**924)
+
+
+def test_finite_guarantee_includes_float32_output_and_offset_products():
+    x = sscm.SSCMMatrix(np.full((2, 2), 4, dtype=np.uint32))
+    y = (x * 2.0**126).astype(np.float32)
+    assert not y.guarantees_finite_values
+    offset = LowRankOffset(np.array([[2.0**1023], [-2.0**1023]]), np.full((2, 1), 2.0))
+    assert not (x + offset).guarantees_finite_values
+
+
+@pytest.mark.parametrize("divisor", [2.0**-1074, np.array([2.0**-1030, 1.0]), np.array([[-2.0**-1030], [2.0]])])
+def test_division_avoids_overflowing_reciprocal(divisor):
+    a = np.array([[1, 2], [0, 4]], dtype=np.uint32)
+    x = sscm.SSCMMatrix(a) * divisor
+    np.testing.assert_array_equal((x / divisor).toarray(), a)

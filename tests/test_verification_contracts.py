@@ -519,3 +519,21 @@ def test_coo_grouping_against_integer_sums(triples):
     coo = sp.coo_array((np.asarray(data, dtype=np.uint8), (rows, cols)), shape=(4, 5))
     x = sscm.SSCMMatrix(coo, validate=True)
     np.testing.assert_array_equal(x.toarray(), np.asarray(counts, dtype=np.uint32), strict=True)
+
+
+@settings(max_examples=100, deadline=None)
+@given(stg.lists(stg.tuples(stg.sampled_from([(), (2, 1), (1, 2)]), stg.integers(-1074, 1023)), min_size=1, max_size=6))
+def test_ordered_scale_and_sqrt_against_eager_binary64(steps):
+    """Check the Python optimizer before the C evaluation-tier equivalence boundary."""
+    counts = np.array([[1, 64], [65536, 2**32 - 1]], dtype=np.uint32)
+    reference = counts.astype(np.float64)
+    x = sscm.SSCMMatrix(counts)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for shape, exponent in steps:
+            factor = np.full(shape, 2.0**exponent)
+            reference = reference * factor
+            x = x * factor
+        np.testing.assert_array_equal(x.toarray(), reference)
+        np.testing.assert_array_equal(np.sqrt(x).toarray(), np.sqrt(reference))
+        if x.guarantees_finite_values:
+            assert np.all(np.isfinite(reference))

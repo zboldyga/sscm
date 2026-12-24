@@ -246,8 +246,11 @@ class SSCMUfuncMixin:
         if arr.dtype.kind not in ("b", "i", "u", "f"):
             return NotImplemented
         out_dt = _promote_arith_dtype(self.dtype, arr.dtype, truediv=False)
+        return self._broadcast_scale(arr, out_dt)
+
+    def _broadcast_scale(self: Any, arr: np.ndarray, out_dt: np.dtype) -> Any:
         R, C = self.shape
-        if arr.ndim == 0 or arr.size == 1 and arr.shape in ((1,), (1, 1)):
+        if arr.ndim == 0 or (arr.size == 1 and arr.shape in ((1,), (1, 1))):
             return self._scale_scalar(float(arr.reshape(-1)[0]), out_dt)
         if arr.ndim == 1 and len(arr) == C:
             return self._scale_axis_vec(arr, 1, out_dt)
@@ -257,7 +260,7 @@ class SSCMUfuncMixin:
             if arr.shape == (R, 1):
                 return self._scale_axis_vec(arr[:, 0], 0, out_dt)
         raise ValueError(
-            f"SSCMMatrix lazy multiplication supports scalars, row vectors ({R}, 1), or column vectors "
+            f"SSCMMatrix lazy scaling supports scalars, row vectors ({R}, 1), or column vectors "
             f"(1, {C}) / ({C},); got shape {arr.shape}."
         )
 
@@ -286,22 +289,18 @@ class SSCMUfuncMixin:
         if arr.dtype.kind not in ("b", "i", "u", "f"):
             return NotImplemented
         out_dt = _promote_arith_dtype(self.dtype, arr.dtype, truediv=True)
+        divisor = arr.astype(np.float64, copy=False)
+        # Split only reciprocals that can exceed DBL_MAX. Even for the
+        # smallest binary64 divisor (2**-1074), both factors stay finite.
+        tiny = (divisor != 0.0) & (np.abs(divisor) <= 2.0**-1024)
+        base = self
+        numerator = 1.0
+        if np.any(tiny):
+            base = self._broadcast_scale(np.where(tiny, 2.0**54, 1.0), out_dt)
+            numerator = np.where(tiny, 2.0**-54, 1.0)
         with np.errstate(divide="ignore", invalid="ignore"):
-            inv = 1.0 / arr.astype(np.float64)
-        R, C = self.shape
-        if inv.ndim == 0 or inv.size == 1 and inv.shape in ((1,), (1, 1)):
-            return self._scale_scalar(float(inv.reshape(-1)[0]), out_dt)
-        if inv.ndim == 1 and len(inv) == C:
-            return self._scale_axis_vec(inv, 1, out_dt)
-        if inv.ndim == 2:
-            if inv.shape == (1, C):
-                return self._scale_axis_vec(inv[0], 1, out_dt)
-            if inv.shape == (R, 1):
-                return self._scale_axis_vec(inv[:, 0], 0, out_dt)
-        raise ValueError(
-            f"SSCMMatrix lazy division supports scalars, row vectors ({R}, 1), or column vectors "
-            f"(1, {C}) / ({C},); got shape {arr.shape}."
-        )
+            inv = np.asarray(numerator / divisor)
+        return base._broadcast_scale(inv, out_dt)
 
     def __itruediv__(self: Any, other) -> Any:
         res = self.__truediv__(other)
