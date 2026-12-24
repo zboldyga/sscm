@@ -24,7 +24,7 @@ typedef struct {
     int fast_gt1;
     const void *D;        /* [n_out_cols * ldd] */
     int64_t ldd;
-    const void *W_st;     /* [G * ncols] pre-permuted & c_post-scaled when fast_gt1 == 1 */
+    const void *W_st;     /* [G * ncols] permuted RHS, with no matrix scales applied */
     void *Y;              /* [n_out_rows * ldy] */
     int64_t ldy;
     int64_t block_rows;
@@ -138,7 +138,7 @@ static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
 
     if (ctx->fast_gt1) {
-        /* KM_C = 64 L2 tile-tiled + single-load `count == 1` (`eq = ~gt1`) algebraic factoring */
+        /* Reuse the weight of count 1 within a row, applying it before summation. */
         sscm_rec Rs[SSCM_KMC] = {0};
         const uint8_t *bufs[SSCM_KMC] = {0};
         SSCM_DECL_ROW_LUTS_KMC(luts);
@@ -325,18 +325,18 @@ SSCM_UNUSED static int sscm_matmul(
                     sscm_zero_typed(W_st, dtype_tag, w_off, (size_t)ncols);
                     continue;
                 }
-                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
+                /* Apply column scales to decoded values. Scaling the RHS here
+                 * can overflow or underflow before the row scale takes effect. */
                 if (dtype_tag == SSCM_OK_F32) {
                     float *wf = (float *)W_st;
                     const float *src = (const float *)D;
                     size_t s_off = (size_t)((int64_t)co * ldd);
-                    float cmf = (float)cm;
-                    for (int k = 0; k < ncols; k++) wf[w_off + (size_t)k] = src[s_off + (size_t)k] * cmf;
+                    for (int k = 0; k < ncols; k++) wf[w_off + (size_t)k] = src[s_off + (size_t)k];
                 } else {
                     double *wd = (double *)W_st;
                     const double *src = (const double *)D;
                     size_t s_off = (size_t)((int64_t)co * ldd);
-                    for (int k = 0; k < ncols; k++) wd[w_off + (size_t)k] = src[s_off + (size_t)k] * cm;
+                    for (int k = 0; k < ncols; k++) wd[w_off + (size_t)k] = src[s_off + (size_t)k];
                 }
             }
         }
@@ -553,12 +553,11 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                 if (co < 0) continue;
                 int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
                 if (p0 >= p1) continue;
-                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                 int64_t dst = st_ptr[sid];
                 for (int64_t p = p0; p < p1; p++, dst++) {
                     st_col[dst] = w_indices[p];
-                    if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)(w_data[p] * cm);
-                    else st_val_d[dst] = w_data[p] * cm;
+                    if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)w_data[p];
+                    else st_val_d[dst] = w_data[p];
                 }
             }
         } else {
@@ -572,12 +571,11 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                     int32_t co = chunk[i];
                     int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
                     if (p0 >= p1) continue;
-                    double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                     int64_t dst = st_ptr[sid];
                     for (int64_t p = p0; p < p1; p++, dst++) {
                         st_col[dst] = w_indices[p];
-                        if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)(w_data[p] * cm);
-                        else st_val_d[dst] = w_data[p] * cm;
+                        if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)w_data[p];
+                        else st_val_d[dst] = w_data[p];
                     }
                 }
             }
@@ -1113,29 +1111,27 @@ SSCM_UNUSED static int sscm_rmatmul(
         if (rc == SSCM_OK && err != 0) rc = err;
         if (rc != SSCM_OK) break;
 
-        /* Reduce across slots & scatter/scale to `Z[:, k0 .. k0 + kt)` */
+        /* Reduce across slots & scatter to `Z[:, k0 .. k0 + kt)` */
         if (fast_gt1) {
             const int32_t G = St->L.n_cols;
             if (V->col_of_stored) {
                 for (int32_t sid = 0; sid < G; sid++) {
                     int32_t co = V->col_of_stored[sid];
                     if (co < 0) continue;
-                    double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                     size_t d_off = (size_t)((int64_t)co * ldz + k0);
                     if (dtype_tag == SSCM_OK_F32) {
                         float *zb = (float *)Z;
                         const float *sb = (const float *)slot_Z;
-                        float cmf = (float)cm;
                         for (int s = 0; s < n_slots; s++) {
                             size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cmf;
+                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                         }
                     } else {
                         double *zb = (double *)Z;
                         const double *sb = (const double *)slot_Z;
                         for (int s = 0; s < n_slots; s++) {
                             size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cm;
+                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                         }
                     }
                 }
@@ -1148,22 +1144,20 @@ SSCM_UNUSED static int sscm_rmatmul(
                     for (int32_t i = 0; i < cnt; i++) {
                         int32_t sid = sid0 + i;
                         int32_t co = chunk[i];
-                        double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                         size_t d_off = (size_t)((int64_t)co * ldz + k0);
                         if (dtype_tag == SSCM_OK_F32) {
                             float *zb = (float *)Z;
                             const float *sb = (const float *)slot_Z;
-                            float cmf = (float)cm;
                             for (int s = 0; s < n_slots; s++) {
                                 size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cmf;
+                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                             }
                         } else {
                             double *zb = (double *)Z;
                             const double *sb = (const double *)slot_Z;
                             for (int s = 0; s < n_slots; s++) {
                                 size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cm;
+                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                             }
                         }
                     }
@@ -1777,7 +1771,7 @@ static void sscm_spgemm_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 if (!m) continue;
                 sscm_vh H;
                 sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
-                if (H.all_ones && (is_raw || is_lut)) {
+                if (H.all_ones && !V->c_post && (is_raw || is_lut)) {
                     if (w1 != 0.0) {
                         for (uint32_t j = 0; j < m; j++) {
                             int32_t sid = (int32_t)(glo + sc->ids[j]);
@@ -1792,7 +1786,7 @@ static void sscm_spgemm_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 const uint32_t *vsrc = H.all_ones ? NULL : sc->vals;
                 for (uint32_t o = 0; o < m; o += 64u) {
                     unsigned e = (m - o < 64u) ? (m - o) : 64u;
-                    sscm_eval_seg_chunk_f64(V, &lut, ro, glo, sc->ids + o, vsrc ? (vsrc + o) : NULL, e, 0, vchunk);
+                    sscm_eval_seg_chunk_f64(V, &lut, ro, glo, sc->ids + o, vsrc ? (vsrc + o) : NULL, e, 1, vchunk);
                     for (unsigned j = 0; j < e; j++) {
                         int32_t sid = (int32_t)(glo + sc->ids[o + j]);
                         int64_t p0 = ctx->st_ptr[sid], p1 = ctx->st_ptr[sid + 1];
@@ -2048,11 +2042,10 @@ SSCM_UNUSED static int sscm_matmul_sparse_csr(
                 if (co < 0) continue;
                 int64_t p0 = m_indptr[co], p1 = m_indptr[co + 1];
                 if (p0 >= p1) continue;
-                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                 int64_t dst = st_ptr[sid];
                 for (int64_t p = p0; p < p1; p++, dst++) {
                     st_col[dst] = m_indices[p];
-                    st_val[dst] = m_data[p] * cm;
+                    st_val[dst] = m_data[p];
                 }
             }
         } else {
@@ -2067,11 +2060,10 @@ SSCM_UNUSED static int sscm_matmul_sparse_csr(
                     if (co < 0) continue;
                     int64_t p0 = m_indptr[co], p1 = m_indptr[co + 1];
                     if (p0 >= p1) continue;
-                    double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                     int64_t dst = st_ptr[sid];
                     for (int64_t p = p0; p < p1; p++, dst++) {
                         st_col[dst] = m_indices[p];
-                        st_val[dst] = m_data[p] * cm;
+                        st_val[dst] = m_data[p];
                     }
                 }
             }

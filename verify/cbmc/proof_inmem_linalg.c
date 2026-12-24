@@ -5,6 +5,7 @@
  *
  * Proves `0-ULP` bit-identity (`+0.0`-canonicalized) against `dense_oracle` on the proved
  * `Z * 2^-6` fixed-point lattice (`counts in 0..7`, `s1, s2, w in {-7..7} * 0.25`) across:
+ *   - `harness_scaled_matmul_range`: full-scale and subnormal-boundary binary64 products in both directions.
  *   1. `harness_matmul_f32_f64`: `sscm_matmul` (`OK_F32` & `OK_F64`, strided `ldd, ldy`, `tile_height in {1, 4}`).
  *   2. `harness_rmatmul_4engines`: all 4 `sscm_rmatmul` engines (1-panel `Z_seg`, 2-panel `sscm_rmm_tape`,
  *      `tile_height=4` `sscm_rmatmul_tr_fast`, and `!fast_gt1` `has_dup_cols` fallback).
@@ -47,6 +48,7 @@
 #include "cbmc_common.h"
 
 void harness_matmul_f32_f64(void);
+void harness_scaled_matmul_range(void);
 void harness_rmatmul_4engines(void);
 void harness_sparse_spmm_and_gram(void);
 void harness_spgemm_array_and_hash_spa(void);
@@ -94,9 +96,9 @@ static void gen_lattice_store_and_view(
 
 #ifdef __CPROVER__
 #ifdef SSCM_SCALE_MODE
-    unsigned scale_mode = (unsigned)SSCM_SCALE_MODE; /* 0=RAW, 1=r_post LUT, 2=c_post W_st/Z_seg */
+    unsigned scale_mode = (unsigned)SSCM_SCALE_MODE; /* 0=RAW, 1=r_post LUT, 2=per-entry c_post */
 #else
-    unsigned scale_mode = cbmc_range_u32(0u, 2u); /* 0=RAW, 1=r_post LUT, 2=c_post W_st/Z_seg */
+    unsigned scale_mode = cbmc_range_u32(0u, 2u); /* 0=RAW, 1=r_post LUT, 2=per-entry c_post */
 #endif
     int use_r = (scale_mode == 1u);
     int use_c = (scale_mode == 2u);
@@ -128,6 +130,39 @@ static void gen_lattice_store_and_view(
     }
 #endif
     cbmc_oracle_eval_view(orc, NULL, N, cin_ptr, G_out, &bv->V, NULL, view_mat, view_nz);
+}
+
+/* Test the production accumulation order outside the small fixed-point
+ * lattice. All products, sums and scale factors below are exact binary64. */
+void harness_scaled_matmul_range(void) {
+    cbmc_dense_oracle orc = {0};
+    orc.n_rows = orc.n_cols = 2;
+    orc.raw[0][0] = orc.raw[0][1] = orc.raw[1][0] = orc.raw[1][1] = 1u;
+    cbmc_built_store bs;
+    SSCM_ASSERT(cbmc_build_store_from_oracle(&orc, 1, 0u, 0, 1, 100u, 80u, &bs) == SSCM_OK,
+                "Build a two-column all-ones tile");
+
+    /* 0: overflow summing unscaled RHS, 1: overflow pre-scaling RHS,
+     * 2: overflow before a final column scale, 3: underflow pre-scaling RHS. */
+    uint32_t mode = cbmc_range_u32(0u, 3u);
+    double r = mode == 0 ? 0.25 : mode == 1 ? 0.125 : mode == 2 ? 1.0 : 0x1p512;
+    double c = mode == 1 ? 4.0 : mode == 2 ? 0.25 : mode == 3 ? 0x1p-512 : 1.0;
+    double d = mode == 3 ? 0x1p-1022 : 0x1p1023;
+    double expected = mode == 3 ? 0x1p-1021 : mode == 1 ? 0x1p1023 : 0x1p1022;
+    double rp[2] = {r, r}, cp[2] = {c, c}, rhs[2] = {d, d};
+    double y[2] = {0}, z[2] = {0};
+    cbmc_built_view bv;
+    cbmc_init_view(&bs.St, bs.src_of_stored, NULL, 2, NULL, 2, SSCM_VT_F64,
+                   0, NULL, NULL, NULL, NULL, rp, mode == 0 ? NULL : cp, &bv);
+    SSCM_ASSERT(sscm_matmul(&bs.St, &bv.V, rhs, 1, 1, SSCM_OK_F64, 1, y, 1) == SSCM_OK, "Forward product");
+    SSCM_ASSERT(y[0] == expected && y[1] == expected, "Scale each entry before multiplying and summing");
+    SSCM_ASSERT(sscm_rmatmul(&bs.St, &bv.V, rhs, 1, 1, SSCM_OK_F64, 1, z, 1) == SSCM_OK, "Transpose product");
+    SSCM_ASSERT(z[0] == expected && z[1] == expected, "Transpose uses the same scaled values");
+    SSCM_COVER(mode == 0);
+    SSCM_COVER(mode == 1);
+    SSCM_COVER(mode == 2);
+    SSCM_COVER(mode == 3);
+    cbmc_built_store_free(&bs);
 }
 
 void harness_matmul_f32_f64(void) {
@@ -773,22 +808,6 @@ void harness_linalg_ieee754_ub_and_nan(void) {
         SSCM_ASSERT(isnan(Y[1 * 4 + 0]), "NaN in dense operand propagates to output");
     }
 
-    /* Full 3-factor odd-mantissa `Z * 2^-6` (`q4 * q4 * q4`) distributivity + associativity check:
-     * Proves `(rp * (cp0 * d0 + cp1 * d1))` (`count == 1` `acc1` factoring) and `((c * rp) * (cp * d))`
-     * match `(((c * rp) * cp) * d)` to 0 ULP across ALL 15 odd/even `q4` scales (`{-7..7} * 0.25`)! */
-    {
-        uint32_t qc0 = cbmc_lattice_count(), qc1 = cbmc_lattice_count();
-        double qrp = cbmc_lattice_scale_q4();
-        double qcp0 = cbmc_lattice_scale_q4(), qcp1 = cbmc_lattice_scale_q4();
-        double qd0 = cbmc_lattice_scale_q4(), qd1 = cbmc_lattice_scale_q4();
-        double qw0 = qd0 * qcp0, qw1 = qd1 * qcp1;
-        double qgot = ((qc0 == 0u) ? 0.0 : ((qc0 == 1u) ? (qrp * qw0) : (((double)qc0 * qrp) * qw0))) +
-                      ((qc1 == 0u) ? 0.0 : ((qc1 == 1u) ? (qrp * qw1) : (((double)qc1 * qrp) * qw1)));
-        if (qc0 == 1u && qc1 == 1u) qgot = qrp * (qw0 + qw1);
-        double qref = (((double)qc0 * qrp) * qcp0) * qd0 + (((double)qc1 * qrp) * qcp1) * qd1;
-        cbmc_assert_f64_0ulp_allow_negzero(qgot, qref, "full 3-factor q4*q4*q4 0-ULP distributivity & associativity");
-    }
-
     SSCM_COVER(isnan(D[1 * 4 + 0]) && isfinite(r_post[1]) && r_post[1] != 0.0);
     SSCM_COVER(!isfinite(r_post[0]));
     cbmc_built_store_free(&bs);
@@ -797,6 +816,7 @@ void harness_linalg_ieee754_ub_and_nan(void) {
 #ifndef __CPROVER__
 int main(void) {
     CBMC_RUN_HARNESS(harness_matmul_f32_f64, 2000ULL);
+    CBMC_RUN_HARNESS(harness_scaled_matmul_range, 64ULL);
     CBMC_RUN_HARNESS(harness_rmatmul_4engines, 2000ULL);
     CBMC_RUN_HARNESS(harness_sparse_spmm_and_gram, 1500ULL);
     CBMC_RUN_HARNESS(harness_spgemm_array_and_hash_spa, 2000ULL);

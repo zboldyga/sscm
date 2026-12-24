@@ -2343,6 +2343,15 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
             "SSCM_RMM_TAPE_NNZ=64u",
         ),
         harnesses=(
+            HarnessSpec(
+                "harness_scaled_matmul_range",
+                unwind=6,
+                fast_pr=True,
+                field_sensitivity=64,
+                unwindset=make_small_store_unwindset(
+                    3, 10, oracle_tile=True, max_n=2, max_g=2, max_s=1, max_f_mem=16, max_k=2,
+                ),
+            ),
             *(
                 HarnessSpec(
                     "harness_matmul_f32_f64",
