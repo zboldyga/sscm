@@ -229,8 +229,10 @@ typedef struct {
     const void *r_post_codes;        /* `const sscm_svec *` when `r_post_kind == SSCM_VEC_SVEC` */
     uint8_t r_post_kind;             /* SSCM_VEC_* */
     uint8_t all_rows_strictly_nz;    /* 1 iff monotone positive chain with strictly nonzero row scales on all `n_out_rows` */
+    uint8_t col_w1_finished;         /* 1 iff `col_w1` already includes final `vt` rounding (`!r_post && !c_post`) */
     const double *w1_dict;           /* optional [U] precomputed LUT `w1` for single dict-coded `op_vecs[0]` */
     const double *w1_row;            /* optional [n_out_rows] precomputed LUT `w1` for small minibatches (`<= 4096` rows) */
+    const double *col_w1;            /* optional [G] precomputed `count == 1` values for row-independent `EVAL_INLINE` */
 } sscm_view;
 
 /* Optional compression diagnostics accumulated during encoding */

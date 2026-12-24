@@ -97,9 +97,15 @@ def make_small_store_unwindset(
         entry
         for pfx in ("f32", "f64")
         for entry in (
-            *(f"sscm_matmul_fast_tile_{pfx}.{i}:{max_k}" for i in (0, 3, 6, 8, 10, 12, 13, 15, 17, 19, 22, 24, 26, 29)),
-            *(f"sscm_matmul_fast_tile_{pfx}.{i}:{max_m}" for i in (1, 5, 7, 9, 11, 14, 16, 18, 20, 21, 23, 25, 27)),
-            f"sscm_matmul_fast_tile_{pfx}.30:3",
+            *(
+                f"sscm_matmul_fast_tile_{pfx}.{i}:{max_k}"
+                for i in (0, 3, 6, 8, 10, 12, 13, 14, 16, 18, 19, 21, 23, 25, 27, 29, 31, 33, 36, 38, 40, 43, 44)
+            ),
+            *(
+                f"sscm_matmul_fast_tile_{pfx}.{i}:{max_m}"
+                for i in (1, 5, 7, 9, 11, 15, 17, 20, 22, 24, 26, 28, 30, 32, 34, 35, 37, 39, 41)
+            ),
+            f"sscm_matmul_fast_tile_{pfx}.45:3",
             *(f"sscm_rmatmul_fast_row_{pfx}.{i}:{max_k}" for i in (0, 1, 4, 7, 9, 11, 13, 16, 18, 20)),
             *(f"sscm_rmatmul_fast_row_{pfx}.{i}:{max_m}" for i in (2, 6, 8, 10, 12, 14, 15, 17, 19, 21)),
             *(f"sscm_rmm_seg_row_{pfx}.{i}:{max_k}" for i in (0, 3, 6, 8, 9, 11, 13, 15, 17, 19, 22, 24, 26)),
@@ -240,10 +246,24 @@ def make_small_store_unwindset(
         *spmm_inner_bounds,
         *reduce_inner_bounds,
         "sscm_spgemm_item_tr.1:2",
+        f"sscm_rvec_exp_check.0:{nb}",
+        f"sscm_can_factor_cpost_view.0:{gb}",
+        f"sscm_can_factor_cpost_view.1:{sb}",
+        f"sscm_umat_f64_in_band.0:{max_k}",
+        f"sscm_umat_f64_in_band.1:{nb}",
+        f"sscm_matmul.0:{nb}",
+        f"sscm_matmul.1:{max_k}",
+        f"sscm_matmul.2:{max_k}",
+        f"sscm_matmul.3:{gb}",
+        f"sscm_matmul.4:{sb}",
+        f"sscm_matmul.5:{max_k}",
+        f"sscm_matmul.6:{gb}",
+        "sscm_matmul.7:2",
+        "sscm_matmul.8:2",
         "sscm_matmul_fast_tile_f32.2:2",
         "sscm_matmul_fast_tile_f32.4:65",
-        "sscm_matmul_fast_tile_f32.28:2",
-        f"sscm_matmul_fast_tile_f32.31:{sb}",
+        "sscm_matmul_fast_tile_f32.42:2",
+        f"sscm_matmul_fast_tile_f32.46:{sb}",
         "sscm_matmul_sparse_fast_row_f32.2:2",
         "sscm_matmul_sparse_fast_row_f32.11:2",
         f"sscm_matmul_sparse_fast_row_f32.12:{sb}",
@@ -257,8 +277,8 @@ def make_small_store_unwindset(
         "sscm_rmm_seg_run_f32.13:2",
         "sscm_matmul_fast_tile_f64.2:2",
         "sscm_matmul_fast_tile_f64.4:65",
-        "sscm_matmul_fast_tile_f64.28:2",
-        f"sscm_matmul_fast_tile_f64.31:{sb}",
+        "sscm_matmul_fast_tile_f64.42:2",
+        f"sscm_matmul_fast_tile_f64.46:{sb}",
         "sscm_matmul_sparse_fast_row_f64.2:2",
         "sscm_matmul_sparse_fast_row_f64.11:2",
         f"sscm_matmul_sparse_fast_row_f64.12:{sb}",
@@ -309,7 +329,8 @@ def make_small_store_unwindset(
             for pfx in ("f32", "f64")
             for entry in (
                 f"sscm_rmm_seg_flush_{pfx}.0:{max_k}",
-                f"sscm_rmm_seg_flush_{pfx}.1:{gb}",
+                f"sscm_rmm_seg_flush_{pfx}.1:{max_k}",
+                f"sscm_rmm_seg_flush_{pfx}.2:{gb}",
                 f"sscm_rmm_seg_run_{pfx}.0:{gb}",
                 f"sscm_rmm_seg_run_{pfx}.2:{nb}",
                 f"sscm_rmm_seg_run_{pfx}.3:{nb}",
@@ -327,8 +348,9 @@ def make_small_store_unwindset(
                 f"sscm_rmm_tr_acc_panels_{pfx}.0:{max_k}",
                 f"sscm_rmm_tr_acc_panels_{pfx}.1:{max_m}",
                 f"sscm_rmm_tr_acc_panels_{pfx}.2:{max_k}",
-                f"sscm_rmm_tr_acc_panels_{pfx}.3:{gb}",
-                f"sscm_rmm_tr_acc_panels_{pfx}.4:4",
+                f"sscm_rmm_tr_acc_panels_{pfx}.3:{max_k}",
+                f"sscm_rmm_tr_acc_panels_{pfx}.4:{gb}",
+                f"sscm_rmm_tr_acc_panels_{pfx}.5:4",
                 f"sscm_matmul_sparse_fast_row_{pfx}.0:{max_k}",
                 f"sscm_matmul_sparse_fast_row_{pfx}.1:{max_m}",
                 f"sscm_matmul_sparse_fast_row_{pfx}.3:{max_k}",
@@ -2042,6 +2064,18 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
                 for gop in ("SSCM_OP_LOG1P", "SSCM_OP_ASINH")
                 for call_id in (1, 2, 3, 5)
             ),
+            *(
+                HarnessSpec(
+                    "harness_val_eval_col_w1_parity",
+                    unwind=4,
+                    fast_pr=True,
+                    extra_defines=(
+                        "SSCM_VERIFY_ELEM_UF=1",
+                        f"SSCM_COLW1_GOP={gop}",
+                    ),
+                )
+                for gop in ("SSCM_OP_SQRT", "SSCM_OP_LOG1P")
+            ),
             HarnessSpec("harness_vmath_fastpath_identities", unwind=5, fast_pr=True, extra_defines=("SSCM_VMATH_FP_PART=1",)),
             HarnessSpec("harness_vmath_fastpath_identities", unwind=5, fast_pr=True, extra_defines=("SSCM_VMATH_FP_PART=2",)),
             HarnessSpec("harness_vmath_fastpath_identities", unwind=5, fast_pr=True, extra_defines=("SSCM_VMATH_FP_PART=3",)),
@@ -2427,9 +2461,9 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
                         "sscm_rmm_tr_scat_item.0:4",
                         "sscm_rmm_tr_scat_item.1:4",
                         "sscm_rmm_tr_acc_panels_f32.1:4",
-                        "sscm_rmm_tr_acc_panels_f32.4:2",
+                        "sscm_rmm_tr_acc_panels_f32.5:2",
                         "sscm_rmm_tr_acc_panels_f64.1:4",
-                        "sscm_rmm_tr_acc_panels_f64.4:2",
+                        "sscm_rmm_tr_acc_panels_f64.5:2",
                         "harness_rmatmul_4engines.0:49",
                         "harness_rmatmul_4engines.6:49",
                     ),
@@ -2577,7 +2611,7 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
                 unwind=6,
                 fast_pr=True,
                 unwindset=(
-                    *make_small_store_unwindset(4, 16, oracle_tile=True, max_n=2, max_g=3, max_s=2, max_f_mem=12),
+                    *make_small_store_unwindset(4, 16, oracle_tile=True, max_n=2, max_g=3, max_s=2, max_f_mem=12, max_k=3),
                     "harness_linalg_ieee754_ub_and_nan.0:9",
                 ),
             ),

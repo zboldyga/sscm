@@ -1095,15 +1095,16 @@ static void run_mode_a(
                     gpu->buf_free(gip); gpu->buf_free(gix); gpu->buf_free(gdat);
                 }
 
-                /* Kernels 12..14: `sscm_max_tok` (incl. OOB row error check!), `sscm_tok_4w_f32`, `sscm_tok_8w_f32` */
+                /* Kernels 12..14 + 21: `sscm_max_tok` (incl. OOB row error check!), `sscm_tok_4w_f32`, `sscm_tok_8w_f32`,
+                   and `sscm_pack_csr_tokens_4w` (both uncapped AND truncated `max_tokens in {2, 48}`, `rank_top in {0, 1}`) */
                 {
                     int32_t tw4 = 0, tw8 = 0;
                     int32_t *ids4 = nullptr, *lens4 = nullptr, *ids8 = nullptr, *lens8 = nullptr;
                     float *vals4 = nullptr, *vals8 = nullptr;
-                    check_or_die(gpu->read_tokens(&st_bm.St, &bv_bm.V, nullptr, (int32_t)N_bm, 0, G_bm, 4, 2,
+                    check_or_die(gpu->read_tokens(&st_bm.St, &bv_bm.V, nullptr, (int32_t)N_bm, 0, G_bm, 4, 2, 0,
                                                   &tw4, &ids4, &vals4, &lens4, &gerr) == SSCM_OK && gerr == 0,
                                  gtag + " tok_4w_f32");
-                    check_or_die(gpu->read_tokens(&st_bm.St, &bv_bm.V, nullptr, (int32_t)N_bm, 0, G_bm, 8, 2,
+                    check_or_die(gpu->read_tokens(&st_bm.St, &bv_bm.V, nullptr, (int32_t)N_bm, 0, G_bm, 8, 2, 0,
                                                   &tw8, &ids8, &vals8, &lens8, &gerr) == SSCM_OK && gerr == 0,
                                  gtag + " tok_8w_f32");
                     check_or_die(tw4 == tw8 && tw4 == (int32_t)(ip[1] - ip[0]), gtag + " max_tok width");
@@ -1111,29 +1112,65 @@ static void run_mode_a(
                                  std::memcmp(ids4, ids8, (size_t)(N_bm * tw4) * 4) == 0 &&
                                  std::memcmp(vals4, vals8, (size_t)(N_bm * tw4) * 4) == 0,
                                  gtag + " tok_4w vs tok_8w mismatch");
-                    /* Verify sorting each row's valid tokens `[0..lens[b])` by `col_id` matches `ora_csr_bm` */
-                    for (int64_t b = 0; b < N_bm; b++) {
-                        int32_t L = lens4[b];
-                        check_or_die(L == (int32_t)(ora_csr_bm.indptr[(size_t)b + 1u] - ora_csr_bm.indptr[(size_t)b]),
-                                     gtag + " tok len");
-                        std::vector<std::pair<int32_t, float>> pairs((size_t)L);
-                        for (int32_t j = 0; j < L; j++) pairs[(size_t)j] = {ids4[b * tw4 + j], vals4[b * tw4 + j]};
-                        std::sort(pairs.begin(), pairs.end(), [](const auto &a, const auto &b_p) {
-                            return a.first < b_p.first;
-                        });
-                        int64_t p0 = ora_csr_bm.indptr[(size_t)b];
-                        for (int32_t j = 0; j < L; j++) {
-                            check_or_die(pairs[(size_t)j].first == ora_csr_bm.indices[(size_t)(p0 + j)] &&
-                                         f32_bit_eq(pairs[(size_t)j].second, ora_csr_bm.data_f32[(size_t)(p0 + j)]),
-                                         gtag + " tok sorted entry mismatch");
-                        }
-                        for (int32_t j = L; j < tw4; j++) {
-                            check_or_die(ids4[b * tw4 + j] == -1 && vals4[b * tw4 + j] == 0.0f,
-                                         gtag + " tok padding mismatch");
-                        }
+                    /* Verify uncapped output matches `pack_tokens_oracle` in exact ascending logical column order */
+                    {
+                        std::vector<int32_t> o_ids_u, o_lens_u;
+                        std::vector<float> o_vals_u;
+                        pack_tokens_oracle(ora_csr_bm, N_bm, tw4, false, o_ids_u, o_vals_u, o_lens_u);
+                        check_or_die(std::memcmp(lens4, o_lens_u.data(), (size_t)N_bm * 4) == 0 &&
+                                     std::memcmp(ids4, o_ids_u.data(), o_ids_u.size() * 4) == 0 &&
+                                     std::memcmp(vals4, o_vals_u.data(), o_vals_u.size() * sizeof(float)) == 0,
+                                     gtag + " uncapped read_tokens logical column order mismatch");
                     }
                     gpu->buf_free(ids4); gpu->buf_free(vals4); gpu->buf_free(lens4);
                     gpu->buf_free(ids8); gpu->buf_free(vals8); gpu->buf_free(lens8);
+
+                    /* Truncated `max_tokens in {2, 48}` on permuted-column `st_bm` (`rank_top = 0` "first" & `1` "top_values") */
+                    for (int32_t mtok : {2, 48}) {
+                        for (int rtop : {0, 1}) {
+                            std::vector<int32_t> o_ids_t, o_lens_t;
+                            std::vector<float> o_vals_t;
+                            pack_tokens_oracle(ora_csr_bm, N_bm, mtok, rtop != 0, o_ids_t, o_vals_t, o_lens_t);
+                            int32_t tw_t = 0;
+                            int32_t *ids_t = nullptr, *lens_t = nullptr;
+                            float *vals_t = nullptr;
+                            check_or_die(gpu->read_tokens(&st_bm.St, &bv_bm.V, nullptr, (int32_t)N_bm, mtok, G_bm, 4, 2, rtop,
+                                                          &tw_t, &ids_t, &vals_t, &lens_t, &gerr) == SSCM_OK && gerr == 0,
+                                         gtag + " truncated read_tokens");
+                            check_or_die(tw_t == mtok &&
+                                         std::memcmp(lens_t, o_lens_t.data(), (size_t)N_bm * 4) == 0 &&
+                                         std::memcmp(ids_t, o_ids_t.data(), o_ids_t.size() * 4) == 0 &&
+                                         std::memcmp(vals_t, o_vals_t.data(), o_vals_t.size() * sizeof(float)) == 0,
+                                         gtag + " truncated read_tokens mismatch (physical vs logical truncation)");
+                            gpu->buf_free(ids_t); gpu->buf_free(vals_t); gpu->buf_free(lens_t);
+                        }
+                    }
+
+                    /* Direct monotone-column fast path (`permute_cols=false` -> exercises `sscm_tok_4w_f32` & `sscm_tok_8w_f32`) */
+                    {
+                        OwnedStore st_id;
+                        encode_canonical_to_store(cpus[0], can_bm, 1, 0u, /*permute_cols=*/false, nullptr, sg, 80u, st_id);
+                        BoundCView bv_id;
+                        bv_id.build(st_id.St, st_id.stored_of_src, full_raw);
+                        for (int nw_id : {4, 8}) {
+                            for (int32_t mtok_id : {0, 2, 48}) {
+                                int32_t tw_id = 0;
+                                int32_t *ids_id = nullptr, *lens_id = nullptr;
+                                float *vals_id = nullptr;
+                                check_or_die(gpu->read_tokens(&st_id.St, &bv_id.V, nullptr, (int32_t)N_bm, mtok_id, G_bm, nw_id, 2, 0,
+                                                              &tw_id, &ids_id, &vals_id, &lens_id, &gerr) == SSCM_OK && gerr == 0,
+                                             gtag + " monotone sscm_tok");
+                                std::vector<int32_t> o_ids_m, o_lens_m;
+                                std::vector<float> o_vals_m;
+                                pack_tokens_oracle(ora_csr_bm, N_bm, tw_id, false, o_ids_m, o_vals_m, o_lens_m);
+                                check_or_die(std::memcmp(lens_id, o_lens_m.data(), (size_t)N_bm * 4) == 0 &&
+                                             std::memcmp(ids_id, o_ids_m.data(), o_ids_m.size() * 4) == 0 &&
+                                             std::memcmp(vals_id, o_vals_m.data(), o_vals_m.size() * sizeof(float)) == 0,
+                                             gtag + " monotone sscm_tok mismatch");
+                                gpu->buf_free(ids_id); gpu->buf_free(vals_id); gpu->buf_free(lens_id);
+                            }
+                        }
+                    }
 
                     /* OOB row check on `sscm_max_tok` (`SSCM_GPU_ERR_ROW_OOB == 1`) */
                     uint32_t dummy_rnnz[4] = {1u, 2u, 3u, 4u};

@@ -177,6 +177,16 @@ def test_high_count_mean_var_cancellation_without_offsets_cpu_and_gpu(base_count
 
     _assert_mean_var_rel_1e10(m1, ora1, check_gpu=True)
 
+    # Odd-width (`C = 3`, non-power-of-2 division by 3!) near-constant `~10^9` & `UINT32_MAX` global `var(axis=None)`
+    for odd_c in (3, 5):
+        odd_mat = np.full((2, odd_c), np.uint32(base_count), dtype=np.uint32)
+        odd_mat[-1, -1] = np.uint32(base_count + 1)
+        m_odd = sscm.SSCMMatrix(
+            sscm.Store.from_dense(odd_mat, cut_step=2, tile_height=tile_height, validate=True),
+            dtype=np.float64,
+        )
+        _assert_mean_var_rel_1e10(m_odd, odd_mat.astype(np.float64), check_gpu=True)
+
     # Non-power-of-2 shape `(5, 7)` with mixed near-UINT32_MAX, ~10^9, and sparse columns across axes (0, 1, None)
     mixed = np.zeros((5, 7), dtype=np.uint32)
     mixed[:, 0] = np.uint32(4_294_967_200) + rng.integers(0, 6, size=5, dtype=np.uint32)
@@ -461,8 +471,8 @@ def test_pca_implicitly_centered_with_offsets_across_solvers_and_dtypes(
     ora = np.log1p(counts.astype(np.float64) * r_sc)
 
     # Add CompositeOffset (`LowRankOffset` + `GroupOffset` with unassigned `-1` rows)
-    # For `arpack` / `randomized` under `zero_center=True`, add a `+1e4` column shift to verify implicit centering!
-    shift_mag = 1.0e4 if (zero_center and solver != "covariance_eigh") else 15.0
+    # Use a severe `+1e8` column shift across ALL solvers (including `covariance_eigh`!) under `zero_center=True`!
+    shift_mag = 1.0e8 if (zero_center and view_dtype == np.float64) else (1.0e4 if zero_center else 15.0)
     col_shift = np.full(G, shift_mag, dtype=np.float64) + np.linspace(-3.0, 3.0, G)
     gid = rng.integers(-1, 3, size=N, dtype=np.int32)
     tab = rng.normal(0.0, 0.5, size=(3, G))
@@ -520,6 +530,19 @@ def test_pca_implicitly_centered_with_offsets_across_solvers_and_dtypes(
         rtol=rtol * 5.0,
         atol=5e-2 if (not zero_center and shift_mag > 0 and view_dtype == np.float32) else atol * 10.0,
     )
+
+
+    # Explicit 1-column & multi-column high-count (`10^9`) translation-invariance & score-variance consistency check
+    if view_dtype == np.float64 and zero_center and solver == "covariance_eigh":
+        for base_v in (0, 10**9):
+            a_1c = np.array([[base_v], [base_v + 1], [base_v + 2]], dtype=np.uint32)
+            p_1c = sscm.linalg.pca(sscm.SSCMMatrix(a_1c, dtype=np.float64), n_components=1, gram_dtype="float64")
+            np.testing.assert_allclose(
+                [np.var(p_1c.X_pca[:, 0], ddof=1), p_1c.variance[0], p_1c.variance_ratio[0], p_1c.singular_values[0]],
+                [1.0, 1.0, 1.0, np.sqrt(2.0)],
+                rtol=1e-12,
+                atol=0.0,
+            )
 
 
 @pytest.mark.parametrize("tile_height", [1, 4])

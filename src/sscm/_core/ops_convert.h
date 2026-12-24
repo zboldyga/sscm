@@ -993,7 +993,7 @@ static void sscm_csr_cnt_item(void *vctx, int64_t blk, sscm_scratch *sc) {
 static int sscm_all_nonempty_rows_strictly_nz(
     const sscm_store *St, const sscm_view *V, const sscm_mono_info *mono
 ) {
-    if (V->all_rows_strictly_nz) return 1;
+    if (V->all_rows_strictly_nz || mono->all_rows_nz) return 1;
     if (!mono->active) return 0;
     if (V->w1_dict && !mono->has_col_dep && V->op_vec_codes && V->op_vec_codes[0]) {
         const sscm_svec *sv = (const sscm_svec *)V->op_vec_codes[0];

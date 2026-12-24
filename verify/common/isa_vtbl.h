@@ -341,11 +341,12 @@ typedef struct sscm_gpu_vtbl {
         int32_t *out_max_tok, int32_t *out_gpu_err
     );
 
-    /* Kernels 12..14: `sscm_max_tok` (when `max_tokens <= 0`) + `sscm_tok_{4w,8w}_f32` */
+    /* Kernels 12..14 + 21: `sscm_max_tok` (when `max_tokens <= 0`), `sscm_tok_{4w,8w}_f32` (monotone cols),
+       and `sscm_pack_csr_tokens_4w` (permuted cols / `rank_top != 0`) */
     int (*read_tokens)(
         const sscm_store *St, const sscm_view *V,
         const int32_t *rows_sel, int32_t nslot,
-        int32_t max_tokens, int32_t cap_tok, int nwarps, int split_y,
+        int32_t max_tokens, int32_t cap_tok, int nwarps, int split_y, int rank_top,
         int32_t *out_width, int32_t **out_ids, float **out_vals, int32_t **out_lengths,
         int32_t *out_gpu_err
     );

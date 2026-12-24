@@ -1568,6 +1568,130 @@ SSCM_KERNEL sscm_max_tok(
     }
 }
 
+#ifndef SSCM_GPU_TOK_SHMEM_CAP
+#define SSCM_GPU_TOK_SHMEM_CAP 4096u
+#endif
+
+SSCM_DEV bool gpu_tok_precedes(float aval, i32 acol, float bval, i32 bcol, bool use_rank_top) {
+    if (!use_rank_top) return acol < bcol;
+    const bool na = isnan(aval), nb = isnan(bval);
+    if (na != nb) return nb; /* non-NaN before NaN */
+    if (aval > bval) return true;
+    if (aval < bval) return false;
+    return acol < bcol;
+}
+
+/* Arbitrary-N monotonic Batcher Odd-Even Mergesort over `(cols[0..n), vals[0..n))`.
+ * Every active comparator `(m, r)` (`m < r < n`) in a `(p, k)` stage is disjoint across `[0, n)`. */
+SSCM_DEV void gpu_oddeven_sort_pairs(
+    i32* cols, float* vals, u32 n, bool use_rank_top, u32 tid, u32 nt
+) {
+    if (n <= 1u) return;
+    u32 P = 1u;
+    while (P < n && P < 0x80000000u) P <<= 1;
+    for (u32 p = 1u; p < P; p <<= 1) {
+        for (u32 m = tid; m < n; m += nt) {
+            if ((m & p) == 0u) {
+                const u32 r = m + p;
+                if (r < n) {
+                    const i32 mc = cols[m], rc = cols[r];
+                    const float mv = vals[m], rv = vals[r];
+                    if (gpu_tok_precedes(rv, rc, mv, mc, use_rank_top)) {
+                        cols[m] = rc;
+                        cols[r] = mc;
+                        vals[m] = rv;
+                        vals[r] = mv;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (u32 k = p >> 1; k >= 1u; k >>= 1) {
+            for (u32 m = tid; m < n; m += nt) {
+                if ((m & k) != 0u) {
+                    const u32 r = m + k;
+                    if (r < n && ((m ^ r) < (2u * p))) {
+                        const i32 mc = cols[m], rc = cols[r];
+                        const float mv = vals[m], rv = vals[r];
+                        if (gpu_tok_precedes(rv, rc, mv, mc, use_rank_top)) {
+                            cols[m] = rc;
+                            cols[r] = mc;
+                            vals[m] = rv;
+                            vals[r] = mv;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/* Device CSR -> padded `[nslot, width]` `TokenBatch` packer matching CPU `sscm_pack_csr_tokens` bit-for-bit:
+ * - `rank_top == 0` (`truncate_policy="first"`), or `raw_len <= width`: orders by ascending logical `col_id`
+ *   so truncation retains the first `width` logical columns rather than frequency-permuted physical columns.
+ * - `rank_top != 0 && raw_len > width` (`truncate_policy="top_values"`): selects top `width` by
+ *   `(non-NaN before NaN, value desc, col_id asc)`. */
+SSCM_KERNEL sscm_pack_csr_tokens_4w(
+    const i64* __restrict__ indptr,
+    i32* __restrict__ indices,
+    float* __restrict__ data_f32,
+    i32 nslot,
+    i32 width,
+    i32 rank_top,
+    i32* __restrict__ tok_ids,
+    float* __restrict__ tok_vals,
+    i32* __restrict__ lengths
+) {
+    __shared__ i32 s_col[SSCM_GPU_TOK_SHMEM_CAP];
+    __shared__ float s_val[SSCM_GPU_TOK_SHMEM_CAP];
+
+    const i32 slot = (i32)blockIdx.x;
+    if (slot >= nslot) return;
+    const u32 tid = (u32)threadIdx.x;
+    const u32 nt = (u32)blockDim.x;
+
+    const i64 p0 = indptr[slot];
+    const i64 p1 = indptr[slot + 1];
+    const i64 raw_len_64 = (p1 > p0) ? (p1 - p0) : 0ll;
+    const i64 cap_w = (width > 0) ? (i64)width : 0ll;
+    const i32 L = (i32)(raw_len_64 < cap_w ? raw_len_64 : cap_w);
+    if (tid == 0u) {
+        lengths[slot] = L;
+    }
+    if (width <= 0) return;
+
+    const i64 row_base = (i64)slot * (i64)width;
+    if (L > 0) {
+        const u32 raw_len = (u32)raw_len_64;
+        const bool use_rank_top = (rank_top != 0) && (raw_len_64 > cap_w);
+        if (raw_len <= SSCM_GPU_TOK_SHMEM_CAP) {
+            for (u32 i = tid; i < raw_len; i += nt) {
+                s_col[i] = indices[p0 + (i64)i];
+                s_val[i] = data_f32[p0 + (i64)i];
+            }
+            __syncthreads();
+            gpu_oddeven_sort_pairs(s_col, s_val, raw_len, use_rank_top, tid, nt);
+            for (i32 i = (i32)tid; i < L; i += (i32)nt) {
+                tok_ids[row_base + (i64)i] = s_col[i];
+                tok_vals[row_base + (i64)i] = s_val[i];
+            }
+        } else {
+            i32* g_col = indices + p0;
+            float* g_val = data_f32 + p0;
+            gpu_oddeven_sort_pairs(g_col, g_val, raw_len, use_rank_top, tid, nt);
+            for (i32 i = (i32)tid; i < L; i += (i32)nt) {
+                tok_ids[row_base + (i64)i] = g_col[i];
+                tok_vals[row_base + (i64)i] = g_val[i];
+            }
+        }
+    }
+    for (i32 i = L + (i32)tid; i < width; i += (i32)nt) {
+        tok_ids[row_base + (i64)i] = -1;
+        tok_vals[row_base + (i64)i] = 0.0f;
+    }
+}
+
 /* ============================================================================
  * 5. Filtered / Column-Subsetted CSR Decode (`colmap` + `nz_only` two-pass)
  * ============================================================================ */

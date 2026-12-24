@@ -559,22 +559,89 @@ def _pipe_guarantees_strictly_nonzero(pipe: TransformPipeline) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _ldexp_row_vec(v: RowVec, shift: int) -> RowVec:
+    if shift == 0:
+        return v
+    if isinstance(v, DictVec):
+        return v._with_dict_vals(np.ldexp(v.dict_vals, shift))
+    return np.ldexp(np.asarray(v, dtype=np.float64), shift)
+
+
 def _scale_offset_factors(
     active: np.ndarray, other: RowVec, scale: float | np.ndarray
 ) -> tuple[np.ndarray, RowVec]:
     """Keep a factored offset representable without expanding it to a dense matrix."""
-    with np.errstate(over="raise", under="raise"):
-        try:
-            return np.multiply(active, scale), other
-        except FloatingPointError:
-            # Transfer a power of two to the other factor. Binary scaling is
-            # exact when representable and leaves each requested product intact.
-            largest = float(np.max(np.abs(scale)))
-            shift = math.frexp(largest)[1] - int(largest < 1.0)
-            try:
-                return np.multiply(active, np.ldexp(scale, -shift)), np.ldexp(np.asarray(other), shift)
-            except FloatingPointError as exc:
-                raise OverflowError("Cannot represent the scaled lazy offset factors in float64") from exc
+    a_arr = np.asarray(active, dtype=np.float64)
+    s_arr = np.asarray(scale, dtype=np.float64)
+    o_vals = other.dict_vals if isinstance(other, DictVec) else np.asarray(other, dtype=np.float64)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        direct = np.multiply(a_arr, s_arr)
+
+    if not (bool(np.all(np.isfinite(a_arr))) and bool(np.all(np.isfinite(s_arr))) and bool(np.all(np.isfinite(o_vals)))):
+        return direct, other
+
+    a_b, s_b = np.broadcast_arrays(a_arr, s_arr)
+    nz_mask = (a_b != 0.0) & (s_b != 0.0)
+    if not bool(np.any(nz_mask)):
+        return direct, other
+
+    d_nz = direct[nz_mask]
+    if bool(np.all(np.isfinite(d_nz))) and float(np.min(np.abs(d_nz))) >= 2.0**-1022:
+        return direct, other
+
+    o_nz = o_vals[o_vals != 0.0]
+    if o_nz.size == 0:
+        return np.zeros_like(direct), other
+
+    exp_a = np.frexp(a_b[nz_mask])[1].astype(np.int64)
+    exp_s = np.frexp(s_b[nz_mask])[1].astype(np.int64)
+    exp_p = exp_a + exp_s
+    min_ep = int(np.min(exp_p))
+    max_ep = int(np.max(exp_p))
+
+    exp_o = np.frexp(o_nz)[1].astype(np.int64)
+    min_eo = int(np.min(exp_o))
+    max_eo = int(np.max(exp_o))
+
+    shift_hi_other = 1024 - max_eo
+    shift_lo_other = -1021 - min_eo
+
+    if max_ep > 1023 or not bool(np.all(np.isfinite(d_nz))):
+        need_shift = max_ep - 1022
+        if need_shift > shift_hi_other:
+            raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+        shift = max(need_shift, shift_lo_other)
+        if shift > shift_hi_other:
+            shift = need_shift
+    else:
+        want_shift = min_ep + 1020
+        safe_lo = max(shift_lo_other, max_ep - 1022)
+        shift = min(0, max(want_shift, safe_lo))
+
+    neg_sh = -int(shift)
+    med_ea = int(np.median(exp_a))
+    sh_a = max(-1021 - med_ea, min(1023 - med_ea, neg_sh))
+    sh_s = neg_sh - sh_a
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        a_scaled = np.multiply(np.ldexp(a_arr, sh_a), np.ldexp(s_arr, sh_s))
+        o_scaled = _ldexp_row_vec(other, int(shift))
+
+    o_sc_vals = o_scaled.dict_vals if isinstance(o_scaled, DictVec) else o_scaled
+    if not (bool(np.all(np.isfinite(a_scaled))) and bool(np.all(np.isfinite(o_sc_vals)))):
+        raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+
+    a_sc_nz = np.abs(a_scaled[nz_mask])
+    lost_a = a_sc_nz < 2.0**-1022
+    if bool(np.any(lost_a)) and bool(np.any(exp_p[lost_a] + max_eo >= -1073)):
+        raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+    o_sc_nz = np.abs(o_sc_vals[o_vals != 0.0])
+    lost_o = o_sc_nz < 2.0**-1022
+    if bool(np.any(lost_o)) and bool(np.any(exp_o[lost_o] + max_ep >= -1073)):
+        raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+
+    return a_scaled, o_scaled
 
 
 @dataclass(frozen=True)
@@ -1671,44 +1738,143 @@ class TransformPipeline:
         return self.offset is not None
 
     def guarantees_finite_values(self) -> bool:
-        """Conservatively bound every intermediate, including scales and the final cast."""
-        bound = float(0xFFFFFFFF)
+        """Conservatively bound every intermediate via signed closed-interval propagation `[lo, hi]`."""
+        def _mul_interval(lo_v: float, hi_v: float, s_lo: float, s_hi: float) -> tuple[float, float] | None:
+            if not (math.isfinite(s_lo) and math.isfinite(s_hi)):
+                return None
+            cands = (lo_v * s_lo, lo_v * s_hi, hi_v * s_lo, hi_v * s_hi)
+            if not all(math.isfinite(c) for c in cands):
+                return None
+            return min(cands), max(cands)
+
+        def _vec_bounds(vec: RowVec | np.ndarray) -> tuple[float, float] | None:
+            v = vec.dict_vals if isinstance(vec, DictVec) else np.asarray(vec, dtype=np.float64)
+            if v.size == 0:
+                return (0.0, 0.0)
+            if not bool(np.all(np.isfinite(v))):
+                return None
+            return float(np.min(v)), float(np.max(v))
+
+        lo, hi = 0.0, float(0xFFFFFFFF)
         for op in self.ops:
             if op.code == OP_MUL:
-                if op.arg < 0.0:
+                a = float(op.arg)
+                res = _mul_interval(lo, hi, a, a)
+                if res is None:
                     return False
-                bound *= op.arg
+                lo, hi = res
             elif op.code in (OP_ROWMUL, OP_COLMUL):
                 assert op.vec is not None
-                v = op.vec.dict_vals if isinstance(op.vec, DictVec) else op.vec
-                if np.any(v < 0.0):
+                vb = _vec_bounds(op.vec)
+                if vb is None:
                     return False
-                bound *= float(np.max(v, initial=0.0))
-            elif op.code in (OP_GT, OP_BOOL, OP_SIGN):
-                bound = 1.0
-            elif op.code == OP_INT_CAST:
-                if int(op.arg) not in (2, 4, 6, 8):
+                res = _mul_interval(lo, hi, vb[0], vb[1])
+                if res is None:
                     return False
-                bound = float(2**64)
-            elif op.code == OP_EXPM1 or (op.code == OP_POW and not 0.0 < op.arg <= 1.0):
-                return False
+                lo, hi = res
             elif op.code == OP_LOG1P:
-                # log2(1 + DBL_MAX) <= 1024, other supported bases are larger.
-                bound = 1025.0
-            elif op.code in (OP_POW, OP_SQRT, OP_CEIL, OP_RINT, OP_ASINH):
-                bound = max(1.0, bound) * 2.0
-            elif op.code not in (OP_ABS, OP_CLIP, OP_FLOOR, OP_TRUNC):
+                if lo <= -1.0 or not math.isfinite(hi):
+                    return False
+                inv_b = (1.0 / math.log(2.0)) if op.arg == 2.0 else ((1.0 / math.log(10.0)) if op.arg == 10.0 else 1.0)
+                lo, hi = math.log1p(lo) * inv_b, math.log1p(hi) * inv_b
+            elif op.code == OP_EXPM1:
                 return False
-            if not math.isfinite(bound):
+            elif op.code == OP_SQRT:
+                if lo < 0.0:
+                    return False
+                lo, hi = math.sqrt(lo), math.sqrt(hi)
+            elif op.code == OP_POW:
+                p = float(op.arg)
+                if not (math.isfinite(p) and p > 0.0) or lo < 0.0:
+                    return False
+                try:
+                    lo, hi = (0.0 if lo == 0.0 else math.pow(lo, p)), (0.0 if hi == 0.0 else math.pow(hi, p))
+                except OverflowError:
+                    return False
+            elif op.code == OP_ASINH:
+                lo, hi = math.asinh(lo), math.asinh(hi)
+            elif op.code == OP_ABS:
+                if hi <= 0.0:
+                    lo, hi = -hi, -lo
+                elif lo < 0.0:
+                    lo, hi = 0.0, max(-lo, hi)
+            elif op.code == OP_CLIP:
+                clo, chi = float(op.arg), float(op.arg2)
+                if not (math.isfinite(clo) and math.isfinite(chi)) or clo > chi:
+                    return False
+                lo = min(max(lo, clo), chi)
+                hi = min(max(hi, clo), chi)
+            elif op.code == OP_GT:
+                if op.vec is not None:
+                    if _vec_bounds(op.vec) is None:
+                        return False
+                elif not math.isfinite(float(op.arg)):
+                    return False
+                lo, hi = 0.0, 1.0
+            elif op.code == OP_BOOL:
+                lo, hi = 0.0, 1.0
+            elif op.code == OP_SIGN:
+                lo = -1.0 if lo < 0.0 else (1.0 if lo > 0.0 else 0.0)
+                hi = 1.0 if hi > 0.0 else (-1.0 if hi < 0.0 else 0.0)
+            elif op.code == OP_FLOOR:
+                lo, hi = float(math.floor(lo)), float(math.floor(hi))
+            elif op.code == OP_CEIL:
+                lo, hi = float(math.ceil(lo)), float(math.ceil(hi))
+            elif op.code == OP_RINT:
+                lo, hi = float(round(lo)), float(round(hi))
+            elif op.code == OP_TRUNC:
+                lo, hi = float(math.trunc(lo)), float(math.trunc(hi))
+            elif op.code == OP_INT_CAST:
+                mode = int(op.arg)
+                int_bounds = {
+                    1: (-128.0, 127.0),
+                    2: (0.0, 255.0),
+                    3: (-32768.0, 32767.0),
+                    4: (0.0, 65535.0),
+                    5: (-2147483648.0, 2147483647.0),
+                    6: (0.0, 4294967295.0),
+                    7: (float(-(2**63)), float(2**63)),
+                    8: (0.0, float(2**64)),
+                }
+                if mode == 9:
+                    f32_max = float(np.finfo(np.float32).max)
+                    if max(abs(lo), abs(hi)) > f32_max:
+                        return False
+                elif mode in int_bounds:
+                    lo, hi = int_bounds[mode]
+                else:
+                    return False
+            else:
                 return False
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                return False
+
         if self.r_post is not None:
-            bound *= _max_abs(self.r_post)
+            vb = _vec_bounds(self.r_post)
+            if vb is None:
+                return False
+            res = _mul_interval(lo, hi, vb[0], vb[1])
+            if res is None:
+                return False
+            lo, hi = res
         if self.c_post is not None:
-            bound *= _max_abs(self.c_post)
+            vb = _vec_bounds(self.c_post)
+            if vb is None:
+                return False
+            res = _mul_interval(lo, hi, vb[0], vb[1])
+            if res is None:
+                return False
+            lo, hi = res
         if self.offset is not None:
-            bound += _offset_bound(self.offset)
-        limit = np.finfo(np.float32 if self.dtype == np.dtype("float32") else np.float64).max
-        return bool(bound <= float(limit))
+            ob = _offset_bound(self.offset)
+            if not math.isfinite(ob):
+                return False
+            lo -= ob
+            hi += ob
+        if self.dtype == np.dtype("bool") or self.dtype.kind in ("i", "u"):
+            return bool(math.isfinite(lo) and math.isfinite(hi))
+        limit = float(np.finfo(np.float32 if self.dtype == np.dtype("float32") else np.float64).max)
+        return bool(math.isfinite(lo) and math.isfinite(hi) and max(abs(lo), abs(hi)) <= limit)
 
     def effective_eval_mode(self, max_value: int = 0) -> int:
         vt = vt_for_dtype(self.dtype)

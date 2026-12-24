@@ -250,7 +250,7 @@ static TV_NOINLINE void rspmm_tr_kern_f64_k##KVAL(                              
     sscm_scratch sc;                                                                       \
     memset(&sc, 0, sizeof(sc));                                                            \
     sscm_rmm_tr_acc_panels_f64(                                                            \
-        &St, &V, 0u, 2u, (KVAL), 1, 0, 0u, 2u,                                             \
+        &St, &V, 0u, 2u, (KVAL), 1, 0, 0, 0u, 2u,                                          \
         brc, bwv, l_U, (KVAL), l_Zout, (KVAL), ws, &sc                                     \
     );                                                                                     \
 }                                                                                          \

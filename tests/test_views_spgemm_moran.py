@@ -143,10 +143,11 @@ def test_zero_copy_dictvec_slicing_never_reencodes(monkeypatch: pytest.MonkeyPat
     np.testing.assert_allclose(s_fancy[2:7].toarray(), expected_f[2:7], rtol=0, atol=1e-13)
     np.testing.assert_allclose(s_fancy[sub_idx].toarray(), expected_f[sub_idx], rtol=0, atol=1e-13)
 
-    # Scalar Multiply on DictVec view (`_with_dict_vals` stays O(U) view without copying parent blob!)
+    # Scalar Multiply on DictVec view (ordered scaling preserves zero-copy DictVec view without copying parent blob!)
     s_scaled = s_fancy * 3.0
-    assert isinstance(s_scaled.pipeline.r_post, DictVec)
-    assert s_scaled.pipeline.r_post.blob is parent_rp_dv.blob
+    rp_op_scaled = s_scaled.pipeline.ops[-2].vec
+    assert isinstance(rp_op_scaled, DictVec)
+    assert rp_op_scaled.blob is parent_rp_dv.blob
     np.testing.assert_allclose(s_scaled.toarray(), expected_f * 3.0, rtol=0, atol=1e-12)
 
     # Empty slice

@@ -833,7 +833,7 @@ int main(int argc, char **argv) {
                         int32_t *t_ids = nullptr, *t_lens = nullptr;
                         float *t_vals = nullptr;
                         require_eq(gpu->read_tokens(&St, &V, rows_p, nslot, 0, (int32_t)std::max<int64_t>(1, exp_cols),
-                                                    4, 1, &tw, &t_ids, &t_vals, &t_lens, &gerr) == SSCM_OK && gerr == 0,
+                                                    4, 1, 0, &tw, &t_ids, &t_vals, &t_lens, &gerr) == SSCM_OK && gerr == 0,
                                    gtag + ": read_tokens failed");
                         if (gi == 0u) {
                             tok_w_w32 = tw;

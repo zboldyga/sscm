@@ -89,28 +89,76 @@ def test_gpu_all_codecs_row_order_and_modes() -> None:
     np.testing.assert_array_equal(ix_s, sub_csr_ref.indices)
     np.testing.assert_array_equal(iv_s, sub_csr_ref.data)
 
-    # 5. Jagged token output (`T4_tok` — uncapped and capped `max_tokens=20`)
+    # 5. Jagged token output (`T4_tok` — uncapped and capped `max_tokens=20`, exact logical column order!)
     for cap in (None, 20):
-        tb = gpu_f32.read_tokens(rows, max_tokens=cap)
-        assert isinstance(tb, sscm.TokenBatch)
-        t_ids, t_vals, t_len = tb
-        assert tb.col_ids is t_ids
-        assert t_ids.shape == t_vals.shape
-        assert len(t_len) == len(rows)
-        for b, r in enumerate(rows):
-            L = int(t_len[b])
-            row_csr = cpu_f32[int(r) : int(r) + 1].tocsr()
-            if cap is None:
-                assert L == row_csr.nnz
-                # Set of `(col_id, val)` pairs matches exact row nonzeros; tail is `-1` / `0.0`
-                order = np.argsort(t_ids[b, :L])
-                np.testing.assert_array_equal(t_ids[b, :L][order], row_csr.indices)
-                np.testing.assert_allclose(t_vals[b, :L][order], row_csr.data, rtol=1e-6)
-            else:
-                assert L == min(row_csr.nnz, cap)
-            if L < t_ids.shape[1]:
-                assert np.all(t_ids[b, L:] == -1)
-                assert np.all(t_vals[b, L:] == 0.0)
+        for pol in ("first", "top_values"):
+            tb = gpu_f32.read_tokens(rows, max_tokens=cap, truncate_policy=pol)
+            cpu_tb = cpu_f32.pack_tokens(rows, max_tokens=cap, truncate_policy=pol)
+            assert isinstance(tb, sscm.TokenBatch)
+            np.testing.assert_array_equal(tb.lengths, cpu_tb.lengths)
+            np.testing.assert_array_equal(tb.col_ids, cpu_tb.col_ids)
+            np.testing.assert_allclose(tb.values, cpu_tb.values, rtol=1e-6, atol=0.0)
+
+    # 6. Regression test for frequency-permuted vs monotone column truncation (`truncate_policy="first"` & `"top_values"`
+    #    across `cpu`, `emu` Warp32, `emu64` Wave64, `decode_packed_batch`, and `raw_len > 4096` global-memory sort!)
+    a_perm = np.ones((16, 128), dtype=np.uint32)
+    a_perm[1:, :64] = 0
+    a_perm[0, 0] = 100
+    a_perm[0, 1] = 90
+    a_perm[0, 70] = 120
+    st_perm = sscm.Store.from_dense(a_perm, cut_step=32, tile_height=1, validate=True)
+    assert not np.all(st_perm.src_of_stored[:-1] < st_perm.src_of_stored[1:])
+    x_perm = sscm.SSCMMatrix(st_perm, dtype=np.float32)
+
+    for pol, exp_ids, exp_vals in [
+        ("first", [[0, 1]], [[100.0, 90.0]]),
+        ("top_values", [[70, 0]], [[120.0, 100.0]]),
+    ]:
+        ref_tb = x_perm.pack_tokens(rows=[0], max_tokens=2, truncate_policy=pol)
+        np.testing.assert_array_equal(ref_tb.col_ids, exp_ids)
+        np.testing.assert_array_equal(ref_tb.values, exp_vals)
+        for dev_name in ("emu", "emu64"):
+            d_perm = x_perm.to(dev_name)
+            got_tb = d_perm.read_tokens(rows=[0], max_tokens=2, truncate_policy=pol)
+            np.testing.assert_array_equal(got_tb.col_ids, exp_ids)
+            np.testing.assert_array_equal(got_tb.values, exp_vals)
+            np.testing.assert_array_equal(got_tb.lengths, [2])
+
+            # Also verify `decode_packed_batch(..., mode="tokens")`
+            from sscm.cuda._device_matrix import build_stream_decode_meta, decode_packed_batch
+
+            rbo_p = np.zeros(2, dtype=np.uint64)
+            rnnz_p = np.zeros(1, dtype=np.uint32)
+            need_p = -st_perm.pack_grid_rows(np.array([0], dtype=np.int64), np.zeros(8, dtype=np.uint8), rbo_p, rnnz_p)
+            pay_p = np.zeros(need_p, dtype=np.uint8)
+            st_perm.pack_grid_rows(np.array([0], dtype=np.int64), pay_p, rbo_p, rnnz_p)
+            meta_p = build_stream_decode_meta(d_perm.backend, st_perm)
+            stream_tb = decode_packed_batch(
+                meta_p,
+                W_batch=pay_p.view(np.uint64),
+                nwords=need_p // 8,
+                rbo_batch=rbo_p,
+                row_nnz_batch=rnnz_p,
+                nslot=1,
+                mode="tokens",
+                max_tokens=2,
+                truncate_policy=pol,
+            )
+            np.testing.assert_array_equal(stream_tb.col_ids, exp_ids)
+            np.testing.assert_array_equal(stream_tb.values, exp_vals)
+            np.testing.assert_array_equal(stream_tb.lengths, [2])
+
+    # Exercise `raw_len > 4096` global-memory path in `sscm_pack_csr_tokens_4w`
+    big_row = np.ones((2, 4150), dtype=np.uint32)
+    big_row[1, :2000] = 0
+    big_row[0, 0] = 77
+    big_row[0, 4149] = 99
+    x_big = sscm.SSCMMatrix(sscm.Store.from_dense(big_row, cut_step=512, tile_height=1), dtype=np.float32)
+    for pol in ("first", "top_values"):
+        ref_big = x_big.pack_tokens(rows=[0], max_tokens=5, truncate_policy=pol)
+        got_big = x_big.to("emu").read_tokens(rows=[0], max_tokens=5, truncate_policy=pol)
+        np.testing.assert_array_equal(got_big.col_ids, ref_big.col_ids)
+        np.testing.assert_array_equal(got_big.values, ref_big.values)
 
 
 def test_gpu_all_layer1_opcodes_layer2_offsets_and_multiformula() -> None:

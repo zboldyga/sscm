@@ -300,3 +300,85 @@ def test_offset_rejects_unrepresentable_factor_pair():
     off = LowRankOffset(np.full((2, 1), 2.0**800), np.full((2, 1), 2.0**800))
     with pytest.raises(OverflowError, match="offset"):
         off.scale_scalar(2.0**800)
+
+
+def test_offset_scaling_mixed_magnitude_vectors_and_genuine_underflow():
+    # Mixed-magnitude row vector where max(|r|) == 1.0 but row 1 needs exponent transfer from v.
+    u = np.array([[2.0**-500], [2.0**-1022]], dtype=np.float64)
+    v = np.array([[2.0**500], [2.0**499]], dtype=np.float64)
+    r = np.array([[1.0], [2.0**-60]], dtype=np.float64)
+    x = sscm.SSCMMatrix((2, 2)) + LowRankOffset(u, v)
+    expected = np.array([[1.0, 0.5], [2.0**-582, 2.0**-583]], dtype=np.float64)
+    np.testing.assert_array_equal((x * r).toarray(), expected)
+
+    # GroupOffset with DictVec row_scale preserves DictVec compression across rebalancing.
+    gid = np.zeros(512, dtype=np.int32)
+    tab = np.full((1, 4), 2.0**1022, dtype=np.float64)
+    rs = np.full(512, 2.0**-1022, dtype=np.float64)
+    go = sscm.GroupOffset(gid, tab, rs)
+    from sscm._transforms import DictVec
+
+    assert isinstance(go.row_scale, DictVec)
+    go_scaled = go.scale_scalar(4.0)
+    assert isinstance(go_scaled.row_scale, DictVec)
+    np.testing.assert_array_equal((sscm.SSCMMatrix((512, 4)) + go_scaled).toarray(), np.full((512, 4), 4.0))
+
+    # Genuine mathematical IEEE-754 underflow to 0.0 must not raise a spurious OverflowError.
+    tiny_off = LowRankOffset(np.full((2, 1), 1e-200), np.full((2, 1), 1e-200))
+    np.testing.assert_array_equal(((sscm.SSCMMatrix((2, 2)) + tiny_off) * 1e-200).toarray(), 0.0)
+
+
+def test_guarantees_finite_values_signed_intervals_and_nonlinear_tightening():
+    x = sscm.SSCMMatrix(np.array([[1, 0], [3, 5]], dtype=np.uint32))
+    assert (-x).guarantees_finite_values
+    assert (x * np.array([-2.0, 3.0])).guarantees_finite_values
+    assert np.sqrt(x * 2.0**900).guarantees_finite_values
+    assert not np.sqrt(x * -1.0).guarantees_finite_values
+    assert np.clip(x * 1e100, 0.0, 10.0).astype(np.float32).guarantees_finite_values
+    assert not (x * np.nan).guarantees_finite_values
+
+
+@pytest.mark.parametrize("tile_height", [1, 4])
+def test_col_w1_inline_memoization_and_guarded_spmm_0ulp_parity(tile_height):
+    rng = np.random.default_rng(77)
+    raw = np.zeros((37, 29), dtype=np.uint32)
+    # Row block 0..7 all ones (exercises H.all_ones tiles), remaining rows mix 1s and 2..70
+    raw[:8, ::2] = 1
+    mask = rng.random((29, 29)) < 0.35
+    raw[8:][mask] = np.where(rng.random(int(mask.sum())) < 0.8, 1, rng.integers(2, 75, size=int(mask.sum()))).astype(
+        np.uint32
+    )
+    x = sscm.SSCMMatrix(raw, tile_height=tile_height)
+    c_pos = rng.uniform(0.2, 3.5, size=29)
+    c_edge = c_pos.copy()
+    c_edge[0] = 0.0
+    c_edge[1] = -0.0
+    c_edge[2] = -1.5
+
+    for p in (0.5, 1.75):
+        y = (x * c_pos) ** p if p != 0.5 else np.sqrt(x * c_pos)
+        # 1-row slices bypass col_w1 precomputation (1 * 16 < 29), proving 0-ULP bit-identity of col_w1 vs unmemoized vmath!
+        unmemoized = np.vstack([y[i : i + 1].toarray() for i in range(37)])
+        np.testing.assert_array_equal(y.tocsr().toarray(), unmemoized)
+        np.testing.assert_array_equal(y.toarray(), unmemoized)
+        np.testing.assert_array_equal(y[:, [2, 0, 11, 28]].tocsr().toarray(), unmemoized[:, [2, 0, 11, 28]])
+        ref = ((raw.astype(np.float64) * c_pos) ** p) if p != 0.5 else np.sqrt(raw.astype(np.float64) * c_pos)
+        if p == 0.5:
+            np.testing.assert_array_equal(y.toarray(), ref)
+        else:
+            np.testing.assert_allclose(y.toarray(), ref, rtol=1e-15, atol=0.0)
+
+    # Negative / -0.0 column weights produce identical NaN & +0.0 canonicalization
+    y_nan = np.sqrt(x * c_edge)
+    ref_nan = np.sqrt(raw.astype(np.float64) * c_edge)
+    np.testing.assert_array_equal(y_nan.toarray(), ref_nan)
+
+    # Guarded SpMM & rSpMM (normal band + 0.0 masked column + multi-panel K=140)
+    r_norm = rng.uniform(0.1, 4.0, size=(37, 1))
+    z_view = np.log1p(x * r_norm) * c_edge
+    z_dense = np.log1p(raw.astype(np.float64) * r_norm) * c_edge
+    for k_cols in (5, 140):
+        d_mat = rng.standard_normal((29, k_cols))
+        u_mat = rng.standard_normal((37, k_cols))
+        np.testing.assert_allclose(z_view @ d_mat, z_dense @ d_mat, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(z_view.T @ u_mat, z_dense.T @ u_mat, rtol=1e-13, atol=1e-13)

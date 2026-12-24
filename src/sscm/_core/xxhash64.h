@@ -116,7 +116,7 @@ static inline void sscm_xxh64_update(sscm_xxh64_state *st, const void *data, siz
     const uint8_t *p = (const uint8_t *)data;
     const uint8_t *const b_end = p + len;
     st->total_len += (uint64_t)len;
-    if (st->memsize + len < 32u) {
+    if (len < 32u - st->memsize) {
         memcpy(st->mem + st->memsize, p, len);
         st->memsize += (uint32_t)len;
         return;

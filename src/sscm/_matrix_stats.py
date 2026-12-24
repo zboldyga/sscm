@@ -454,20 +454,33 @@ class SSCMStatsMixin:
 
         if base.is_raw:
             cv = base._core_view()
-            if ax is None:
+            base_ax = None if ax is None else ((1 - ax) if self._T else ax)
+            if base_ax is None or base_ax == 1:
                 rs = np.zeros(bR, dtype=np.uint64)
+                if base._raw_sum_bound(1) > _UINT64_MAX:
+                    step = max(1, _UINT64_MAX // base._store.max_value)
+                    totals = np.zeros(bR, dtype=object)
+                    for start in range(0, bC, step):
+                        part = base[:, start : start + step]
+                        rs.fill(0)
+                        M.reduce_u64(part._core_view(), nthreads=nt, row_sum=rs)
+                        totals += rs
+                    if base_ax is None:
+                        return _count_total(totals)
+                    if tgt_dt == np.dtype("uint64") and np.any(totals > _UINT64_MAX):
+                        raise OverflowError("Raw count row sum exceeds uint64")
+                    if tgt_dt.kind in ("i", "u"):
+                        totals = (totals & _UINT64_MAX).astype(np.uint64)
+                    return self._wrap_axis_result(totals.astype(tgt_dt), ax, (R, C), keepdims, out)
                 M.reduce_u64(cv, nthreads=nt, row_sum=rs)
-                return _count_total(rs)
-            base_ax = (1 - ax) if self._T else ax
-            if base_ax == 1:
-                rs = np.zeros(bR, dtype=np.uint64)
-                M.reduce_u64(cv, nthreads=nt, row_sum=rs)
+                if base_ax is None:
+                    return _count_total(rs)
                 return self._wrap_axis_result(rs.astype(tgt_dt), ax, (R, C), keepdims, out)
             cs = np.zeros(bC, dtype=np.uint64)
             if base._raw_sum_bound(0) > _UINT64_MAX:
                 # Unlike the column count, the row count can exceed 2**32.
                 # Limit each native pass, then add in unbounded Python integers.
-                step = _UINT64_MAX // base._store.max_value
+                step = max(1, _UINT64_MAX // base._store.max_value)
                 totals = np.zeros(bC, dtype=object)
                 for start in range(0, bR, step):
                     part = base[start : start + step, :]
@@ -861,7 +874,86 @@ class SSCMStatsMixin:
                 d_mr = _center_2pass(m_row, axis=0)
                 ss_between = float((d_mr * d_mr).sum() * C)
             ss_all = float(v_row.sum() * C) + ss_between
-            val = tgt_dt.type(max(ss_all, 0.0) / dof)
+            m_all_g = float(m_row.mean())
+            ref_energy = (
+                max(ss_all, 0.0)
+                + float(C) * float((m_row * m_row).sum())
+                + float(n_tot) * (m_all_g * m_all_g)
+            )
+            if math.isfinite(m_all_g) and ref_energy > 0.0 and max(ss_all, 0.0) <= 1e-4 * ref_energy:
+                from . import _memory
+
+                base_g = self._base_matrix()
+                bR_g, bC_g = base_g._base_rows, base_g._base_cols
+                nt_g = get_num_threads()
+                parts_g = [(sub_g, out_rg) for sub_g, out_rg in base_g._iter_partitions() if len(out_rg) > 0]
+                part_means_s = 0.0
+                z_subs: list[tuple[Any, float, list[tuple[Any, float]], int]] = []
+                for sub_g, out_rg in parts_g:
+                    nr_g = len(out_rg)
+                    mv_g = int(sub_g._store.max_value)
+                    if sub_g.dtype == np.dtype("float32") and not sub_g.has_offset and not sub_g.is_identity:
+                        p_zg = (
+                            TransformPipeline(
+                                sub_g._pipe.ops, sub_g._pipe.r_post, sub_g._pipe.c_post, None, sub_g._pipe.dtype
+                            )
+                            ._materialize_quantization(max_value=mv_g)
+                            .with_dtype(np.dtype("float64"), max_value=mv_g)
+                        )
+                    else:
+                        p_zg = TransformPipeline(
+                            sub_g._pipe.ops, sub_g._pipe.r_post, sub_g._pipe.c_post, None, np.dtype("float64")
+                        )
+                    z_mat_g = self._from_parts(sub_g._store, p_zg, row_idx=sub_g._row_idx, col_idx=sub_g._col_idx)
+                    z_rs_g = np.zeros(nr_g, dtype=np.float64)
+                    M.reduce(z_mat_g._core_view(force_f64=True), nz_only=False, nthreads=nt_g, row_sum=z_rs_g)
+                    z_s_p = float(z_rs_g.sum())
+                    mu_zp = z_s_p / float(nr_g * bC_g)
+                    off_g = sub_g._pipe.offset
+                    raw_terms = (
+                        list(off_g.terms)
+                        if isinstance(off_g, CompositeOffset)
+                        else ([off_g] if off_g is not None else [])
+                    )
+                    term_pairs: list[tuple[Any, float]] = []
+                    o_s_p = 0.0
+                    for t_g in raw_terms:
+                        ts = float(t_g.col_sums().sum())
+                        o_s_p += ts
+                        term_pairs.append((t_g, ts / float(nr_g * bC_g)))
+                    part_means_s += z_s_p + o_s_p
+                    z_subs.append((z_mat_g, mu_zp, term_pairs, nr_g))
+
+                global_mu = part_means_s / float(n_tot)
+                corr_acc = 0.0
+                step_g = max(1, min(bR_g, _memory.chunk_bytes(8 << 20) // max(bC_g * 8, 1)))
+                for _pass_g in range(2):
+                    s1_g = 0.0
+                    s2_g = 0.0
+                    for z_mat_g, mu_zp, term_pairs, nr_g in z_subs:
+                        part_shift = (mu_zp + sum(mt for _, mt in term_pairs)) - global_mu
+                        for r0_g in range(0, nr_g, step_g):
+                            r1_g = min(r0_g + step_g, nr_g)
+                            diff_g = np.asarray(z_mat_g[r0_g:r1_g].toarray(), dtype=np.float64) - mu_zp
+                            for t_g, mu_tg in term_pairs:
+                                diff_g += t_g.dense_block(r0_g, r1_g) - mu_tg
+                            if part_shift != 0.0:
+                                diff_g += part_shift
+                            if corr_acc != 0.0:
+                                diff_g -= corr_acc
+                            s1_g += float(diff_g.sum())
+                            s2_g += float((diff_g * diff_g).sum())
+                    corr_g = s1_g / float(n_tot)
+                    if (
+                        _pass_g == 0
+                        and math.isfinite(corr_g)
+                        and abs(corr_g) > 1e-4 * math.sqrt(max(s2_g / float(n_tot), 0.0))
+                    ):
+                        corr_acc += corr_g
+                        continue
+                    break
+                ss_all = float("nan") if math.isnan(s2_g) else max(s2_g - (s1_g * s1_g) / float(n_tot), 0.0)
+            val = tgt_dt.type(max(ss_all, 0.0) / dof if not math.isnan(ss_all) else np.nan)
             return self._wrap_axis_result(val, None, (R, C), keepdims, out)
         _, v = self.mean_var(axis=axis, correction=ddof)
         return self._wrap_axis_result(v.astype(tgt_dt, copy=False), axis, (R, C), keepdims, out)

@@ -395,6 +395,13 @@ def test_raw_column_sums_across_bounded_passes(monkeypatch):
     with pytest.raises(OverflowError, match="uint64"):
         x.sum()
     assert x[:, [1, 1]].sum() == 204
+    # Symmetric bounded-pass check along axis=1 (and transposed axis=0)
+    wide = x[:, [0, 0, 0, 1]]
+    for view, axis in [(wide, 1), (wide.T, 0)]:
+        np.testing.assert_array_equal(view.sum(axis=axis, dtype=float), [300, 323, 195, 49])
+        with pytest.raises(OverflowError, match="uint64"):
+            view.sum(axis=axis)
+    assert np.array_equal(x[:, [1, 1]].sum(axis=1), np.array([0, 46, 60, 98], dtype=np.uint64))
 
 
 @pytest.mark.parametrize("device", ["emu", "emu64"])

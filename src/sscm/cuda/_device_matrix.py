@@ -694,53 +694,52 @@ def _launch_csr(
     return out_indptr, out_idx, val_cast
 
 
-def _pack_csr_to_tokens_fallback(
+def _pack_csr_to_tokens_gpu(
     backend: CupyBackend | EmuBackend,
     *,
     nslot: int,
-    ncol: int,
     ip_c: Any,
     idx_c: Any,
     dat_c: Any,
     max_tokens: int | None,
     truncate_policy: Literal["first", "top_values"],
+    stream: Any = None,
 ) -> TokenBatch:
-    ip_h = np.ascontiguousarray(backend.to_numpy(ip_c), dtype=np.int64)
-    idx_h = np.ascontiguousarray(backend.to_numpy(idx_c), dtype=np.int32)
-    dat_h = np.ascontiguousarray(backend.to_numpy(dat_c), dtype=np.float32)
-    if ncol > 0 and len(idx_h) > 0:
-        csr_h = sp.csr_matrix((dat_h, idx_h, ip_h), shape=(nslot, ncol))
-        csr_h.sort_indices()
-        ip_h = np.ascontiguousarray(csr_h.indptr, dtype=np.int64)
-        idx_h = np.ascontiguousarray(csr_h.indices, dtype=np.int32)
-        dat_h = np.ascontiguousarray(csr_h.data, dtype=np.float32)
-    raw_l = ip_h[1:] - ip_h[:-1]
-    eff_w = max(1, int(raw_l.max(initial=0))) if max_tokens is None else max(0, int(max_tokens))
+    if max_tokens is None:
+        max_raw = int(backend.to_numpy((ip_c[1:] - ip_c[:-1]).max())) if nslot > 0 else 0
+        eff_w = max(1, max_raw)
+    else:
+        eff_w = max(0, int(max_tokens))
+
     if eff_w == 0:
         return TokenBatch(
             backend.empty((nslot, 0), dtype=np.int32),
             backend.empty((nslot, 0), dtype=np.float32),
             backend.zeros(nslot, dtype=np.int32),
         )
-    t_ids_h = np.empty((nslot, eff_w), dtype=np.int32)
-    t_vals_h = np.empty((nslot, eff_w), dtype=np.float32)
-    lens_h = np.empty(nslot, dtype=np.int32)
-    M.pack_csr_tokens(
-        nslot,
-        eff_w,
-        ip_h,
-        idx_h,
-        dat_h,
-        t_ids_h,
-        t_vals_h,
-        lens_h,
-        1 if truncate_policy == "top_values" else 0,
-    )
-    return TokenBatch(
-        backend.asarray(t_ids_h),
-        backend.asarray(t_vals_h),
-        backend.asarray(lens_h),
-    )
+
+    tok_ids = backend.empty((nslot, eff_w), dtype=np.int32)
+    tok_vals = backend.empty((nslot, eff_w), dtype=np.float32)
+    lengths = backend.empty(nslot, dtype=np.int32)
+    if nslot > 0:
+        backend.launch(
+            "sscm_pack_csr_tokens_4w",
+            (nslot,),
+            4 * backend.warp_size,
+            (
+                ip_c,
+                idx_c,
+                dat_c,
+                nslot,
+                eff_w,
+                1 if truncate_policy == "top_values" else 0,
+                tok_ids,
+                tok_vals,
+                lengths,
+            ),
+            stream=stream,
+        )
+    return TokenBatch(tok_ids, tok_vals, lengths)
 
 
 def _launch_tokens(
@@ -769,6 +768,7 @@ def _launch_tokens(
     truncate_policy: Literal["first", "top_values"],
     nw: int,
     split: int,
+    is_monotone_cols: bool = False,
     err_d: Any | None = None,
     stream: Any = None,
 ) -> TokenBatch:
@@ -782,6 +782,7 @@ def _launch_tokens(
 
     can_fast_tok = (
         unfiltered_cols
+        and is_monotone_cols
         and not nz_only
         and (truncate_policy == "first" or max_tokens is None)
         and (max_tokens is not None or row_nnz_d is not None)
@@ -814,15 +815,15 @@ def _launch_tokens(
             err_d=err_d,
             stream=stream,
         )
-        return _pack_csr_to_tokens_fallback(
+        return _pack_csr_to_tokens_gpu(
             backend,
             nslot=nslot,
-            ncol=cmap.ncol,
             ip_c=ip_c,
             idx_c=idx_c,
             dat_c=dat_c,
             max_tokens=max_tokens,
             truncate_policy=truncate_policy,
+            stream=stream,
         )
 
     if max_tokens is not None:
@@ -919,6 +920,9 @@ class DeviceStore:
         self.col_cuts_h = np.ascontiguousarray(store.col_cuts, dtype=np.int32)
         self.src_of_stored_h = np.ascontiguousarray(store.src_of_stored, dtype=np.int32)
         self.stored_of_src_h = np.ascontiguousarray(store.stored_of_src, dtype=np.int32)
+        self.is_monotone_cols = bool(
+            self.n_cols <= 1 or np.all(self.src_of_stored_h[:-1] < self.src_of_stored_h[1:])
+        )
         self.wm_h = np.ascontiguousarray(store.wm, dtype=np.uint8)
         self.wl_h = np.ascontiguousarray(store.wl, dtype=np.uint8)
         self.row_nnz_h = np.ascontiguousarray(store.row_nnz, dtype=np.uint32)
@@ -1598,6 +1602,7 @@ class DeviceSSCMMatrix:
                 truncate_policy=truncate_policy,
                 nw=nw,
                 split=split,
+                is_monotone_cols=ds.is_monotone_cols,
                 err_d=err_d,
                 stream=stream,
             )
@@ -2089,12 +2094,98 @@ class DeviceSSCMMatrix:
             if n_tot == 0 or dof <= 0:
                 val = self.backend.asarray(np.nan)
                 return val.reshape((1, 1)) if keepdims else val
+            xp = self.backend.xp
             mr, vr = self.mean_var(axis=1, correction=0)
             m_all = mr.mean()
             d_mr = mr - m_all
             d_mr = d_mr - d_mr.mean()
             ss_all = vr.sum() * C + (d_mr * d_mr).sum() * C
-            val = self.backend.xp.maximum(ss_all, 0.0) / dof
+            m_all_h = float(self.backend.to_numpy(m_all))
+            ss_all_h = float(self.backend.to_numpy(ss_all))
+            mr_sq_h = float(self.backend.to_numpy((mr * mr).sum()))
+            ref_energy = max(ss_all_h, 0.0) + float(C) * mr_sq_h + float(n_tot) * (m_all_h * m_all_h)
+            if np.isfinite(m_all_h) and ref_energy > 0.0 and max(ss_all_h, 0.0) <= 1e-4 * ref_energy:
+                base_g = self._cpu._base_matrix()
+                bR_g, bC_g = base_g._base_rows, base_g._base_cols
+                parts_g = [(sub_g, out_rg) for sub_g, out_rg in base_g._iter_partitions() if len(out_rg) > 0]
+                part_means_s = 0.0
+                z_dev_subs: list[tuple[DeviceSSCMMatrix, float, list[tuple[Any, float]], int]] = []
+                for sub_g, out_rg in parts_g:
+                    nr_g = len(out_rg)
+                    mv_g = int(sub_g._store.max_value)
+                    if sub_g.dtype == np.dtype("float32") and not sub_g.has_offset and not sub_g.is_identity:
+                        p_zg = (
+                            TransformPipeline(
+                                sub_g._pipe.ops, sub_g._pipe.r_post, sub_g._pipe.c_post, None, sub_g._pipe.dtype
+                            )
+                            ._materialize_quantization(max_value=mv_g)
+                            .with_dtype(np.dtype("float64"), max_value=mv_g)
+                        )
+                    else:
+                        p_zg = TransformPipeline(
+                            sub_g._pipe.ops, sub_g._pipe.r_post, sub_g._pipe.c_post, None, np.dtype("float64")
+                        )
+                    cpu_zg = SSCMMatrix._from_parts(
+                        sub_g._store, p_zg, row_idx=sub_g._row_idx, col_idx=sub_g._col_idx
+                    )
+                    dev_zg = (
+                        DeviceSSCMMatrix(cpu_zg, _dev_store=self._dev_store)
+                        if cpu_zg._store is self._cpu._store
+                        else DeviceSSCMMatrix(cpu_zg, backend=self.backend)
+                    )
+                    rs_zg, _, _, _, _, _ = dev_zg._layer1_reduce_single(cpu_zg, want_row=True, want_col=False)
+                    z_s_p = float(self.backend.to_numpy(rs_zg.sum()))
+                    mu_zp = z_s_p / float(nr_g * bC_g)
+                    off_g = sub_g._pipe.offset
+                    raw_terms = (
+                        list(off_g.terms)
+                        if isinstance(off_g, CompositeOffset)
+                        else ([off_g] if off_g is not None else [])
+                    )
+                    term_pairs: list[tuple[Any, float]] = []
+                    o_s_p = 0.0
+                    for t_g in raw_terms:
+                        ts = float(t_g.col_sums().sum())
+                        o_s_p += ts
+                        term_pairs.append((t_g, ts / float(nr_g * bC_g)))
+                    part_means_s += z_s_p + o_s_p
+                    z_dev_subs.append((dev_zg, mu_zp, term_pairs, nr_g))
+
+                global_mu = part_means_s / float(n_tot)
+                corr_acc = 0.0
+                step_g = max(1, min(bR_g, (8 << 20) // max(bC_g * 8, 1)))
+                for _pass_g in range(2):
+                    s1_d = self.backend.zeros((), dtype=np.float64)
+                    s2_d = self.backend.zeros((), dtype=np.float64)
+                    for dev_zg, mu_zp, term_pairs, nr_g in z_dev_subs:
+                        part_shift = (mu_zp + sum(mt for _, mt in term_pairs)) - global_mu
+                        for r0_g in range(0, nr_g, step_g):
+                            r1_g = min(r0_g + step_g, nr_g)
+                            diff_g = dev_zg.read_dense(rows=slice(r0_g, r1_g), dtype=np.float64) - mu_zp
+                            for t_g, mu_tg in term_pairs:
+                                o_blk_d = self.backend.asarray(t_g.dense_block(r0_g, r1_g) - mu_tg, dtype=np.float64)
+                                diff_g = diff_g + o_blk_d
+                            if part_shift != 0.0:
+                                diff_g = diff_g + part_shift
+                            if corr_acc != 0.0:
+                                diff_g = diff_g - corr_acc
+                            s1_d = s1_d + diff_g.sum()
+                            s2_d = s2_d + (diff_g * diff_g).sum()
+                    s1_h = float(self.backend.to_numpy(s1_d))
+                    s2_h = float(self.backend.to_numpy(s2_d))
+                    corr_g = s1_h / float(n_tot)
+                    if (
+                        _pass_g == 0
+                        and np.isfinite(corr_g)
+                        and abs(corr_g) > 1e-4 * float(np.sqrt(max(s2_h / float(n_tot), 0.0)))
+                    ):
+                        corr_acc += corr_g
+                        continue
+                    break
+                ss_all = xp.where(xp.isnan(s2_d), xp.nan, xp.maximum(s2_d - (s1_d * s1_d) / float(n_tot), 0.0))
+                val = ss_all / dof
+                return val.reshape((1, 1)) if keepdims else val
+            val = xp.maximum(ss_all, 0.0) / dof
             return val.reshape((1, 1)) if keepdims else val
         _, v = self.mean_var(axis=axis, correction=ddof)
         if keepdims:
@@ -2183,6 +2274,7 @@ class StreamDecodeMeta:
     stored_of_src_host: np.ndarray
     col_cuts_host: np.ndarray
     max_value: int
+    is_monotone_cols: bool = False
 
 
 def build_stream_decode_meta(backend: str | CupyBackend | EmuBackend, store: Store) -> StreamDecodeMeta:
@@ -2193,6 +2285,7 @@ def build_stream_decode_meta(backend: str | CupyBackend | EmuBackend, store: Sto
     col_cuts_h = np.ascontiguousarray(store.col_cuts, dtype=np.int32)
     sos_h = np.ascontiguousarray(store.src_of_stored, dtype=np.int32)
     stored_of_src_h = np.ascontiguousarray(store.stored_of_src, dtype=np.int32)
+    is_mono = bool(int(store.n_cols) <= 1 or np.all(sos_h[:-1] < sos_h[1:]))
     if store.tile_height > 1:
         from .._plan import compute_widths
 
@@ -2216,6 +2309,7 @@ def build_stream_decode_meta(backend: str | CupyBackend | EmuBackend, store: Sto
         stored_of_src_host=stored_of_src_h,
         col_cuts_host=col_cuts_h,
         max_value=int(store.max_value),
+        is_monotone_cols=is_mono,
     )
 
 
@@ -2368,6 +2462,7 @@ def decode_packed_batch(
                 truncate_policy=truncate_policy,
                 nw=4,
                 split=1,
+                is_monotone_cols=meta.is_monotone_cols and (cols_arr is None),
                 err_d=err_d,
                 stream=stream,
             )

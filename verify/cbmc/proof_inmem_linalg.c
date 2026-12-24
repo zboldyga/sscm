@@ -143,12 +143,13 @@ void harness_scaled_matmul_range(void) {
                 "Build a two-column all-ones tile");
 
     /* 0: overflow summing unscaled RHS, 1: overflow pre-scaling RHS,
-     * 2: overflow before a final column scale, 3: underflow pre-scaling RHS. */
-    uint32_t mode = cbmc_range_u32(0u, 3u);
-    double r = mode == 0 ? 0.25 : mode == 1 ? 0.125 : mode == 2 ? 1.0 : 0x1p512;
-    double c = mode == 1 ? 4.0 : mode == 2 ? 0.25 : mode == 3 ? 0x1p-512 : 1.0;
-    double d = mode == 3 ? 0x1p-1022 : 0x1p1023;
-    double expected = mode == 3 ? 0x1p-1021 : mode == 1 ? 0x1p1023 : 0x1p1022;
+     * 2: overflow before a final column scale, 3: underflow pre-scaling RHS,
+     * 4: normal-band guarded fast path (`cpost_in_wst`, `factor_w1`, `cpost_in_epilogue`). */
+    uint32_t mode = cbmc_range_u32(0u, 4u);
+    double r = mode == 0 ? 0.25 : mode == 1 ? 0.125 : mode == 2 ? 1.0 : mode == 3 ? 0x1p512 : 0.5;
+    double c = mode == 1 ? 4.0 : mode == 2 ? 0.25 : mode == 3 ? 0x1p-512 : mode == 4 ? 2.0 : 1.0;
+    double d = mode == 3 ? 0x1p-1022 : mode == 4 ? 1.5 : 0x1p1023;
+    double expected = mode == 3 ? 0x1p-1021 : mode == 1 ? 0x1p1023 : mode == 4 ? 3.0 : 0x1p1022;
     double rp[2] = {r, r}, cp[2] = {c, c}, rhs[2] = {d, d};
     double y[2] = {0}, z[2] = {0};
     cbmc_built_view bv;
@@ -162,6 +163,7 @@ void harness_scaled_matmul_range(void) {
     SSCM_COVER(mode == 1);
     SSCM_COVER(mode == 2);
     SSCM_COVER(mode == 3);
+    SSCM_COVER(mode == 4);
     cbmc_built_store_free(&bs);
 }
 

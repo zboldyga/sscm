@@ -45,6 +45,7 @@ SIG: dict[str, str] = {
     "sscm_tok_4w_f32": "pQppppppiipippppppp",
     "sscm_tok_8w_f32": "pQppppppiipippppppp",
     "sscm_max_tok": "pipiipp",
+    "sscm_pack_csr_tokens_4w": "pppiiippp",
     "sscm_csr_sub_count_4w": _BASE_BATCH_17 + "ipp",
     "sscm_csr_sub_fill_4w_f32": _BASE_BATCH_17 + "ipppp",
     "sscm_csr_sub_fill_4w_f64": _BASE_BATCH_17 + "ipppp",
