@@ -105,6 +105,7 @@ def test_public_api_surface_unified_read_write_only() -> None:
         "usable_cpus",
         "active_isa",
         "cpu_features",
+        "get_include",
     }
     assert set(sscm.__all__) == expected_all
     assert len(sscm.__all__) == len(expected_all)
