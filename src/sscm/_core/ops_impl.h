@@ -142,14 +142,21 @@ SSCM_INLINE void sscm_zero_typed(void *out, int out_kind, size_t off_elems, size
 typedef struct {
     int active;
     int has_col_dep;
+    int has_row_dep;
+    int all_rows_nz;
     double col_min[16];
     double c_post_min;
 } sscm_mono_info;
+
+static inline int sscm_row_is_strictly_nonzero_ex(
+    const sscm_view *V, const sscm_mono_info *M, sscm_row_lut *lut, int64_t ro
+);
 
 static inline void sscm_build_mono_info(const sscm_store *St, const sscm_view *V, sscm_mono_info *M) {
     *M = (sscm_mono_info){0};
     if (V->eval_mode == SSCM_EVAL_RAW) {
         M->active = 1;
+        M->all_rows_nz = 1;
         return;
     }
     if (V->nops > 16 || V->has_dup_cols) return;
@@ -160,6 +167,7 @@ static inline void sscm_build_mono_info(const sscm_store *St, const sscm_view *V
         switch (c) {
         case SSCM_OP_ROWMUL:
             if (!V->op_vecs[i]) return;
+            M->has_row_dep = 1;
             break;
         case SSCM_OP_COLMUL: {
             if (!V->op_vecs[i]) return;
@@ -189,6 +197,7 @@ static inline void sscm_build_mono_info(const sscm_store *St, const sscm_view *V
             return;
         }
     }
+    if (V->r_post != NULL) M->has_row_dep = 1;
     if (V->c_post != NULL) {
         double mn = INFINITY;
         for (int32_t sid = 0; sid < G; sid++) {
@@ -202,13 +211,18 @@ static inline void sscm_build_mono_info(const sscm_store *St, const sscm_view *V
         M->has_col_dep = 1;
     }
     M->active = 1;
+    if (!M->has_row_dep) {
+        sscm_row_lut lut0 = {0};
+        if (V->eval_mode == SSCM_EVAL_LUT) sscm_lut_init(&lut0, V, 0);
+        M->all_rows_nz = sscm_row_is_strictly_nonzero_ex(V, M, &lut0, 0);
+    }
 }
 
 static inline int sscm_row_is_strictly_nonzero_ex(
     const sscm_view *V, const sscm_mono_info *M, sscm_row_lut *lut, int64_t ro
 ) {
     if (!M || !M->active) return 0;
-    if (V->eval_mode == SSCM_EVAL_RAW) return 1;
+    if (M->all_rows_nz || V->eval_mode == SSCM_EVAL_RAW) return 1;
     if (V->r_post) {
         double rp = sscm_rpost_at(V, ro);
         if (!(rp != 0.0 && isfinite(rp))) return 0;
@@ -303,6 +317,7 @@ static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static int sscm_rmatmul_tr_fast(
     const sscm_store *St, const sscm_view *V,
     const void *U_mat, int64_t ldu, int ncols, int dtype_tag, int nt,
+    int cpost_in_epilogue,
     void *Z, int64_t ldz
 );
 static void sscm_csr_cnt_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);

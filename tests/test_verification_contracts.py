@@ -18,6 +18,7 @@ from pathlib import Path
 import struct
 import sys
 
+from hypothesis import given, settings, strategies as stg
 import mpmath as mp
 import numpy as np
 import pytest
@@ -79,9 +80,11 @@ def test_frozen_v1_0_wire_corpus_cpu_ref_warp32_and_wave64() -> None:
         if item["has_provenance"]:
             assert st.provenance == ref.provenance
 
-        X_u32 = sscm.SSCMMatrix(st, dtype=np.uint32)
-        dense_cpu = np.ascontiguousarray(X_u32.toarray(), dtype="<u4")
-        assert hashlib.sha256(dense_cpu.tobytes()).hexdigest() == item["dense_u32_sha256"]
+        X_u32 = sscm.SSCMMatrix(st)
+        assert X_u32.dtype == np.uint32
+        dense_cpu = X_u32.toarray()
+        assert dense_cpu.dtype == np.uint32
+        assert hashlib.sha256(dense_cpu.astype("<u4", copy=False).tobytes()).hexdigest() == item["dense_u32_sha256"]
         assert _canonical_csr_sha256(X_u32.tocsr()) == item["canonical_csr_sha256"]
         assert _canonical_csr_sha256(X_u32.tocsc().tocsr()) == item["canonical_csr_sha256"]
 
@@ -151,14 +154,13 @@ def test_property1_canonicalization_token_f32_contract_and_wl_overflow_guard() -
     `TokenBatch` IEEE-754 `float32` rounding/ordering/padding contract, and `wl[s]` bit-length overflow guard.
     """
     # 1. Canonicalization: unsorted duplicates summed, explicit zeros stripped, sum > UINT32_MAX rejected
-    rows = np.array([0, 0, 0, 1, 1, 2], dtype=np.int32)
     cols = np.array([3, 1, 3, 2, 0, 1], dtype=np.int32)
     vals = np.array([10, 0, 25, 0xFFFFFFFE, 7, 0], dtype=np.uint32)
-    coo = sp.coo_matrix((vals, (rows, cols)), shape=(3, 4), dtype=np.uint32)
     csr_dup = sp.csr_matrix((vals, cols, [0, 3, 5, 6]), shape=(3, 4), dtype=np.uint32)
     st = sscm.Store.from_csr(csr_dup, validate=True)
     assert st.nnz == 3
-    np.testing.assert_array_equal(sscm.SSCMMatrix(st, dtype=np.uint32).toarray(), coo.toarray())
+    expected = np.array([[0, 0, 0, 35], [7, 0, 0xFFFFFFFE, 0], [0, 0, 0, 0]], dtype=np.uint32)
+    np.testing.assert_array_equal(sscm.SSCMMatrix(st).toarray(), expected, strict=True)
 
     # Duplicate sum exceeding UINT32_MAX (`0xFFFFFFFE + 5 > 0xFFFFFFFF`) must raise OverflowError (`SSCM_EOVERFLOW`)
     csr_ovf = sp.csr_matrix(
@@ -226,7 +228,7 @@ def test_property1_canonicalization_token_f32_contract_and_wl_overflow_guard() -
         np.testing.assert_array_equal(g_vals[2], [0.0, 0.0, 0.0, 0.0])
 
     # 3. `wl[s]` overflow rejection contract: if `wl[s]` is artificially too narrow for tile bit length `Ls`,
-    # `encode_csr_payload` deterministically rejects with overflow (`ValueError` / `NonCountInputError`) instead of truncating!
+    # `encode_csr_payload` raises `OverflowError` before truncating the bit length.
     small_csr = sp.csr_matrix(np.arange(1, 33, dtype=np.uint32).reshape(1, 32))
     wm_ok, _ = compute_widths(np.array([0, 32], dtype=np.int32), 32, 32, 32 * 31)
     bad_lay = Layout(
@@ -380,3 +382,164 @@ def test_property4_independent_100bit_mpmath_vmath_ulp_and_higham_dot_bounds() -
         scaled_c = (sscm.SSCMMatrix(st_c, dtype=np.float32) * s_c * s_c * s_c).astype(np.float32)
         got_c = (scaled_c @ b_c).ravel().astype(np.float64)
         assert np.all(np.abs(got_c - exact_dot) <= higham_bound)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        np.bool_,
+        np.uint8,
+        np.int8,
+        np.uint16,
+        np.int16,
+        np.int32,
+        np.uint32,
+        np.int64,
+        np.uint64,
+        np.float32,
+        np.float64,
+    ],
+)
+def test_raw_count_dtype_is_independent_of_source(dtype):
+    counts = np.array([[1, 0], [0, 1]], dtype=dtype)
+    expected = counts.astype(np.uint32)
+    for raw in (counts, sp.csr_matrix(counts), sp.csc_array(counts), sp.coo_array(counts)):
+        x = sscm.SSCMMatrix(raw)
+        assert x.dtype == np.uint32
+        for out in (x.toarray(), x.tocsr().toarray(), x.tocsc().toarray()):
+            np.testing.assert_array_equal(out, expected, strict=True)
+    explicit = sscm.SSCMMatrix(counts, dtype=np.float32)
+    assert sscm.SSCMMatrix(explicit).dtype == np.float32
+    assert np.log1p(explicit).dtype == np.float32
+
+
+@pytest.mark.parametrize(
+    "dtype,pair",
+    [
+        (np.uint8, [200, 100]),
+        (np.int8, [127, 1]),
+        (np.bool_, [True, True]),
+        (np.float32, [2**24, 1]),
+        (np.uint64, [2**32 - 2, 1]),
+    ],
+)
+def test_raw_duplicate_sum_is_exact_in_every_default_output(dtype, pair):
+    values = np.array(pair, dtype=dtype)
+    raw = sp.csr_matrix((values, [0, 0], [0, 2]), shape=(1, 1))
+    expected = sum(int(v) for v in pair)
+    for x in (
+        sscm.SSCMMatrix(raw),
+        sscm.SSCMMatrix(sp.csc_array((values, [0, 0], [0, 2]), shape=(1, 1))),
+        sscm.SSCMMatrix((values, [0, 0], [0, 2]), shape=(1, 1)),
+        sscm.SSCMMatrix.from_csr_chunks([raw]),
+    ):
+        assert x[0, 0] == expected
+        assert x.dtype == np.uint32
+        for out in (x.toarray(), x.tocsr().data, x.tocsc().data):
+            assert out.dtype == np.uint32 and out.item() == expected
+    for device in ("emu", "emu64"):
+        dev = sscm.SSCMMatrix(raw).to(device)
+        for out in (dev.toarray(), dev.read_csr()[2]):
+            assert out.dtype == np.uint32 and dev.backend.to_numpy(out).item() == expected
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_default_count_dtype_disk_and_mixed_chunks(tmp_path, streaming):
+    small = sp.csr_matrix([[1]], dtype=np.uint8)
+    big = sp.csr_matrix([[2**32 - 1]], dtype=np.uint64)
+    expected = np.array([[1], [2**32 - 1]], dtype=np.uint32)
+    chunks = [small, big]
+    np.testing.assert_array_equal(sscm.SSCMMatrix.from_csr_chunks(chunks).toarray(), expected, strict=True)
+    for name, data in [("single", small), ("chunks", lambda: iter(chunks))]:
+        path = tmp_path / f"{name}.sscm"
+        sscm.write(path, data, streaming=streaming)
+        with sscm.read(path, backed=True) as backed:
+            assert backed.dtype == np.uint32
+            np.testing.assert_array_equal(backed.to_memory().toarray(), expected[: backed.shape[0]], strict=True)
+    # Existing SSCM views carry their own explicit presentation dtype.
+    path = tmp_path / "explicit.sscm"
+    sscm.write(path, sscm.SSCMMatrix(small, dtype=np.float32), streaming=streaming)
+    assert sscm.read(path).dtype == np.float32
+
+
+@pytest.mark.parametrize(
+    "dtype,pair", [(np.bool_, [1, 1]), (np.uint8, [200, 100]), (np.float32, [2**24, 1]), (np.uint32, [2**32 - 2, 1])]
+)
+def test_coo_preserves_individual_counts_before_merging(tmp_path, dtype, pair):
+    # Unsorted rows, a nonadjacent duplicate, an empty row and an explicit zero.
+    rows, cols = [2, 0, 2, 2, 0], [3, 1, 0, 3, 0]
+    values = np.array([pair[0], 1, 1, pair[1], 0], dtype=dtype)
+    expected = np.array([[0, 1, 0, 0], [0, 0, 0, 0], [1, 0, 0, sum(pair)]], dtype=np.uint32)
+    raw = (values, (rows, cols))
+    coo = sp.coo_array(raw, shape=expected.shape)
+    for x in (
+        sscm.SSCMMatrix(coo),
+        sscm.SSCMMatrix(sp.coo_matrix(coo)),
+        sscm.SSCMMatrix(raw, shape=expected.shape),
+        sscm.SSCMMatrix(sscm.Store.from_csr(coo, validate=True)),
+        sscm.SSCMMatrix.from_csr_chunks([coo]),
+        sscm.SSCMMatrix.from_csr_chunks(lambda: iter([coo])),
+    ):
+        np.testing.assert_array_equal(x.toarray(), expected, strict=True)
+        assert x.nnz == 3
+    for name, source, options in (
+        ("eager", coo, dict(streaming=False)),
+        ("stream", coo, dict(streaming=True, chunk_rows=1)),
+        ("chunks", lambda: iter([coo]), dict(streaming=True, row_order=[2, 0, 1])),
+    ):
+        path = tmp_path / f"{name}.sscm"
+        sscm.write(path, source, **options)
+        np.testing.assert_array_equal(sscm.read(path).toarray(), expected, strict=True)
+    assert coo.nnz == len(values)
+
+
+@pytest.mark.parametrize("pathway", ["memory", "chunks", "disk", "disk_chunks"])
+@pytest.mark.parametrize(
+    "dtype,pair,error",
+    [
+        (np.uint32, [2**32 - 1, 1], OverflowError),
+        (np.int32, [-1, 2], sscm.NonCountInputError),
+        (np.float64, [0.5, 0.5], sscm.NonCountInputError),
+    ],
+)
+def test_coo_never_hides_invalid_counts_or_overflow(tmp_path, pathway, dtype, pair, error):
+    coo = sp.coo_matrix((np.array(pair, dtype=dtype), ([0, 0], [1, 1])), shape=(2, 3))
+    with pytest.raises(error):
+        if pathway == "memory":
+            sscm.SSCMMatrix(coo)
+        elif pathway == "chunks":
+            sscm.SSCMMatrix.from_csr_chunks([coo, coo])
+        else:
+            source = coo if pathway == "disk" else lambda: iter([coo])
+            sscm.write(tmp_path / "bad.sscm", source, streaming=True)
+
+
+@settings(max_examples=80, deadline=None)
+@given(stg.lists(stg.tuples(stg.integers(0, 3), stg.integers(0, 4), stg.integers(0, 255)), max_size=80))
+def test_coo_grouping_against_integer_sums(triples):
+    # Never use SciPy's own duplicate summation as the reference.
+    counts = [[0] * 5 for _ in range(4)]
+    for r, c, v in triples:
+        counts[r][c] += v
+    rows, cols, data = zip(*triples, strict=True) if triples else ([], [], [])
+    coo = sp.coo_array((np.asarray(data, dtype=np.uint8), (rows, cols)), shape=(4, 5))
+    x = sscm.SSCMMatrix(coo, validate=True)
+    np.testing.assert_array_equal(x.toarray(), np.asarray(counts, dtype=np.uint32), strict=True)
+
+
+@settings(max_examples=100, deadline=None)
+@given(stg.lists(stg.tuples(stg.sampled_from([(), (2, 1), (1, 2)]), stg.integers(-1074, 1023)), min_size=1, max_size=6))
+def test_ordered_scale_and_sqrt_against_eager_binary64(steps):
+    """Check the Python optimizer before the C evaluation-tier equivalence boundary."""
+    counts = np.array([[1, 64], [65536, 2**32 - 1]], dtype=np.uint32)
+    reference = counts.astype(np.float64)
+    x = sscm.SSCMMatrix(counts)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for shape, exponent in steps:
+            factor = np.full(shape, 2.0**exponent)
+            reference = reference * factor
+            x = x * factor
+        np.testing.assert_array_equal(x.toarray(), reference)
+        np.testing.assert_array_equal(np.sqrt(x).toarray(), np.sqrt(reference))
+        if x.guarantees_finite_values:
+            assert np.all(np.isfinite(reference))

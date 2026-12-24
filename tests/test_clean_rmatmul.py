@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import gc
 import os
-import resource
 
 import numpy as np
 import pytest
@@ -26,6 +25,8 @@ def _current_rss_bytes() -> int:
 
         return int(psutil.Process(os.getpid()).memory_info().rss)
     except Exception:
+        import resource
+
         ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         return int(ru) if os.uname().sysname == "Darwin" else int(ru) * 1024
 
@@ -396,3 +397,35 @@ def test_rmatmul_tr_65537_plus_rows_window_boundary(dt) -> None:
                 assert np.array_equal(got[:, 64], got[:, 0])
                 assert np.array_equal(got[:, 264], got[:, 0])
 
+
+
+@pytest.mark.parametrize("tile_height", [1, 4])
+@pytest.mark.parametrize("dtype,exponent", [(np.float32, 127), (np.float64, 1023)])
+def test_matmul_scales_singletons_before_summing(tile_height, dtype, exponent):
+    x = sscm.SSCMMatrix(np.ones((2, 2), dtype=np.uint32), tile_height=tile_height, dtype=dtype)
+    rhs = np.full((2, 2), 2.0**exponent, dtype=dtype)
+    # The unscaled sum is infinite. Each scaled product and the final sum are finite.
+    for scale_shape in [(2, 1), (1, 2)]:
+        y = x * np.full(scale_shape, 0.25, dtype=dtype)
+        if scale_shape == (1, 2):
+            y = y.T
+        expected = y.toarray() @ rhs
+        np.testing.assert_array_equal(y @ rhs, expected, strict=True)
+
+
+@pytest.mark.parametrize("tile_height", [1, 4])
+@pytest.mark.parametrize("mode", ["dense", "sparse", "csr_output"])
+@pytest.mark.parametrize("values", [[[1, 1], [1, 1]], [[1, 2], [4, 0]]])
+def test_matmul_applies_column_scale_to_counts_before_rhs(tile_height, mode, values):
+    x = sscm.SSCMMatrix(np.array(values, dtype=np.uint32), tile_height=tile_height)
+    # Multiplying the RHS by the column scale first would overflow.
+    y = x * np.full((2, 1), 2.0**-1000) * np.full((1, 2), 2.0**999)
+    rhs = np.full((2, 2), 2.0**1000)
+    expected = y.toarray() @ rhs
+    if mode == "dense":
+        actual = y @ rhs
+    elif mode == "sparse":
+        actual = y @ sp.csr_matrix(rhs)
+    else:
+        actual = y.matmul_sparse(sp.csr_matrix(rhs), dense=False).toarray()
+    np.testing.assert_array_equal(actual, expected, strict=True)

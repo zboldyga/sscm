@@ -3,7 +3,8 @@
  *      and `use_slot_hist == 0` (`G == 4`, via `-DSSCM_HIST_SLOT_MAX_BYTES=240u`), unsorted/duplicate/zero
  *      rows, and negative/non-int/NaN/overflow/OOB-col rejection across all 11 input dtypes
  *      (catches `SSCM_CANARY_BUG_7`!).
- *   2. `harness_val_eval_4tier_parity`: `0-ULP` bit-identity and `-0.0 -> +0.0` canonicalization across
+ *   2. `harness_dedup_uint32`: full-width duplicate addition and transition to the next column.
+ *   3. `harness_val_eval_4tier_parity`: `0-ULP` bit-identity and `-0.0 -> +0.0` canonicalization across
  *      all 4 `val_eval.h` evaluation tiers (`SSCM_EVAL_RAW`, 64-entry `< 64` `SSCM_EVAL_LUT`,
  *      hybrid `< 64` + `>= 64` outlier splitter, and `SSCM_EVAL_INLINE`, including `is_scale_log1p`).
  */
@@ -32,8 +33,33 @@
 #include "cbmc_common.h"
 
 void harness_scan_csr_rollback(void);
+void harness_dedup_uint32(void);
 void harness_val_eval_4tier_parity(void);
+void harness_val_eval_col_w1_parity(void);
 void harness_vmath_fastpath_identities(void);
+
+/* A valid running total and the next count can each span all 32 bits.
+ * Include a subsequent column to check that flushing a sum preserves its key
+ * and leaves the next count independent. No source-dtype restriction here. */
+void harness_dedup_uint32(void) {
+    uint32_t a = nondet_u32(), b = nondet_u32(), next = nondet_u32();
+    const uint64_t key = 1ULL << 32;
+    const uint64_t other = (2ULL << 32) | next;
+    uint64_t kv[] = {key | a, key | b, other};
+    uint32_t n = 0;
+    uint64_t sum = (uint64_t)a + (uint64_t)b;
+    int rc = sscm_dedup_kv64(kv, 3u, &n);
+
+    SSCM_ASSERT(rc == (sum > UINT32_MAX ? SSCM_EOVERFLOW : SSCM_OK),
+                "Duplicate addition rejects exactly the sums outside uint32");
+    if (rc == SSCM_OK) {
+        SSCM_ASSERT(n == 2u && kv[0] == (key | sum) && kv[1] == other,
+                    "Duplicate addition preserves both columns and exact counts");
+    }
+    SSCM_COVER(a <= 255u && b <= 255u && sum > 255u);
+    SSCM_COVER(sum == UINT32_MAX);
+    SSCM_COVER(sum > UINT32_MAX);
+}
 
 static void pack_int_input(int kind, const int64_t *raw_i, int n, void *dst) {
     for (int i = 0; i < n; i++) {
@@ -691,6 +717,92 @@ void harness_val_eval_4tier_parity(void) {
 #endif
 }
 
+/* 2b. Formal 0-ULP Bit-Identity Proof of `col_w1[G]` Singleton Memoization (`sscm_populate_col_w1`)
+ *     across `H.all_ones` (`vals == NULL`), mixed `[1u, x_gt1]` chunks, `r_post`, `c_post`, and `vt`
+ *     for `sscm_eval_seg_chunk_f64`, `sscm_eval_sids_chunk_f64`, `sscm_eval_tile_inline_chunk_f64`,
+ *     and `sscm_eval_entry`. */
+void harness_val_eval_col_w1_parity(void) {
+    int32_t col_cuts[2] = {0, 2};
+    sscm_store St = {0};
+    St.n_rows = 2;
+    St.total_nnz = 4ULL;
+    St.L.n_cols = 2;
+    St.L.grid_cols = 1;
+    St.L.col_cuts[0] = col_cuts[0];
+    St.L.col_cuts[1] = col_cuts[1];
+
+    double cvec[2] = {(double)cbmc_range_u32(0u, 8u) * 0.25, (double)cbmc_range_u32(1u, 8u) * 0.25};
+    double r_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 1.5};
+    double c_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 0.75};
+
+    static const uint8_t vts[4] = {SSCM_VT_F64, SSCM_VT_F32, SSCM_VT_INT, SSCM_VT_BOOL};
+    uint8_t vt = vts[cbmc_range_u32(0u, 3u)];
+    int use_rpost = (int)cbmc_range_u32(0u, 1u);
+    int use_cpost = (int)cbmc_range_u32(0u, 1u);
+    int all_ones = (int)cbmc_range_u32(0u, 1u);
+
+    int32_t op_codes[2] = {SSCM_OP_COLMUL, 0};
+    double op_args[2] = {0.0, 0.0};
+    double op_args2[2] = {0.0, 0.0};
+    const double *op_vecs[2] = {cvec, NULL};
+#ifdef SSCM_COLW1_GOP
+    op_codes[1] = SSCM_COLW1_GOP;
+#else
+    op_codes[1] = (cbmc_range_u32(0u, 1u) == 0u) ? SSCM_OP_SQRT : SSCM_OP_LOG1P;
+#endif
+
+    sscm_view V = {0};
+    V.n_out_rows = 2;
+    V.n_out_cols = 2;
+    V.is_full_rows = 1u;
+    V.is_full_cols = 1u;
+    V.is_monotone_cols = 1u;
+    V.want_mask = 1ULL;
+    V.vt = vt;
+    V.nops = 2;
+    V.op_codes = op_codes;
+    V.op_args = op_args;
+    V.op_args2 = op_args2;
+    V.op_vecs = op_vecs;
+    V.r_post = use_rpost ? r_post_arr : NULL;
+    V.c_post = use_cpost ? c_post_arr : NULL;
+    V.c_post_st = use_cpost ? c_post_arr : NULL;
+    sscm_init_view_eval(&V);
+
+    int want_col_w1 = (op_codes[1] == SSCM_OP_LOG1P || op_codes[1] == SSCM_OP_EXPM1 ||
+                       op_codes[1] == SSCM_OP_ASINH || op_codes[1] == SSCM_OP_POW);
+    SSCM_ASSERT(sscm_can_use_col_w1(&St, &V) == want_col_w1, "row-independent transcendental EVAL_INLINE eligible for col_w1");
+    double col_w1_buf[2] = {0.0, 0.0};
+    sscm_populate_col_w1(&St, &V, col_w1_buf);
+    SSCM_ASSERT(V.col_w1 == col_w1_buf, "col_w1 attached");
+    SSCM_ASSERT(V.col_w1_finished == (uint8_t)(!use_rpost && !use_cpost), "col_w1_finished matches post flags");
+
+    uint32_t ids[2] = {0u, 1u};
+    int32_t sids[2] = {0, 1};
+    uint8_t lrs[2] = {0u, 1u};
+    uint32_t vals[2] = {1u, cbmc_range_u32(1u, 16u)};
+    const uint32_t *vptr = all_ones ? NULL : vals;
+
+    double out_seg[2] = {0.0}, out_sids[2] = {0.0}, out_tr[2] = {0.0};
+    sscm_eval_seg_chunk_f64(&V, NULL, 0, 0u, ids, vptr, 2u, 1, out_seg);
+    sscm_eval_sids_chunk_f64(&V, NULL, 0, sids, vptr, 2u, 1, out_sids);
+    sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vptr, 2u, 1, out_tr);
+
+    for (unsigned j = 0u; j < 2u; j++) {
+        uint32_t rx = all_ones ? 1u : vals[j];
+        double ref0 = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, rx);
+        double ref_lr = ref_point_eval_f64(&V, (int64_t)lrs[j], (int32_t)j, (int32_t)j, rx);
+        double ent0 = sscm_eval_entry(&V, NULL, 0, (int32_t)j, (int32_t)j, rx);
+        cbmc_assert_f64_0ulp_poszero(out_seg[j], ref0, "col_w1 eval_seg_chunk_f64 0-ULP");
+        cbmc_assert_f64_0ulp_poszero(out_sids[j], ref0, "col_w1 eval_sids_chunk_f64 0-ULP");
+        cbmc_assert_f64_0ulp_poszero(out_tr[j], ref_lr, "col_w1 eval_tile_inline_chunk_f64 0-ULP");
+        cbmc_assert_f64_0ulp_poszero(ent0, ref0, "col_w1 eval_entry 0-ULP");
+    }
+
+    SSCM_COVER(V.col_w1_finished == 1u && !all_ones && vals[1] > 1u);
+    SSCM_COVER(V.col_w1_finished == 0u && all_ones);
+}
+
 /* 3. Exact IEEE-754 QF_BVFP proofs closing compositional fast-path specialization identities:
  *    (a) For all binary64 z with u64(z) <= 0x432FFFFFFFFFFFFFULL (+0.0 <= z < 2^52),
  *        vmath_scalar_log1p_nonneg_reduce_f64(z) === vmath_scalar_log1p_reduce_f64(z) bit-for-bit,
@@ -856,7 +968,9 @@ void harness_vmath_fastpath_identities(void) {
 #ifndef __CPROVER__
 int main(void) {
     CBMC_RUN_HARNESS(harness_scan_csr_rollback, 6000ULL);
+    CBMC_RUN_HARNESS(harness_dedup_uint32, 50000ULL);
     CBMC_RUN_HARNESS(harness_val_eval_4tier_parity, 6000ULL);
+    CBMC_RUN_HARNESS(harness_val_eval_col_w1_parity, 3000ULL);
     CBMC_RUN_HARNESS(harness_vmath_fastpath_identities, 10000ULL);
     return CBMC_FINISH_CONCRETE();
 }

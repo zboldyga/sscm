@@ -22,9 +22,11 @@ typedef struct {
     int dtype_tag;        /* SSCM_OK_F64, SSCM_OK_F32, or SSCM_OK_I64 */
     int ncols;
     int fast_gt1;
+    int cpost_in_wst;
+    int wst_in_band;
     const void *D;        /* [n_out_cols * ldd] */
     int64_t ldd;
-    const void *W_st;     /* [G * ncols] pre-permuted & c_post-scaled when fast_gt1 == 1 */
+    const void *W_st;     /* [G * ncols] permuted RHS (pre-scaled by `c_post_st` iff `cpost_in_wst == 1`) */
     void *Y;              /* [n_out_rows * ldy] */
     int64_t ldy;
     int64_t block_rows;
@@ -90,6 +92,7 @@ typedef struct {
     int ncols;
     int kt_max;
     int n_panels;
+    int cpost_in_epilogue;
     int64_t w0;
     const sscm_rec *win_R;
     const uint8_t *const *win_buf;
@@ -119,6 +122,107 @@ static inline uint32_t sscm_seg_ro(const uint8_t *buf, const sscm_rec *R, int s,
     return sscm_tile(buf, &Rloc, s, U, ids, NULL, sc, vpos);
 }
 
+/* IEEE-754 biased-exponent range predicates (pure integer bit-checks: zero FP traps, zero CBMC FPA overhead). */
+SSCM_INLINE int sscm_f64_zero_or_exp_in(double x, unsigned exp_lo, unsigned exp_hi) {
+    uint64_t u = vmath_f64_to_u64(x) & 0x7FFFFFFFFFFFFFFFULL;
+    if (u == 0ULL) return 1;
+    unsigned bexp = (unsigned)(u >> 52);
+    return (bexp >= exp_lo) && (bexp <= exp_hi);
+}
+
+SSCM_INLINE int sscm_f64_pos_or_zero_exp_in(double x, unsigned exp_lo, unsigned exp_hi) {
+    uint64_t u = vmath_f64_to_u64(x);
+    if ((u & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) return 1;
+    if (u >> 63) return 0;
+    unsigned bexp = (unsigned)((u >> 52) & 0x7FFULL);
+    return (bexp >= exp_lo) && (bexp <= exp_hi);
+}
+
+SSCM_INLINE int sscm_f32_zero_or_exp_in(float x, unsigned exp_lo, unsigned exp_hi) {
+    uint32_t u = vmath_f32_to_u32(x) & 0x7FFFFFFFu;
+    if (u == 0u) return 1;
+    unsigned bexp = (unsigned)(u >> 23);
+    return (bexp >= exp_lo) && (bexp <= exp_hi);
+}
+
+static inline int sscm_rvec_exp_check(
+    const double *ptr, uint8_t kind, const void *codes, int64_t n_rows,
+    unsigned exp_lo, unsigned exp_hi, int require_nonneg
+) {
+    if (!ptr) return 1;
+    int64_t len = (kind == SSCM_VEC_SVEC && codes)
+                      ? (int64_t)((const sscm_svec *)codes)->n_dict
+                      : n_rows;
+    for (int64_t i = 0; i < len; i++) {
+        int ok = require_nonneg
+                     ? sscm_f64_pos_or_zero_exp_in(ptr[i], exp_lo, exp_hi)
+                     : sscm_f64_zero_or_exp_in(ptr[i], exp_lo, exp_hi);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+/* Sound IEEE-754 binary64 precondition for factoring `V->c_post_st` into `W_st` (`SpMM`) or the
+ * output epilogue (`rSpMM`): active `c_post_st` in `{0} U [2^-200, 2^201)` and pre-`c_post` values
+ * `phi_core(x) * r_post` in `{0} U [2^-300, 2^301)`, preventing any overflow, subnormal underflow, or `0 * Inf`. */
+static inline int sscm_can_factor_cpost_view(const sscm_store *St, const sscm_view *V) {
+    if (!V->c_post || !V->c_post_st || V->eval_mode == SSCM_EVAL_INLINE ||
+        V->has_dup_cols || V->vt != SSCM_VT_F64) {
+        return 0;
+    }
+    for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        int32_t s0 = St->L.col_cuts[s], s1 = St->L.col_cuts[s + 1];
+        for (int32_t sid = s0; sid < s1; sid++) {
+            if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+            if (!sscm_f64_zero_or_exp_in(V->c_post_st[sid], 1023u - 200u, 1023u + 200u)) return 0;
+        }
+    }
+    const int64_t N = V->n_out_rows;
+    if (V->nops == 0) {
+        return sscm_rvec_exp_check(V->r_post, V->r_post_kind, V->r_post_codes, N,
+                                   1023u - 300u, 1023u + 268u, 0);
+    }
+    if (V->is_scale_log1p) {
+        if (V->scale_s1_mode == 1u) {
+            uint8_t k0 = V->op_vec_kinds ? V->op_vec_kinds[0] : SSCM_VEC_RAW;
+            const void *c0 = V->op_vec_codes ? V->op_vec_codes[0] : NULL;
+            if (!sscm_rvec_exp_check(V->op_vecs[0], k0, c0, N, 1023u - 120u, 1023u + 120u, 1)) return 0;
+        } else if (V->scale_s1_mode == 2u) {
+            if (!sscm_f64_pos_or_zero_exp_in(V->op_args[0], 1023u - 120u, 1023u + 120u)) return 0;
+        }
+        if (V->scale_s2_mode == 1u) {
+            uint8_t k1 = V->op_vec_kinds ? V->op_vec_kinds[1] : SSCM_VEC_RAW;
+            const void *c1 = V->op_vec_codes ? V->op_vec_codes[1] : NULL;
+            if (!sscm_rvec_exp_check(V->op_vecs[1], k1, c1, N, 1023u - 120u, 1023u + 120u, 1)) return 0;
+        } else if (V->scale_s2_mode == 2u) {
+            if (!sscm_f64_pos_or_zero_exp_in(V->op_args[1], 1023u - 120u, 1023u + 120u)) return 0;
+        }
+        return sscm_rvec_exp_check(V->r_post, V->r_post_kind, V->r_post_codes, N,
+                                   1023u - 50u, 1023u + 250u, 0);
+    }
+    if (V->nops == 1) {
+        int32_t c0 = V->op_codes[0];
+        double a0 = V->op_args[0];
+        if (c0 == SSCM_OP_SQRT || c0 == SSCM_OP_ASINH || c0 == SSCM_OP_LOG1P ||
+            (c0 == SSCM_OP_POW && isfinite(a0) && a0 > 0.0 && a0 <= 8.0)) {
+            return sscm_rvec_exp_check(V->r_post, V->r_post_kind, V->r_post_codes, N,
+                                       1023u - 290u, 1023u + 40u, 0);
+        }
+    }
+    return 0;
+}
+
+static inline int sscm_umat_f64_in_band(const double *U_mat, int64_t ldu, int64_t n_rows, int ncols) {
+    for (int64_t r = 0; r < n_rows; r++) {
+        size_t off = (size_t)(r * ldu);
+        for (int k = 0; k < ncols; k++) {
+            if (!sscm_f64_zero_or_exp_in(U_mat[off + (size_t)k], 1023u - 350u, 1023u + 350u)) return 0;
+        }
+    }
+    return 1;
+}
+
 #define SSCM_SCALAR float
 #define SSCM_SFX(name) name##_f32
 #include "ops_spmm_tmpl.h"
@@ -138,7 +242,7 @@ static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
 
     if (ctx->fast_gt1) {
-        /* KM_C = 64 L2 tile-tiled + single-load `count == 1` (`eq = ~gt1`) algebraic factoring */
+        /* Reuse the weight of count 1 within a row, applying it before summation. */
         sscm_rec Rs[SSCM_KMC] = {0};
         const uint8_t *bufs[SSCM_KMC] = {0};
         SSCM_DECL_ROW_LUTS_KMC(luts);
@@ -267,6 +371,8 @@ SSCM_UNUSED static int sscm_matmul(
     }
 
     void *W_st = NULL;
+    int cpost_in_wst = 0;
+    int wst_in_band = 0;
     if (fast_gt1) {
         const int32_t G = St_loc.L.n_cols;
         size_t wst_cnt = (size_t)(G > 0 ? G : 1) * (size_t)ncols;
@@ -281,6 +387,8 @@ SSCM_UNUSED static int sscm_matmul(
         if (dtype_tag == SSCM_OK_F32) W_st = (void *)(float *)malloc(wst_alloc * sizeof(float));
         else W_st = (void *)(double *)malloc(wst_alloc * sizeof(double));
         if (!W_st) { free(tmp_sos); return SSCM_ENOMEM; }
+
+        int try_cpost = (dtype_tag == SSCM_OK_F64) && sscm_can_factor_cpost_view(&St_loc, V);
 #ifdef __CPROVER__
         enum { SSCM_TILE_SOS_STK = 64 };
 #else
@@ -289,6 +397,9 @@ SSCM_UNUSED static int sscm_matmul(
         int32_t tile_sos_stk[SSCM_TILE_SOS_STK];
         int32_t *tile_sos_heap = NULL;
         size_t tile_sos_cap = (size_t)SSCM_TILE_SOS_STK;
+
+        int raw_band_ok = (dtype_tag == SSCM_OK_F32) ? (G < (1 << 24)) : 1;
+        int d_cpost_ok = 1;
         for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
             int32_t s0 = St_loc.L.col_cuts[s], s1 = St_loc.L.col_cuts[s + 1];
@@ -325,22 +436,50 @@ SSCM_UNUSED static int sscm_matmul(
                     sscm_zero_typed(W_st, dtype_tag, w_off, (size_t)ncols);
                     continue;
                 }
-                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                 if (dtype_tag == SSCM_OK_F32) {
                     float *wf = (float *)W_st;
                     const float *src = (const float *)D;
                     size_t s_off = (size_t)((int64_t)co * ldd);
-                    float cmf = (float)cm;
-                    for (int k = 0; k < ncols; k++) wf[w_off + (size_t)k] = src[s_off + (size_t)k] * cmf;
+                    for (int k = 0; k < ncols; k++) {
+                        float v = src[s_off + (size_t)k];
+                        wf[w_off + (size_t)k] = v;
+                        if (raw_band_ok && !sscm_f32_zero_or_exp_in(v, 127u - 40u, 127u + 40u)) raw_band_ok = 0;
+                    }
                 } else {
                     double *wd = (double *)W_st;
                     const double *src = (const double *)D;
                     size_t s_off = (size_t)((int64_t)co * ldd);
-                    for (int k = 0; k < ncols; k++) wd[w_off + (size_t)k] = src[s_off + (size_t)k] * cm;
+                    for (int k = 0; k < ncols; k++) {
+                        double v = src[s_off + (size_t)k];
+                        wd[w_off + (size_t)k] = v;
+                        if (raw_band_ok && !sscm_f64_zero_or_exp_in(v, 1023u - 450u, 1023u + 450u)) raw_band_ok = 0;
+                        if (try_cpost && d_cpost_ok && !sscm_f64_zero_or_exp_in(v, 1023u - 350u, 1023u + 350u)) {
+                            d_cpost_ok = 0;
+                        }
+                    }
                 }
             }
         }
         free(tile_sos_heap);
+
+        if (try_cpost && d_cpost_ok) {
+            double *wd = (double *)W_st;
+            int cp_band_ok = 1;
+            for (int32_t sid = 0; sid < G; sid++) {
+                double cp = V->c_post_st[sid];
+                size_t w_off = (size_t)sid * (size_t)ncols;
+                for (int k = 0; k < ncols; k++) {
+                    double wv = wd[w_off + (size_t)k] * cp;
+                    wd[w_off + (size_t)k] = wv;
+                    if (cp_band_ok && !sscm_f64_zero_or_exp_in(wv, 1023u - 450u, 1023u + 450u)) cp_band_ok = 0;
+                }
+            }
+            cpost_in_wst = 1;
+            wst_in_band = cp_band_ok;
+        } else {
+            cpost_in_wst = 0;
+            wst_in_band = raw_band_ok;
+        }
     }
 
     int64_t block_rows = 256;
@@ -356,6 +495,8 @@ SSCM_UNUSED static int sscm_matmul(
     ctx.dtype_tag = dtype_tag;
     ctx.ncols = ncols;
     ctx.fast_gt1 = fast_gt1;
+    ctx.cpost_in_wst = cpost_in_wst;
+    ctx.wst_in_band = wst_in_band;
     ctx.D = D;
     ctx.ldd = ldd;
     ctx.W_st = W_st;
@@ -553,12 +694,11 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                 if (co < 0) continue;
                 int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
                 if (p0 >= p1) continue;
-                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                 int64_t dst = st_ptr[sid];
                 for (int64_t p = p0; p < p1; p++, dst++) {
                     st_col[dst] = w_indices[p];
-                    if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)(w_data[p] * cm);
-                    else st_val_d[dst] = w_data[p] * cm;
+                    if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)w_data[p];
+                    else st_val_d[dst] = w_data[p];
                 }
             }
         } else {
@@ -572,12 +712,11 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                     int32_t co = chunk[i];
                     int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
                     if (p0 >= p1) continue;
-                    double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                     int64_t dst = st_ptr[sid];
                     for (int64_t p = p0; p < p1; p++, dst++) {
                         st_col[dst] = w_indices[p];
-                        if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)(w_data[p] * cm);
-                        else st_val_d[dst] = w_data[p] * cm;
+                        if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)w_data[p];
+                        else st_val_d[dst] = w_data[p];
                     }
                 }
             }
@@ -885,6 +1024,10 @@ SSCM_UNUSED static int sscm_rmatmul(
     }
     St = &St_loc;
 
+    int cpost_in_epilogue = (fast_gt1 && dtype_tag == SSCM_OK_F64 && M <= ((int64_t)1 << 40) &&
+                             sscm_can_factor_cpost_view(St, V) &&
+                             sscm_umat_f64_in_band((const double *)U_mat, ldu, M, ncols));
+
     if (!St->L.tile_height_shift && fast_gt1) {
         /* Windowed 1-decode tile-owned `rSpMM` across all `ncols >= 1`:
            - `n_panels == 1` (`U_buf * ncols * elem_sz <= 2.125 MiB` & `ncols <= 128`): direct L2 `Z_seg` pass.
@@ -1023,7 +1166,7 @@ SSCM_UNUSED static int sscm_rmatmul(
             if (nt_seg < 1) nt_seg = 1;
 
             sscm_rmm_seg_ctx sctx = {
-                St, V, dtype_tag, ncols, kt_max, n_panels, w0,
+                St, V, dtype_tag, ncols, kt_max, n_panels, cpost_in_epilogue, w0,
                 win_R, win_buf, win_w1,
                 U_mat, ldu, Z, ldz,
                 tasks, seg_mu,
@@ -1046,7 +1189,7 @@ SSCM_UNUSED static int sscm_rmatmul(
     }
 
     if (St->L.tile_height_shift > 0 && fast_gt1) {
-        int rc = sscm_rmatmul_tr_fast(St, V, U_mat, ldu, ncols, dtype_tag, nt, Z, ldz);
+        int rc = sscm_rmatmul_tr_fast(St, V, U_mat, ldu, ncols, dtype_tag, nt, cpost_in_epilogue, Z, ldz);
         free(tmp_sos);
         return rc;
     }
@@ -1113,29 +1256,27 @@ SSCM_UNUSED static int sscm_rmatmul(
         if (rc == SSCM_OK && err != 0) rc = err;
         if (rc != SSCM_OK) break;
 
-        /* Reduce across slots & scatter/scale to `Z[:, k0 .. k0 + kt)` */
+        /* Reduce across slots & scatter to `Z[:, k0 .. k0 + kt)` */
         if (fast_gt1) {
             const int32_t G = St->L.n_cols;
             if (V->col_of_stored) {
                 for (int32_t sid = 0; sid < G; sid++) {
                     int32_t co = V->col_of_stored[sid];
                     if (co < 0) continue;
-                    double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                     size_t d_off = (size_t)((int64_t)co * ldz + k0);
                     if (dtype_tag == SSCM_OK_F32) {
                         float *zb = (float *)Z;
                         const float *sb = (const float *)slot_Z;
-                        float cmf = (float)cm;
                         for (int s = 0; s < n_slots; s++) {
                             size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cmf;
+                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                         }
                     } else {
                         double *zb = (double *)Z;
                         const double *sb = (const double *)slot_Z;
                         for (int s = 0; s < n_slots; s++) {
                             size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cm;
+                            for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                         }
                     }
                 }
@@ -1148,22 +1289,20 @@ SSCM_UNUSED static int sscm_rmatmul(
                     for (int32_t i = 0; i < cnt; i++) {
                         int32_t sid = sid0 + i;
                         int32_t co = chunk[i];
-                        double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                         size_t d_off = (size_t)((int64_t)co * ldz + k0);
                         if (dtype_tag == SSCM_OK_F32) {
                             float *zb = (float *)Z;
                             const float *sb = (const float *)slot_Z;
-                            float cmf = (float)cm;
                             for (int s = 0; s < n_slots; s++) {
                                 size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cmf;
+                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                             }
                         } else {
                             double *zb = (double *)Z;
                             const double *sb = (const double *)slot_Z;
                             for (int s = 0; s < n_slots; s++) {
                                 size_t s_off = ((size_t)s * (size_t)slot_rows + (size_t)sid) * (size_t)kt;
-                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k] * cm;
+                                for (int k = 0; k < kt; k++) zb[d_off + (size_t)k] += sb[s_off + (size_t)k];
                             }
                         }
                     }
@@ -1777,7 +1916,7 @@ static void sscm_spgemm_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 if (!m) continue;
                 sscm_vh H;
                 sscm_vhdr(buf, vpos, R.tile_end[s], m, &H);
-                if (H.all_ones && (is_raw || is_lut)) {
+                if (H.all_ones && !V->c_post && (is_raw || is_lut)) {
                     if (w1 != 0.0) {
                         for (uint32_t j = 0; j < m; j++) {
                             int32_t sid = (int32_t)(glo + sc->ids[j]);
@@ -1792,7 +1931,7 @@ static void sscm_spgemm_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                 const uint32_t *vsrc = H.all_ones ? NULL : sc->vals;
                 for (uint32_t o = 0; o < m; o += 64u) {
                     unsigned e = (m - o < 64u) ? (m - o) : 64u;
-                    sscm_eval_seg_chunk_f64(V, &lut, ro, glo, sc->ids + o, vsrc ? (vsrc + o) : NULL, e, 0, vchunk);
+                    sscm_eval_seg_chunk_f64(V, &lut, ro, glo, sc->ids + o, vsrc ? (vsrc + o) : NULL, e, 1, vchunk);
                     for (unsigned j = 0; j < e; j++) {
                         int32_t sid = (int32_t)(glo + sc->ids[o + j]);
                         int64_t p0 = ctx->st_ptr[sid], p1 = ctx->st_ptr[sid + 1];
@@ -2048,11 +2187,10 @@ SSCM_UNUSED static int sscm_matmul_sparse_csr(
                 if (co < 0) continue;
                 int64_t p0 = m_indptr[co], p1 = m_indptr[co + 1];
                 if (p0 >= p1) continue;
-                double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                 int64_t dst = st_ptr[sid];
                 for (int64_t p = p0; p < p1; p++, dst++) {
                     st_col[dst] = m_indices[p];
-                    st_val[dst] = m_data[p] * cm;
+                    st_val[dst] = m_data[p];
                 }
             }
         } else {
@@ -2067,11 +2205,10 @@ SSCM_UNUSED static int sscm_matmul_sparse_csr(
                     if (co < 0) continue;
                     int64_t p0 = m_indptr[co], p1 = m_indptr[co + 1];
                     if (p0 >= p1) continue;
-                    double cm = V->c_post ? V->c_post_st[sid] : 1.0;
                     int64_t dst = st_ptr[sid];
                     for (int64_t p = p0; p < p1; p++, dst++) {
                         st_col[dst] = m_indices[p];
-                        st_val[dst] = m_data[p] * cm;
+                        st_val[dst] = m_data[p];
                     }
                 }
             }

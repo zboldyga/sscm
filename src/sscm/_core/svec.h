@@ -1437,7 +1437,7 @@ SSCM_UNUSED static int sscm_encode_svec_f64_ex(
             if (cum1 != P.n1) {
                 rc = SSCM_ECORRUPT;
             } else if (P.mode == SSCM_SVEC_DAC2) {
-                sscm_svec_pack_fixed_range_u16(blob + P.lay.l1_off, all_esc1, 0ULL, P.n1, P.b1);
+                if (P.n1 > 0ULL) sscm_svec_pack_fixed_range_u16(blob + P.lay.l1_off, all_esc1, 0ULL, P.n1, P.b1);
             } else {
                 uint16_t *esc2 = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(P.n2 > 0ULL ? P.n2 : 1ULL));
                 if (!esc2) {
@@ -1445,7 +1445,7 @@ SSCM_UNUSED static int sscm_encode_svec_f64_ex(
                 } else {
                     uint64_t got2 = sscm_svec_pack_dac_u16(blob + P.lay.l1_off, blob + P.lay.rk1_off, all_esc1, P.n1, P.b1, esc2);
                     if (got2 != P.n2) rc = SSCM_ECORRUPT;
-                    else sscm_svec_pack_fixed_range_u16(blob + P.lay.l2_off, esc2, 0ULL, P.n2, P.b2);
+                    else if (P.n2 > 0ULL) sscm_svec_pack_fixed_range_u16(blob + P.lay.l2_off, esc2, 0ULL, P.n2, P.b2);
                     free(esc2);
                 }
             }

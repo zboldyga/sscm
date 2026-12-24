@@ -7,8 +7,8 @@ Every lazy transformation on a `SSCMMatrix` is maintained in canonical normal fo
 - **Layer 1 (`phi_core` + `r_post` / `c_post`):** Zero-preserving per-entry pipeline evaluated inside C11/SIMD
   and CUDA kernels (`TIER_RAW`, `TIER_FAST_LUT`, or `TIER_INLINE`). Trailing row/column scales are hoisted out
   into `r_post` / `c_post` so `log1p(X * r[:, None]) * c[None, :]` stays on the fast per-row 64-entry LUT path.
-  Algebraic rewrites (such as commuting positive finite `COLMUL` past `SQRT`/`POW`) check IEEE-754 domain and
-  finiteness preconditions on the 1D scale vectors before rewriting.
+  Keep scale factors in execution order. Moving them across a power or multiplying them together
+  can change overflow, underflow and rounding even if every coefficient is finite.
 - **Layer 2 (`Offset`):** Structured additive offset (`LowRankOffset` `U @ V.T` or `GroupOffset`
   `row_scale[:, None] * table[group_id]`) evaluated algebraically via BLAS and exact moment identities without
   densifying `N x G`.
@@ -414,59 +414,6 @@ def _slice_row_vec(v: RowVec, row_idx: np.ndarray | slice | None, *, trusted: bo
     return _ro_f64(v[row_idx])
 
 
-def _vec_all_finite(v: RowVec) -> bool:
-    if isinstance(v, DictVec):
-        if len(v) == 0:
-            return True
-        return bool(np.all(np.isfinite(v.dict_vals)))
-    return bool(np.all(np.isfinite(v)))
-
-
-def _vec_all_nonneg_finite(v: RowVec) -> bool:
-    if isinstance(v, DictVec):
-        if len(v) == 0:
-            return True
-        return bool(np.all((v.dict_vals >= 0.0) & np.isfinite(v.dict_vals)))
-    return bool(np.all((v >= 0.0) & np.isfinite(v)))
-
-
-def _vec_all_pos_finite(v: RowVec) -> bool:
-    if isinstance(v, DictVec):
-        if len(v) == 0:
-            return True
-        return bool(np.all((v.dict_vals > 0.0) & np.isfinite(v.dict_vals)))
-    return bool(np.all((v > 0.0) & np.isfinite(v)))
-
-
-def _scale_vec_scalar(v: RowVec, alpha: float) -> RowVec | None:
-    if not (math.isfinite(alpha) and _vec_all_finite(v)):
-        return None
-    if isinstance(v, DictVec):
-        if len(v) == 0:
-            return _ro_f64(np.empty(0, dtype=np.float64))
-        if alpha == 0.0:
-            return _make_row_vec(np.zeros(len(v), dtype=np.float64))
-        d_prod = v.dict_vals * alpha
-        if bool(np.all(np.isfinite(d_prod))):
-            return v._with_dict_vals(d_prod)
-        full_prod = v.to_numpy() * alpha
-        return _make_row_vec(full_prod) if bool(np.all(np.isfinite(full_prod))) else None
-    prod = v * alpha
-    return _ro_f64(prod) if bool(np.all(np.isfinite(prod))) else None
-
-
-def _safe_mul_vec(a: RowVec, b: RowVec, *, as_row: bool = False) -> RowVec | None:
-    """Return `a * b` iff both inputs and their product are finite everywhere (preserving IEEE-754 edge cases)."""
-    if not (_vec_all_finite(a) and _vec_all_finite(b)):
-        return None
-    aa = a.to_numpy() if isinstance(a, DictVec) else a
-    bb = b.to_numpy() if isinstance(b, DictVec) else b
-    prod = aa * bb
-    if not bool(np.all(np.isfinite(prod))):
-        return None
-    return _make_row_vec(prod) if as_row else _ro_f64(prod)
-
-
 @dataclass(frozen=True)
 class NonzeroOp:
     """Single zero-preserving primitive in `phi_core` (`op(0) == 0`)."""
@@ -513,32 +460,6 @@ class NonzeroOp:
                 return self
             return NonzeroOp(self.code, self.arg, self.arg2, _ro_f64(np.asarray(self.vec, dtype=np.float64)[col_idx]))
         return self
-
-
-def _ops_guarantee_nonneg_finite(ops: Sequence[NonzeroOp]) -> bool:
-    """Return True if starting from raw counts `x >= 0`, every op in `ops` keeps values `>= 0` and finite."""
-    for op in ops:
-        if op.code == OP_MUL:
-            if not (math.isfinite(op.arg) and op.arg >= 0.0):
-                return False
-        elif op.code in (OP_ROWMUL, OP_COLMUL):
-            assert op.vec is not None
-            if not _vec_all_nonneg_finite(op.vec):
-                return False
-        elif op.code == OP_CLIP:
-            if not (op.arg >= 0.0 and math.isfinite(op.arg) and op.arg2 >= 0.0):
-                return False
-        elif op.code == OP_POW:
-            # Exponents `> 1` can overflow finite values (e.g. `x**16` chained -> `+inf`), whereas `0 < p <= 1`
-            # satisfies `0 <= v^p <= max(1, v)` for all finite `v >= 0`.
-            if not (math.isfinite(op.arg) and 0.0 < op.arg <= 1.0):
-                return False
-        elif op.code == OP_EXPM1:
-            return False
-        elif op.code == OP_INT_CAST:
-            if int(op.arg) not in (2, 4, 6, 8):
-                return False
-    return True
 
 
 def _vec_min_abs(vec: RowVec | np.ndarray) -> float | None:
@@ -638,6 +559,91 @@ def _pipe_guarantees_strictly_nonzero(pipe: TransformPipeline) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _ldexp_row_vec(v: RowVec, shift: int) -> RowVec:
+    if shift == 0:
+        return v
+    if isinstance(v, DictVec):
+        return v._with_dict_vals(np.ldexp(v.dict_vals, shift))
+    return np.ldexp(np.asarray(v, dtype=np.float64), shift)
+
+
+def _scale_offset_factors(
+    active: np.ndarray, other: RowVec, scale: float | np.ndarray
+) -> tuple[np.ndarray, RowVec]:
+    """Keep a factored offset representable without expanding it to a dense matrix."""
+    a_arr = np.asarray(active, dtype=np.float64)
+    s_arr = np.asarray(scale, dtype=np.float64)
+    o_vals = other.dict_vals if isinstance(other, DictVec) else np.asarray(other, dtype=np.float64)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        direct = np.multiply(a_arr, s_arr)
+
+    if not (bool(np.all(np.isfinite(a_arr))) and bool(np.all(np.isfinite(s_arr))) and bool(np.all(np.isfinite(o_vals)))):
+        return direct, other
+
+    a_b, s_b = np.broadcast_arrays(a_arr, s_arr)
+    nz_mask = (a_b != 0.0) & (s_b != 0.0)
+    if not bool(np.any(nz_mask)):
+        return direct, other
+
+    d_nz = direct[nz_mask]
+    if bool(np.all(np.isfinite(d_nz))) and float(np.min(np.abs(d_nz))) >= 2.0**-1022:
+        return direct, other
+
+    o_nz = o_vals[o_vals != 0.0]
+    if o_nz.size == 0:
+        return np.zeros_like(direct), other
+
+    exp_a = np.frexp(a_b[nz_mask])[1].astype(np.int64)
+    exp_s = np.frexp(s_b[nz_mask])[1].astype(np.int64)
+    exp_p = exp_a + exp_s
+    min_ep = int(np.min(exp_p))
+    max_ep = int(np.max(exp_p))
+
+    exp_o = np.frexp(o_nz)[1].astype(np.int64)
+    min_eo = int(np.min(exp_o))
+    max_eo = int(np.max(exp_o))
+
+    shift_hi_other = 1024 - max_eo
+    shift_lo_other = -1021 - min_eo
+
+    if max_ep > 1023 or not bool(np.all(np.isfinite(d_nz))):
+        need_shift = max_ep - 1022
+        if need_shift > shift_hi_other:
+            raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+        shift = max(need_shift, shift_lo_other)
+        if shift > shift_hi_other:
+            shift = need_shift
+    else:
+        want_shift = min_ep + 1020
+        safe_lo = max(shift_lo_other, max_ep - 1022)
+        shift = min(0, max(want_shift, safe_lo))
+
+    neg_sh = -int(shift)
+    med_ea = int(np.median(exp_a))
+    sh_a = max(-1021 - med_ea, min(1023 - med_ea, neg_sh))
+    sh_s = neg_sh - sh_a
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        a_scaled = np.multiply(np.ldexp(a_arr, sh_a), np.ldexp(s_arr, sh_s))
+        o_scaled = _ldexp_row_vec(other, int(shift))
+
+    o_sc_vals = o_scaled.dict_vals if isinstance(o_scaled, DictVec) else o_scaled
+    if not (bool(np.all(np.isfinite(a_scaled))) and bool(np.all(np.isfinite(o_sc_vals)))):
+        raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+
+    a_sc_nz = np.abs(a_scaled[nz_mask])
+    lost_a = a_sc_nz < 2.0**-1022
+    if bool(np.any(lost_a)) and bool(np.any(exp_p[lost_a] + max_eo >= -1073)):
+        raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+    o_sc_nz = np.abs(o_sc_vals[o_vals != 0.0])
+    lost_o = o_sc_nz < 2.0**-1022
+    if bool(np.any(lost_o)) and bool(np.any(exp_o[lost_o] + max_ep >= -1073)):
+        raise OverflowError("Cannot represent the scaled lazy offset factors in float64")
+
+    return a_scaled, o_scaled
+
+
 @dataclass(frozen=True)
 class LowRankOffset:
     """Rank-`r` structured offset `O = u @ v.T` (`u: float64[N, r]`, `v: float64[G, r]`)."""
@@ -695,15 +701,18 @@ class LowRankOffset:
         return None
 
     def scale_scalar(self, alpha: float) -> LowRankOffset:
-        return LowRankOffset(self.u, self.v * float(alpha))
+        v, u = _scale_offset_factors(self.v, self.u, float(alpha))
+        return LowRankOffset(u, v)
 
     def scale_rows(self, r: np.ndarray) -> LowRankOffset:
         rv = np.asarray(r, dtype=np.float64).reshape(-1, 1)
-        return LowRankOffset(self.u * rv, self.v)
+        u, v = _scale_offset_factors(self.u, self.v, rv)
+        return LowRankOffset(u, v)
 
     def scale_cols(self, c: np.ndarray) -> LowRankOffset:
         cv = np.asarray(c, dtype=np.float64).reshape(-1, 1)
-        return LowRankOffset(self.u, self.v * cv)
+        v, u = _scale_offset_factors(self.v, self.u, cv)
+        return LowRankOffset(u, v)
 
     @property
     def is_view(self) -> bool:
@@ -913,21 +922,24 @@ class GroupOffset:
     def nbytes(self) -> int:
         return int(self.group_id.nbytes + self.table.nbytes + (0 if self.row_scale is None else self.row_scale.nbytes))
 
+    def _scale_table(self, scale: float | np.ndarray) -> GroupOffset:
+        if self.row_scale is None:
+            return GroupOffset(self.group_id, self.table * scale)
+        table, rs = _scale_offset_factors(self.table, self.row_scale, scale)
+        return GroupOffset(self.group_id, table, rs)
+
     def scale_scalar(self, alpha: float) -> GroupOffset:
-        return GroupOffset(self.group_id, self.table * float(alpha), self.row_scale)
+        return self._scale_table(float(alpha))
 
     def scale_rows(self, r: RowVec) -> GroupOffset:
-        rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
         if self.row_scale is None:
-            rs: RowVec = rv
-        else:
-            m = _safe_mul_vec(self.row_scale, rv, as_row=True)
-            rs = m if m is not None else _make_row_vec(np.asarray(self.row_scale, dtype=np.float64) * np.asarray(rv, dtype=np.float64))
-        return GroupOffset(self.group_id, self.table, rs)
+            return GroupOffset(self.group_id, self.table, r)
+        rv = np.asarray(r, dtype=np.float64).reshape(-1)
+        rs, table = _scale_offset_factors(np.asarray(self.row_scale), self.table, rv)
+        return GroupOffset(self.group_id, table, rs)
 
     def scale_cols(self, c: np.ndarray) -> GroupOffset:
-        cv = np.asarray(c, dtype=np.float64).reshape(1, -1)
-        return GroupOffset(self.group_id, self.table * cv, self.row_scale)
+        return self._scale_table(np.asarray(c, dtype=np.float64).reshape(1, -1))
 
     @property
     def is_view(self) -> bool:
@@ -1638,35 +1650,30 @@ def add_offsets(a: OffsetTerm | None, b: OffsetTerm | None) -> OffsetTerm | None
 # ---------------------------------------------------------------------------
 
 
-def canonicalize_ops(
+def _max_abs(v: RowVec) -> float:
+    values = v.dict_vals if isinstance(v, DictVec) else v
+    return float(np.max(np.abs(values), initial=0.0))
+
+
+def _offset_bound(off: OffsetTerm) -> float:
+    if isinstance(off, LowRankOffset):
+        return _max_abs(off.u) * _max_abs(off.v) * off.rank
+    if isinstance(off, GroupOffset):
+        return _max_abs(off.table) * (1.0 if off.row_scale is None else _max_abs(off.row_scale))
+    return sum(_offset_bound(t) for t in off.terms)
+
+
+def _canonicalize_ops(
     ops: Sequence[NonzeroOp],
-    r_post: RowVec | None,
-    c_post: np.ndarray | None,
 ) -> tuple[tuple[NonzeroOp, ...], RowVec | None, np.ndarray | None]:
-    """Fold adjacent guarded ops and hoist trailing row/column scales out of `phi_core`."""
+    """Keep floating arithmetic ordered and use the kernel's trailing scale slots."""
     folded: list[NonzeroOp] = []
     for op in ops:
         if op.code == OP_MUL and op.arg == 1.0:
             continue
         if folded:
             prev = folded[-1]
-            if prev.code == OP_MUL and op.code == OP_MUL:
-                if math.isfinite(prev.arg) and math.isfinite(op.arg) and math.isfinite(prev.arg * op.arg):
-                    folded[-1] = NonzeroOp(OP_MUL, prev.arg * op.arg)
-                    continue
-            elif prev.code == OP_ROWMUL and op.code == OP_ROWMUL:
-                assert prev.vec is not None and op.vec is not None
-                m = _safe_mul_vec(prev.vec, op.vec, as_row=True)
-                if m is not None:
-                    folded[-1] = NonzeroOp(OP_ROWMUL, vec=m)
-                    continue
-            elif prev.code == OP_COLMUL and op.code == OP_COLMUL:
-                assert prev.vec is not None and op.vec is not None
-                m = _safe_mul_vec(prev.vec, op.vec, as_row=False)
-                if m is not None:
-                    folded[-1] = NonzeroOp(OP_COLMUL, vec=m)
-                    continue
-            elif prev.code == OP_CLIP and op.code == OP_CLIP:
+            if prev.code == OP_CLIP and op.code == OP_CLIP:
                 lo = max(prev.arg, op.arg)
                 hi = min(prev.arg2, op.arg2)
                 if lo <= 0.0 <= hi:
@@ -1681,65 +1688,16 @@ def canonicalize_ops(
                     if b_cur <= b_prev:
                         folded[-1] = op
                         continue
-            elif (
-                prev.code == OP_LOG1P
-                and op.code == OP_EXPM1
-                and prev.arg == op.arg
-                and _ops_guarantee_nonneg_finite(folded[:-1])
-            ):
-                folded.pop()
-                continue
         folded.append(op)
 
-    rp = _make_row_vec(r_post) if r_post is not None else None
-    cp = _ro_f64(c_post) if c_post is not None else None
-
-    # Hoist trailing ROWMUL / COLMUL out of `phi_core` into `r_post` / `c_post`
-    while folded:
-        tail = folded[-1]
-        if tail.code == OP_ROWMUL:
-            assert tail.vec is not None
-            if rp is None:
-                rp = tail.vec
-                folded.pop()
-            else:
-                m = _safe_mul_vec(tail.vec, rp, as_row=True)
-                if m is not None:
-                    rp = m
-                    folded.pop()
-                else:
-                    break
-        elif tail.code == OP_COLMUL:
-            assert tail.vec is not None
-            if cp is None:
-                cp = _ro_f64(tail.vec)
-                folded.pop()
-            else:
-                m = _safe_mul_vec(tail.vec, cp, as_row=False)
-                if m is not None:
-                    assert isinstance(m, np.ndarray)
-                    cp = m
-                    folded.pop()
-                else:
-                    break
-        elif tail.code == OP_MUL and math.isfinite(tail.arg):
-            if rp is not None:
-                prod_r = _scale_vec_scalar(rp, tail.arg)
-                if prod_r is not None:
-                    rp = prod_r
-                    folded.pop()
-                    continue
-            if cp is not None:
-                prod_c = _scale_vec_scalar(cp, tail.arg)
-                if prod_c is not None:
-                    assert isinstance(prod_c, np.ndarray)
-                    cp = prod_c
-                    folded.pop()
-                    continue
-            break
-        else:
-            break
-
+    # The kernel applies row then column scaling. Only peel off that exact suffix.
+    cp = None
+    if folded and folded[-1].code == OP_COLMUL:
+        cp = folded.pop().vec
+        assert isinstance(cp, np.ndarray)
+    rp = folded.pop().vec if folded and folded[-1].code == OP_ROWMUL else None
+    if len(folded) > M.MAX_OPS:
+        raise ValueError(f"Transform pipeline exceeds maximum depth ({M.MAX_OPS} ops)")
     return tuple(folded), rp, cp
 
 
@@ -1751,7 +1709,7 @@ class TransformPipeline:
     r_post: RowVec | None = None
     c_post: np.ndarray | None = None
     offset: OffsetTerm | None = None
-    dtype: np.dtype = np.dtype("int64")
+    dtype: np.dtype = np.dtype("uint32")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "dtype", np.dtype(self.dtype))
@@ -1778,6 +1736,145 @@ class TransformPipeline:
     @property
     def has_offset(self) -> bool:
         return self.offset is not None
+
+    def guarantees_finite_values(self) -> bool:
+        """Conservatively bound every intermediate via signed closed-interval propagation `[lo, hi]`."""
+        def _mul_interval(lo_v: float, hi_v: float, s_lo: float, s_hi: float) -> tuple[float, float] | None:
+            if not (math.isfinite(s_lo) and math.isfinite(s_hi)):
+                return None
+            cands = (lo_v * s_lo, lo_v * s_hi, hi_v * s_lo, hi_v * s_hi)
+            if not all(math.isfinite(c) for c in cands):
+                return None
+            return min(cands), max(cands)
+
+        def _vec_bounds(vec: RowVec | np.ndarray) -> tuple[float, float] | None:
+            v = vec.dict_vals if isinstance(vec, DictVec) else np.asarray(vec, dtype=np.float64)
+            if v.size == 0:
+                return (0.0, 0.0)
+            if not bool(np.all(np.isfinite(v))):
+                return None
+            return float(np.min(v)), float(np.max(v))
+
+        lo, hi = 0.0, float(0xFFFFFFFF)
+        for op in self.ops:
+            if op.code == OP_MUL:
+                a = float(op.arg)
+                res = _mul_interval(lo, hi, a, a)
+                if res is None:
+                    return False
+                lo, hi = res
+            elif op.code in (OP_ROWMUL, OP_COLMUL):
+                assert op.vec is not None
+                vb = _vec_bounds(op.vec)
+                if vb is None:
+                    return False
+                res = _mul_interval(lo, hi, vb[0], vb[1])
+                if res is None:
+                    return False
+                lo, hi = res
+            elif op.code == OP_LOG1P:
+                if lo <= -1.0 or not math.isfinite(hi):
+                    return False
+                inv_b = (1.0 / math.log(2.0)) if op.arg == 2.0 else ((1.0 / math.log(10.0)) if op.arg == 10.0 else 1.0)
+                lo, hi = math.log1p(lo) * inv_b, math.log1p(hi) * inv_b
+            elif op.code == OP_EXPM1:
+                return False
+            elif op.code == OP_SQRT:
+                if lo < 0.0:
+                    return False
+                lo, hi = math.sqrt(lo), math.sqrt(hi)
+            elif op.code == OP_POW:
+                p = float(op.arg)
+                if not (math.isfinite(p) and p > 0.0) or lo < 0.0:
+                    return False
+                try:
+                    lo, hi = (0.0 if lo == 0.0 else math.pow(lo, p)), (0.0 if hi == 0.0 else math.pow(hi, p))
+                except OverflowError:
+                    return False
+            elif op.code == OP_ASINH:
+                lo, hi = math.asinh(lo), math.asinh(hi)
+            elif op.code == OP_ABS:
+                if hi <= 0.0:
+                    lo, hi = -hi, -lo
+                elif lo < 0.0:
+                    lo, hi = 0.0, max(-lo, hi)
+            elif op.code == OP_CLIP:
+                clo, chi = float(op.arg), float(op.arg2)
+                if not (math.isfinite(clo) and math.isfinite(chi)) or clo > chi:
+                    return False
+                lo = min(max(lo, clo), chi)
+                hi = min(max(hi, clo), chi)
+            elif op.code == OP_GT:
+                if op.vec is not None:
+                    if _vec_bounds(op.vec) is None:
+                        return False
+                elif not math.isfinite(float(op.arg)):
+                    return False
+                lo, hi = 0.0, 1.0
+            elif op.code == OP_BOOL:
+                lo, hi = 0.0, 1.0
+            elif op.code == OP_SIGN:
+                lo = -1.0 if lo < 0.0 else (1.0 if lo > 0.0 else 0.0)
+                hi = 1.0 if hi > 0.0 else (-1.0 if hi < 0.0 else 0.0)
+            elif op.code == OP_FLOOR:
+                lo, hi = float(math.floor(lo)), float(math.floor(hi))
+            elif op.code == OP_CEIL:
+                lo, hi = float(math.ceil(lo)), float(math.ceil(hi))
+            elif op.code == OP_RINT:
+                lo, hi = float(round(lo)), float(round(hi))
+            elif op.code == OP_TRUNC:
+                lo, hi = float(math.trunc(lo)), float(math.trunc(hi))
+            elif op.code == OP_INT_CAST:
+                mode = int(op.arg)
+                int_bounds = {
+                    1: (-128.0, 127.0),
+                    2: (0.0, 255.0),
+                    3: (-32768.0, 32767.0),
+                    4: (0.0, 65535.0),
+                    5: (-2147483648.0, 2147483647.0),
+                    6: (0.0, 4294967295.0),
+                    7: (float(-(2**63)), float(2**63)),
+                    8: (0.0, float(2**64)),
+                }
+                if mode == 9:
+                    f32_max = float(np.finfo(np.float32).max)
+                    if max(abs(lo), abs(hi)) > f32_max:
+                        return False
+                elif mode in int_bounds:
+                    lo, hi = int_bounds[mode]
+                else:
+                    return False
+            else:
+                return False
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                return False
+
+        if self.r_post is not None:
+            vb = _vec_bounds(self.r_post)
+            if vb is None:
+                return False
+            res = _mul_interval(lo, hi, vb[0], vb[1])
+            if res is None:
+                return False
+            lo, hi = res
+        if self.c_post is not None:
+            vb = _vec_bounds(self.c_post)
+            if vb is None:
+                return False
+            res = _mul_interval(lo, hi, vb[0], vb[1])
+            if res is None:
+                return False
+            lo, hi = res
+        if self.offset is not None:
+            ob = _offset_bound(self.offset)
+            if not math.isfinite(ob):
+                return False
+            lo -= ob
+            hi += ob
+        if self.dtype == np.dtype("bool") or self.dtype.kind in ("i", "u"):
+            return bool(math.isfinite(lo) and math.isfinite(hi))
+        limit = float(np.finfo(np.float32 if self.dtype == np.dtype("float32") else np.float64).max)
+        return bool(math.isfinite(lo) and math.isfinite(hi) and max(abs(lo), abs(hi)) <= limit)
 
     def effective_eval_mode(self, max_value: int = 0) -> int:
         vt = vt_for_dtype(self.dtype)
@@ -1842,11 +1939,9 @@ class TransformPipeline:
                 and self.c_post is None
             ):
                 return self
-            op_b = (
-                NonzeroOp(OP_GT, 0.0)
-                if (self.r_post is None and self.c_post is None and _ops_guarantee_nonneg_finite(self.ops))
-                else NonzeroOp(OP_BOOL)
-            )
+            # A transformed value may be negative or NaN. Both cast to True.
+            raw = not self.ops and self.r_post is None and self.c_post is None
+            op_b = NonzeroOp(OP_GT, 0.0) if raw else NonzeroOp(OP_BOOL)
             return self._append_nonzero_op_raw(op_b, self.dtype)
         if self.dtype.kind in ("i", "u"):
             code_f = _INT_CAST_CODE.get(self.dtype, 7.0 if self.dtype.kind == "i" else 8.0)
@@ -1912,65 +2007,34 @@ class TransformPipeline:
         )
         return TransformPipeline(ops_s, rp_s, cp_s, off_s, self.dtype)
 
-    def scale_scalar(self, alpha: float, out_dtype: np.dtype) -> TransformPipeline:
-        self = self._materialize_quantization()
-        a = float(alpha)
-        off_new = None if self.offset is None else self.offset.scale_scalar(a)
-        if a == 1.0:
-            return TransformPipeline(self.ops, self.r_post, self.c_post, off_new, out_dtype)
-        if self.r_post is not None:
-            prod_r = _scale_vec_scalar(self.r_post, a)
-            if prod_r is not None:
-                return TransformPipeline(self.ops, prod_r, self.c_post, off_new, out_dtype)
-        if self.c_post is not None:
-            prod_c = _scale_vec_scalar(self.c_post, a)
-            if prod_c is not None:
-                assert isinstance(prod_c, np.ndarray)
-                return TransformPipeline(self.ops, self.r_post, prod_c, off_new, out_dtype)
-        # Push r_post / c_post into ops if needed, append OP_MUL, and canonicalize
+    def _append_ordered(
+        self, op: NonzeroOp, out_dtype: np.dtype, offset: OffsetTerm | None = None
+    ) -> TransformPipeline:
         seq = list(self.ops)
         if self.r_post is not None:
             seq.append(NonzeroOp(OP_ROWMUL, vec=self.r_post))
         if self.c_post is not None:
             seq.append(NonzeroOp(OP_COLMUL, vec=self.c_post))
-        seq.append(NonzeroOp(OP_MUL, a))
-        ops_c, rp_c, cp_c = canonicalize_ops(seq, None, None)
-        return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
+        seq.append(op)
+        ops, rp, cp = _canonicalize_ops(seq)
+        return TransformPipeline(ops, rp, cp, offset, out_dtype)
+
+    def scale_scalar(self, alpha: float, out_dtype: np.dtype) -> TransformPipeline:
+        base = self._materialize_quantization()
+        off = None if base.offset is None else base.offset.scale_scalar(alpha)
+        return base._append_ordered(NonzeroOp(OP_MUL, float(alpha)), out_dtype, off)
 
     def scale_rows(self, r: RowVec, out_dtype: np.dtype) -> TransformPipeline:
-        self = self._materialize_quantization()
+        base = self._materialize_quantization()
         rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
-        off_new = None if self.offset is None else self.offset.scale_rows(rv)
-        if self.r_post is None:
-            return TransformPipeline(self.ops, rv, self.c_post, off_new, out_dtype)
-        m = _safe_mul_vec(self.r_post, rv, as_row=True)
-        if m is not None:
-            return TransformPipeline(self.ops, m, self.c_post, off_new, out_dtype)
-        seq = list(self.ops)
-        seq.append(NonzeroOp(OP_ROWMUL, vec=self.r_post))
-        if self.c_post is not None:
-            seq.append(NonzeroOp(OP_COLMUL, vec=self.c_post))
-            ops_c, rp_c, cp_c = canonicalize_ops(seq, rv, None)
-            return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
-        ops_c, rp_c, cp_c = canonicalize_ops(seq, rv, self.c_post)
-        return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
+        off = None if base.offset is None else base.offset.scale_rows(rv)
+        return base._append_ordered(NonzeroOp(OP_ROWMUL, vec=rv), out_dtype, off)
 
     def scale_cols(self, c: np.ndarray, out_dtype: np.dtype) -> TransformPipeline:
-        self = self._materialize_quantization()
+        base = self._materialize_quantization()
         cv = _ro_f64(np.asarray(c, dtype=np.float64).reshape(-1))
-        off_new = None if self.offset is None else self.offset.scale_cols(cv)
-        if self.c_post is None:
-            return TransformPipeline(self.ops, self.r_post, cv, off_new, out_dtype)
-        m = _safe_mul_vec(self.c_post, cv, as_row=False)
-        if m is not None:
-            assert isinstance(m, np.ndarray)
-            return TransformPipeline(self.ops, self.r_post, m, off_new, out_dtype)
-        seq = list(self.ops)
-        if self.r_post is not None:
-            seq.append(NonzeroOp(OP_ROWMUL, vec=self.r_post))
-        seq.append(NonzeroOp(OP_COLMUL, vec=self.c_post))
-        ops_c, rp_c, cp_c = canonicalize_ops(seq, None, cv)
-        return TransformPipeline(ops_c, rp_c, cp_c, off_new, out_dtype)
+        off = None if base.offset is None else base.offset.scale_cols(cv)
+        return base._append_ordered(NonzeroOp(OP_COLMUL, vec=cv), out_dtype, off)
 
     def _append_nonzero_op_raw(self, op: NonzeroOp, out_dtype: np.dtype) -> TransformPipeline:
         if self.offset is not None:
@@ -1980,65 +2044,10 @@ class TransformPipeline:
                 f"background zeros non-zero. Apply nonlinear transforms before subtracting offsets, or decode a slice."
             )
 
-        seq = list(self.ops)
-        rp = self.r_post
-        cp = self.c_post
-
-        if rp is not None:
-            # Check homogeneous commutation of positive finite `r_post` past `SQRT`/`POW(p)` or `ABS`
-            if (
-                op.code in (OP_SQRT, OP_POW)
-                and _ops_guarantee_nonneg_finite(seq)
-                and _vec_all_pos_finite(rp)
-            ):
-                p = 0.5 if op.code == OP_SQRT else op.arg
-                if isinstance(rp, DictVec):
-                    d_pow = np.sqrt(rp.dict_vals) if op.code == OP_SQRT else np.power(rp.dict_vals, p)
-                    cand_rp: RowVec = rp._with_dict_vals(_ro_f64(d_pow))
-                else:
-                    cand_rp = _ro_f64(np.sqrt(rp) if op.code == OP_SQRT else np.power(rp, p))
-                if _vec_all_pos_finite(cand_rp):
-                    rp = cand_rp
-                else:
-                    seq.append(NonzeroOp(OP_ROWMUL, vec=rp))
-                    rp = None
-            elif op.code == OP_ABS and _vec_all_finite(rp):
-                if isinstance(rp, DictVec):
-                    rp = rp._with_dict_vals(_ro_f64(np.abs(rp.dict_vals)))
-                else:
-                    rp = _ro_f64(np.abs(rp))
-            else:
-                seq.append(NonzeroOp(OP_ROWMUL, vec=rp))
-                rp = None
-
-        if cp is not None:
-            # Guarded commutation of positive finite `c_post` past `SQRT` / `POW(p)` (keeps `phi_core` on 64-entry row LUT!)
-            if (
-                op.code in (OP_SQRT, OP_POW)
-                and _ops_guarantee_nonneg_finite(seq)
-                and bool(np.all((cp > 0.0) & np.isfinite(cp)))
-            ):
-                p = 0.5 if op.code == OP_SQRT else op.arg
-                cp_pow = np.sqrt(cp) if op.code == OP_SQRT else np.power(cp, p)
-                if bool(np.all((cp_pow > 0.0) & np.isfinite(cp_pow))):
-                    cp = _ro_f64(cp_pow)
-                else:
-                    seq.append(NonzeroOp(OP_COLMUL, vec=cp))
-                    cp = None
-            elif op.code == OP_ABS and bool(np.all(np.isfinite(cp))):
-                cp = _ro_f64(np.abs(cp))
-            else:
-                seq.append(NonzeroOp(OP_COLMUL, vec=cp))
-                cp = None
-
-        seq.append(op)
-        ops_c, rp_c, cp_c = canonicalize_ops(seq, rp, cp)
-        if len(ops_c) > M.MAX_OPS:
-            raise ValueError(f"Transform pipeline exceeds maximum depth ({M.MAX_OPS} ops)")
-        return TransformPipeline(ops_c, rp_c, cp_c, None, out_dtype)
+        return self._append_ordered(op, out_dtype)
 
     def append_nonzero_op(self, op: NonzeroOp, out_dtype: np.dtype) -> TransformPipeline:
-        """Append a zero-preserving `NonzeroOp` (`op(0) == 0`), checking guarded commutation rules."""
+        """Append a zero-preserving operation after all existing scales."""
         base = self._materialize_quantization()
         return base._append_nonzero_op_raw(op, out_dtype)._materialize_quantization()
 

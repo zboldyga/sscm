@@ -567,7 +567,7 @@ SSCM_NOINLINE void sscm_eval_lut_chunk_hi_f64(
             uint32_t x = vals[j];
             out[j] = tbl[(x < 64u) ? x : 0u];
         }
-        uint32_t hi_x[64];
+        uint32_t hi_x[64] = {0};
         uint8_t hi_p[64];
         double hi_v[64];
         unsigned k = 0u;
@@ -602,7 +602,7 @@ SSCM_NOINLINE void sscm_eval_lut_chunk_hi_f32(
             uint32_t x = vals[j];
             out[j] = (float)tbl[(x < 64u) ? x : 0u];
         }
-        uint32_t hi_x[64];
+        uint32_t hi_x[64] = {0};
         uint8_t hi_p[64];
         float hi_v[64];
         unsigned k = 0u;
@@ -740,7 +740,7 @@ SSCM_NOINLINE unsigned sscm_eval_gt1_f64(
             uint32_t x = vv[pos_out[j]];
             wv_out[j] = tbl[(x < 64u) ? x : 0u];
         }
-        uint32_t hi_x[64];
+        uint32_t hi_x[64] = {0};
         uint8_t hi_p[64];
         double hi_v[64];
         unsigned k = 0u;
@@ -754,7 +754,7 @@ SSCM_NOINLINE unsigned sscm_eval_gt1_f64(
         for (unsigned i = 0u; i < k; i++) wv_out[hi_p[i]] = hi_v[i];
         return ng;
     }
-    uint32_t xc[64];
+    uint32_t xc[64] = {0};
     for (unsigned j = 0u; j < ng; j++) xc[j] = vv[pos_out[j]];
     sscm_eval_lut_vec_u32_f64(L, V, xc, wv_out, ng);
     return ng;
@@ -821,7 +821,7 @@ SSCM_NOINLINE unsigned sscm_eval_gt1_f32(
                 uint32_t x = vv[pos_out[j]];
                 wv_out[j] = (float)tbl[(x < 64u) ? x : 0u];
             }
-            uint32_t hi_x[64];
+            uint32_t hi_x[64] = {0};
             uint8_t hi_p[64];
             float hi_v[64];
             unsigned k = 0u;
@@ -835,7 +835,7 @@ SSCM_NOINLINE unsigned sscm_eval_gt1_f32(
             for (unsigned i = 0u; i < k; i++) wv_out[hi_p[i]] = hi_v[i];
             return ng;
         }
-        uint32_t xc[64];
+        uint32_t xc[64] = {0};
         for (unsigned j = 0u; j < ng; j++) xc[j] = vv[pos_out[j]];
         sscm_eval_lut_vec_u32_f32(L, V, xc, wv_out, ng);
         return ng;
@@ -903,7 +903,78 @@ static inline void sscm_eval_chunk_ex_f64(
         }
         return;
     }
-    /* `SSCM_EVAL_INLINE` vector tape */
+    /* `SSCM_EVAL_INLINE` vector tape (with 0-ULP `col_w1` singleton memoization when row-independent) */
+    if (SSCM_LIKELY(V->col_w1 != NULL)) {
+        const double *SSCM_RESTRICT cw1 = V->col_w1;
+        if (!vals) {
+            if (ids) {
+                const double *SSCM_RESTRICT cseg = cw1 + glo;
+                for (unsigned j = 0u; j < e; j++) out[j] = cseg[ids[j]];
+            } else {
+                for (unsigned j = 0u; j < e; j++) out[j] = cw1[sids[j]];
+            }
+            if (V->col_w1_finished) return;
+        } else {
+            uint8_t gt_pos[64];
+            int32_t gt_sid[64];
+            double gt_buf[64];
+            unsigned ng = 0u;
+            if (ids) {
+                const double *SSCM_RESTRICT cseg = cw1 + glo;
+                for (unsigned j = 0u; j < e; j++) {
+                    uint32_t rx = vals[j];
+                    if (SSCM_LIKELY(rx == 1u)) {
+                        out[j] = cseg[ids[j]];
+                    } else {
+                        gt_pos[ng] = (uint8_t)j;
+                        gt_sid[ng] = (int32_t)(glo + ids[j]);
+                        gt_buf[ng] = (double)rx;
+                        ng++;
+                    }
+                }
+            } else {
+                for (unsigned j = 0u; j < e; j++) {
+                    uint32_t rx = vals[j];
+                    int32_t sid = sids[j];
+                    if (SSCM_LIKELY(rx == 1u)) {
+                        out[j] = cw1[sid];
+                    } else {
+                        gt_pos[ng] = (uint8_t)j;
+                        gt_sid[ng] = sid;
+                        gt_buf[ng] = (double)rx;
+                        ng++;
+                    }
+                }
+            }
+            if (ng > 0u) {
+                sscm_eval_core_vec_f64(V, ro, 0u, NULL, gt_sid, gt_buf, ng);
+                if (V->col_w1_finished) {
+                    vmath_finish_vt_f64(gt_buf, sscm_vt_mode(V), ng);
+                    for (unsigned k = 0u; k < ng; k++) out[gt_pos[k]] = gt_buf[k];
+                    return;
+                }
+                for (unsigned k = 0u; k < ng; k++) out[gt_pos[k]] = gt_buf[k];
+            } else if (V->col_w1_finished) {
+                return;
+            }
+        }
+        if (V->r_post) vmath_scale_f64(out, sscm_rpost_at(V, ro), e);
+        if (V->c_post) {
+            if (apply_c_post) {
+                const double *SSCM_RESTRICT cp = V->c_post_st;
+                if (ids) {
+                    const double *SSCM_RESTRICT cseg = cp + glo;
+                    for (unsigned j = 0u; j < e; j++) out[j] *= cseg[ids[j]];
+                } else {
+                    for (unsigned j = 0u; j < e; j++) out[j] *= cp[sids[j]];
+                }
+                vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+            }
+        } else {
+            vmath_finish_vt_f64(out, sscm_vt_mode(V), e);
+        }
+        return;
+    }
     if (vals) {
         vmath_u32_to_f64(vals, out, e);
     } else {
@@ -996,16 +1067,59 @@ SSCM_NOINLINE void sscm_eval_tile_inline_chunk_f64(
     }
     return;
 #endif
+    unsigned max_lr = 0u;
+    int nb_tr = 1;
+    if (SSCM_LIKELY(V->col_w1 != NULL)) {
+        const double *SSCM_RESTRICT cw1 = V->col_w1;
+        if (!vals) {
+            for (unsigned j = 0u; j < e; j++) out[j] = cw1[sids[j]];
+            if (V->col_w1_finished) return;
+        } else {
+            uint8_t gt_pos[64];
+            int32_t gt_sid[64];
+            double gt_buf[64];
+            unsigned ng = 0u;
+            for (unsigned j = 0u; j < e; j++) {
+                uint32_t rx = vals[j];
+                int32_t sid = sids[j];
+                if (SSCM_LIKELY(rx == 1u)) {
+                    out[j] = cw1[sid];
+                } else {
+                    gt_pos[ng] = (uint8_t)j;
+                    gt_sid[ng] = sid;
+                    gt_buf[ng] = (double)rx;
+                    ng++;
+                }
+            }
+            if (ng > 0u) {
+                sscm_eval_core_vec_f64(V, ro_base, 0u, NULL, gt_sid, gt_buf, ng);
+                if (V->col_w1_finished) {
+                    vmath_finish_vt_f64(gt_buf, sscm_vt_mode(V), ng);
+                    for (unsigned k = 0u; k < ng; k++) out[gt_pos[k]] = gt_buf[k];
+                    return;
+                }
+                for (unsigned k = 0u; k < ng; k++) out[gt_pos[k]] = gt_buf[k];
+            } else if (V->col_w1_finished) {
+                return;
+            }
+        }
+        if (V->r_post) {
+            for (unsigned j = 0u; j < e; j++) {
+                if (lrs[j] > max_lr) max_lr = lrs[j];
+            }
+            nb_tr = (int)max_lr + 1;
+        }
+        goto tile_inline_post;
+    }
     if (vals) {
         vmath_u32_to_f64(vals, out, e);
     } else {
         for (unsigned j = 0u; j < e; j++) out[j] = 1.0;
     }
-    unsigned max_lr = 0u;
     for (unsigned j = 0u; j < e; j++) {
         if (lrs[j] > max_lr) max_lr = lrs[j];
     }
-    int nb_tr = (int)max_lr + 1;
+    nb_tr = (int)max_lr + 1;
     for (int32_t i = 0; i < V->nops; i++) {
         int32_t code = V->op_codes[i];
         double a = V->op_args[i];
@@ -1102,6 +1216,7 @@ SSCM_NOINLINE void sscm_eval_tile_inline_chunk_f64(
             break;
         }
     }
+tile_inline_post:
     if (V->r_post) {
         if (SSCM_LIKELY(V->r_post_kind == SSCM_VEC_RAW)) {
             const double *SSCM_RESTRICT rp = V->r_post + ro_base;
@@ -1188,10 +1303,68 @@ static inline double sscm_eval_tr_lut(
 }
 
 SSCM_NOINLINE double sscm_eval_entry_inline_cold(const sscm_view *V, int64_t ro, int32_t co, int32_t sid, uint32_t x) {
+    if (x == 1u && V->col_w1 && !V->has_dup_cols) {
+        if (V->col_w1_finished) return V->col_w1[sid];
+        double v = V->col_w1[sid];
+        if (V->r_post) v *= sscm_rpost_at(V, ro);
+        if (V->c_post) v *= V->c_post_st[sid];
+        return sscm_finish_vt(V, v);
+    }
     double v = sscm_eval_core_only(V, ro, co, sid, x);
     if (V->r_post) v *= sscm_rpost_at(V, ro);
     if (V->c_post) v *= (V->has_dup_cols ? V->c_post[co] : V->c_post_st[sid]);
     return sscm_finish_vt(V, v);
+}
+
+/* True iff `V` is a row-independent transcendental `SSCM_EVAL_INLINE` view eligible for 0-ULP `col_w1[G]` memoization.
+   Non-transcendental inline ops (`SQRT`, `CLIP`, `ABS`, `FLOOR`, etc.) are 1-instruction hardware SIMD ops where
+   branchless full-chunk SIMD is faster than per-entry `rx == 1u` scatter. */
+static inline int sscm_can_use_col_w1(const sscm_store *St, const sscm_view *V) {
+    if (!St || !V || V->eval_mode != SSCM_EVAL_INLINE || V->has_dup_cols) return 0;
+    if (St->L.n_cols <= 0 || V->n_out_rows <= 0 || V->n_out_cols <= 0 ||
+        St->total_nnz == 0ULL || V->want_mask == 0ULL) {
+        return 0;
+    }
+    if (!V->is_full_rows && (uint64_t)V->n_out_rows * 16ULL < (uint64_t)St->L.n_cols) return 0;
+    int has_trans = 0;
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t code = V->op_codes[i];
+        if (code == SSCM_OP_ROWMUL) return 0;
+        if (code == SSCM_OP_GT && V->op_vecs && V->op_vecs[i] != NULL) return 0;
+        if (code == SSCM_OP_LOG1P || code == SSCM_OP_EXPM1 ||
+            code == SSCM_OP_ASINH || code == SSCM_OP_POW) {
+            has_trans = 1;
+        }
+    }
+    return has_trans;
+}
+
+/* Populate `col_w1_buf[0..G)` across active tiles in `V->want_mask` using the exact SIMD `phi_core` tape. */
+static inline void sscm_populate_col_w1(const sscm_store *St, sscm_view *V, double *col_w1_buf) {
+    static const uint32_t id_seq[64] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u,
+        16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u,
+        32u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u, 45u, 46u, 47u,
+        48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u, 58u, 59u, 60u, 61u, 62u, 63u
+    };
+    const int finish = (!V->r_post && !V->c_post);
+    const int vt_m = sscm_vt_mode(V);
+    V->col_w1 = NULL;
+    V->col_w1_finished = 0u;
+    for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        uint32_t s0 = (uint32_t)St->L.col_cuts[s];
+        uint32_t s1 = (uint32_t)St->L.col_cuts[s + 1];
+        for (uint32_t glo = s0; glo < s1; glo += 64u) {
+            unsigned e = (s1 - glo < 64u) ? (unsigned)(s1 - glo) : 64u;
+            double *dst = col_w1_buf + glo;
+            for (unsigned j = 0u; j < e; j++) dst[j] = 1.0;
+            sscm_eval_core_vec_f64(V, 0, glo, id_seq, NULL, dst, e);
+            if (finish) vmath_finish_vt_f64(dst, vt_m, e);
+        }
+    }
+    V->col_w1 = col_w1_buf;
+    V->col_w1_finished = (uint8_t)finish;
 }
 
 static inline double sscm_eval_entry(const sscm_view *V, sscm_row_lut *L, int64_t ro, int32_t co, int32_t sid,

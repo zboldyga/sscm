@@ -88,8 +88,10 @@ from ._transforms import (
 )
 from ._writer import (
     _COUNT_ADVICE,
+    _as_count_csr,
     _fsync_dir_best_effort,
     _grid_row_stats_from_row_arrays,
+    _log_count_inputs,
     _prep_csr_buffers,
     _resolve_in_data,
     _validate_row_order,
@@ -986,7 +988,7 @@ class _NormalizedSource:
         mode: Literal["sscm_ram", "sscm_disk", "csr_stream"],
         n_rows: int | None,
         n_cols: int | None,
-        dtype: np.dtype | None,
+        dtype: np.dtype = np.dtype("uint32"),
         has_obs: bool = False,
         obs_getter: Callable[[], Any] | None = None,
         has_var: bool = False,
@@ -1050,7 +1052,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
                 mode="csr_stream",
                 n_rows=raw.n_obs,
                 n_cols=raw.n_vars,
-                dtype=np.dtype("float32"),
                 has_obs=True,
                 obs_getter=lambda r=raw: r.obs,
                 has_var=True,
@@ -1137,7 +1138,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             mode="sscm_ram",
             n_rows=raw.n_rows,
             n_cols=raw.n_cols,
-            dtype=np.dtype("uint32"),
             store=raw,
         )
 
@@ -1183,7 +1183,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
                 mode="csr_stream",
                 n_rows=raw.n_obs,
                 n_cols=raw.n_vars,
-                dtype=np.dtype("float32"),
                 has_obs=True,
                 obs_getter=lambda a=raw: a.obs,
                 has_var=True,
@@ -1207,7 +1206,7 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D sparse matrix, got {raw.ndim}D")
         _, _ = _resolve_in_data(raw.data[:0] if raw.data.size else raw.data)
-        csr_m = raw if raw.format == "csr" else raw.tocsr()
+        csr_m = _as_count_csr(raw)
         R_s, C_s = int(csr_m.shape[0]), int(csr_m.shape[1])
 
         def _iter_sp(step: int, m: Any = csr_m) -> Iterator[Any]:
@@ -1221,7 +1220,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             mode="csr_stream",
             n_rows=R_s,
             n_cols=C_s,
-            dtype=np.dtype(csr_m.dtype),
             csr_iter_fn=_iter_sp,
         )
 
@@ -1242,7 +1240,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             mode="csr_stream",
             n_rows=R_d,
             n_cols=C_d,
-            dtype=np.dtype(raw.dtype),
             csr_iter_fn=_iter_dn,
         )
 
@@ -1259,7 +1256,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             mode="csr_stream",
             n_rows=None,
             n_cols=None,
-            dtype=None,
             csr_iter_fn=lambda _step, gi=get_it: gi(),
         )
 
@@ -1469,7 +1465,7 @@ def _build_transcode_tables(
 
 
 def _reindex_csr_chunk(csr_in: sp.spmatrix | sp.sparray, col_map: np.ndarray | None, G_out: int) -> sp.csr_array:
-    csr = csr_in if (sp.issparse(csr_in) and csr_in.format == "csr") else sp.csr_array(csr_in)
+    csr = _as_count_csr(csr_in)
     if col_map is None:
         if int(csr.shape[1]) != G_out:
             raise ValueError(f"CSR chunk has {csr.shape[1]} columns, expected {G_out}")
@@ -1573,7 +1569,7 @@ def _stream_encode_to_sink(
     per_src_chunk_lens: list[list[int]] = []
     rnnz_parts: list[np.ndarray] = []
     rtot_parts: list[np.ndarray] = []
-    dtypes_seen: list[np.dtype] = []
+    input_dtypes: set[np.dtype] = set()
     max_val = 0
     exact_row_stats = True
 
@@ -1581,8 +1577,6 @@ def _stream_encode_to_sink(
     # PASS 1: Streaming Global Statistics Scan (Zero CSR on SSCM inputs!)
     # ------------------------------------------------------------------
     for s_idx, (src, cmap) in enumerate(zip(sources, col_maps, strict=True)):
-        if src.dtype is not None:
-            dtypes_seen.append(np.dtype(src.dtype))
         c_lens: list[int] = []
 
         if src.mode in ("sscm_ram", "sscm_disk"):
@@ -1690,9 +1684,8 @@ def _stream_encode_to_sink(
             assert src.csr_iter_fn is not None
             seen_r = 0
             for raw_c in src.csr_iter_fn(step):
-                if src.dtype is None and not dtypes_seen:
-                    dtypes_seen.append(np.dtype(raw_c.dtype) if hasattr(raw_c, "dtype") else np.dtype("float32"))
-                csr_raw = raw_c if (sp.issparse(raw_c) and raw_c.format == "csr") else sp.csr_array(raw_c)
+                csr_raw = _as_count_csr(raw_c)
+                input_dtypes.add(csr_raw.dtype)
                 raw_c = None
                 if csr_raw.ndim != 2:
                     raise ValueError(f"Source {s_idx} chunk must be 2D, got {csr_raw.ndim}D")
@@ -1741,8 +1734,11 @@ def _stream_encode_to_sink(
 
     G_out = int(G_opt)
     N_tot = sum(src_row_counts)
-    raw_dt = np.result_type(*dtypes_seen) if dtypes_seen else np.dtype("float32")
-    out_dt = np.dtype("float32") if raw_dt == np.dtype("float16") else np.dtype(raw_dt)
+    # Preserve an explicitly typed SSCM view. New raw data always uses uint32.
+    out_dt = sources[0].dtype if len(sources) == 1 else np.dtype("uint32")
+    if final_pipe is not None:
+        out_dt = final_pipe.dtype
+    _log_count_inputs(input_dtypes)
 
     ro_validated = _validate_row_order(row_order, N_tot)
     phys_order: np.ndarray | None = None
@@ -1838,7 +1834,6 @@ def _stream_encode_to_sink(
             ro_validated,
             prov0,
         )
-        eff_dt0 = final_pipe.dtype if final_pipe is not None else out_dt
         eff_p0 = final_pipe._materialize_quantization(max_value=0) if final_pipe is not None else None
         eff_m0 = (
             _MultiPipelineState(
@@ -1851,8 +1846,8 @@ def _stream_encode_to_sink(
             if final_multi is not None
             else None
         )
-        sink.finalize(hdr64, aux_b, shape=(N_tot, G_out), out_dt=eff_dt0, pipe=eff_p0, multi=eff_m0)
-        return src_row_counts, G_out, eff_dt0, obs_order
+        sink.finalize(hdr64, aux_b, shape=(N_tot, G_out), out_dt=out_dt, pipe=eff_p0, multi=eff_m0)
+        return src_row_counts, G_out, out_dt, obs_order
 
     # ------------------------------------------------------------------
     # PASS 2A (Sequential): Direct Compressed Transcode + CSR Streaming
@@ -2569,7 +2564,6 @@ def _stream_encode_to_sink(
         prov_out,
     )
     mv_final = int(dst_lay.max_value)
-    eff_dt = final_pipe.dtype if final_pipe is not None else out_dt
     eff_p = final_pipe._materialize_quantization(max_value=mv_final) if final_pipe is not None else None
     eff_m = (
         _MultiPipelineState(
@@ -2582,8 +2576,8 @@ def _stream_encode_to_sink(
         if final_multi is not None
         else None
     )
-    sink.finalize(hdr64, aux_out, shape=(N_tot, G_out), out_dt=eff_dt, pipe=eff_p, multi=eff_m)
-    return src_row_counts, G_out, eff_dt, obs_order
+    sink.finalize(hdr64, aux_out, shape=(N_tot, G_out), out_dt=out_dt, pipe=eff_p, multi=eff_m)
+    return src_row_counts, G_out, out_dt, obs_order
 
 
 # ---------------------------------------------------------------------------
@@ -2955,7 +2949,7 @@ def write(
                                 and lv.shape == adata_obj.X._store.shape
                                 and lv.nnz == adata_obj.X._store.nnz
                             ):
-                                raw_ref = SSCMMatrix(adata_obj.X._store, dtype=lv.dtype)
+                                raw_ref = SSCMMatrix(adata_obj.X._store)
                                 same_raw = True
                                 for r0_chk, r1_chk in raw_ref.chunk_ranges(axis=0):
                                     c_ref = raw_ref[r0_chk:r1_chk].tocsr()
@@ -2971,10 +2965,7 @@ def write(
                                         break
                                 shared_with_x = same_raw
                         if shared_with_x and isinstance(adata_obj.X, SSCMMatrix):
-                            l_dt = np.dtype(lv.dtype)
-                            if l_dt == np.dtype("float16"):
-                                l_dt = np.dtype("float32")
-                            adata_obj.layers[lk] = SSCMMatrix(adata_obj.X._store, dtype=l_dt)
+                            adata_obj.layers[lk] = SSCMMatrix(adata_obj.X._store)
                         elif x_was_converted or sp.issparse(lv) or isinstance(lv, np.ndarray):
                             try:
                                 adata_obj.layers[lk] = SSCMMatrix(
@@ -3017,7 +3008,6 @@ def write(
                 mat_obj = SSCMMatrix.from_csr_chunks(
                     lambda: s0.csr_iter_fn(chunk_rows),  # type: ignore[misc]
                     n_cols=s0.n_cols,
-                    dtype=s0.dtype,
                     codec_preset=eff_preset,
                     tile_height=tile_height,
                     validate=validate,

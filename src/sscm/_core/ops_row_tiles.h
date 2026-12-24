@@ -4,7 +4,7 @@
 #if defined(SSCM_TR_SCALAR)
 
 SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_tile_fast)(
-    const sscm_view *V, int is_raw, int is_inline, unsigned tr_shift, uint32_t tr_mask,
+    const sscm_view *V, int is_raw, int is_inline, int apply_c_post, unsigned tr_shift, uint32_t tr_mask,
     int64_t ro_base, int64_t b_cnt, uint32_t glo, uint32_t m, int all_ones,
     const uint32_t *SSCM_RESTRICT ids, const uint32_t *SSCM_RESTRICT vals,
     SSCM_LUT_ARR_T luts, uint64_t *lut_ready, const uint16_t *tr_codes,
@@ -19,9 +19,8 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_tile_fast)(
             int32_t sid = (int32_t)(glo + (pid >> tr_shift));
             if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
             uint32_t rx = all_ones ? 1u : vals[j];
-            SSCM_TR_SCALAR v = is_raw
-                ? (SSCM_TR_SCALAR)rx
-                : (SSCM_TR_SCALAR)sscm_eval_tr_lut(luts, lut_ready, tr_codes, V, ro_base, lr, rx);
+            double vd = is_raw ? (double)rx : sscm_eval_tr_lut(luts, lut_ready, tr_codes, V, ro_base, lr, rx);
+            SSCM_TR_SCALAR v = (SSCM_TR_SCALAR)((apply_c_post && V->c_post) ? vd * V->c_post_st[sid] : vd);
             size_t y_off = (size_t)((ro_base + (int64_t)lr) * ldy);
             size_t w_off = (size_t)sid * (size_t)K;
             SSCM_VEC_LOOP
@@ -48,7 +47,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_tile_fast)(
         } else if (nc == 0u) {
             break;
         }
-        SSCM_TR_EVAL_TILE_INLINE(V, ro_base, c_lr, c_sid, all_ones ? NULL : c_val, nc, 0, c_wv);
+        SSCM_TR_EVAL_TILE_INLINE(V, ro_base, c_lr, c_sid, all_ones ? NULL : c_val, nc, apply_c_post, c_wv);
         for (unsigned u = 0u; u < nc; u++) {
             SSCM_TR_SCALAR v = c_wv[u];
             size_t y_off = (size_t)((ro_base + (int64_t)c_lr[u]) * ldy);
@@ -61,7 +60,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_tile_fast)(
 }
 
 SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_row_fast)(
-    const sscm_view *V, sscm_row_lut *lut, int64_t ro,
+    const sscm_view *V, sscm_row_lut *lut, int64_t ro, int apply_c_post,
     const int32_t *SSCM_RESTRICT sids, const uint32_t *SSCM_RESTRICT vals, uint32_t m,
     const SSCM_TR_SCALAR *SSCM_RESTRICT W_st, int K, SSCM_TR_SCALAR *SSCM_RESTRICT Y_base, size_t y_off
 ) {
@@ -69,7 +68,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_row_fast)(
     if (!V->col_of_stored) {
         for (uint32_t o = 0; o < m; o += 64u) {
             unsigned e = (m - o < 64u) ? (m - o) : 64u;
-            SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sids + o, vals + o, e, 0, wv);
+            SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sids + o, vals + o, e, apply_c_post, wv);
             for (unsigned j = 0; j < e; j++) {
                 SSCM_TR_SCALAR v = wv[j];
                 size_t w_off = (size_t)sids[o + j] * (size_t)K;
@@ -91,7 +90,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_matmul_row_fast)(
         } else if (ns == 0u) {
             break;
         }
-        SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sel_sid, sel_v, ns, 0, wv);
+        SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sel_sid, sel_v, ns, apply_c_post, wv);
         for (unsigned u = 0; u < ns; u++) {
             SSCM_TR_SCALAR v = wv[u];
             size_t w_off = (size_t)sel_sid[u] * (size_t)K;
@@ -110,7 +109,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_spmm_sparse_row_fast)(
     SSCM_TR_SCALAR wv[64];
     for (uint32_t o = 0; o < m; o += 64u) {
         unsigned e = (m - o < 64u) ? (m - o) : 64u;
-        SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sids + o, vals + o, e, 0, wv);
+        SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sids + o, vals + o, e, 1, wv);
         for (unsigned j = 0; j < e; j++) {
             int32_t sid = sids[o + j];
             int64_t p0 = st_ptr[sid], p1 = st_ptr[sid + 1];
@@ -137,9 +136,8 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_rmatmul_tile_fast)(
             int32_t sid = (int32_t)(glo + (pid >> tr_shift));
             if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
             uint32_t rx = all_ones ? 1u : vals[j];
-            SSCM_TR_SCALAR v = is_raw
-                ? (SSCM_TR_SCALAR)rx
-                : (SSCM_TR_SCALAR)sscm_eval_tr_lut(luts, lut_ready, tr_codes, V, ro_base, lr, rx);
+            double vd = is_raw ? (double)rx : sscm_eval_tr_lut(luts, lut_ready, tr_codes, V, ro_base, lr, rx);
+            SSCM_TR_SCALAR v = (SSCM_TR_SCALAR)(V->c_post ? vd * V->c_post_st[sid] : vd);
             size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
             size_t u_off = (size_t)((ro_base + (int64_t)lr) * ldu + k0);
             SSCM_VEC_LOOP
@@ -166,7 +164,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_rmatmul_tile_fast)(
         } else if (nc == 0u) {
             break;
         }
-        SSCM_TR_EVAL_TILE_INLINE(V, ro_base, c_lr, c_sid, all_ones ? NULL : c_val, nc, 0, c_wv);
+        SSCM_TR_EVAL_TILE_INLINE(V, ro_base, c_lr, c_sid, all_ones ? NULL : c_val, nc, 1, c_wv);
         for (unsigned u = 0u; u < nc; u++) {
             SSCM_TR_SCALAR v = c_wv[u];
             size_t z_off = z_slot_off + (size_t)c_sid[u] * (size_t)kt;
@@ -188,7 +186,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_rmatmul_row_fast)(
     if (!V->col_of_stored) {
         for (uint32_t o = 0; o < m; o += 64u) {
             unsigned e = (m - o < 64u) ? (m - o) : 64u;
-            SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sids + o, vals + o, e, 0, wv);
+            SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sids + o, vals + o, e, 1, wv);
             for (unsigned j = 0; j < e; j++) {
                 SSCM_TR_SCALAR v = wv[j];
                 size_t z_off = z_slot_off + (size_t)sids[o + j] * (size_t)kt;
@@ -210,7 +208,7 @@ SSCM_INLINE void SSCM_TR_SFX(sscm_tr_rmatmul_row_fast)(
         } else if (ns == 0u) {
             break;
         }
-        SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sel_sid, sel_v, ns, 0, wv);
+        SSCM_TR_EVAL_SIDS_CHUNK(V, lut, ro, sel_sid, sel_v, ns, 1, wv);
         for (unsigned u = 0; u < ns; u++) {
             SSCM_TR_SCALAR v = wv[u];
             size_t z_off = z_slot_off + (size_t)sel_sid[u] * (size_t)kt;
@@ -1534,11 +1532,11 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
                 if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
 
                 if (ctx->dtype_tag == SSCM_OK_F32) {
-                    sscm_tr_matmul_tile_fast_f32(V, is_raw, is_inline, tr_shift, tr_mask, ro_base, b_cnt, glo, m,
+                    sscm_tr_matmul_tile_fast_f32(V, is_raw, is_inline, !ctx->cpost_in_wst, tr_shift, tr_mask, ro_base, b_cnt, glo, m,
                                                  (int)H.all_ones, sc->ids, sc->vals, luts, &lut_ready, tr_codes,
                                                  (const float *)ctx->W_st, K, (float *)ctx->Y, ctx->ldy);
                 } else {
-                    sscm_tr_matmul_tile_fast_f64(V, is_raw, is_inline, tr_shift, tr_mask, ro_base, b_cnt, glo, m,
+                    sscm_tr_matmul_tile_fast_f64(V, is_raw, is_inline, !ctx->cpost_in_wst, tr_shift, tr_mask, ro_base, b_cnt, glo, m,
                                                  (int)H.all_ones, sc->ids, sc->vals, luts, &lut_ready, tr_codes,
                                                  (const double *)ctx->W_st, K, (double *)ctx->Y, ctx->ldy);
                 }
@@ -1567,10 +1565,10 @@ static void sscm_matmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
 
         if (ctx->fast_gt1) {
             if (ctx->dtype_tag == SSCM_OK_F32) {
-                sscm_tr_matmul_row_fast_f32(V, &lut, ro, sids, vals, m,
+                sscm_tr_matmul_row_fast_f32(V, &lut, ro, !ctx->cpost_in_wst, sids, vals, m,
                                             (const float *)ctx->W_st, K, (float *)ctx->Y, y_off);
             } else {
-                sscm_tr_matmul_row_fast_f64(V, &lut, ro, sids, vals, m,
+                sscm_tr_matmul_row_fast_f64(V, &lut, ro, !ctx->cpost_in_wst, sids, vals, m,
                                             (const double *)ctx->W_st, K, (double *)ctx->Y, y_off);
             }
         } else {
@@ -1734,7 +1732,7 @@ static void sscm_spgemm_item_tr(void *vctx, int64_t blk, sscm_scratch *sc) {
             double wv_d[64];
             for (uint32_t o = 0; o < m; o += 64u) {
                 unsigned e = (m - o < 64u) ? (m - o) : 64u;
-                sscm_eval_sids_chunk_f64(V, &lut, ro, sids + o, vals + o, e, 0, wv_d);
+                sscm_eval_sids_chunk_f64(V, &lut, ro, sids + o, vals + o, e, 1, wv_d);
                 for (unsigned j = 0; j < e; j++) {
                     int32_t sid = sids[o + j];
                     int64_t p0 = ctx->st_ptr[sid], p1 = ctx->st_ptr[sid + 1];
@@ -2097,6 +2095,7 @@ typedef struct {
     sscm_rmm_tr_bufs B;
     int ncols;
     int n_panels;
+    int cpost_in_epilogue;
     const void *U_mat;
     int64_t ldu;
     void *Z;
@@ -2193,6 +2192,7 @@ static void sscm_rmm_tr_dec_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     const int is_raw = (V->eval_mode == SSCM_EVAL_RAW);
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
     const int is_f32 = (ctx->dtype_tag == SSCM_OK_F32);
+    const int apply_c_post = !ctx->cpost_in_epilogue;
     size_t cnt_off = (size_t)blk * (size_t)ctx->n_slabs;
     const size_t base = ctx->blk_base[blk];
     const size_t emit_cap = ctx->blk_base[blk + 1] - base;
@@ -2240,8 +2240,8 @@ static void sscm_rmm_tr_dec_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                     if (!nc) break;
                     chunk_sid = sel_sid; chunk_val = sel_v;
                 }
-                if (is_f32) sscm_eval_sids_chunk_f32(V, &lut, ro, chunk_sid, chunk_val, nc, 0, wv_f);
-                else sscm_eval_sids_chunk_f64(V, &lut, ro, chunk_sid, chunk_val, nc, 0, wv_d);
+                if (is_f32) sscm_eval_sids_chunk_f32(V, &lut, ro, chunk_sid, chunk_val, nc, apply_c_post, wv_f);
+                else sscm_eval_sids_chunk_f64(V, &lut, ro, chunk_sid, chunk_val, nc, apply_c_post, wv_d);
                 for (unsigned u = 0u; u < nc; u++) {
                     uint32_t usid = (uint32_t)chunk_sid[u];
                     uint16_t sl = (uint16_t)(usid >> sl_sh);
@@ -2306,6 +2306,7 @@ static void sscm_rmm_tr_dec_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                     if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
                     uint32_t rx = H.all_ones ? 1u : sc->vals[j];
                     double vd = is_raw ? (double)rx : sscm_eval_tr_lut(luts, &lut_ready, tr_codes, V, ro_base, lr, rx);
+                    if (apply_c_post && V->c_post) vd *= V->c_post_st[sid];
                     uint16_t sl = (uint16_t)(sid >> sl_sh);
                     size_t idx = base + emit;
                     ctx->B.flat_rc[idx] = ((ro_rel_base + lr) << 16) | (sid & sl_mk);
@@ -2337,8 +2338,8 @@ static void sscm_rmm_tr_dec_item(void *vctx, int64_t blk, sscm_scratch *sc) {
                         nc++;
                     }
                     if (!nc) break;
-                    if (is_f32) sscm_eval_tile_inline_chunk_f32(V, ro_base, c_lr, c_sid, H.all_ones ? NULL : c_val, nc, 0, c_wvf);
-                    else sscm_eval_tile_inline_chunk_f64(V, ro_base, c_lr, c_sid, H.all_ones ? NULL : c_val, nc, 0, c_wvd);
+                    if (is_f32) sscm_eval_tile_inline_chunk_f32(V, ro_base, c_lr, c_sid, H.all_ones ? NULL : c_val, nc, apply_c_post, c_wvf);
+                    else sscm_eval_tile_inline_chunk_f64(V, ro_base, c_lr, c_sid, H.all_ones ? NULL : c_val, nc, apply_c_post, c_wvd);
                     for (unsigned u = 0u; u < nc; u++) {
                         uint32_t usid = (uint32_t)c_sid[u];
                         uint16_t sl = (uint16_t)(usid >> sl_sh);
@@ -2402,14 +2403,14 @@ static void sscm_rmm_tr_acc_item(void *vctx, int64_t sl_idx, sscm_scratch *sc) {
     if (ctx->dtype_tag == SSCM_OK_F32) {
         float z_stk[32];
         sscm_rmm_tr_acc_panels_f32(
-            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->ro_w0,
+            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->cpost_in_epilogue, ctx->ro_w0,
             e0, e1, ctx->B.bkt_rc, ctx->B.bkt_wv,
             ctx->U_mat, ctx->ldu, ctx->Z, ctx->ldz, z_stk, sc
         );
     } else {
         double z_stk[32];
         sscm_rmm_tr_acc_panels_f64(
-            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->ro_w0,
+            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->cpost_in_epilogue, ctx->ro_w0,
             e0, e1, ctx->B.bkt_rc, ctx->B.bkt_wv,
             ctx->U_mat, ctx->ldu, ctx->Z, ctx->ldz, z_stk, sc
         );
@@ -2432,13 +2433,13 @@ static void sscm_rmm_tr_acc_item(void *vctx, int64_t sl_idx, sscm_scratch *sc) {
 
     if (ctx->dtype_tag == SSCM_OK_F32) {
         sscm_rmm_tr_acc_panels_f32(
-            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->ro_w0,
+            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->cpost_in_epilogue, ctx->ro_w0,
             e0, e1, ctx->B.bkt_rc, ctx->B.bkt_wv,
             ctx->U_mat, ctx->ldu, ctx->Z, ctx->ldz, ws_base, sc
         );
     } else {
         sscm_rmm_tr_acc_panels_f64(
-            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->ro_w0,
+            St, V, glo, U, ctx->ncols, ctx->n_panels, ctx->cpost_in_epilogue, ctx->ro_w0,
             e0, e1, ctx->B.bkt_rc, ctx->B.bkt_wv,
             ctx->U_mat, ctx->ldu, ctx->Z, ctx->ldz, ws_base, sc
         );
@@ -2450,6 +2451,7 @@ static void sscm_rmm_tr_acc_item(void *vctx, int64_t sl_idx, sscm_scratch *sc) {
 static int sscm_rmatmul_tr_fast(
     const sscm_store *St, const sscm_view *V,
     const void *U_mat, int64_t ldu, int ncols, int dtype_tag, int nt,
+    int cpost_in_epilogue,
     void *Z, int64_t ldz
 ) {
     const unsigned tr_shift = St->L.tile_height_shift;
@@ -2545,7 +2547,7 @@ static int sscm_rmatmul_tr_fast(
             St, V, dtype_tag, direct_tr, slab_shift, slab_mask, n_slabs,
             direct_tr ? (w0 << tr_shift) : w0,
             blk_lim, blk_base, blk_emit, B,
-            ncols, n_panels, U_mat, ldu, Z, ldz,
+            ncols, n_panels, cpost_in_epilogue, U_mat, ldu, Z, ldz,
             ws_pool, n_ws_slots, ws_stride, 0
         };
 

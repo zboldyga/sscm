@@ -79,26 +79,27 @@ def _verify_pair_against_oracle(
             np.testing.assert_allclose(gr["sumsq"], exp_gssq, rtol=1e-8, atol=1e-8)
 
             # 2. `row_topn_sums` (requires un-transposed `SSCMMatrix`)
-            m_ut = mat.copy() if mat._T else mat
-            ns = [1, min(3, C), C]
+            m_ut, ref_ut = (mat.T, ora.T) if mat.is_transposed else (mat, ora)
+            rows, cols = ref_ut.shape
+            ns = [1, min(3, cols), cols]
             got_topn = m_ut.row_topn_sums(ns)
-            s_desc = np.sort(ora, axis=1)[:, ::-1]
+            s_desc = np.sort(ref_ut, axis=1)[:, ::-1]
             csum = np.cumsum(s_desc, axis=1)
             exp_topn = np.column_stack([csum[:, n - 1] for n in ns])
             np.testing.assert_allclose(got_topn, exp_topn, rtol=1e-9, atol=1e-9)
 
             # 3. `spgemm` (when Layer-1 only, without dense offset)
             if not m_ut.has_offset:
-                m_rhs_sp = sp.random(C, 6, density=0.35, format="csr", random_state=rng)
+                m_rhs_sp = sp.random(cols, 6, density=0.35, format="csr", random_state=rng)
                 got_spg = sscm.linalg.spgemm(m_ut, m_rhs_sp)
                 assert got_spg.has_sorted_indices
-                np.testing.assert_allclose(got_spg.toarray(), ora @ m_rhs_sp.toarray(), rtol=1e-9, atol=1e-9)
+                np.testing.assert_allclose(got_spg.toarray(), ref_ut @ m_rhs_sp.toarray(), rtol=1e-9, atol=1e-9)
 
             # 4. `pca` (when `R >= 4` and `C >= 3`)
-            if R >= 4 and C >= 3:
-                k_pca = min(2, R - 1, C)
+            if rows >= 4 and cols >= 3:
+                k_pca = min(2, rows - 1, cols)
                 pca_res = sscm.linalg.pca(m_ut, n_components=k_pca, svd_solver="covariance_eigh")
-                ora_c = ora - ora.mean(axis=0, keepdims=True)
+                ora_c = ref_ut - ref_ut.mean(axis=0, keepdims=True)
                 _, s_ref, _ = np.linalg.svd(ora_c, full_matrices=False)
                 np.testing.assert_allclose(pca_res.singular_values, s_ref[:k_pca], rtol=1e-6, atol=1e-6)
 
@@ -203,6 +204,18 @@ def _step_transition(
             ]
             if compat_h:
                 m2, o2 = compat_h[int(rng.integers(0, len(compat_h)))]
+                # Column concatenation supports raw counts, column scales and
+                # low-rank offsets. Other lazy pipelines must be rejected.
+                if any(
+                    m.is_multi_pipeline
+                    or m.pipeline.ops
+                    or m.pipeline.r_post is not None
+                    or (m.has_offset and not isinstance(m.pipeline.offset, LowRankOffset))
+                    for m in (mat, m2)
+                ):
+                    with pytest.raises(ValueError, match="hstack requires raw count matrices"):
+                        sscm.hstack([mat, m2])
+                    return mat, ora
                 return sscm.hstack([mat, m2]), np.hstack([ora, o2])
         return mat.copy(), ora.copy()
 
@@ -221,9 +234,10 @@ def _step_transition(
     # Action 15: `.h5ad` or `.zarr` persistence round-trip (`sscm.io`)
     if step_id % 3 == 0 and not mat._T and not mat.has_offset and np.all(ora >= 0.0) and np.all(ora == np.floor(ora)):
         p_ad = Path(tmpdir) / f"adata_{step_id}.h5ad"
-        adata = ad.AnnData(X=sp.csr_matrix(ora.astype(np.int32)))
+        adata = ad.AnnData(X=sp.csr_matrix(ora))
         sscm.write(p_ad, adata, codec_preset="balanced", validate=True)
         ad_back = sscm.read(p_ad, backed=False, validate=True)
+        assert ad_back.X.dtype == np.uint32
         return ad_back.X.astype(np.float64), ora
     if step_id % 2 == 0:
         p = Path(tmpdir) / f"rt_{step_id}.h5ad"

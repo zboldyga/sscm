@@ -1052,6 +1052,7 @@ typedef struct {
     double *owned_r_post_dict;
     double *owned_w1_dict;
     double *owned_w1_row;
+    double *owned_col_w1;
     double *owned_c_post_st;
     Py_buffer **pinned_bufs; /* heap-allocated `Py_buffer *` nodes so `realloc` never moves active `Py_buffer` structs */
     int32_t n_pinned_bufs;
@@ -1253,6 +1254,7 @@ static void CoreView_dealloc(PyObject *self) {
     free(vo->owned_r_post_dict);
     free(vo->owned_w1_dict);
     free(vo->owned_w1_row);
+    free(vo->owned_col_w1);
     free(vo->owned_op_codes);
     free(vo->owned_op_args);
     free(vo->owned_op_args2);
@@ -1758,6 +1760,10 @@ static PyObject *CoreView_new(PyTypeObject *subtype, PyObject *args, PyObject *k
         }
         vo->V.w1_row = vo->owned_w1_row;
         vo->V.all_rows_strictly_nz = (uint8_t)all_nz;
+    } else if (sscm_can_use_col_w1(St, &vo->V)) {
+        vo->owned_col_w1 = (double *)calloc((size_t)G, sizeof(double));
+        if (!vo->owned_col_w1) { Py_DECREF(vo); return PyErr_NoMemory(); }
+        sscm_populate_col_w1(St, &vo->V, vo->owned_col_w1);
     }
 
     return (PyObject *)vo;

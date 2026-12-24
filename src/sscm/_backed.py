@@ -1071,7 +1071,7 @@ class BackedSSCMMatrix:
 
     @property
     def dtype(self) -> np.dtype:
-        return self._spec.dtype
+        return self._spec.dtype if self._spec.encoding == ENCODING_TYPE else np.dtype("uint32")
 
     @property
     def is_view(self) -> bool:
@@ -1361,13 +1361,9 @@ class BackedSSCMMatrix:
 
         # Non-SSCM (`csr_matrix`, `csc_matrix`, `dense`): stream chunks directly into `SSCMMatrix`!
         R_out, C_out = self.shape
-        out_dt = np.dtype("float32") if spec.dtype == np.dtype("float16") else spec.dtype
-        if R_out == 0 or C_out == 0:
-            return SSCMMatrix(sp.csr_array((R_out, C_out), dtype=np.int32), dtype=out_dt, validate=val)
         return SSCMMatrix.from_csr_chunks(
             _BackedCSRChunkIterable(self, chunk_rows=32768),
-            n_cols=C_out,
-            dtype=out_dt,
+            shape=(R_out, C_out),
             validate=val,
         )
 

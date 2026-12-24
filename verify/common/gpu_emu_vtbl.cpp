@@ -863,7 +863,7 @@ static int gpu_max_tok(
 static int gpu_read_tokens(
     const sscm_store *St, const sscm_view *V,
     const int32_t *rows_sel, int32_t nslot_in,
-    int32_t max_tokens, int32_t cap_tok, int nwarps, int split_y,
+    int32_t max_tokens, int32_t cap_tok, int nwarps, int split_y, int rank_top,
     int32_t *out_width, int32_t **out_ids, float **out_vals, int32_t **out_lengths,
     int32_t *out_gpu_err
 ) {
@@ -883,6 +883,95 @@ static int gpu_read_tokens(
         *out_ids = static_cast<int32_t *>(std::malloc(sizeof(int32_t)));
         *out_vals = static_cast<float *>(std::malloc(sizeof(float)));
         *out_lengths = static_cast<int32_t *>(std::malloc(sizeof(int32_t)));
+        return SSCM_OK;
+    }
+
+    const bool has_col_view = (V->col_of_stored != nullptr || V->has_dup_cols != 0);
+    const bool has_zero_filter = (V->nops > 0 || V->r_post != nullptr || V->c_post != nullptr || V->c_post_st != nullptr);
+    bool is_monotone_cols = !has_col_view;
+    if (is_monotone_cols) {
+        const int32_t G_st = P.St->L.n_cols;
+        for (int32_t g = 1; g < G_st; g++) {
+            if (P.src_of_stored[(size_t)g] <= P.src_of_stored[(size_t)g - 1u]) {
+                is_monotone_cols = false;
+                break;
+            }
+        }
+    }
+
+    const bool can_fast_tok = (is_monotone_cols && !has_zero_filter && (rank_top == 0 || max_tokens <= 0));
+    if (!can_fast_tok) {
+        int64_t *ip = nullptr;
+        int32_t *idx = nullptr;
+        void *dat_v = nullptr;
+        int64_t nnz = 0;
+        int32_t csr_err = 0;
+        int crc = (!has_col_view && !has_zero_filter)
+                      ? gpu_to_csr_full(St, V, rows_sel, nslot_in, /*is_f32=*/1, nwarps, split_y, /*sort_cols=*/0,
+                                        &ip, &idx, &dat_v, &nnz, &csr_err)
+                      : gpu_to_csr_sub(St, V, rows_sel, nslot_in, /*nz_only=*/1, /*is_f32=*/1, /*sort_cols=*/0,
+                                       &ip, &idx, &dat_v, &nnz, &csr_err);
+        if (out_gpu_err) *out_gpu_err = csr_err;
+        if (crc != SSCM_OK) return crc;
+
+        i32 width = max_tokens;
+        if (width <= 0) {
+            i32 max_raw = 0;
+            for (i32 b = 0; b < P.nslot; b++) {
+                i64 rl = ip[b + 1] - ip[b];
+                if ((i32)rl > max_raw) max_raw = (i32)rl;
+            }
+            if (!has_col_view && !has_zero_filter && P.St->n_rows > 0) {
+                std::vector<i32> st_rows_for_max((size_t)P.nslot, 0);
+                for (i32 i = 0; i < P.nslot; i++) {
+                    i32 r = P.rows_ptr ? P.rows_ptr[i] : i;
+                    st_rows_for_max[(size_t)i] = (P.stored_of_row_ptr && r >= 0 && r < (i32)P.St->n_rows)
+                                                     ? P.stored_of_row_ptr[r]
+                                                     : r;
+                }
+                i32 k_width = 0, k_err = 0;
+                int mrc = gpu_max_tok(
+                    P.row_nnz.data(), (i32)P.St->n_rows, st_rows_for_max.data(), P.nslot,
+                    cap_tok > 0 ? cap_tok : 1, &k_width, &k_err
+                );
+                if (out_gpu_err) *out_gpu_err = k_err;
+                if (mrc != SSCM_OK) {
+                    std::free(ip); std::free(idx); std::free(dat_v);
+                    return mrc;
+                }
+                max_raw = k_width;
+            }
+            width = (max_raw > 1) ? max_raw : 1;
+        }
+
+        size_t tot = (size_t)P.nslot * (size_t)width;
+        int32_t *t_ids = static_cast<int32_t *>(std::malloc((tot > 0u ? tot : 1u) * sizeof(int32_t)));
+        float *t_vals = static_cast<float *>(std::malloc((tot > 0u ? tot : 1u) * sizeof(float)));
+        int32_t *t_lens = static_cast<int32_t *>(std::calloc((size_t)P.nslot, sizeof(int32_t)));
+        if (!t_ids || !t_vals || !t_lens) {
+            std::free(t_ids); std::free(t_vals); std::free(t_lens);
+            std::free(ip); std::free(idx); std::free(dat_v);
+            return SSCM_ENOMEM;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(g_emu_launch_mu);
+            const i64 *ip_k = reinterpret_cast<const i64 *>(ip);
+            float *dat_f = static_cast<float *>(dat_v);
+            unsigned gx = (unsigned)P.nslot;
+            unsigned bx = (unsigned)(4 * SSCM_EMU_WARP_SIZE);
+            sscm_emu::launch(gx, 1u, bx, [&] {
+                sscm_pack_csr_tokens_4w(ip_k, idx, dat_f, P.nslot, width, rank_top, t_ids, t_vals, t_lens);
+            });
+        }
+
+        std::free(ip);
+        std::free(idx);
+        std::free(dat_v);
+        *out_width = width;
+        *out_ids = t_ids;
+        *out_vals = t_vals;
+        *out_lengths = t_lens;
         return SSCM_OK;
     }
 
