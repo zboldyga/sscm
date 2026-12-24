@@ -1,5 +1,5 @@
-"""Tests for Step 1 value/LUT, 8-byte CSR radix sort, k>=1 SIMD bitplanes,
-contiguous slice `read_rows`, and shared-`Store` `compact_store_subset` memoization.
+"""Tests for row value/LUT evaluation, 8-byte CSR radix sort, k>=1 SIMD bitplanes,
+contiguous slice `read_rows`, and shared-`Store` `Store.compact_subset` memoization.
 """
 
 from __future__ import annotations
@@ -16,8 +16,9 @@ import zarr
 
 import sscm
 import sscm._io as _io_mod
-from sscm._io import read_rows, write_elem
 import sscm._writer as _writer_mod
+from sscm._lib import M
+from sscm.io import read_rows, write_elem
 
 
 def _dir_size(path: Path) -> int:
@@ -192,7 +193,7 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
 
     # Also test `has_row_order=True` (`stored_of_row is not None`): must return exact logical rows!
     perm = rng.permutation(N)
-    st_ro = sscm.encode_csr(csr, row_order=perm, validate=True)
+    st_ro = sscm.Store.from_csr(csr, row_order=perm, validate=True)
     assert st_ro.has_row_order
     # Write raw `st_ro` without `write_elem` compacting `has_row_order` away so on-disk `SSCMAUX` has `has_row_order=True`!
     target_ro = tmp_path / f"row_order.{fmt}"
@@ -226,7 +227,6 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
 ) -> None:
     """Verify `adata[perm].copy()` and `adata[mask, hvg].copy()` compact once and keep 1x RAM & 1x .h5ad/.zarr disk."""
     ad = pytest.importorskip("anndata")
-    sscm.scverse.register_all()
 
     rng = np.random.default_rng(909)
     N, G = 400, 240
@@ -242,16 +242,16 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
     var = pd.DataFrame(index=[f"g{j}" for j in range(G)])
     adata = ad.AnnData(X=X_norm, obs=obs, var=var, layers={"counts": X_raw})
 
-    # Count actual underlying compactions during `adata[perm].copy()` and `adata[mask, hvg].copy()`
-    orig_uncached = _writer_mod._compact_store_subset_uncached
+    # Count actual underlying store compactions (`M.build_aux`) during `adata[perm].copy()` and `adata[mask, hvg].copy()`
+    orig_build_aux = M.build_aux
     uncached_calls = 0
 
-    def _counted_uncached(*args, **kwargs):
+    def _counted_build_aux(*args, **kwargs):
         nonlocal uncached_calls
         uncached_calls += 1
-        return orig_uncached(*args, **kwargs)
+        return orig_build_aux(*args, **kwargs)
 
-    monkeypatch.setattr(_writer_mod, "_compact_store_subset_uncached", _counted_uncached)
+    monkeypatch.setattr(M, "build_aux", _counted_build_aux)
 
     # Case 1: Full row permutation (`adata[perm].copy()`)
     perm = np.argsort(adata.obs["cond"].to_numpy(), kind="mergesort")
@@ -301,7 +301,7 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
     # Verify weakref cleanup: deleting `adata_sub` evicts `_LAST_COMPACT_CACHE` without leaking index arrays
     del adata_sub, obj, obj_x_only, rt_h5, rt_zr
     gc.collect()
-    assert _writer_mod._LAST_COMPACT_CACHE is None
+    assert getattr(_writer_mod, "_LAST_COMPACT_CACHE", None) is None
 
 
 def test_algebraic_group_reduce_with_offsets() -> None:

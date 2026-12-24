@@ -1,7 +1,7 @@
 """Phase 1 Compute Kernel & Evaluator Tests (`ops_impl.h` & `val_eval.h`).
 
 Tests every C11 kernel against exact NumPy / SciPy / Scanpy references across:
-- `EVAL_RAW`, `EVAL_LUT16`, and `EVAL_INLINE`
+- `EVAL_RAW`, `EVAL_LUT`, and `EVAL_INLINE`
 - All 16 zero-preserving `SSCM_OP_*` opcodes + `r_post` + `c_post` + `VT_*` rounding
 - Full, row-sliced, column-sliced, permuted, and duplicate-column `CoreView` instances
 - Single-threaded (`nthreads=1`) and multi-threaded (`nthreads=4`) execution.
@@ -26,7 +26,7 @@ from test_codec_roundtrip import _encode_and_verify  # noqa: E402
 def _build_fixture(seed: int = 101, N: int = 96, G: int = 110, density: float = 0.20):
     rng = np.random.default_rng(seed)
     mask = rng.random((N, G)) < density
-    # Mix plenty of count == 1 (`vchunk_gt1`), small counts 2..15 (`LUT16`), and larger counts > 16
+    # Mix plenty of count == 1 (`vchunk_gt1`), small counts 2..63 (Row LUT), and larger counts >= 64
     vals = rng.choice(
         np.array([1, 1, 1, 2, 3, 5, 12, 25, 180], dtype=np.uint32),
         size=(N, G),
@@ -35,7 +35,7 @@ def _build_fixture(seed: int = 101, N: int = 96, G: int = 110, density: float = 
     dense[5, :] = 0  # empty row
     dense[:, 9] = 0  # empty column
     perm = rng.permutation(N).astype(np.int64)
-    store, _, _, _, _ = _encode_and_verify(sp.csr_array(dense), seg_width=32, row_order=perm)
+    store, *_ = _encode_and_verify(sp.csr_array(dense), seg_width=32, row_order=perm)
     return store, dense, rng
 
 
@@ -185,7 +185,7 @@ def test_scan_raw_and_reduce_u64():
     np.testing.assert_array_equal(cmax, sub.max(axis=0))
 
 
-@pytest.mark.parametrize("mode", ["raw", "lut16_neg", "inline_colmul", "gt_zeroing"])
+@pytest.mark.parametrize("mode", ["raw", "lut_neg", "inline_colmul", "gt_zeroing"])
 def test_reduce_and_csr_csc_dense_modes(mode):
     store, dense, rng = _build_fixture(seed=33, N=80, G=95)
     rows = rng.choice(80, size=55, replace=True).astype(np.int64)
@@ -202,7 +202,7 @@ def test_reduce_and_csr_csc_dense_modes(mode):
         r_post = None
         c_post = None
         nz_only = False
-        if mode == "lut16_neg":
+        if mode == "lut_neg":
             ops = [(M.OP_LOG1P, 0.0, 0.0, None)]
             r_post = rng.uniform(-2.0, 2.0, size=rows.size)
             c_post = rng.uniform(-1.5, 1.5, size=G_out)
@@ -327,7 +327,7 @@ def test_matmul_and_rmatmul_all_paths(dtype_np, ok_tag, rtol):
 
     configs = [
         (None, [], None, None),  # RAW + `vchunk_gt1`
-        (None, ops_lut, rng.uniform(-1.5, 1.5, size=rows.size), rng.uniform(-1.2, 1.8, size=105)),  # LUT16 + `vchunk_gt1`
+        (None, ops_lut, rng.uniform(-1.5, 1.5, size=rows.size), rng.uniform(-1.2, 1.8, size=105)),  # EVAL_LUT + `vchunk_gt1`
         (None, ops_inl, None, None),  # INLINE
         (cols_dup, ops_lut, None, rng.uniform(0.5, 1.5, size=80)),  # Duplicate columns fallback
     ]
@@ -359,20 +359,17 @@ def test_matmul_and_rmatmul_all_paths(dtype_np, ok_tag, rtol):
             np.testing.assert_allclose(Z, Z_ref, rtol=rtol, atol=atol)
 
 
-def test_dense_f32_shifted_gram_csr_and_bucket_rows():
-    store, dense, rng = _build_fixture(seed=77, N=50, G=40)
+def test_to_dense_gram_csr_and_bucket_rows():
+    store, dense, _ = _build_fixture(seed=77, N=50, G=40)
     ops = [(M.OP_LOG1P, 0.0, 0.0, None)]
     codes, a1, a2, vecs = _make_ops_arrays(ops)
     view = M.CoreView(store, 50, 40, None, None, M.VT_F64, codes, a1, a2, vecs, None, None)
     ref = _eval_dense_ref(dense, ops, None, None)
 
-    shift = rng.uniform(-1.0, 2.0, size=40)
-    out_f32 = np.empty((25, 40), dtype=np.float32)
-    accum_sum = np.zeros(40, dtype=np.float64)
-    M.dense_f32_shifted(view, 10, 35, shift, 3, out_f32, accum_sum)
-    expected_panel = (ref[10:35] - shift[None, :]).astype(np.float32)
-    np.testing.assert_allclose(out_f32, expected_panel, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(accum_sum, ref[10:35].sum(axis=0), rtol=1e-13, atol=1e-13)
+    assert not hasattr(M, "dense_f32_shifted")
+    out_f32 = np.empty((50, 40), dtype=np.float32)
+    M.to_dense(view, out_f32, M.OK_F32, False, 3)
+    np.testing.assert_allclose(out_f32, ref.astype(np.float32), rtol=1e-6, atol=1e-6)
 
     # `gram_csr`
     csr = sp.csr_array(ref)
@@ -450,6 +447,12 @@ def _scanpy_wilcoxon_ref(X: np.ndarray, group_id: np.ndarray, K: int, ref_group:
 @pytest.mark.parametrize("ref_group", [-1, 0, 2])
 @pytest.mark.parametrize("tie_correct", [True, False])
 def test_wilcoxon_vs_rest_and_single_pass_vs_reference(ref_group, tie_correct):
+    import sscm._lib as sscm_lib
+    methods_ext = pytest.importorskip("sscm_methods._ext")
+
+    assert not hasattr(M, "wilcoxon")
+    c_api = getattr(sscm_lib, "C_API", None) or M._C_API
+
     store, dense, rng = _build_fixture(seed=88, N=85, G=60, density=0.28)
     # Include negative nonzeros (`c_post < 0` on some genes), ties on transformed values, empty group, and `gid == -1`
     ops = [(M.OP_LOG1P, 0.0, 0.0, None)]
@@ -461,7 +464,7 @@ def test_wilcoxon_vs_rest_and_single_pass_vs_reference(ref_group, tie_correct):
     K = 5
     group_id = rng.choice(np.array([-1, 0, 1, 2, 4], dtype=np.int32), size=85)  # group 3 is empty!
     out_z = np.empty((K, 60), dtype=np.float64)
-    M.wilcoxon(view, group_id, K, ref_group, tie_correct, 4, out_z)
+    methods_ext.wilcoxon_slab(c_api, view, group_id, K, ref_group, tie_correct, 4, out_z)
 
     expected = _scanpy_wilcoxon_ref(X_ref, group_id, K, ref_group, tie_correct)
     np.testing.assert_allclose(out_z, expected, rtol=1e-12, atol=1e-12)
@@ -534,26 +537,34 @@ def test_keyword_reduce_and_layout_object_marshaling():
     np.testing.assert_allclose(X_scaled.rint().toarray(), np.rint(ref_sc), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(X_scaled.trunc().toarray(), np.trunc(ref_sc), rtol=1e-12, atol=1e-12)
 
-    # 4. `sscm_parse_layout` produces bit-for-bit identical bytes from `Layout` object vs legacy 12-tuple
+    # 4. `sscm_parse_layout` strictly requires `lay.c_tuple()` (rejects raw `Layout` dataclass instances)
     csr = sp.csr_array(dense)
-    gnnz = np.asarray((dense > 0).sum(axis=0), dtype=np.int64)
-    gsum = np.asarray(dense.sum(axis=0), dtype=np.float64)
-    lay = plan_layout(gnnz, gsum, 50, max_row_nnz=int((dense > 0).sum(axis=1).max()), max_value=int(dense.max()))
-
-    rlen_a = np.zeros(50, dtype=np.uint32)
-    cnnz_a = np.zeros(50, dtype=np.uint32)
-    ctot_a = np.zeros(50, dtype=np.uint64)
-    pay_obj = M.encode_csr_payload(
-        lay, None, None, 50, csr.indptr, 0, csr.indices, 0, csr.data, M.IN_U32, None, 2, rlen_a, cnnz_a, ctot_a
-    )
-    fr_obj = M.frame_data_chunks(lay, None, None, 50, int(cnnz_a.sum()), (pay_obj,))
-    aux_obj = M.build_aux(
-        lay, None, None, 50, int(cnnz_a.sum()), rlen_a, cnnz_a, ctot_a, gnnz[lay.src_of_stored].astype(np.uint64), None
-    )
+    cnnz = np.asarray((dense > 0).sum(axis=0), dtype=np.int64)
+    csum = np.asarray(dense.sum(axis=0), dtype=np.float64)
+    lay = plan_layout(cnnz, csum, 50, max_row_nnz=int((dense > 0).sum(axis=1).max()), max_value=int(dense.max()))
 
     rlen_b = np.zeros(50, dtype=np.uint32)
-    cnnz_b = np.zeros(50, dtype=np.uint32)
-    ctot_b = np.zeros(50, dtype=np.uint64)
+    rnnz_b = np.zeros(50, dtype=np.uint32)
+    rsum_b = np.zeros(50, dtype=np.uint64)
+    with pytest.raises(TypeError):
+        M.encode_csr_payload(
+            lay,
+            lay.src_of_stored,
+            lay.stored_of_src,
+            50,
+            csr.indptr,
+            0,
+            csr.indices,
+            0,
+            csr.data,
+            M.IN_U32,
+            None,
+            2,
+            rlen_b,
+            rnnz_b,
+            rsum_b,
+        )
+
     pay_tup = M.encode_csr_payload(
         lay.c_tuple(),
         lay.src_of_stored,
@@ -568,22 +579,22 @@ def test_keyword_reduce_and_layout_object_marshaling():
         None,
         2,
         rlen_b,
-        cnnz_b,
-        ctot_b,
+        rnnz_b,
+        rsum_b,
     )
-    fr_tup = M.frame_data_chunks(lay.c_tuple(), lay.src_of_stored, lay.stored_of_src, 50, int(cnnz_b.sum()), (pay_tup,))
+    fr_tup = M.frame_data_chunks(lay.c_tuple(), lay.src_of_stored, lay.stored_of_src, 50, int(rnnz_b.sum()), (pay_tup,))
     aux_tup = M.build_aux(
         lay.c_tuple(),
         lay.src_of_stored,
         lay.stored_of_src,
         50,
-        int(cnnz_b.sum()),
+        int(rnnz_b.sum()),
         rlen_b,
-        cnnz_b,
-        ctot_b,
-        gnnz[lay.src_of_stored].astype(np.uint64),
+        rnnz_b,
+        rsum_b,
+        cnnz[lay.src_of_stored].astype(np.uint64),
         None,
     )
-    assert bytes(fr_obj) == bytes(fr_tup)
-    assert bytes(aux_obj) == bytes(aux_tup)
+    st_rt = sscm.Store(fr_tup, aux_tup, validate=True)
+    np.testing.assert_array_equal(sscm.SSCMMatrix(st_rt, dtype=np.uint32).toarray(), dense)
 

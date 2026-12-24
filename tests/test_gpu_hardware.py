@@ -11,7 +11,6 @@ import scipy.sparse as sp
 
 import sscm
 from sscm.cuda import DeviceSSCMMatrix, DeviceStore, is_available
-from sscm.torch import SSCMDataLoader, SSCMDataset
 
 
 pytestmark = pytest.mark.skipif(not is_available(), reason="CUDA GPU + cupy not available")
@@ -62,6 +61,8 @@ def test_cupy_backend_exact_parity_all_modes() -> None:
 
 def test_torch_cuda_dataloader_vram_stream_cpu() -> None:
     torch = pytest.importorskip("torch")
+    sscm_torch = pytest.importorskip("sscm_torch")
+    SSCMDataLoader, SSCMDataset = sscm_torch.SSCMDataLoader, sscm_torch.SSCMDataset
     if not torch.cuda.is_available():
         pytest.skip("torch.cuda not available")
 
@@ -107,12 +108,12 @@ def test_torch_cuda_dataloader_vram_stream_cpu() -> None:
             device="cuda:0",
             as_torch=True,
         )
-        for gids, vals, lens in ldr_tok:
-            assert gids.is_cuda and vals.is_cuda and lens.is_cuda
-            assert gids.shape == vals.shape and gids.shape[1] <= 128
+        for cids, vals, lens in ldr_tok:
+            assert cids.is_cuda and vals.is_cuda and lens.is_cuda
+            assert cids.shape == vals.shape and cids.shape[1] <= 128
 
     # Also test PyTorch native DataLoader + SSCMDataset
-    ds = SSCMDataset(N[:, hvg], mode="dense", as_torch=True)
+    ds = SSCMDataset(data=N[:, hvg], mode="dense", as_torch=True)
     sampler = torch.utils.data.BatchSampler(torch.utils.data.SequentialSampler(ds), batch_size=50, drop_last=False)
     t_ldr = torch.utils.data.DataLoader(ds, batch_sampler=sampler, collate_fn=lambda x: x, num_workers=2, pin_memory=True)
     chunks = [b.to("cuda:0", non_blocking=True).cpu().numpy() for b in t_ldr]

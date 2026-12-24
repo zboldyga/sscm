@@ -155,7 +155,7 @@ def _build_performance_report(mat: Any) -> PerformanceReport:
                     summary=f"Column-wise scaling precedes `{nl_desc}`, requiring per-entry evaluation.",
                     detail=(
                         f"Because each column has its own multiplier inside `{nl_desc}`, values cannot share a "
-                        f"16-entry per-row lookup table. Note: applying `{nl_desc}` before column scaling is NOT "
+                        f"64-entry per-row lookup table. Note: applying `{nl_desc}` before column scaling is NOT "
                         f"mathematically equivalent (by nonlinearity / Jensen's inequality) and would change "
                         f"computed values; keep the current order if `{nl_desc}(X * c)` is intended."
                     ),
@@ -197,7 +197,7 @@ def _build_diagnostics(mat: Any) -> str:
     feats = cpu_features()
     p_workers, p_active, p_peak, p_calls = M.pool_stats()
 
-    tile_suffix = f", tile_rows={st.tile_rows} (n_tile_rows={st.n_tile_rows:,})" if st.tile_rows > 1 else ""
+    tile_suffix = f", tile_height={st.tile_height} (grid_rows={st.grid_rows:,})" if st.tile_height > 1 else ""
     lines = [
         "SSCMDiagnostics (privacy-safe: contains zero dataset labels, paths, or values)",
         f"  versions     : sscm={__version__}, python={sys.version.split()[0]}, numpy={np.__version__}, scipy={scipy.__version__}",
@@ -205,9 +205,28 @@ def _build_diagnostics(mat: Any) -> str:
         f"  runtime      : threads={get_num_threads()} (pool_workers={p_workers}, peak_active={p_peak}, calls={p_calls}), decode_limit={_memory.get_decode_limit()!r}",
         f"  matrix       : shape={mat.shape}, dtype={mat.dtype}, transposed={mat._T}, is_view={mat.is_view}, nbytes={mat.nbytes:,}",
         f"  store        : shape={st.shape}, nnz={nnz_s:,}, data_bytes={st.data_bytes:,}, aux_bytes={st.aux_bytes:,} ({bpn:.2f} bits/nnz)",
-        f"  layout       : n_tile_cols={st.n_tile_cols}, ndense={st.ndense} (D={st.D}), RG={st.RG}, band={st.band}, max_value={st.max_value}, pos_mode={st.pos_mode}, col_nnz_exact={st.gene_nnz_exact}, has_row_order={st.has_row_order}{tile_suffix}",
+        f"  layout       : grid_cols={st.grid_cols}, max_value={st.max_value}, col_nnz_exact={st.col_nnz_exact}, has_row_order={st.has_row_order}{tile_suffix}",
     ]
     _ = p_active
+
+    prov = st.provenance
+    if prov is not None:
+        p_parts = [
+            f"origin={prov.get('origin')}",
+            f"preset={prov.get('preset')}",
+            f"planner={prov.get('planner')}",
+            f"writer_isa={prov.get('writer_isa')}",
+        ]
+        st_d = prov.get("stats")
+        if isinstance(st_d, dict) and "tiles" in st_d:
+            t_cnts = st_d["tiles"]
+            if isinstance(t_cnts, (list, tuple)) and len(t_cnts) == 3:
+                p_parts.append(
+                    f"tiles={list(t_cnts)} (bitmap64={t_cnts[0]}, sef64={t_cnts[1]}, absef64={t_cnts[2]})"
+                )
+            else:
+                p_parts.append(f"tiles={t_cnts}")
+        lines.append(f"  Provenance: {', '.join(p_parts)}")
 
     if mat._row_idx is not None or mat._col_idx is not None:
         r_desc = "all" if mat._row_idx is None else f"int64[{len(mat._row_idx)}]"

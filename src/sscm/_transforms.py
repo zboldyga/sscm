@@ -5,8 +5,8 @@ Every lazy transformation on a `SSCMMatrix` is maintained in canonical normal fo
     Y = Diag(r_post) * phi_core(X) * Diag(c_post) + Offset
 
 - **Layer 1 (`phi_core` + `r_post` / `c_post`):** Zero-preserving per-entry pipeline evaluated inside C11/SIMD
-  and CUDA kernels (`TIER_RAW`, `TIER_FAST_LUT16`, or `TIER_INLINE`). Trailing row/column scales are hoisted out
-  into `r_post` / `c_post` so `log1p(X * r[:, None]) * c[None, :]` stays on the fast per-row 16-entry LUT path.
+  and CUDA kernels (`TIER_RAW`, `TIER_FAST_LUT`, or `TIER_INLINE`). Trailing row/column scales are hoisted out
+  into `r_post` / `c_post` so `log1p(X * r[:, None]) * c[None, :]` stays on the fast per-row 64-entry LUT path.
   Algebraic rewrites (such as commuting positive finite `COLMUL` past `SQRT`/`POW`) check IEEE-754 domain and
   finiteness preconditions on the 1D scale vectors before rewriting.
 - **Layer 2 (`Offset`):** Structured additive offset (`LowRankOffset` `U @ V.T` or `GroupOffset`
@@ -91,7 +91,7 @@ _INT_RAW_MAX: dict[np.dtype, int] = {
 
 EVAL_MODE_NAMES: dict[int, str] = {
     M.EVAL_RAW: "TIER_RAW",
-    M.EVAL_LUT16: "TIER_FAST_LUT16",
+    M.EVAL_LUT: "TIER_FAST_LUT",
     M.EVAL_INLINE: "TIER_INLINE",
 }
 
@@ -1796,7 +1796,7 @@ class TransformPipeline:
         for op in self.ops:
             if op.code == OP_COLMUL:
                 return M.EVAL_INLINE
-        return M.EVAL_LUT16
+        return M.EVAL_LUT
 
     @property
     def eval_mode(self) -> int:
@@ -2012,7 +2012,7 @@ class TransformPipeline:
                 rp = None
 
         if cp is not None:
-            # Guarded commutation of positive finite `c_post` past `SQRT` / `POW(p)` (keeps `phi_core` on `LUT16`!)
+            # Guarded commutation of positive finite `c_post` past `SQRT` / `POW(p)` (keeps `phi_core` on 64-entry row LUT!)
             if (
                 op.code in (OP_SQRT, OP_POW)
                 and _ops_guarantee_nonneg_finite(seq)

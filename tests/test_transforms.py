@@ -8,7 +8,7 @@ import scipy.sparse as sp
 
 import sscm
 from sscm._lib import M
-from sscm._transforms import CompositeOffset, GroupOffset, LowRankOffset
+from sscm._transforms import CompositeOffset, LowRankOffset
 
 
 def _make_counts(seed: int = 11, shape: tuple[int, int] = (140, 96), density: float = 0.14) -> sp.csr_matrix:
@@ -19,7 +19,7 @@ def _make_counts(seed: int = 11, shape: tuple[int, int] = (140, 96), density: fl
     return sp.csr_matrix(arr)
 
 
-def test_trailing_scales_hoist_to_lut16_tier():
+def test_trailing_scales_hoist_to_lut_tier():
     csr = _make_counts(seed=1)
     N, G = csr.shape
     rng = np.random.default_rng(2)
@@ -30,7 +30,7 @@ def test_trailing_scales_hoist_to_lut16_tier():
     # Standard workflow: normalize rows -> log1p -> column scale (e.g. unit-variance scaling)
     Y = np.log1p(X * r) * c
 
-    assert Y.pipeline.eval_mode == M.EVAL_LUT16
+    assert Y.pipeline.eval_mode == M.EVAL_LUT
     assert Y.pipeline.c_post is not None
     assert all(op.code != M.OP_COLMUL for op in Y.pipeline.ops)
 
@@ -46,14 +46,14 @@ def test_colmul_commutation_positive_vs_ieee754_nonpositive_guards():
     X = sscm.SSCMMatrix(csr, dtype=np.float64)
     dense = csr.toarray().astype(np.float64)
 
-    # 1. Strictly positive finite column weights commute past sqrt and pow(p) -> stays on LUT16!
+    # 1. Strictly positive finite column weights commute past sqrt and pow(p) -> stays on EVAL_LUT!
     w_pos = rng.uniform(0.1, 4.0, size=(1, G))
     Y_sqrt = np.sqrt(X * w_pos)
-    assert Y_sqrt.pipeline.eval_mode == M.EVAL_LUT16
+    assert Y_sqrt.pipeline.eval_mode == M.EVAL_LUT
     np.testing.assert_allclose(Y_sqrt.toarray(), np.sqrt(dense * w_pos), rtol=1e-13, atol=1e-13)
 
     Y_pow = (X * w_pos) ** 1.75
-    assert Y_pow.pipeline.eval_mode == M.EVAL_LUT16
+    assert Y_pow.pipeline.eval_mode == M.EVAL_LUT
     np.testing.assert_allclose(Y_pow.toarray(), (dense * w_pos) ** 1.75, rtol=1e-13, atol=1e-13)
 
     # 2. Negative column weights MUST NOT commute past sqrt (sqrt(-x) -> NaN on nonzeros, 0 on structural zeros!)
@@ -199,7 +199,7 @@ def test_layer2_offsets_exact_algebra_without_full_decode(offset_mode: str):
 
         np.testing.assert_allclose(Y.min(axis=0), ref.min(axis=0), rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(Y.max(axis=1), ref.max(axis=1), rtol=1e-11, atol=1e-11)
-        np.testing.assert_allclose(Y.row_topn([1, 5, 12]), np.cumsum(np.sort(ref, axis=1)[:, ::-1], axis=1)[:, [0, 4, 11]], rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(Y.row_topn_sums([1, 5, 12]), np.cumsum(np.sort(ref, axis=1)[:, ::-1], axis=1)[:, [0, 4, 11]], rtol=1e-11, atol=1e-11)
 
         gr = Y.group_reduce(codes, 4)
         for g in range(4):

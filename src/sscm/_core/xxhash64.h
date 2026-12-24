@@ -63,6 +63,12 @@ static inline uint64_t sscm_xxh64_finalize(uint64_t h64, const uint8_t *p, const
 }
 
 static inline uint64_t sscm_xxh64(const void *data, size_t len, uint64_t seed) {
+#if defined(__CPROVER__) && defined(SSCM_SKIP_ORACLE_DEEP_VALIDATE)
+    (void)data;
+    (void)len;
+    (void)seed;
+    return 0ULL;
+#endif
     const uint8_t *p = (const uint8_t *)data;
     const uint8_t *const b_end = p + len;
     uint64_t h64;
@@ -100,6 +106,12 @@ static inline void sscm_xxh64_init(sscm_xxh64_state *st, uint64_t seed) {
 }
 
 static inline void sscm_xxh64_update(sscm_xxh64_state *st, const void *data, size_t len) {
+#if defined(__CPROVER__) && defined(SSCM_SKIP_ORACLE_DEEP_VALIDATE)
+    (void)st;
+    (void)data;
+    (void)len;
+    return;
+#endif
     if (len == 0u) return;
     const uint8_t *p = (const uint8_t *)data;
     const uint8_t *const b_end = p + len;
@@ -138,6 +150,10 @@ static inline void sscm_xxh64_update(sscm_xxh64_state *st, const void *data, siz
 }
 
 static inline uint64_t sscm_xxh64_digest(const sscm_xxh64_state *st) {
+#if defined(__CPROVER__) && defined(SSCM_SKIP_ORACLE_DEEP_VALIDATE)
+    (void)st;
+    return 0ULL;
+#endif
     uint64_t h64 = (st->total_len >= 32ULL) ? sscm_xxh64_merge_accs(st->v1, st->v2, st->v3, st->v4)
                                             : (st->seed + SSCM_XXH_P5);
     return sscm_xxh64_finalize(h64 + st->total_len, st->mem, st->mem + st->memsize);

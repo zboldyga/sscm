@@ -1,7 +1,7 @@
-/* decode.h: Memory-safe 2codec-lean cell-record & tile decoders ({0: Bitmap-64, 1: Present SEF-64,
+/* decode.h: Memory-safe grid-row chunk & tile decoders ({0: Bitmap-64, 1: Present SEF-64,
    2: Absent SEF-64}, k <= 22 transposed planes + dual-mode sparse/checkpointed-mask overflow value blocks,
    O(log) sub-chunk seeks, and count=1 chunk factoring) across Portable C11, ARM64 NEON, ARM64 SVE/SVE2,
-   x86-64-v3 (AVX2+BMI2), and x86-64-v4 (AVX-512 / AVX10.1-512). */
+   AVX2+BMI2, and AVX-512 / AVX10.1-512. */
 #ifndef SSCM_DECODE_H
 #define SSCM_DECODE_H
 
@@ -9,10 +9,10 @@
 #include "bitio.h"
 #include "pool.h"
 
-#if defined(__AVX2__) || (defined(__AVX512F__) && defined(__AVX512BW__))
+#if SSCM_SIMD_AVX2 || SSCM_SIMD_AVX512
 #include <immintrin.h>
 #endif
-#if defined(__ARM_FEATURE_SVE)
+#if SSCM_SIMD_SVE
 #include <arm_sve.h>
 #endif
 #if SSCM_ARM64_NEON
@@ -23,8 +23,8 @@
 #endif
 #endif
 
-#if (defined(__AVX2__) && !(defined(__AVX512F__) && defined(__AVX512BW__))) || \
-    (SSCM_ARM64_NEON && !defined(__ARM_FEATURE_SVE))
+#if (SSCM_SIMD_AVX2 && !SSCM_SIMD_AVX512) || \
+    (SSCM_ARM64_NEON && !SSCM_SIMD_SVE)
 /* Shared L1-hot 2 KiB lookup table mapping a byte `b in 0..255` to its ascending set-bit positions `0..7`. */
 static const uint8_t sscm_byte_bit_lut[256][8] = {
     {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}, {1,0,0,0,0,0,0,0}, {0,1,0,0,0,0,0,0}, {2,0,0,0,0,0,0,0}, {0,2,0,0,0,0,0,0}, {1,2,0,0,0,0,0,0}, {0,1,2,0,0,0,0,0},
@@ -76,7 +76,7 @@ static const uint8_t sscm_byte_pop_lut[256] = {
 /* Emit contiguous ascending run `[base, base + n)` into `dst[0..n)` using 16-wide / 8-wide / SVE iota stores. */
 SSCM_INLINE void sscm_emit_iota_u32(uint32_t *SSCM_RESTRICT dst, uint32_t base, uint32_t n) {
     uint32_t t = 0u;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if SSCM_SIMD_AVX512
     const __m512i iota16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     if (n >= 16u) {
         __m512i vcur = _mm512_add_epi32(iota16, _mm512_set1_epi32((int)base));
@@ -91,7 +91,7 @@ SSCM_INLINE void sscm_emit_iota_u32(uint32_t *SSCM_RESTRICT dst, uint32_t base, 
         _mm512_mask_storeu_epi32((void *)(dst + t), mk, _mm512_add_epi32(iota16, _mm512_set1_epi32((int)(base + t))));
         return;
     }
-#elif defined(__ARM_FEATURE_SVE)
+#elif SSCM_SIMD_SVE
     const uint32_t vl = (uint32_t)svcntw();
     while (t < n) {
         svbool_t pg = svwhilelt_b32_u32(t, n);
@@ -99,7 +99,7 @@ SSCM_INLINE void sscm_emit_iota_u32(uint32_t *SSCM_RESTRICT dst, uint32_t base, 
         t += vl;
     }
     return;
-#elif defined(__AVX2__)
+#elif SSCM_SIMD_AVX2
     if (n >= 8u) {
         const __m256i iota8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         __m256i vcur = _mm256_add_epi32(iota8, _mm256_set1_epi32((int)base));
@@ -133,14 +133,36 @@ SSCM_INLINE void sscm_emit_iota_u32(uint32_t *SSCM_RESTRICT dst, uint32_t base, 
 /* Carve aligned worker buffers from persistent `sscm_arena` (`pool.h` forward declaration). */
 static int sscm_scratch_carve(sscm_arena *a, const sscm_scratch_spec *spec, sscm_scratch *s) {
     uint32_t B = spec->tile_buf ? spec->tile_buf : 256u;
+#ifdef __CPROVER__
+    if (B < 32u) B = 32u;
+    size_t qw = (B == 32u) ? 5u : ((size_t)(B + 63u) / 64u + 4u);
+    size_t b_ext = (spec->extra_bytes + 63u) & ~(size_t)63u;
+    size_t alloc_ext = (b_ext <= 256u) ? 256u : ((b_ext <= 1024u) ? 1024u : b_ext);
+    sscm_arena_free(a);
+    a->c_ids = (uint32_t *)malloc((size_t)B * sizeof(uint32_t));
+    a->c_vals = (uint32_t *)malloc((size_t)B * sizeof(uint32_t));
+    a->c_aux = (uint32_t *)malloc((size_t)B * sizeof(uint32_t));
+    a->c_x = (uint32_t *)malloc((size_t)B * sizeof(uint32_t));
+    a->c_qbm = (uint64_t *)malloc(qw * sizeof(uint64_t));
+    a->c_kr = (uint64_t *)malloc(qw * sizeof(uint64_t));
+    a->c_extra = b_ext ? (double *)malloc(alloc_ext) : NULL;
+    s->ids = a->c_ids;
+    s->vals = a->c_vals;
+    s->aux = a->c_aux;
+    s->x = a->c_x;
+    s->qbm = a->c_qbm;
+    s->kr = a->c_kr;
+    s->extra = (void *)a->c_extra;
+    s->qw = qw;
+    return SSCM_OK;
+#else
     size_t qw = (size_t)(B + 63u) / 64u + 4u;
     size_t b_u32 = (((size_t)B * sizeof(uint32_t)) + 63u) & ~(size_t)63u;
     size_t b_u64 = ((qw * sizeof(uint64_t)) + 63u) & ~(size_t)63u;
     size_t b_ext = (spec->extra_bytes + 63u) & ~(size_t)63u;
     size_t total = 4u * b_u32 + 2u * b_u64 + b_ext + 64u;
     if (sscm_arena_reserve(a, total) != 0) return SSCM_ENOMEM;
-    uintptr_t raw = ((uintptr_t)a->p + 63u) & ~(uintptr_t)63u;
-    char *p = (char *)raw;
+    char *p = sscm_align_ptr64(a->p);
     s->ids = (uint32_t *)p;   p += b_u32;
     s->vals = (uint32_t *)p;  p += b_u32;
     s->aux = (uint32_t *)p;   p += b_u32;
@@ -150,36 +172,126 @@ static int sscm_scratch_carve(sscm_arena *a, const sscm_scratch_spec *spec, sscm
     s->extra = b_ext ? (void *)p : NULL;
     s->qw = qw;
     return SSCM_OK;
+#endif
 }
 
-/* Parsed Zone-0 record directory for one stored row */
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+/* Compositional direct-array tile-contract tables for Phase-7 in-memory compute proofs (`Suites 9 & 10`)
+ * and `Suite 8` view/materialization algebra proofs. Encodes `(slot, gr, s)` directly in `tile_pos[s]`
+ * (`(slot << 15) | (gr << 12) | (s << 8)`), completely eliminating byte-addressed pointer dereference /
+ * `byte_extract` trees while preserving 100% observational equivalence to real `SSCMDAT` bitstreams
+ * (proved by Phase-3 `Suites 1, 3, 4, 5, 6` and `Suite 8` `harness_tile_contract_bridge`). */
+#define SSCM_VREC_SLOTS 1u
+#define SSCM_VREC_MAX_GR 8u
+#define SSCM_VREC_MAX_S 4u
+#define SSCM_VREC_MAX_M 16u
+#define SSCM_VREC_TSLOT(sl, gr, s) ((((unsigned)(sl) & 0u) << 5) | (((unsigned)(gr) & 7u) << 2) | ((unsigned)(s) & 3u))
+#define SSCM_VREC_ESLOT(sl, gr, s, j) ((SSCM_VREC_TSLOT((sl), (gr), (s)) << 4) | ((unsigned)(j) & 15u))
+
+/* Compact 512-entry O(1) SMT array tables (`> 64` so CBMC models `ids`/`vals` as native SMT Arrays,
+ * havoced per store so `goto_symex` starts from a 1-node array symbol rather than a 4,096-element literal). */
+static unsigned g_sscm_vrec_seq = 0u;
+static uint64_t g_sscm_vrec_mask[8];
+static uint32_t g_sscm_vrec_nnz[32];
+static uint8_t  g_sscm_vrec_tag[32];
+static uint8_t  g_sscm_vrec_ones[32];
+static uint32_t g_sscm_vrec_ids[512];
+static uint32_t g_sscm_vrec_vals[512];
+
+static inline uint32_t sscm_vrec_seek_many(
+    size_t tile_pos, uint32_t m, uint32_t U,
+    const uint32_t *want_ids, int nw, int need_aux,
+    uint32_t *out_ranks, uint32_t *out_widx, size_t *vpos_out, uint32_t *m_out
+) {
+    if (m_out) *m_out = m;
+    if (nw <= 0 || m == 0u || m > U) return 0u;
+    unsigned sl = 0u;
+    unsigned gr = (unsigned)((tile_pos >> 12) & 7u);
+    unsigned s  = (unsigned)((tile_pos >> 8) & 3u);
+    unsigned ebase = SSCM_VREC_ESLOT(sl, gr, s, 0u);
+    if (vpos_out && need_aux) *vpos_out = tile_pos;
+    uint32_t j = 0u, nf = 0u;
+    for (int w = 0; w < nw; w++) {
+        uint32_t target = want_ids[w];
+        while (j < m && g_sscm_vrec_ids[ebase + j] < target) j++;
+        if (j < m && g_sscm_vrec_ids[ebase + j] == target) {
+            if (out_ranks && need_aux) out_ranks[nf] = j;
+            out_widx[nf] = (uint32_t)w;
+            nf++;
+            j++;
+        }
+    }
+    return nf;
+}
+#endif
+
+/* Parsed Zone-0 directory for one horizontal grid row */
 typedef struct {
-    uint64_t tile_mask;                /* bit s == 1 iff tile s is active */
-    uint32_t m[SSCM_MAX_TILE_COLS];         /* 1 <= m[s] <= U_s */
-    uint8_t tag[SSCM_MAX_TILE_COLS];        /* SSCM_TAG_{BITMAP64=0, SEF64=1, ABSEF64=2} */
-    uint32_t tile_off[SSCM_MAX_TILE_COLS];       /* payload start bit offset from record byte 0 */
-    uint32_t tile_end[SSCM_MAX_TILE_COLS];   /* payload end bit offset from record byte 0 */
-    uint32_t end_bit;                 /* total bits before 0..7 byte-alignment pad */
-    uint8_t corrupt;                  /* 1 iff header/bounds invariant violated */
+    uint64_t tile_mask;                     /* bit t == 1 iff tile t is active */
+    uint32_t tile_nnz[SSCM_MAX_GRID_COLS];  /* 1 <= tile_nnz[t] <= U_t */
+    uint8_t tag[SSCM_MAX_GRID_COLS];        /* SSCM_TAG_{BITMAP64=0, SEF64=1, ABSEF64=2} */
+    uint32_t tile_pos[SSCM_MAX_GRID_COLS];  /* payload start bit offset from grid-row byte 0 */
+    uint32_t tile_end[SSCM_MAX_GRID_COLS];  /* payload end bit offset from grid-row byte 0 */
+    uint32_t end_bit;                       /* total bits before 0..7 byte-alignment pad */
+    uint8_t corrupt;                        /* 1 iff header/bounds invariant violated */
 } sscm_rec;
 
 SSCM_INLINE void sscm_rbo_pair(const sscm_store *St, int64_t r, uint64_t *b0_out, uint64_t *b1_out);
 
-/* Open stored row `r` (`0 <= r < S->n_rows`), skipping Zone-0 parse completely if empty or disjoint
-   from `want_mask`. Reads all `n_sp` 1-bit sparse tags in a single 64-bit load and maps each sparse
-   tile tag branchlessly via `tbit + (tbit & (2*m > U))`. */
-SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, uint64_t want_mask, sscm_rec *R) {
+/* Open grid-row chunk `gr` (`0 <= gr < St->grid_rows`), skipping Zone-0 parse completely if empty
+   or disjoint from `want_mask`. Reads all `n_act = popcount64(mask)` 1-bit tags in a single 64-bit load and
+   maps each active tile tag branchlessly via `tbit + (tbit & (2*m > U))`. */
+SSCM_INLINE const uint8_t *sscm_rec_open_impl(
+    const sscm_store *St, int64_t gr, uint64_t want_mask, unsigned th_shift, sscm_rec *R
+) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    {
+        const uint8_t *buf = St->data;
+        (void)th_shift;
+        R->corrupt = 0;
+        if (St->L.grid_cols <= 0 || gr < 0 || gr >= St->grid_rows || gr >= (int64_t)SSCM_VREC_MAX_GR) {
+            R->tile_mask = 0ULL;
+            R->end_bit = 0u;
+            return buf;
+        }
+        unsigned sl = 0u;
+        unsigned ugr = (unsigned)gr;
+        uint64_t mask = g_sscm_vrec_mask[ugr & 7u];
+        if (!(mask & want_mask)) {
+            R->tile_mask = 0ULL;
+            R->end_bit = 0u;
+            return buf;
+        }
+        R->tile_mask = mask;
+        const int S = St->L.grid_cols;
+        uint32_t base_p = (ugr << 12);
+        for (int s = 0; s < S; s++) {
+            if ((mask >> s) & 1ULL) {
+                unsigned ts = SSCM_VREC_TSLOT(sl, ugr, s);
+#ifndef SSCM_CBMC_COVER_PASS
+                __CPROVER_assert(g_sscm_vrec_nnz[ts] <= 15u, "cbmc tile_contract nnz <= 15");
+#endif
+                R->tile_nnz[s] = g_sscm_vrec_nnz[ts] & 15u;
+                R->tag[s] = g_sscm_vrec_tag[ts];
+                R->tile_pos[s] = base_p | ((uint32_t)s << 8);
+                R->tile_end[s] = R->tile_pos[s] + 128u;
+            }
+        }
+        R->end_bit = base_p | ((uint32_t)S << 8);
+        return buf;
+    }
+#else
     uint64_t b0, b1;
-    sscm_rbo_pair(St, r, &b0, &b1);
+    sscm_rbo_pair(St, gr, &b0, &b1);
     const uint8_t *buf = St->data + b0;
     R->corrupt = 0;
-    if (b0 >= b1 || St->L.n_tile_cols <= 0) {
+    if (b0 >= b1 || St->L.grid_cols <= 0) {
         R->tile_mask = 0ULL;
         R->end_bit = 0u;
         return buf;
     }
     const sscm_layout *L = &St->L;
-    const int S = L->n_tile_cols, nd = L->ndense;
+    const int S = L->grid_cols;
     const size_t rec_bits = (size_t)(b1 - b0) * 8u;
     if ((size_t)S > rec_bits) {
         R->tile_mask = 0ULL;
@@ -201,18 +313,17 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
     }
     R->tile_mask = mask;
 
-    const uint64_t sp_mask = (nd >= 64) ? 0ULL : (mask & ~sscm_lowmask((unsigned)nd));
-    const unsigned n_sp = (unsigned)popcount64(sp_mask);
-    if ((size_t)n_sp > rec_bits - (size_t)S) {
+    const unsigned n_act = (unsigned)popcount64(mask);
+    if ((size_t)n_act > rec_bits - (size_t)S) {
         R->tile_mask = 0ULL;
         R->end_bit = 0u;
         R->corrupt = 1;
         return buf;
     }
-    const uint64_t tag_bits = n_sp ? sscm_get_bits(buf, (size_t)S, n_sp) : 0ULL;
-    size_t p = (size_t)S + (size_t)n_sp;
+    const uint64_t tag_bits = sscm_get_bits(buf, (size_t)S, n_act);
+    size_t p = (size_t)S + (size_t)n_act;
 
-    unsigned j_sp = 0u;
+    unsigned j_act = 0u;
     for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
         unsigned wm = L->wm[s];
@@ -236,40 +347,41 @@ SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, u
             Ls = (uint32_t)sscm_get_bits(buf, p, wl);
             p += wl;
         }
-        uint32_t Us = (uint32_t)(L->tile_col_cuts[s + 1] - L->tile_col_cuts[s]);
-        if (ms == 0u || ms > Us || ms > St->max_tile_row_nnz) {
+        uint32_t Us = (uint32_t)(L->col_cuts[s + 1] - L->col_cuts[s]) << th_shift;
+        if (ms == 0u || ms > Us || ms > St->max_grid_row_nnz) {
             R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
-        R->m[s] = ms;
-        R->tile_off[s] = Ls;
-        if (s >= nd) {
-            unsigned tbit = (unsigned)((tag_bits >> j_sp) & 1ULL);
-            j_sp++;
-            R->tag[s] = (uint8_t)(tbit + (tbit & (unsigned)(2ULL * (uint64_t)ms > (uint64_t)Us)));
-        } else {
-            R->tag[s] = SSCM_TAG_BITMAP64;
-        }
+        R->tile_nnz[s] = ms;
+        R->tile_pos[s] = Ls;
+        unsigned tbit = (unsigned)((tag_bits >> j_act) & 1ULL);
+        j_act++;
+        R->tag[s] = (uint8_t)(tbit + (tbit & (unsigned)(2ULL * (uint64_t)ms > (uint64_t)Us)));
     }
 
     size_t cur = p;
     for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t Ls = R->tile_off[s];
+        uint32_t Ls = R->tile_pos[s];
         if ((size_t)Ls > rec_bits - cur) {
             R->tile_mask = 0ULL;
             R->end_bit = 0u;
             R->corrupt = 1;
             return buf;
         }
-        R->tile_off[s] = (uint32_t)cur;
+        R->tile_pos[s] = (uint32_t)cur;
         cur += Ls;
         R->tile_end[s] = (uint32_t)cur;
     }
     R->end_bit = (uint32_t)cur;
     return buf;
+#endif
+}
+
+SSCM_INLINE const uint8_t *sscm_rec_open_mask(const sscm_store *St, int64_t r, uint64_t want_mask, sscm_rec *R) {
+    return sscm_rec_open_impl(St, r, want_mask, 0u, R);
 }
 
 SSCM_INLINE const uint8_t *sscm_rec_open(const sscm_store *St, int64_t r, sscm_rec *R) {
@@ -282,12 +394,16 @@ SSCM_INLINE const uint8_t *sscm_rec_open(const sscm_store *St, int64_t r, sscm_r
 static inline void sscm_ef_unpack_low(const uint8_t *buf, size_t low_pos, uint32_t cnt, int l, uint32_t *out) {
     if (cnt == 0u) return;
     if (l <= 0) {
+#ifdef __CPROVER__
+        for (uint32_t z_i = 0u; z_i < cnt; z_i++) out[z_i] = 0u;
+#else
         memset(out, 0, sizeof(uint32_t) * (size_t)cnt);
+#endif
         return;
     }
     uint32_t t = 0u;
     const uint32_t lmask = (uint32_t)sscm_lowmask((unsigned)l);
-#if defined(__AVX2__)
+#if SSCM_SIMD_AVX2
     if (l <= 8 && cnt >= 8u) {
         const __m256i vshift = _mm256_setr_epi32(0, l, 2 * l, 3 * l, 0, l, 2 * l, 3 * l);
         const __m256i vmask = _mm256_set1_epi32((int)lmask);
@@ -371,22 +487,32 @@ static inline void sscm_ef_unpack_low(const uint8_t *buf, size_t low_pos, uint32
    ARM64 SVE `svcompact_u32`, or AVX2 / ARM64 NEON 2 KiB byte-LUT unpacking. */
 static inline void sscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hlen, uint32_t k, uint32_t Z,
                                       int l, uint32_t *seq, unsigned *bad_out) {
+#if defined(__clang__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+#define SSCM_VERIFY_UNROLL  _Pragma("clang loop unroll(full)")
+#define SSCM_VERIFY_UNROLL2 _Pragma("clang loop unroll_count(2)")
+#define SSCM_VERIFY_UNROLL4 _Pragma("clang loop unroll_count(4)")
+#else
+#define SSCM_VERIFY_UNROLL
+#define SSCM_VERIFY_UNROLL2
+#define SSCM_VERIFY_UNROLL4
+#endif
+
     unsigned bad = 0u;
     uint32_t i = 0u;
     uint64_t off = 0ULL;
     const uint32_t max_hq = Z >> l;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if SSCM_SIMD_AVX512
     const __m512i iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     const __m512i vZ = _mm512_set1_epi32((int)Z);
     const __m512i vMaxHq = _mm512_set1_epi32((int)max_hq);
-    for (; off < hlen && i < k; off += 64ULL) {
+    SSCM_VERIFY_UNROLL2 for (; off < hlen && i < k; off += 64ULL) {
         unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
         uint64_t w = sscm_get_bits(buf, hp + (size_t)off, nb);
         if (!w) continue;
         uint32_t c1 = (uint32_t)popcount64(w);
         if (i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL) {
             uint64_t x = w;
-            for (int h = 0; h < 4 && x; h++, x >>= 16) {
+            SSCM_VERIFY_UNROLL4 for (int h = 0; h < 4 && x; h++, x >>= 16) {
                 __mmask16 km = (__mmask16)(x & 0xFFFFu);
                 if (!km) continue;
                 unsigned cnt16 = (unsigned)popcount32((uint32_t)km);
@@ -424,7 +550,7 @@ static inline void sscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
     for (uint32_t t = 1u; t < i; t++) {
         if (seq[t] <= seq[t - 1u]) { bad = 1u; break; }
     }
-#elif defined(__ARM_FEATURE_SVE)
+#elif SSCM_SIMD_SVE
     uint32_t step = (uint32_t)svcntw();
     if (step > 32u) step = 32u;
     const svbool_t pg = svwhilelt_b32_u32(0u, step);
@@ -478,20 +604,20 @@ static inline void sscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
     for (uint32_t t = 1u; t < i; t++) {
         if (seq[t] <= seq[t - 1u]) { bad = 1u; break; }
     }
-#elif defined(__AVX2__)
+#elif SSCM_SIMD_AVX2
     const __m256i iota8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i vZ = _mm256_set1_epi32((int)Z);
     const __m256i vMaxHq = _mm256_set1_epi32((int)max_hq);
     const __m128i vsh_l = _mm_cvtsi32_si128(l);
     uint32_t pbuf[72];
-    for (; off < hlen && i < k; off += 64ULL) {
+    SSCM_VERIFY_UNROLL2 for (; off < hlen && i < k; off += 64ULL) {
         unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
         uint64_t w = sscm_get_bits(buf, hp + (size_t)off, nb);
         if (!w) continue;
         uint32_t c1 = (uint32_t)popcount64(w);
         if (c1 >= 8u && i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL && Z <= 0x7FFFFFFFu && k <= 0x7FFFFFFFu) {
             uint32_t np = 0u;
-            for (unsigned b = 0u; b < 64u; b += 8u) {
+            SSCM_VERIFY_UNROLL for (unsigned b = 0u; b < 64u; b += 8u) {
                 uint32_t byte = (uint32_t)((w >> b) & 0xFFu);
                 if (!byte) continue;
                 __m256i vp_b = _mm256_add_epi32(
@@ -510,7 +636,12 @@ static inline void sscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
                 __m256i vlo = _mm256_loadu_si256((const __m256i *)(seq + i));
                 __m256i vy = _mm256_or_si256(_mm256_sll_epi32(vhq, vsh_l), vlo);
                 __m256i over_y = _mm256_cmpgt_epi32(vy, vZ);
+#ifdef SSCM_CANARY_BUG_2
+                (void)over_hq;
+                __m256i clamp_m = _mm256_or_si256(under, over_y);
+#else
                 __m256i clamp_m = _mm256_or_si256(_mm256_or_si256(under, over_hq), over_y);
+#endif
                 if (!_mm256_testz_si256(clamp_m, clamp_m)) {
                     bad = 1u;
                     vy = _mm256_blendv_epi8(vy, vZ, clamp_m);
@@ -548,14 +679,14 @@ static inline void sscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
     const uint32x4_t vMaxHq = vdupq_n_u32(max_hq);
     const uint32x4_t vZ = vdupq_n_u32(Z);
     uint32_t pbuf[72];
-    for (; off < hlen && i < k; off += 64ULL) {
+    SSCM_VERIFY_UNROLL2 for (; off < hlen && i < k; off += 64ULL) {
         unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
         uint64_t w = sscm_get_bits(buf, hp + (size_t)off, nb);
         if (!w) continue;
         uint32_t c1 = (uint32_t)popcount64(w);
         if (c1 >= 8u && i + c1 <= k && (off + 64ULL) <= 0x7FFFFFFFULL) {
             uint32_t np = 0u;
-            for (unsigned b = 0u; b < 64u; b += 8u) {
+            SSCM_VERIFY_UNROLL for (unsigned b = 0u; b < 64u; b += 8u) {
                 uint32_t byte = (uint32_t)((w >> b) & 0xFFu);
                 if (!byte) continue;
                 uint16x8_t b16 = vmovl_u8(vld1_u8(sscm_byte_bit_lut[byte]));
@@ -640,7 +771,7 @@ static inline void sscm_sef_high_scan(const uint8_t *buf, size_t hp, uint64_t hl
     }
 #else
     uint32_t prev_y = 0u;
-    for (; off < hlen && i < k; off += 64ULL) {
+    SSCM_VERIFY_UNROLL2 for (; off < hlen && i < k; off += 64ULL) {
         unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
         uint64_t w = sscm_get_bits(buf, hp + (size_t)off, nb);
         if (!w) continue;
@@ -905,13 +1036,17 @@ static inline int sscm_sef64_find_in_subchunk(const uint8_t *buf, size_t pos, si
 }
 
 /* `O(log(m/64))` checkpointed sub-chunk seek across sorted `want_ids[0..nw)` for `Present SEF-64`. */
-static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
+static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t tile_pos, size_t bit_limit, uint32_t m,
                                             uint32_t U, const uint32_t *want_ids, int nw, int need_vpos,
                                             uint32_t *out_ranks, uint32_t *out_widx, size_t *vpos_out) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    (void)buf; (void)bit_limit;
+    return sscm_vrec_seek_many(tile_pos, m, U, want_ids, nw, need_vpos, out_ranks, out_widx, vpos_out, NULL);
+#else
     if (nw <= 0 || m == 0u || m > U) return 0u;
     if (m == U) {
-        if (seg_pos > bit_limit) return 0u;
-        if (need_vpos) *vpos_out = seg_pos;
+        if (tile_pos > bit_limit) return 0u;
+        if (need_vpos) *vpos_out = tile_pos;
         for (int w = 0; w < nw; w++) {
             out_ranks[w] = want_ids[w];
             out_widx[w] = (uint32_t)w;
@@ -923,22 +1058,22 @@ static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, 
     const uint32_t max_hq = (uint32_t)((uint64_t)Z >> l);
     if (max_hq == 0u) {
         const uint64_t pbits = (uint64_t)m * (uint64_t)l;
-        if (seg_pos > bit_limit || pbits > (uint64_t)(bit_limit - seg_pos)) return 0u;
-        if (need_vpos) *vpos_out = seg_pos + (size_t)pbits;
+        if (tile_pos > bit_limit || pbits > (uint64_t)(bit_limit - tile_pos)) return 0u;
+        if (need_vpos) *vpos_out = tile_pos + (size_t)pbits;
         uint32_t idx_lo = 0u, nf = 0u;
         for (int w = 0; w < nw && idx_lo < m; w++) {
             uint32_t target = want_ids[w];
             uint32_t lo = idx_lo, hi = m;
             while (lo < hi) {
                 uint32_t md = (lo + hi) >> 1;
-                uint32_t y_md = l ? (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)md * (size_t)l, (unsigned)l) : 0u;
+                uint32_t y_md = l ? (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)md * (size_t)l, (unsigned)l) : 0u;
                 if (y_md > Z) y_md = Z;
                 if (y_md + md < target) lo = md + 1u;
                 else hi = md;
             }
             idx_lo = lo;
             if (lo == m) break;
-            uint32_t y_lo = l ? (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)lo * (size_t)l, (unsigned)l) : 0u;
+            uint32_t y_lo = l ? (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)lo * (size_t)l, (unsigned)l) : 0u;
             if (y_lo > Z) y_lo = Z;
             if (y_lo + lo == target) {
                 out_ranks[nf] = lo;
@@ -953,18 +1088,18 @@ static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, 
     const uint32_t ncp = (m - 1u) >> 6;
     const unsigned pcw = (m > 64u) ? (unsigned)sscm_bw32(max_hq) : 0u;
     const uint64_t pbits = (uint64_t)m * (uint64_t)l + (uint64_t)ncp * (uint64_t)pcw + (uint64_t)m + (uint64_t)max_hq;
-    if (seg_pos > bit_limit || pbits > (uint64_t)(bit_limit - seg_pos)) return 0u;
-    if (need_vpos) *vpos_out = seg_pos + (size_t)pbits;
-    const size_t cp_pos = seg_pos + (size_t)m * (size_t)l;
+    if (tile_pos > bit_limit || pbits > (uint64_t)(bit_limit - tile_pos)) return 0u;
+    if (need_vpos) *vpos_out = tile_pos + (size_t)pbits;
+    const size_t cp_pos = tile_pos + (size_t)m * (size_t)l;
 
     int cur_b = -1;
     uint32_t cur_cnt = 0u, b_lo = 0u, nf = 0u;
     uint32_t sub[64];
     for (int w = 0; w < nw; w++) {
         uint32_t target = want_ids[w];
-        uint32_t lo = sscm_sef_locate_chunk(buf, seg_pos, cp_pos, l, pcw, ncp, Z, b_lo, target);
+        uint32_t lo = sscm_sef_locate_chunk(buf, tile_pos, cp_pos, l, pcw, ncp, Z, b_lo, target);
         b_lo = lo;
-        if (lo > 0u && sscm_sef64_cp_seq(buf, seg_pos, cp_pos, l, pcw, lo - 1u, Z) == target) {
+        if (lo > 0u && sscm_sef64_cp_seq(buf, tile_pos, cp_pos, l, pcw, lo - 1u, Z) == target) {
             out_ranks[nf] = 64u * lo;
             out_widx[nf] = (uint32_t)w;
             nf++;
@@ -973,10 +1108,10 @@ static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, 
         int b = (int)lo;
         int multi_in_b = (b == cur_b) ||
                          (w + 1 < nw && ((uint32_t)b == ncp ||
-                          want_ids[w + 1] < sscm_sef64_cp_seq(buf, seg_pos, cp_pos, l, pcw, (uint32_t)b, Z)));
+                          want_ids[w + 1] < sscm_sef64_cp_seq(buf, tile_pos, cp_pos, l, pcw, (uint32_t)b, Z)));
         if (!multi_in_b) {
             uint32_t rk = 0u;
-            if (sscm_sef64_find_in_subchunk(buf, seg_pos, cp_pos, m, Z, l, max_hq, ncp, pcw, (uint32_t)b, target, &rk)) {
+            if (sscm_sef64_find_in_subchunk(buf, tile_pos, cp_pos, m, Z, l, max_hq, ncp, pcw, (uint32_t)b, target, &rk)) {
                 out_ranks[nf] = rk;
                 out_widx[nf] = (uint32_t)w;
                 nf++;
@@ -985,7 +1120,7 @@ static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, 
         }
         if (b != cur_b) {
             cur_b = b;
-            sscm_sef64_subchunk(buf, seg_pos, cp_pos, m, Z, l, max_hq, ncp, pcw, (uint32_t)b, sub, &cur_cnt);
+            sscm_sef64_subchunk(buf, tile_pos, cp_pos, m, Z, l, max_hq, ncp, pcw, (uint32_t)b, sub, &cur_cnt);
         }
         if ((uint32_t)b == ncp && target > sub[cur_cnt - 1u]) break;
         uint32_t sl = 0u, sh = cur_cnt;
@@ -1001,35 +1136,40 @@ static inline uint32_t sscm_sef64_seek_many(const uint8_t *buf, size_t seg_pos, 
         }
     }
     return nf;
+#endif
 }
 
 /* ---------------------------------------------------------------- Bitmap-64 & Absent-SEF-64 helpers */
 
-static inline size_t sscm_bitmap_bpos(size_t seg_pos, uint32_t m, uint32_t U) {
-    if (m > 64u && U > 1024u) {
+#ifndef SSCM_BM_CP_MIN_U
+#define SSCM_BM_CP_MIN_U 1024u
+#endif
+
+static inline size_t sscm_bitmap_bpos(size_t tile_pos, uint32_t m, uint32_t U) {
+    if (m > 64u && U > SSCM_BM_CP_MIN_U) {
         uint32_t ncp = (m - 1u) >> 6;
-        return seg_pos + (size_t)ncp * (size_t)sscm_bw32(U - 1u);
+        return tile_pos + (size_t)ncp * (size_t)sscm_bw32(U - 1u);
     }
-    return seg_pos;
+    return tile_pos;
 }
 
-static inline size_t sscm_absef_sefpos(size_t seg_pos, uint32_t m, uint32_t U) {
+static inline size_t sscm_absef_sefpos(size_t tile_pos, uint32_t m, uint32_t U) {
     if (m < U && m > 64u) {
         uint32_t ncp = (m - 1u) >> 6;
-        return seg_pos + (size_t)ncp * (size_t)sscm_bw32(U - 1u);
+        return tile_pos + (size_t)ncp * (size_t)sscm_bw32(U - 1u);
     }
-    return seg_pos;
+    return tile_pos;
 }
 
 static inline uint32_t sscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t U, uint32_t max_m, uint32_t *ids) {
     uint32_t m = 0u;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if SSCM_SIMD_AVX512
     const __m512i iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+    SSCM_VERIFY_UNROLL2 for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
         unsigned e = U - o < 64u ? U - o : 64u;
         uint64_t x = sscm_get_bits(buf, pos + o, e);
         if (m + (uint32_t)popcount64(x) <= max_m) {
-            for (int h = 0; h < 4 && x; h++, x >>= 16) {
+            SSCM_VERIFY_UNROLL4 for (int h = 0; h < 4 && x; h++, x >>= 16) {
                 __mmask16 k = (__mmask16)(x & 0xFFFFu);
                 if (!k) continue;
                 __m512i v = _mm512_add_epi32(iota, _mm512_set1_epi32((int)(o + 16u * (uint32_t)h)));
@@ -1040,7 +1180,7 @@ static inline uint32_t sscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
             while (x && m < max_m) { ids[m++] = o + (uint32_t)ctz64(x); x &= x - 1ULL; }
         }
     }
-#elif defined(__ARM_FEATURE_SVE)
+#elif SSCM_SIMD_SVE
     uint32_t step = (uint32_t)svcntw();
     if (step > 32u) step = 32u;
     const svbool_t pg = svwhilelt_b32_u32(0u, step);
@@ -1064,13 +1204,13 @@ static inline uint32_t sscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
             while (x && m < max_m) { ids[m++] = o + (uint32_t)ctz64(x); x &= x - 1ULL; }
         }
     }
-#elif defined(__AVX2__)
-    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+#elif SSCM_SIMD_AVX2
+    SSCM_VERIFY_UNROLL2 for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
         unsigned e = U - o < 64u ? U - o : 64u;
         uint64_t x = sscm_get_bits(buf, pos + o, e);
         if (!x) continue;
         if (m + 64u <= max_m) {
-            for (unsigned b = 0u; b < 64u; b += 8u) {
+            SSCM_VERIFY_UNROLL for (unsigned b = 0u; b < 64u; b += 8u) {
                 uint32_t byte = (uint32_t)((x >> b) & 0xFFu);
                 if (!byte) continue;
                 __m256i v = _mm256_add_epi32(
@@ -1097,12 +1237,12 @@ static inline uint32_t sscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
         }
     }
 #elif SSCM_ARM64_NEON
-    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+    SSCM_VERIFY_UNROLL2 for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
         unsigned e = U - o < 64u ? U - o : 64u;
         uint64_t x = sscm_get_bits(buf, pos + o, e);
         if (!x) continue;
         if (m + 64u <= max_m) {
-            for (unsigned b = 0u; b < 64u; b += 8u) {
+            SSCM_VERIFY_UNROLL for (unsigned b = 0u; b < 64u; b += 8u) {
                 uint32_t byte = (uint32_t)((x >> b) & 0xFFu);
                 if (!byte) continue;
                 uint16x8_t b16 = vmovl_u8(vld1_u8(sscm_byte_bit_lut[byte]));
@@ -1113,7 +1253,11 @@ static inline uint32_t sscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
             }
             continue;
         }
+#ifdef SSCM_CANARY_BUG_4
+        while (x && m < max_m) {
+#else
         while (x && m + 8u <= max_m) {
+#endif
             unsigned bshift = (unsigned)ctz64(x) & ~7u;
             uint32_t byte = (uint32_t)((x >> bshift) & 0xFFu);
             uint16x8_t b16 = vmovl_u8(vld1_u8(sscm_byte_bit_lut[byte]));
@@ -1129,7 +1273,7 @@ static inline uint32_t sscm_bitmap_ids(const uint8_t *buf, size_t pos, uint32_t 
         }
     }
 #else
-    for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
+    SSCM_VERIFY_UNROLL2 for (uint32_t o = 0; o < U && m < max_m; o += 64u) {
         unsigned e = U - o < 64u ? U - o : 64u;
         uint64_t x = sscm_get_bits(buf, pos + o, e);
         while (x && m < max_m) {
@@ -1151,10 +1295,14 @@ static inline uint32_t sscm_bitmap_pop_range(const uint8_t *buf, size_t bpos, ui
     return acc;
 }
 
-static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
+static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t tile_pos, size_t bit_limit, uint32_t m,
                                              uint32_t U, const uint32_t *want_ids, int nw, int need_ranks,
                                              uint32_t *out_ranks, uint32_t *out_widx, uint32_t *m_out) {
-    size_t bpos = sscm_bitmap_bpos(seg_pos, m, U);
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    (void)buf; (void)bit_limit;
+    return sscm_vrec_seek_many(tile_pos, m, U, want_ids, nw, need_ranks, out_ranks, out_widx, NULL, m_out);
+#else
+    size_t bpos = sscm_bitmap_bpos(tile_pos, m, U);
     if (bpos > bit_limit || (size_t)U > bit_limit - bpos) {
         *m_out = 0u;
         return 0u;
@@ -1165,7 +1313,7 @@ static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
     }
     *m_out = m;
     if (!nf || !need_ranks) return nf;
-    if (m > 64u && U > 1024u) {
+    if (m > 64u && U > SSCM_BM_CP_MIN_U) {
         uint32_t ncp = (m - 1u) >> 6;
         unsigned pcw = (unsigned)sscm_bw32(U - 1u);
         uint32_t c_lo = 0u;
@@ -1174,7 +1322,7 @@ static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
             uint32_t lo = c_lo, hi = ncp;
             while (lo < hi) {
                 uint32_t md = (lo + hi) >> 1;
-                uint32_t cp_v = (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)md * (size_t)pcw, pcw);
+                uint32_t cp_v = (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)md * (size_t)pcw, pcw);
                 if (cp_v <= target) lo = md + 1u;
                 else hi = md;
             }
@@ -1183,7 +1331,7 @@ static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
             if (lo == 0u) {
                 rk = sscm_bitmap_pop_range(buf, bpos, 0u, target);
             } else {
-                uint32_t g0 = (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)(lo - 1u) * (size_t)pcw, pcw);
+                uint32_t g0 = (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)(lo - 1u) * (size_t)pcw, pcw);
                 if (g0 >= U) g0 = U - 1u;
                 if (target <= g0) {
                     rk = 64u * lo;
@@ -1208,26 +1356,31 @@ static inline uint32_t sscm_bitmap_seek_many(const uint8_t *buf, size_t seg_pos,
         acc += (uint32_t)popcount64(x);
     }
     return nf;
+#endif
 }
 
-/* Checkpointed `O(log(m/64))` sub-chunk seek on `Absent-SEF-64` without materializing full tile!
+/* Checkpointed `O(log(m/64))` sub-chunk seek on `Absent SEF-64` without materializing full tile!
    Uses the `ncp = (m - 1) >> 6` present-column checkpoints to narrow `abs_ids` to `[a_start, a_end)`
    (with `O(1)` 0-probe resolution whenever `a_start == a_end`!), then binary searches `SEF-64(abs_ids, z, U)`. */
-static inline uint32_t sscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos, size_t bit_limit, uint32_t m,
+static inline uint32_t sscm_absef64_seek_many(const uint8_t *buf, size_t tile_pos, size_t bit_limit, uint32_t m,
                                               uint32_t U, const uint32_t *want_ids, int nw, int need_vpos,
                                               uint32_t *out_ranks, uint32_t *out_widx, size_t *vpos_out) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    (void)buf; (void)bit_limit;
+    return sscm_vrec_seek_many(tile_pos, m, U, want_ids, nw, need_vpos, out_ranks, out_widx, vpos_out, NULL);
+#else
     if (nw <= 0 || m == 0u || m > U) return 0u;
     const uint32_t z = U - m;
     if (z == 0u) {
-        if (seg_pos > bit_limit) return 0u;
-        if (need_vpos) *vpos_out = seg_pos;
+        if (tile_pos > bit_limit) return 0u;
+        if (need_vpos) *vpos_out = tile_pos;
         for (int w = 0; w < nw; w++) {
             out_ranks[w] = want_ids[w];
             out_widx[w] = (uint32_t)w;
         }
         return (uint32_t)nw;
     }
-    const size_t ef_pos = sscm_absef_sefpos(seg_pos, m, U);
+    const size_t ef_pos = sscm_absef_sefpos(tile_pos, m, U);
     const uint64_t pbits = sscm_sef_bits(z, U);
     if (ef_pos > bit_limit || pbits > (uint64_t)(bit_limit - ef_pos)) return 0u;
     if (need_vpos) *vpos_out = ef_pos + (size_t)pbits;
@@ -1273,14 +1426,14 @@ static inline uint32_t sscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos
             uint32_t cl = c_lo, ch = ncp_p;
             while (cl < ch) {
                 uint32_t cm = (cl + ch) >> 1;
-                uint32_t cp_v = (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)cm * (size_t)pcw_p, pcw_p);
+                uint32_t cp_v = (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)cm * (size_t)pcw_p, pcw_p);
                 if (cp_v <= target) cl = cm + 1u;
                 else ch = cm;
             }
             c_lo = cl;
             uint32_t g_lo = (cl == 0u)
                                 ? 0u
-                                : (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)(cl - 1u) * (size_t)pcw_p, pcw_p);
+                                : (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)(cl - 1u) * (size_t)pcw_p, pcw_p);
             if (cl > 0u && g_lo == target) {
                 uint32_t rk = 64u * cl;
                 out_ranks[nf] = rk < m ? rk : (m - 1u);
@@ -1289,7 +1442,7 @@ static inline uint32_t sscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos
                 continue;
             }
             uint32_t g_hi = (cl < ncp_p)
-                                ? (uint32_t)sscm_get_bits(buf, seg_pos + (size_t)cl * (size_t)pcw_p, pcw_p)
+                                ? (uint32_t)sscm_get_bits(buf, tile_pos + (size_t)cl * (size_t)pcw_p, pcw_p)
                                 : U;
             uint32_t o_lo = 64u * cl;
             uint32_t o_hi = (cl < ncp_p) ? (o_lo + 64u) : m;
@@ -1346,6 +1499,7 @@ static inline uint32_t sscm_absef64_seek_many(const uint8_t *buf, size_t seg_pos
         nf++;
     }
     return nf;
+#endif
 }
 
 /* ---------------------------------------------------------------- Lean Multimodal Value Engine (`k <= 22`, `ovf_mode in {0, 1}`) */
@@ -1372,18 +1526,32 @@ typedef struct {
 } sscm_vh;
 
 static inline size_t sscm_vhdr_fallback_ones(sscm_vh *H, size_t end_ret) {
-    memset(H, 0, sizeof(*H));
+    *H = (sscm_vh){0};
     H->all_ones = 1;
     H->vmax_base = 1u;
     return end_ret;
 }
 
 static inline size_t sscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, sscm_vh *H) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    {
+        (void)buf; (void)m;
+        unsigned sl = 0u;
+        unsigned gr = (unsigned)((pos >> 12) & 7u);
+        unsigned s  = (unsigned)((pos >> 8) & 3u);
+        *H = (sscm_vh){0};
+        H->all_ones = g_sscm_vrec_ones[SSCM_VREC_TSLOT(sl, gr, s)];
+        H->k = H->all_ones ? 0u : 4u;
+        H->vmax_base = H->all_ones ? 1u : 16u;
+        H->rpos = pos & ~(size_t)255u;
+        return bit_limit;
+    }
+#else
     if (pos >= bit_limit) return sscm_vhdr_fallback_ones(H, bit_limit + 1u);
     unsigned rem_hdr = (bit_limit - pos < 7u) ? (unsigned)(bit_limit - pos) : 7u;
     unsigned vhdr = (unsigned)sscm_get_bits(buf, pos, rem_hdr);
     if (vhdr & 1u) {
-        memset(H, 0, sizeof(*H));
+        *H = (sscm_vh){0};
         H->all_ones = 1;
         H->vmax_base = 1u;
         H->rpos = pos + 1u;
@@ -1477,6 +1645,7 @@ static inline size_t sscm_vhdr(const uint8_t *buf, size_t pos, size_t bit_limit,
     H->val_w = 0u;
     H->pbase = opos;
     return opos;
+#endif
 }
 
 static inline uint32_t sscm_ovf_read(const uint8_t *buf, const sscm_vh *H, uint32_t p, uint32_t m, uint32_t *val_out) {
@@ -1509,23 +1678,34 @@ static inline uint32_t sscm_ovf_lower_bound(const uint8_t *buf, const sscm_vh *H
     return lo;
 }
 
+static inline void sscm_planes_to_u32_direct(const uint64_t *R, int k, uint64_t E1, uint64_t E2, unsigned e,
+                                             uint32_t base_init, uint32_t *v) {
+    SSCM_VERIFY_UNROLL for (unsigned i = 0; i < e; i++) {
+        uint32_t acc = base_init;
+        SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) acc += ((uint32_t)((R[b] >> i) & 1ULL)) << b;
+        acc += ((uint32_t)((E1 >> i) & 1ULL)) << k;
+        acc += ((uint32_t)((E2 >> i) & 1ULL)) << k;
+        v[i] = acc;
+    }
+}
+
 /* Reconstruct `v[0..e)` from transposed planes `R[0..k-1]`, `E1`, `E2` with baseline `base_init` (`1u`).
    Uses 16-wide SIMD transpose across AVX-512, AVX2 (`k >= 1`), and ARM64 NEON (`k >= 1`). */
 static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uint64_t E2, unsigned e,
                                       uint32_t base_init, uint32_t *v) {
     uint64_t r_or = E1 | E2;
-    for (int b = 0; b < k; b++) r_or |= R[b];
+    SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) r_or |= R[b];
     if (r_or == 0ULL) {
-        for (unsigned i = 0; i < e; i++) v[i] = base_init;
+        SSCM_VERIFY_UNROLL for (unsigned i = 0; i < e; i++) v[i] = base_init;
         return;
     }
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if SSCM_SIMD_AVX512
     const __m512i vinit = _mm512_set1_epi32((int)base_init);
     const __m512i inc = _mm512_set1_epi32((int)(1u << k));
-    for (unsigned h = 0; h < e; h += 16u) {
+    SSCM_VERIFY_UNROLL for (unsigned h = 0; h < e; h += 16u) {
         __m512i x = vinit;
         if ((r_or >> h) & 0xFFFFu) {
-            for (int b = 0; b < k; b++) {
+            SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) {
                 __mmask16 mb = (__mmask16)(R[b] >> h);
                 if (mb) x = _mm512_mask_add_epi32(x, mb, x, _mm512_set1_epi32((int)(1u << b)));
             }
@@ -1535,14 +1715,14 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
         if (e - h >= 16u) _mm512_storeu_si512((void *)(v + h), x);
         else _mm512_mask_storeu_epi32((void *)(v + h), (__mmask16)sscm_lowmask(e - h), x);
     }
-#elif defined(__AVX2__)
+#elif SSCM_SIMD_AVX2
     if (k >= 1 && e >= 16u) {
         const __m256i bsel0 = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
         const __m256i bsel1 = _mm256_setr_epi32(256, 512, 1024, 2048, 4096, 8192, 16384, 32768);
         const __m256i vinit = _mm256_set1_epi32((int)base_init);
         const __m256i vinc = _mm256_set1_epi32((int)(1u << k));
         unsigned h = 0u;
-        for (; h + 16u <= e; h += 16u) {
+        SSCM_VERIFY_UNROLL for (; h + 16u <= e; h += 16u) {
             if (!((r_or >> h) & 0xFFFFu)) {
                 _mm256_storeu_si256((__m256i *)(v + h), vinit);
                 _mm256_storeu_si256((__m256i *)(v + h + 8u), vinit);
@@ -1550,7 +1730,7 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
             }
             __m256i x0 = _mm256_setzero_si256();
             __m256i x1 = _mm256_setzero_si256();
-            for (int b = 0; b < k; b++) {
+            SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) {
                 uint32_t m16 = (uint32_t)((R[b] >> h) & 0xFFFFu);
                 if (!m16) continue;
                 __m256i vm = _mm256_set1_epi32((int)m16);
@@ -1576,6 +1756,15 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
             _mm256_storeu_si256((__m256i *)(v + h + 8u), x1);
         }
         if (h < e) {
+#if defined(SSCM_VERIFY_DIRECT_PLANES)
+            SSCM_VERIFY_UNROLL for (unsigned i = h; i < e; i++) {
+                uint32_t acc = base_init;
+                SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) acc += ((uint32_t)((R[b] >> i) & 1ULL)) << b;
+                acc += ((uint32_t)((E1 >> i) & 1ULL)) << k;
+                acc += ((uint32_t)((E2 >> i) & 1ULL)) << k;
+                v[i] = acc;
+            }
+#else
             for (unsigned i = h; i < e; i++) v[i] = base_init;
             for (int b = 0; b < k; b++) {
                 uint32_t w = (uint32_t)(R[b] >> h);
@@ -1583,13 +1772,18 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
             }
             if (E1) { uint32_t w = (uint32_t)(E1 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
             if (E2) { uint32_t w = (uint32_t)(E2 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
+#endif
         }
         return;
     }
+#if defined(SSCM_VERIFY_DIRECT_PLANES)
+    sscm_planes_to_u32_direct(R, k, E1, E2, e, base_init, v);
+#else
     for (unsigned i = 0; i < e; i++) v[i] = base_init;
     for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
     if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
     if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+#endif
 #elif SSCM_ARM64_NEON
     if (k >= 1 && e >= 16u) {
         static const uint32_t bsel_arr[16] = {
@@ -1603,7 +1797,7 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
         const uint32x4_t vinit = vdupq_n_u32(base_init);
         const uint32x4_t vinc = vdupq_n_u32(1u << k);
         unsigned h = 0u;
-        for (; h + 16u <= e; h += 16u) {
+        SSCM_VERIFY_UNROLL for (; h + 16u <= e; h += 16u) {
             if (!((r_or >> h) & 0xFFFFu)) {
                 vst1q_u32(v + h, vinit);
                 vst1q_u32(v + h + 4u, vinit);
@@ -1612,7 +1806,7 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
                 continue;
             }
             uint32x4_t x0 = vdupq_n_u32(0u), x1 = vdupq_n_u32(0u), x2 = vdupq_n_u32(0u), x3 = vdupq_n_u32(0u);
-            for (int b = 0; b < k; b++) {
+            SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) {
                 uint32_t m16 = (uint32_t)((R[b] >> h) & 0xFFFFu);
                 if (!m16) continue;
                 uint32x4_t vm = vdupq_n_u32(m16);
@@ -1648,6 +1842,15 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
             vst1q_u32(v + h + 12u, x3);
         }
         if (h < e) {
+#if defined(SSCM_VERIFY_DIRECT_PLANES)
+            SSCM_VERIFY_UNROLL for (unsigned i = h; i < e; i++) {
+                uint32_t acc = base_init;
+                SSCM_VERIFY_UNROLL for (int b = 0; b < k; b++) acc += ((uint32_t)((R[b] >> i) & 1ULL)) << b;
+                acc += ((uint32_t)((E1 >> i) & 1ULL)) << k;
+                acc += ((uint32_t)((E2 >> i) & 1ULL)) << k;
+                v[i] = acc;
+            }
+#else
             for (unsigned i = h; i < e; i++) v[i] = base_init;
             for (int b = 0; b < k; b++) {
                 uint32_t w = (uint32_t)(R[b] >> h);
@@ -1655,22 +1858,110 @@ static inline void sscm_planes_to_u32(const uint64_t *R, int k, uint64_t E1, uin
             }
             if (E1) { uint32_t w = (uint32_t)(E1 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
             if (E2) { uint32_t w = (uint32_t)(E2 >> h); while (w) { v[h + (unsigned)ctz32(w)] += 1u << k; w &= w - 1u; } }
+#endif
         }
         return;
     }
-    for (unsigned i = 0; i < e; i++) v[i] = base_init;
-    for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
-    if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
-    if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+#if defined(SSCM_VERIFY_DIRECT_PLANES)
+    sscm_planes_to_u32_direct(R, k, E1, E2, e, base_init, v);
 #else
     for (unsigned i = 0; i < e; i++) v[i] = base_init;
     for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
     if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
     if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
 #endif
+#else
+#if defined(SSCM_FORCE_SCALAR) && defined(SSCM_VERIFY_DIRECT_PLANES)
+    sscm_planes_to_u32_direct(R, k, E1, E2, e, base_init, v);
+#else
+    for (unsigned i = 0; i < e; i++) v[i] = base_init;
+    for (int b = 0; b < k; b++) { uint64_t w = R[b]; while (w) { v[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
+    if (E1) { uint64_t w = E1; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+    if (E2) { uint64_t w = E2; while (w) { v[ctz64(w)] += 1u << k; w &= w - 1ULL; } }
+#endif
+#endif
 }
 
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+static inline void sscm_read_planes_small_m(
+    const uint8_t *buf, size_t rpos, uint32_t m, int k, uint64_t R[SSCM_MAX_K]
+) {
+    uint64_t emask = sscm_lowmask(m);
+    unsigned uk = (unsigned)k;
+    unsigned k_lo = (uk < 11u) ? uk : 11u;
+    uint64_t raw_lo = (k_lo > 0u) ? sscm_get_bits(buf, rpos, k_lo * m) : 0ULL;
+    for (unsigned b = 0u; b < k_lo; b++) R[b] = (raw_lo >> (b * m)) & emask;
+    if (uk > 11u) {
+        unsigned k_hi = uk - 11u;
+        uint64_t raw_hi = sscm_get_bits(buf, rpos + (size_t)(11u * m), k_hi * m);
+        for (unsigned b = 0u; b < k_hi; b++) R[11u + b] = (raw_hi >> (b * m)) & emask;
+    }
+}
+
+static inline uint64_t sscm_read_planes_and_or_small_m(
+    const uint8_t *buf, size_t rpos, uint32_t m, int k, uint64_t R[SSCM_MAX_K]
+) {
+    sscm_read_planes_small_m(buf, rpos, m, k, R);
+    uint64_t r_or = 0ULL;
+    for (int b = 0; b < k; b++) r_or |= R[b];
+    return r_or;
+}
+
+static inline uint32_t sscm_read_plane_point_small_m(
+    const uint8_t *buf, size_t rpos, uint32_t m, int k, uint32_t i
+) {
+    uint64_t R_pt[SSCM_MAX_K];
+    sscm_read_planes_small_m(buf, rpos, m, k, R_pt);
+    uint32_t r = 0u;
+    for (int b = 0; b < k; b++) r |= (uint32_t)((R_pt[b] >> i) & 1ULL) << b;
+    return r;
+}
+
+static inline uint64_t sscm_read_planes_col_or_small_m(
+    const uint8_t *buf, size_t rpos, uint32_t m, unsigned uk
+) {
+    unsigned k_lo = (uk < 11u) ? uk : 11u;
+    uint64_t raw_lo = (k_lo > 0u) ? sscm_get_bits(buf, rpos, k_lo * m) : 0ULL;
+    uint64_t raw_hi = (uk > 11u) ? sscm_get_bits(buf, rpos + (size_t)(11u * m), (uk - 11u) * m) : 0ULL;
+    uint64_t r_chk = raw_lo | raw_hi;
+    uint64_t emask = sscm_lowmask(m);
+    uint64_t acc = 0ULL;
+    for (unsigned b = 0u; b < 11u; b++) acc |= (r_chk >> (b * m)) & emask;
+    return acc;
+}
+
+static inline void sscm_apply_mov_small_m(
+    const uint8_t *buf, const sscm_vh *H, uint64_t M_ov, unsigned e, uint32_t *ov_cur, uint32_t *v
+) {
+    const unsigned vw = H->val_w;
+    const uint64_t vmb1 = (uint64_t)H->vmax_base + 1ULL;
+    for (unsigned bi = 0u; bi < e; bi++) {
+        if (((M_ov >> bi) & 1ULL) && *ov_cur < H->n_ovf) {
+            uint64_t ex = vw ? sscm_get_bits(buf, H->ovf_vals + (size_t)(*ov_cur) * (size_t)vw, vw) : 0ULL;
+            uint64_t v64 = vmb1 + ex;
+            v[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
+            (*ov_cur)++;
+        }
+    }
+}
+#endif
+
 static inline void sscm_values_from_vh(const uint8_t *buf, const sscm_vh *H, uint32_t m, uint32_t *vals) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    {
+        (void)buf;
+        if (H->all_ones) {
+            for (uint32_t i = 0; i < m; i++) vals[i] = 1u;
+            return;
+        }
+        unsigned sl = 0u;
+        unsigned gr = (unsigned)((H->rpos >> 12) & 7u);
+        unsigned s  = (unsigned)((H->rpos >> 8) & 3u);
+        unsigned ebase = SSCM_VREC_ESLOT(sl, gr, s, 0u);
+        for (uint32_t i = 0; i < m; i++) vals[i] = g_sscm_vrec_vals[ebase + i];
+        return;
+    }
+#else
     if (H->all_ones) {
         for (uint32_t i = 0; i < m; i++) vals[i] = 1u;
         return;
@@ -1684,6 +1975,11 @@ static inline void sscm_values_from_vh(const uint8_t *buf, const sscm_vh *H, uin
     for (uint32_t o = 0; o < m; o += 64u) {
         unsigned e = m - o < 64u ? m - o : 64u;
         uint64_t R[SSCM_MAX_K];
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+        if (m <= 5u && o == 0u) {
+            sscm_read_planes_small_m(buf, rpos, m, k, R);
+        } else
+#endif
         for (int b = 0; b < k; b++) R[b] = sscm_get_bits(buf, rpos + (size_t)b * (size_t)m + o, e);
         uint64_t E1 = (np_u >= 1) ? sscm_get_bits(buf, H->q1pos + o, e) : 0ULL;
         uint64_t E2 = 0ULL;
@@ -1703,6 +1999,9 @@ static inline void sscm_values_from_vh(const uint8_t *buf, const sscm_vh *H, uin
                 uint64_t M_ov = sscm_get_bits(buf, H->pbase + o, e);
                 const unsigned vw = H->val_w;
                 const uint64_t vmb1 = (uint64_t)H->vmax_base + 1ULL;
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+                sscm_apply_mov_small_m(buf, H, M_ov, e, &ov_cur, v);
+#else
                 for (uint64_t w = M_ov; w && ov_cur < H->n_ovf; w &= w - 1ULL) {
                     unsigned bi = (unsigned)ctz64(w);
                     uint64_t ex = vw ? sscm_get_bits(buf, H->ovf_vals + (size_t)ov_cur * (size_t)vw, vw) : 0ULL;
@@ -1710,6 +2009,7 @@ static inline void sscm_values_from_vh(const uint8_t *buf, const sscm_vh *H, uin
                     v[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
                     ov_cur++;
                 }
+#endif
             } else {
                 while (ov_cur < H->n_ovf && next_ov_idx < o + e) {
                     if (next_ov_idx >= o) vals[next_ov_idx] = next_ov_val;
@@ -1719,6 +2019,7 @@ static inline void sscm_values_from_vh(const uint8_t *buf, const sscm_vh *H, uin
             }
         }
     }
+#endif
 }
 
 static inline size_t sscm_values(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t *vals) {
@@ -1728,80 +2029,18 @@ static inline size_t sscm_values(const uint8_t *buf, size_t pos, size_t bit_limi
     return end_pos;
 }
 
-static inline const uint32_t *sscm_values_sub(const uint8_t *buf, size_t vpos, size_t bit_limit, uint32_t m,
-                                              uint32_t j0, uint32_t j1, uint32_t *vals) {
-    if (j0 == 0u && j1 == m) {
-        sscm_values(buf, vpos, bit_limit, m, vals);
-        return vals;
-    }
-    sscm_vh H;
-    sscm_vhdr(buf, vpos, bit_limit, m, &H);
-    if (H.all_ones) {
-        uint32_t n = j1 - j0;
-        for (uint32_t i = 0; i < n; i++) vals[i] = 1u;
-        return vals;
-    }
-    const int vk = H.k, np_u = H.np_u;
-    const size_t rpos = H.rpos;
-    const uint32_t c_idx = j0 >> 6;
-    const uint32_t c0 = c_idx << 6;
-    uint32_t rk = (np_u == 2 && c_idx > 0u && H.qcw > 0u)
-                      ? (uint32_t)sscm_get_bits(buf, H.q2chk + (size_t)(c_idx - 1u) * H.qcw, H.qcw)
-                      : 0u;
-    uint32_t ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
-    if (H.n_ovf) {
-        if (H.ovf_mode == 1u) {
-            ov_cur = (c_idx > 0u && H.ovf_cw > 0u)
-                         ? (uint32_t)sscm_get_bits(buf, H.ovf_chk + (size_t)(c_idx - 1u) * H.ovf_cw, H.ovf_cw)
-                         : 0u;
-        } else {
-            ov_cur = sscm_ovf_lower_bound(buf, &H, c0);
-            if (ov_cur < H.n_ovf) next_ov_idx = sscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val);
-        }
-    }
-    for (uint32_t o = c0; o < j1; o += 64u) {
-        unsigned e = m - o < 64u ? m - o : 64u;
-        uint64_t Rb[SSCM_MAX_K];
-        for (int b = 0; b < vk; b++) Rb[b] = sscm_get_bits(buf, rpos + (size_t)b * (size_t)m + o, e);
-        uint64_t E1 = (np_u >= 1) ? sscm_get_bits(buf, H.q1pos + o, e) : 0ULL;
-        uint64_t E2 = 0ULL;
-        if (np_u == 2 && E1) {
-            unsigned n1 = (unsigned)popcount64(E1);
-            if (rk < H.q1_cnt) {
-                unsigned nr = H.q1_cnt - rk < n1 ? (unsigned)(H.q1_cnt - rk) : n1;
-                uint64_t X2 = sscm_get_bits(buf, H.q2pos + rk, nr);
-                E2 = pdep64(X2, E1);
-            }
-            rk += n1;
-        }
-        uint32_t *v = vals + (o - c0);
-        sscm_planes_to_u32(Rb, vk, E1, E2, e, 1u, v);
-        if (H.n_ovf) {
-            if (H.ovf_mode == 1u) {
-                uint64_t M_ov = sscm_get_bits(buf, H.pbase + o, e);
-                const unsigned vw = H.val_w;
-                const uint64_t vmb1 = (uint64_t)H.vmax_base + 1ULL;
-                for (uint64_t w = M_ov; w && ov_cur < H.n_ovf; w &= w - 1ULL) {
-                    unsigned bi = (unsigned)ctz64(w);
-                    uint64_t ex = vw ? sscm_get_bits(buf, H.ovf_vals + (size_t)ov_cur * (size_t)vw, vw) : 0ULL;
-                    uint64_t v64 = vmb1 + ex;
-                    v[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
-                    ov_cur++;
-                }
-            } else {
-                while (ov_cur < H.n_ovf && next_ov_idx < o + e) {
-                    if (next_ov_idx >= o) v[next_ov_idx - o] = next_ov_val;
-                    ov_cur++;
-                    next_ov_idx = (ov_cur < H.n_ovf) ? sscm_ovf_read(buf, &H, ov_cur, m, &next_ov_val) : ~0u;
-                }
-            }
-        }
-    }
-    return vals + (j0 - c0);
-}
-
 /* Point value decode at rank `i` (`0 <= i < m`) given a pre-parsed `sscm_vh *H` (amortizes `sscm_vhdr` across `nf` hits!). */
 static inline uint32_t sscm_value_at_vh(const uint8_t *buf, const sscm_vh *H, uint32_t m, uint32_t i) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    {
+        (void)buf; (void)m;
+        if (H->all_ones) return 1u;
+        unsigned sl = 0u;
+        unsigned gr = (unsigned)((H->rpos >> 12) & 7u);
+        unsigned s  = (unsigned)((H->rpos >> 8) & 3u);
+        return g_sscm_vrec_vals[SSCM_VREC_ESLOT(sl, gr, s, i)];
+    }
+#else
     if (H->all_ones) return 1u;
     if (H->n_ovf) {
         if (H->ovf_mode == 1u) {
@@ -1830,6 +2069,11 @@ static inline uint32_t sscm_value_at_vh(const uint8_t *buf, const sscm_vh *H, ui
         }
     }
     uint32_t r = 0u;
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+    if (m <= 5u && H->k > 0u) {
+        r = sscm_read_plane_point_small_m(buf, H->rpos, m, (int)H->k, i);
+    } else
+#endif
     for (int b = 0; b < (int)H->k; b++) r |= (uint32_t)sscm_get_bits(buf, H->rpos + (size_t)b * (size_t)m + i, 1u) << b;
     uint32_t q = 0u;
     if (H->np_u == 1u) {
@@ -1849,24 +2093,75 @@ static inline uint32_t sscm_value_at_vh(const uint8_t *buf, const sscm_vh *H, ui
         }
     }
     return 1u + r + (q << H->k);
-}
-
-static inline uint32_t sscm_value_at(const uint8_t *buf, size_t pos, size_t bit_limit, uint32_t m, uint32_t i) {
-    sscm_vh H;
-    sscm_vhdr(buf, pos, bit_limit, m, &H);
-    return sscm_value_at_vh(buf, &H, m, i);
+#endif
 }
 
 /* Decode one 64-element value chunk `[o, o + e)` for `count == 1` algebraic factoring (`matmul` / `rmatmul`):
    returns bitmask `gt1` (`bits in 0..e-1` where `count >= 2`), filling `vv[bi]` ONLY for set bits `bi` of `gt1`.
    Guard #2: uses parallel SIMD `sscm_planes_to_u32` when `H->k >= 5` and fast sparse bit-scan when `H->k < 5`. */
+static inline void sscm_vchunk_gt1_small_k(const uint64_t *Rb, int vk, uint64_t gt1, uint64_t E1, uint64_t E2,
+                                           unsigned e, uint32_t vv[64]) {
+#if SSCM_SIMD_AVX512
+    const __m512i inc = _mm512_set1_epi32(1 << vk);
+    SSCM_VERIFY_UNROLL for (unsigned h = 0; h < e; h += 16u) {
+        if (!((gt1 >> h) & 0xFFFFu)) continue;
+        __m512i x = _mm512_set1_epi32(1);
+        SSCM_VERIFY_UNROLL for (int b = 0; b < vk; b++)
+            x = _mm512_mask_add_epi32(x, (__mmask16)(Rb[b] >> h), x, _mm512_set1_epi32(1 << b));
+        if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
+        if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
+        _mm512_storeu_si512((void *)(vv + h), x);
+    }
+#elif defined(SSCM_VERIFY_DIRECT_PLANES)
+    SSCM_VERIFY_UNROLL for (unsigned i = 0; i < e; i++) {
+        if ((gt1 >> i) & 1ULL) {
+            uint32_t acc = 1u;
+            SSCM_VERIFY_UNROLL for (int b = 0; b < vk; b++) acc += ((uint32_t)((Rb[b] >> i) & 1ULL)) << b;
+            acc += ((uint32_t)((E1 >> i) & 1ULL)) << vk;
+            acc += ((uint32_t)((E2 >> i) & 1ULL)) << vk;
+            vv[i] = acc;
+        }
+    }
+#else
+    (void)e;
+    for (uint64_t w = gt1; w; w &= w - 1ULL) vv[ctz64(w)] = 1u;
+    for (int b = 0; b < vk; b++) { uint64_t w = Rb[b]; while (w) { vv[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
+    if (E1) { uint64_t w = E1; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
+    if (E2) { uint64_t w = E2; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
+#endif
+}
+
 static inline uint64_t sscm_vchunk_gt1(const uint8_t *buf, const sscm_vh *H, uint32_t m, uint32_t o, unsigned e,
                                        uint32_t *rk, uint32_t *ov_cur, uint32_t *next_ov_idx, uint32_t *next_ov_val,
                                        uint32_t vv[64]) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    {
+        (void)buf; (void)m; (void)rk; (void)ov_cur; (void)next_ov_idx; (void)next_ov_val;
+        if (H->all_ones) return 0ULL;
+        unsigned sl = 0u;
+        unsigned gr = (unsigned)((H->rpos >> 12) & 7u);
+        unsigned s  = (unsigned)((H->rpos >> 8) & 3u);
+        unsigned ebase = SSCM_VREC_ESLOT(sl, gr, s, o);
+        uint64_t gt1 = 0ULL;
+        for (unsigned j = 0; j < e; j++) {
+            uint32_t v = g_sscm_vrec_vals[ebase + j];
+            if (v > 1u) {
+                vv[j] = v;
+                gt1 |= (1ULL << j);
+            }
+        }
+        return gt1;
+    }
+#else
     if (H->all_ones) return 0ULL;
     const int vk = H->k, np_u = H->np_u;
     const uint64_t emask = sscm_lowmask(e);
     uint64_t Rb[SSCM_MAX_K], r_or = 0ULL;
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+    if (m <= 5u && o == 0u) {
+        r_or = sscm_read_planes_and_or_small_m(buf, H->rpos, m, vk, Rb);
+    } else
+#endif
     for (int b = 0; b < vk; b++) {
         Rb[b] = sscm_get_bits(buf, H->rpos + (size_t)b * (size_t)m + o, e);
         r_or |= Rb[b];
@@ -1891,23 +2186,7 @@ static inline uint64_t sscm_vchunk_gt1(const uint8_t *buf, const sscm_vh *H, uin
         if (vk >= 5) {
             sscm_planes_to_u32(Rb, vk, E1, E2, e, 1u, vv);
         } else {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-            const __m512i inc = _mm512_set1_epi32(1 << vk);
-            for (unsigned h = 0; h < e; h += 16u) {
-                if (!((gt1 >> h) & 0xFFFFu)) continue;
-                __m512i x = _mm512_set1_epi32(1);
-                for (int b = 0; b < vk; b++)
-                    x = _mm512_mask_add_epi32(x, (__mmask16)(Rb[b] >> h), x, _mm512_set1_epi32(1 << b));
-                if (E1) x = _mm512_mask_add_epi32(x, (__mmask16)(E1 >> h), x, inc);
-                if (E2) x = _mm512_mask_add_epi32(x, (__mmask16)(E2 >> h), x, inc);
-                _mm512_storeu_si512((void *)(vv + h), x);
-            }
-#else
-            for (uint64_t w = gt1; w; w &= w - 1ULL) vv[ctz64(w)] = 1u;
-            for (int b = 0; b < vk; b++) { uint64_t w = Rb[b]; while (w) { vv[ctz64(w)] += 1u << b; w &= w - 1ULL; } }
-            if (E1) { uint64_t w = E1; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
-            if (E2) { uint64_t w = E2; while (w) { vv[ctz64(w)] += 1u << vk; w &= w - 1ULL; } }
-#endif
+            sscm_vchunk_gt1_small_k(Rb, vk, gt1, E1, E2, e, vv);
         }
     }
 
@@ -1915,6 +2194,9 @@ static inline uint64_t sscm_vchunk_gt1(const uint8_t *buf, const sscm_vh *H, uin
         const unsigned vw = H->val_w;
         const uint64_t vmb1 = (uint64_t)H->vmax_base + 1ULL;
         gt1 |= M_ov;
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_DIRECT_PLANES)
+        sscm_apply_mov_small_m(buf, H, M_ov, e, ov_cur, vv);
+#else
         for (uint64_t w = M_ov; w && *ov_cur < H->n_ovf; w &= w - 1ULL) {
             unsigned bi = (unsigned)ctz64(w);
             uint64_t ex = vw ? sscm_get_bits(buf, H->ovf_vals + (size_t)(*ov_cur) * (size_t)vw, vw) : 0ULL;
@@ -1922,6 +2204,7 @@ static inline uint64_t sscm_vchunk_gt1(const uint8_t *buf, const sscm_vh *H, uin
             vv[bi] = (v64 <= 0xFFFFFFFFULL) ? (uint32_t)v64 : 0xFFFFFFFFu;
             (*ov_cur)++;
         }
+#endif
     } else if (has_ov0) {
         while (*ov_cur < H->n_ovf && *next_ov_idx < o + e) {
             if (*next_ov_idx >= o) {
@@ -1934,18 +2217,38 @@ static inline uint64_t sscm_vchunk_gt1(const uint8_t *buf, const sscm_vh *H, uin
         }
     }
     return gt1 & emask;
+#endif
 }
 
-/* Decode positions `ids[0..m)` and optionally `vals[0..m)` for tile `s` of record `R`. */
+/* Decode positions `ids[0..m)` and optionally `vals[0..m)` for tile `s` of grid-row chunk `R`. */
 static inline uint32_t sscm_tile(const uint8_t *buf, sscm_rec *R, int s, uint32_t U, uint32_t *ids, uint32_t *vals,
                                 sscm_scratch *sc, size_t *vpos) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT)
+    {
+        (void)buf; (void)U; (void)sc;
+        if (!((R->tile_mask >> s) & 1ULL)) {
+            if (vpos) *vpos = 0u;
+            return 0u;
+        }
+        unsigned sl = 0u;
+        unsigned gr = (unsigned)((R->tile_pos[s] >> 12) & 7u);
+        unsigned ebase = SSCM_VREC_ESLOT(sl, gr, s, 0u);
+        uint32_t m = R->tile_nnz[s];
+        for (uint32_t j = 0; j < m; j++) ids[j] = g_sscm_vrec_ids[ebase + j];
+        if (vals) {
+            for (uint32_t j = 0; j < m; j++) vals[j] = g_sscm_vrec_vals[ebase + j];
+        }
+        if (vpos) *vpos = R->tile_pos[s];
+        return m;
+    }
+#else
     if (!((R->tile_mask >> s) & 1ULL)) {
         if (vpos) *vpos = 0u;
         return 0u;
     }
-    size_t pos = R->tile_off[s];
+    size_t pos = R->tile_pos[s];
     size_t limit = R->tile_end[s];
-    uint32_t m = R->m[s];
+    uint32_t m = R->tile_nnz[s];
     int tag = R->tag[s];
     if (tag == SSCM_TAG_BITMAP64) {
         size_t bpos = sscm_bitmap_bpos(pos, m, U);
@@ -2014,116 +2317,24 @@ static inline uint32_t sscm_tile(const uint8_t *buf, sscm_rec *R, int s, uint32_
         if (vend != limit) R->corrupt = 1;
     }
     return m;
+#endif
 }
 
-/* ---------------------------------------------------------------- Tile Row (`L.tile_row_shift > 0`) Zone-0 & L1 Bucket Cache */
+/* ---------------------------------------------------------------- Multi-Row Tile Grid (`L.tile_height_shift > 0`) Zone-0 & L1 Bucket Cache */
 
-/* Open physical Tile Row `ps` (`0 <= ps < St->n_tile_rows`) where tile `s` has physical universe
-   `Us = (tile_col_cuts[s + 1] - tile_col_cuts[s]) << L->tile_row_shift`. Leaves `sscm_rec_open_mask` (`B == 1`) 100% untouched. */
+/* Open grid-row chunk `ps` (`0 <= ps < St->grid_rows`) where tile `s` has physical universe
+   `Us = (col_cuts[s + 1] - col_cuts[s]) << L->tile_height_shift`. */
 SSCM_INLINE const uint8_t *sscm_rec_open_tr(const sscm_store *St, int64_t ps, uint64_t want_mask, sscm_rec *R) {
-    uint64_t b0, b1;
-    sscm_rbo_pair(St, ps, &b0, &b1);
-    const uint8_t *buf = St->data + b0;
-    R->corrupt = 0;
-    if (b0 >= b1 || St->L.n_tile_cols <= 0) {
-        R->tile_mask = 0ULL;
-        R->end_bit = 0u;
-        return buf;
-    }
-    const sscm_layout *L = &St->L;
-    const unsigned tr_shift = L->tile_row_shift;
-    const int S = L->n_tile_cols, nd = L->ndense;
-    const size_t rec_bits = (size_t)(b1 - b0) * 8u;
-    if ((size_t)S > rec_bits) {
-        R->tile_mask = 0ULL;
-        R->end_bit = 0u;
-        R->corrupt = 1;
-        return buf;
-    }
-    uint64_t mask = sscm_get_bits(buf, 0, (unsigned)S);
-    if (mask == 0ULL) {
-        R->tile_mask = 0ULL;
-        R->end_bit = 0u;
-        R->corrupt = 1;
-        return buf;
-    }
-    if (!(mask & want_mask)) {
-        R->tile_mask = 0ULL;
-        R->end_bit = 0u;
-        return buf;
-    }
-    R->tile_mask = mask;
-
-    const uint64_t sp_mask = (nd >= 64) ? 0ULL : (mask & ~sscm_lowmask((unsigned)nd));
-    const unsigned n_sp = (unsigned)popcount64(sp_mask);
-    if ((size_t)n_sp > rec_bits - (size_t)S) {
-        R->tile_mask = 0ULL;
-        R->end_bit = 0u;
-        R->corrupt = 1;
-        return buf;
-    }
-    const uint64_t tag_bits = n_sp ? sscm_get_bits(buf, (size_t)S, n_sp) : 0ULL;
-    size_t p = (size_t)S + (size_t)n_sp;
-
-    unsigned j_sp = 0u;
-    for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
-        int s = ctz64(mk);
-        unsigned wm = L->wm[s];
-        unsigned wl = L->wl[s];
-        size_t hdr_bits = (size_t)wm + (size_t)wl;
-        if (hdr_bits > rec_bits - p) {
-            R->tile_mask = 0ULL;
-            R->end_bit = 0u;
-            R->corrupt = 1;
-            return buf;
-        }
-        uint32_t ms, Ls;
-        if (wm + wl <= 56u) {
-            uint64_t ml = sscm_get_bits(buf, p, wm + wl);
-            p += wm + wl;
-            ms = wm ? ((uint32_t)(ml & sscm_lowmask(wm)) + 1u) : 1u;
-            Ls = (uint32_t)((ml >> wm) & sscm_lowmask(wl));
-        } else {
-            ms = wm ? ((uint32_t)sscm_get_bits(buf, p, wm) + 1u) : 1u;
-            p += wm;
-            Ls = (uint32_t)sscm_get_bits(buf, p, wl);
-            p += wl;
-        }
-        uint32_t Us = (uint32_t)(L->tile_col_cuts[s + 1] - L->tile_col_cuts[s]) << tr_shift;
-        if (ms == 0u || ms > Us || ms > St->max_tile_row_nnz) {
-            R->tile_mask = 0ULL;
-            R->end_bit = 0u;
-            R->corrupt = 1;
-            return buf;
-        }
-        R->m[s] = ms;
-        R->tile_off[s] = Ls;
-        if (s >= nd) {
-            unsigned tbit = (unsigned)((tag_bits >> j_sp) & 1ULL);
-            j_sp++;
-            R->tag[s] = (uint8_t)(tbit + (tbit & (unsigned)(2ULL * (uint64_t)ms > (uint64_t)Us)));
-        } else {
-            R->tag[s] = SSCM_TAG_BITMAP64;
-        }
-    }
-
-    size_t cur = p;
-    for (uint64_t mk = mask; mk; mk &= mk - 1ULL) {
-        int s = ctz64(mk);
-        uint32_t Ls = R->tile_off[s];
-        if ((size_t)Ls > rec_bits - cur) {
-            R->tile_mask = 0ULL;
-            R->end_bit = 0u;
-            R->corrupt = 1;
-            return buf;
-        }
-        R->tile_off[s] = (uint32_t)cur;
-        cur += Ls;
-        R->tile_end[s] = (uint32_t)cur;
-    }
-    R->end_bit = (uint32_t)cur;
-    return buf;
+    return sscm_rec_open_impl(St, ps, want_mask, St->L.tile_height_shift, R);
 }
+
+#ifndef SSCM_TR_MAX_B
+#ifdef __CPROVER__
+#define SSCM_TR_MAX_B 8u
+#else
+#define SSCM_TR_MAX_B 64u
+#endif
+#endif
 
 typedef struct {
     int64_t ps;
@@ -2131,17 +2342,21 @@ typedef struct {
     uint8_t has_vals;
     uint8_t corrupt;
     uint8_t mem_err;
-    uint32_t off[65];
+    uint32_t off[SSCM_TR_MAX_B + 1u];
     int32_t *sids;
     uint32_t *vals;
     int32_t *tmp_sid;
     uint32_t *tmp_val;
     uint8_t *tmp_lr;
     uint32_t cap;
+#ifdef __CPROVER__
+    int32_t row_sids[32];
+    uint32_t row_vals[32];
+#endif
 } sscm_tr_cache;
 
 static inline void sscm_tr_cache_init(sscm_tr_cache *C) {
-    memset(C, 0, sizeof(*C));
+    *C = (sscm_tr_cache){0};
     C->ps = -1;
 }
 
@@ -2151,12 +2366,26 @@ static inline void sscm_tr_cache_free(sscm_tr_cache *C) {
     free(C->tmp_sid);
     free(C->tmp_val);
     free(C->tmp_lr);
-    memset(C, 0, sizeof(*C));
+    *C = (sscm_tr_cache){0};
     C->ps = -1;
 }
 
 static inline int sscm_tr_cache_reserve(sscm_tr_cache *C, uint32_t need) {
     if (need <= C->cap) return SSCM_OK;
+#ifdef __CPROVER__
+#ifndef SSCM_CBMC_COVER_PASS
+    __CPROVER_assert(need <= 32u, "cbmc small-store tr_cache need <= 32");
+#endif
+    if (C->cap >= 32u) return SSCM_OK;
+    free(C->sids); free(C->vals); free(C->tmp_sid); free(C->tmp_val); free(C->tmp_lr);
+    C->sids = (int32_t *)malloc(32u * sizeof(int32_t));
+    C->vals = (uint32_t *)malloc(32u * sizeof(uint32_t));
+    C->tmp_sid = (int32_t *)malloc(32u * sizeof(int32_t));
+    C->tmp_val = (uint32_t *)malloc(32u * sizeof(uint32_t));
+    C->tmp_lr = (uint8_t *)malloc(32u * sizeof(uint8_t));
+    C->cap = 32u;
+    return SSCM_OK;
+#else
     size_t nc = (size_t)need + ((size_t)need >> 1) + 256u;
     int32_t *ns = (int32_t *)realloc(C->sids, sizeof(int32_t) * nc);
     uint32_t *nv = (uint32_t *)realloc(C->vals, sizeof(uint32_t) * nc);
@@ -2174,10 +2403,11 @@ static inline int sscm_tr_cache_reserve(sscm_tr_cache *C, uint32_t need) {
     }
     C->cap = (uint32_t)nc;
     return SSCM_OK;
+#endif
 }
 
 /* Retrieve strictly ascending `(sids[0..m), vals[0..m))` for stored row `sr` (`0 <= sr < St->n_rows`)
-   inside a Tile Row store (`St->L.tile_row_shift > 0`). When `share_next != 0`, buckets all `B` rows of `ps`
+   inside a multi-row tile store (`St->L.tile_height_shift > 0`). When `share_next != 0`, buckets all `B` rows of `ps`
    into L1 cache so subsequent rows in `ps` return in 3 instructions; when `share_next == 0`, extracts
    only `lr = sr & (B - 1)` directly using `sscm_value_at_vh` without decoding unused tile value blocks! */
 static inline int sscm_tr_get_row(
@@ -2192,17 +2422,31 @@ static inline int sscm_tr_get_row(
     const uint32_t **out_vals,
     uint32_t *out_m
 ) {
-    const unsigned tr_shift = St->L.tile_row_shift;
+    const unsigned tr_shift = St->L.tile_height_shift;
     const uint32_t B = 1u << tr_shift;
     const uint32_t tr_mask = B - 1u;
+#if defined(__CPROVER__) && !defined(SSCM_CBMC_COVER_PASS)
+    __CPROVER_assert(B <= SSCM_TR_MAX_B, "cbmc tr_get_row B <= SSCM_TR_MAX_B");
+#endif
     const int64_t ps = sr >> tr_shift;
     const uint32_t lr = (uint32_t)sr & tr_mask;
 
     if (C->ps == ps && C->mask == want_mask && (!need_vals || C->has_vals)) {
         uint32_t i0 = C->off[lr], i1 = C->off[lr + 1u];
+#ifdef __CPROVER__
+        uint32_t m_hit = i1 - i0;
+        for (uint32_t q = 0u; q < m_hit; q++) {
+            C->row_sids[q] = C->sids[i0 + q];
+            if (need_vals) C->row_vals[q] = C->vals[i0 + q];
+        }
+        *out_sids = C->row_sids;
+        *out_vals = C->row_vals;
+        *out_m = m_hit;
+#else
         *out_sids = C->sids + i0;
         *out_vals = C->vals + i0;
         *out_m = i1 - i0;
+#endif
         return SSCM_OK;
     }
 
@@ -2220,7 +2464,7 @@ static inline int sscm_tr_get_row(
             return SSCM_OK;
         }
         uint64_t ub64 = 0ULL;
-        for (uint64_t t = mk; t; t &= t - 1ULL) ub64 += R.m[ctz64(t)];
+        for (uint64_t t = mk; t; t &= t - 1ULL) ub64 += R.tile_nnz[ctz64(t)];
         if (ub64 > 0x3FFFFFFFULL) {
             C->corrupt = 1;
             *out_m = 0u;
@@ -2233,8 +2477,8 @@ static inline int sscm_tr_get_row(
         uint32_t m_out = 0u;
         for (; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
-            uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
-            uint32_t U_phys = sscm_tile_cols(St, s) << tr_shift;
+            uint32_t glo = (uint32_t)St->L.col_cuts[s];
+            uint32_t U_phys = sscm_tile_width(St, s) << tr_shift;
             size_t vpos = 0u;
             uint32_t ms = sscm_tile(buf, &R, s, U_phys, sc->ids, NULL, sc, &vpos);
             C->corrupt |= R.corrupt;
@@ -2243,7 +2487,12 @@ static inline int sscm_tr_get_row(
             for (uint32_t j = 0; j < ms; j++) {
                 uint32_t pid = sc->ids[j];
                 if ((pid & tr_mask) == lr) {
+#ifdef SSCM_CANARY_BUG_9
+                    (void)glo;
+                    C->sids[m_out + seg_hits] = (int32_t)(pid >> tr_shift);
+#else
                     C->sids[m_out + seg_hits] = (int32_t)(glo + (pid >> tr_shift));
+#endif
                     sc->aux[seg_hits] = j;
                     seg_hits++;
                 }
@@ -2283,7 +2532,7 @@ static inline int sscm_tr_get_row(
     }
 
     uint64_t ub64 = 0ULL;
-    for (uint64_t t = mk; t; t &= t - 1ULL) ub64 += R.m[ctz64(t)];
+    for (uint64_t t = mk; t; t &= t - 1ULL) ub64 += R.tile_nnz[ctz64(t)];
     if (ub64 > 0x3FFFFFFFULL) {
         C->corrupt = 1;
         memset(C->off, 0, sizeof(uint32_t) * ((size_t)B + 1u));
@@ -2295,12 +2544,12 @@ static inline int sscm_tr_get_row(
         return SSCM_ENOMEM;
     }
 
-    uint32_t cnt[64] = {0};
+    uint32_t cnt[SSCM_TR_MAX_B] = {0};
     uint32_t tot = 0u;
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
-        uint32_t U_phys = sscm_tile_cols(St, s) << tr_shift;
+        uint32_t glo = (uint32_t)St->L.col_cuts[s];
+        uint32_t U_phys = sscm_tile_width(St, s) << tr_shift;
         uint32_t ms = sscm_tile(buf, &R, s, U_phys, sc->ids, need_vals ? sc->vals : NULL, sc, NULL);
         C->corrupt |= R.corrupt;
         if (need_vals) {
@@ -2325,7 +2574,7 @@ static inline int sscm_tr_get_row(
         }
     }
 
-    uint32_t cur[64];
+    uint32_t cur[SSCM_TR_MAX_B] = {0};
     uint32_t acc = 0u;
     for (uint32_t b = 0u; b < B; b++) {
         C->off[b] = acc;
@@ -2351,9 +2600,20 @@ static inline int sscm_tr_get_row(
     C->mask = want_mask;
     C->has_vals = (uint8_t)(need_vals != 0);
     uint32_t i0 = C->off[lr], i1 = C->off[lr + 1u];
+#ifdef __CPROVER__
+    uint32_t m_ret = i1 - i0;
+    for (uint32_t q = 0u; q < m_ret; q++) {
+        C->row_sids[q] = C->sids[i0 + q];
+        if (need_vals) C->row_vals[q] = C->vals[i0 + q];
+    }
+    *out_sids = C->row_sids;
+    *out_vals = C->row_vals;
+    *out_m = m_ret;
+#else
     *out_sids = C->sids + i0;
     *out_vals = C->vals + i0;
     *out_m = i1 - i0;
+#endif
     return SSCM_OK;
 }
 

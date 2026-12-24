@@ -2,13 +2,14 @@
 
 Status: **Finalized `SSCM v1.0` Wire Specification** (`version_major = 1`, `version_minor = 0`).
 
-A Succinct Sparse Count Matrix (`SSCM`) store represents an immutable `N x G` 2D non-negative integer count matrix (`0 <= count <= 2^32 - 1`) partitioned into a 2D grid of **Tiles** across two self-contained little-endian byte streams:
+A Succinct Sparse Count Matrix (`SSCM`) store represents an immutable **Matrix** (`shape = (n_rows, n_cols)`, `N x G`) of non-negative integer counts (`0 <= count <= 2^32 - 1`) partitioned into **Tiles** arranged on a 2D **Tile Grid** of shape **`(grid_rows, grid_cols)`** (`0 <= grid_cols <= 64`; `grid_cols == 0` iff `total_nnz == 0`) across two self-contained little-endian byte streams:
 
-- **Tile Columns (`0 <= s < n_tile_cols <= 64`):** Variable-width stored-column partitions `[tile_col_cuts[s], tile_col_cuts[s + 1])` of width `tile_cols[s] = tile_col_cuts[s + 1] - tile_col_cuts[s]`. The leading `[0, ndense)` Tile Columns use dense `Bitmap-64` encoding; the remaining `[ndense, n_tile_cols)` sparse Tile Columns adaptively select `Bitmap-64`, `Present SEF-64`, or `Absent SEF-64` per Tile.
-- **Tile Rows (`0 <= tr < n_tile_rows`):** Uniform-height blocks of `tile_rows = 1 << tile_row_shift` (`tile_row_shift in 0..6`, so `tile_rows in {1, 2, 4, 8, 16, 32, 64}`) consecutive stored rows `[tr << tile_row_shift, min(N, (tr + 1) << tile_row_shift))`, with `n_tile_rows = 0` when `N == 0` else `((N - 1) >> tile_row_shift) + 1`.
+- **Vertical Grid Splits (`0 <= gc < grid_cols <= 64`):** Active matrix columns are sorted by density/scale and split at **`col_cuts[0 .. grid_cols]`** (`0 == col_cuts[0] < ... < col_cuts[grid_cols] <= n_cols`).
+- **Horizontal Grid Tiers (`0 <= gr < grid_rows`):** Matrix rows are sliced every **`tile_height = 1 << tile_height_shift`** rows (`tile_height_shift in 0..6`, so `tile_height in {1, 2, 4, 8, 16, 32, 64}`) into `grid_rows` horizontal tiers (`0` when `N == 0`, else `((N - 1) >> tile_height_shift) + 1`), covering consecutive stored rows `[gr << tile_height_shift, min(N, (gr + 1) << tile_height_shift))`.
+- **2D Tiles (`Tile(gr, gc)`):** Each **`Tile(gr, gc)`** (`0 <= gr < grid_rows`, `0 <= gc < grid_cols`) has **height `tile_height`** (in rows) and **width `tile_widths[gc] = col_cuts[gc + 1] - col_cuts[gc]`** (in columns), spanning `U_gc = tile_widths[gc] << tile_height_shift` coordinate slots. Each active `Tile(gr, gc)` adaptively selects `Bitmap-64`, `Present SEF-64`, or `Absent SEF-64`.
 
-1. **`data` (`SSCMDAT\x01`)**: 64-byte framed header followed by `n_tile_rows` concatenated, byte-aligned compressed Tile Row records.
-2. **`aux` (`SSCMAUX\x01`)**: 64-byte framed header, 480-byte fixed layout table, and 6 8-byte-aligned unified succinct metadata sections (`LFOR-64` `tile_row_byte_off`, `PFOR-64` `cell_nnz`, `PFOR-64` `cell_excess`, `PFOR-64` `gene_nnz_st`, `Tile-SEF-64` / `RAW_I32` `src_of_stored`, and optional `PFOR-64` `row_order`), directly addressable zero-copy in RAM (`Disk == RAM`, `0 B` unpacked C heap).
+1. **`data` (`SSCMDAT\x01`)**: 64-byte framed header followed by `grid_rows` concatenated, byte-aligned compressed grid-row chunks (`Tile(gr, 0) .. Tile(gr, grid_cols - 1)` at `data[64 + grid_row_byte_off[gr] : 64 + grid_row_byte_off[gr + 1]]`).
+2. **`aux` (`SSCMAUX\x01`)**: 64-byte framed header, 472-byte fixed layout table, and 7 8-byte-aligned metadata sections (`LFOR-64` `grid_row_byte_off`, `PFOR-64` `grid_row_nnz`, `PFOR-64` `grid_row_excess`, `PFOR-64` `col_nnz_st`, `Tile-SEF-64` / `RAW_I32` `src_of_stored`, optional `PFOR-64` `row_order`, and optional UTF-8 JSON `provenance`), directly addressable zero-copy in RAM (`Disk == RAM`, `0 B` unpacked C heap).
 
 All multi-byte integers are unsigned or two's-complement signed **little-endian**. All bitstreams are **LSB-first** within bytes (`bit_pos` resides at byte `bit_pos >> 3`, bit `bit_pos & 7`).
 
@@ -21,72 +22,71 @@ All multi-byte integers are unsigned or two's-complement signed **little-endian*
 | Byte Offset | Type | Field | Description |
 |---|---|---|---|
 | `0..8` | `char[8]` | `magic` | Exact ASCII + version tag `"SSCMDAT\x01"` (`53 53 43 4D 44 41 54 01`). |
-| `8..10` | `uint16` | `version_major` | `1` (readers MUST reject `version_major != 1`). |
-| `10..12` | `uint16` | `version_minor` | `0` (readers MUST accept `>= 0` when `flags` has no unknown bits). |
+| `8..10` | `uint16` | `version_major` | `1` (readers MUST reject `version_major != 1` with `UnsupportedVersionError`). |
+| `10..12` | `uint16` | `version_minor` | `0` (readers MUST reject `version_minor > 0` with `UnsupportedVersionError`). |
 | `12..13` | `uint8` | `endianness` | `1` = little-endian (readers MUST reject `!= 1`). |
-| `13..14` | `uint8` | `n_tile_cols` | Active Tile Columns (`0 <= n_tile_cols <= 64`; `n_tile_cols == 0` iff `total_nnz == 0`). |
-| `14..15` | `uint8` | `ndense` | Dense bitmap Tile Columns `[0, ndense)` (`0 <= ndense <= n_tile_cols`). |
-| `15..16` | `uint8` | `flags` | Bit `0` (`0x01`): `pos_mode`; Bit `6` (`0x40`, `SSCM_FLAG_ROW_TILES`): `1` iff `tile_row_shift > 0` (`tile_rows > 1`). Bits `1..5, 7` MUST be `0`. |
+| `13..14` | `uint8` | `grid_cols` | Active grid columns (`0 <= grid_cols <= 64`; `grid_cols == 0` iff `total_nnz == 0`). |
+| `14..15` | `uint8` | `reserved0` | Reserved (`MUST be 0`). |
+| `15..16` | `uint8` | `flags` | Bit `6` (`0x40`, `SSCM_FLAG_MULTIROW_TILES`): `1` iff `tile_height_shift > 0` (`tile_height > 1`). Bits `0..5, 7` MUST be `0` (`flags & ~0x40 == 0`). |
 | `16..24` | `uint64` | `n_rows` | Logical row count `N` (`0 <= N <= 2^62`). |
 | `24..32` | `uint64` | `n_cols` | Logical column count `G` (`0 <= G <= 2^31 - 1`). |
 | `32..40` | `uint64` | `total_nnz` | Total stored nonzeros across all `N` rows (`0 <= total_nnz <= N * G`). |
-| `40..48` | `uint64` | `payload_bytes` | Exact byte length of record payload (`data[64 : 64 + payload_bytes]`). |
+| `40..48` | `uint64` | `payload_bytes` | Exact byte length of compressed tile-grid payload (`data[64 : 64 + payload_bytes]`). |
 | `48..56` | `uint64` | `payload_xxh64` | `XXH64(data[64 : 64 + payload_bytes], seed=0)`. |
 | `56..64` | `uint64` | `header_xxh64` | `XXH64(data[0 : 56], seed=0)`. |
 
 **In-Memory Tail Padding (`SSCM_PAD = 64`):**
-When loaded into RAM, implementations MUST allocate at least **`64` trailing zero bytes** immediately after `data[64 + payload_bytes]` so branchless 64-bit, 128-bit NEON, 256-bit AVX2, and 512-bit AVX-512 bit-readers never read past heap bounds on the final record.
+When loaded into RAM, implementations MUST allocate at least **`64` trailing zero bytes** immediately after `data[64 + payload_bytes]` so branchless 64-bit, 128-bit NEON, 256-bit AVX2, and 512-bit AVX-512 bit-readers never read past heap bounds on the final grid-row chunk.
 
 ---
 
-### 1.2 `aux` Header (`64` bytes, offsets `0..64`) & Fixed Layout Table (`480` bytes, offsets `64..544`)
+### 1.2 `aux` Header (`64` bytes, offsets `0..64`) & Fixed Layout Table (`472` bytes, offsets `64..536`)
 
 #### `aux` Header (`0..64`)
 
 | Byte Offset | Type | Field | Description |
 |---|---|---|---|
 | `0..8` | `char[8]` | `magic` | Exact tag `"SSCMAUX\x01"` (`53 53 43 4D 41 55 58 01`). |
-| `8..10` | `uint16` | `version_major` | `1`. |
-| `10..12` | `uint16` | `version_minor` | Must equal `data.version_minor`. |
+| `8..10` | `uint16` | `version_major` | `1` (readers MUST reject `version_major != 1` with `UnsupportedVersionError`). |
+| `10..12` | `uint16` | `version_minor` | Must equal `data.version_minor` (`<= 0`). |
 | `12..13` | `uint8` | `endianness` | `1` (little-endian). |
-| `13..14` | `uint8` | `n_tile_cols` | Must equal `data.n_tile_cols`. |
-| `14..15` | `uint8` | `ndense` | Must equal `data.ndense`. |
-| `15..16` | `uint8` | `flags` | Bit `0` (`0x01`): `pos_mode` (must match `data.flags`); Bit `1` (`0x02`): `gene_nnz_exact`; Bit `2` (`0x04`): `has_row_order`; Bit `6` (`0x40`): `row_tiles` (must match `data.flags`); Bits `3..5, 7` MUST be `0` (`flags & ~0x47 == 0`). |
+| `13..14` | `uint8` | `grid_cols` | Must equal `data.grid_cols`. |
+| `14..15` | `uint8` | `reserved0` | Reserved (`MUST be 0`). |
+| `15..16` | `uint8` | `flags` | Bit `1` (`0x02`): `col_nnz_exact`; Bit `2` (`0x04`): `has_row_order`; Bit `6` (`0x40`): `multirow_tiles` (must match `data.flags`); Bits `0, 3..5, 7` MUST be `0` (`flags & ~0x46 == 0`). |
 | `16..24` | `uint64` | `n_rows` | Must equal `data.n_rows` (`N`). |
 | `24..32` | `uint64` | `n_cols` | Must equal `data.n_cols` (`G`). |
 | `32..40` | `uint64` | `total_nnz` | Must equal `data.total_nnz`. |
-| `40..48` | `uint64` | `payload_bytes` | Exact byte length of `aux[64 : 64 + payload_bytes]` (`>= 480`, 8-byte aligned). |
+| `40..48` | `uint64` | `payload_bytes` | Exact byte length of `aux[64 : 64 + payload_bytes]` (`>= 472`, 8-byte aligned). |
 | `48..56` | `uint64` | `payload_xxh64` | `XXH64(aux[64 : 64 + payload_bytes], seed=0)`. |
 | `56..64` | `uint64` | `header_xxh64` | `XXH64(aux[0 : 56], seed=0)`. |
 
 **In-Memory Tail Padding (`SSCM_PAD = 64`):**
 Just like `data`, when `aux` is pinned zero-copy in RAM, implementations MUST ensure `aux` is 8-byte address-aligned and followed by at least **`64` trailing zero bytes** immediately after `aux[64 + payload_bytes]`.
 
-#### Fixed Layout Table (`64..544`, `480` bytes)
+#### Fixed Layout Table (`64..536`, `472` bytes)
 
 | Byte Offset | Type | Field | Description |
 |---|---|---|---|
-| `64..68` | `uint32` | `RG` | Tile-Row group stride (`>= 1`, default `2048`). |
-| `68..72` | `uint32` | `band` | Target dense Tile Column width (`>= 1`, default `256`). |
-| `72..76` | `uint32` | `max_value` | Maximum integer count in store (`0` iff `total_nnz == 0`). |
-| `76..80` | `uint32` | `tile_row_shift` | `log2(tile_rows)` (`0` when `(flags & 0x40) == 0`; `1..6` when `(flags & 0x40) != 0`, requiring `N >= 1`, `total_nnz >= 1`, and `(G << tile_row_shift) <= 2^31 - 1`). |
-| `80..340` | `int32[65]` | `tile_col_cuts` | `0 == tile_col_cuts[0] < tile_col_cuts[1] < ... < tile_col_cuts[n_tile_cols] <= G`; trailing entries `0`. |
-| `340..404` | `uint8[64]` | `wm` | Bit width (`0..32`) of `(m_s - 1)` in active Tile `(tr, s)` header (`0 <= s < n_tile_cols`). |
-| `404..468` | `uint8[64]` | `wl` | Bit width (`1..32`) of payload bit-length `L_s` in active Tile `(tr, s)` header (`0 <= s < n_tile_cols`). |
-| `468..472` | `uint32` | `max_tile_row_nnz` | Exact `max_{0 <= tr < n_tile_rows} cell_nnz[tr]` (`0` iff `total_nnz == 0`), bounding per-worker decode scratch without scanning `cell_nnz` on open. |
-| `472..520` | `uint64[6]` | `sec_len` | 8-byte-aligned byte lengths (`sec_len[i] % 8 == 0`, `0` when empty) of the 6 metadata sections packed consecutively starting at byte `544`. |
-| `520..544` | `uint64[3]` | `reserved2` | Must be `{0, 0, 0}`. |
+| `64..68` | `uint32` | `max_value` | Maximum integer count in store (`0` iff `total_nnz == 0`). |
+| `68..72` | `uint32` | `tile_height_shift` | `log2(tile_height)` (`0` when `(flags & 0x40) == 0`; `1..6` when `(flags & 0x40) != 0`, requiring `N >= 1`, `total_nnz >= 1`, and `(G << tile_height_shift) <= 2^31 - 1`). |
+| `72..332` | `int32[65]` | `col_cuts` | `0 == col_cuts[0] < col_cuts[1] < ... < col_cuts[grid_cols] <= G`; trailing entries `0`. |
+| `332..396` | `uint8[64]` | `wm` | Bit width (`0..32`) of `(m_gc - 1)` in active `Tile(gr, gc)` header (`0 <= gc < grid_cols`). |
+| `396..460` | `uint8[64]` | `wl` | Bit width (`1..32`) of payload bit-length `L_gc` in active `Tile(gr, gc)` header (`0 <= gc < grid_cols`). |
+| `460..464` | `uint32` | `max_grid_row_nnz` | Exact `max_{0 <= gr < grid_rows} grid_row_nnz[gr]` (`0` iff `total_nnz == 0`), bounding per-worker decode scratch without scanning `grid_row_nnz` on open. |
+| `464..520` | `uint64[7]` | `sec_len` | 8-byte-aligned byte lengths (`sec_len[i] % 8 == 0`, `0` when empty) of the 7 metadata sections (`0..6`) packed consecutively starting at byte `536`. |
+| `520..536` | `uint64[2]` | `reserved2` | Must be `{0, 0}`. |
 
-`480 + sum(sec_len[0..5])` MUST equal `aux.payload_bytes`.
+`472 + sum(sec_len[0..6])` MUST equal `aux.payload_bytes`.
 
-#### Metadata Sections (`544 .. 64 + payload_bytes`)
+#### Metadata Sections (`536 .. 64 + payload_bytes`)
 
-1. **Section 0 (`tile_row_byte_off`, `n_tile_rows + 1` `uint64` offsets, `LFOR-64`):** `0` bytes when `n_tile_rows == 0` (yielding `[0]`); otherwise directly addressable `tile_row_byte_off[0..n_tile_rows]` with `tile_row_byte_off[0] == 0`, `tile_row_byte_off[tr] <= tile_row_byte_off[tr + 1]`, and `tile_row_byte_off[n_tile_rows] == data.payload_bytes`.
-2. **Section 1 (`cell_nnz`, `n_tile_rows` elements, `PFOR-64`):** Exact nonzero count of each Tile Row record (`0 <= cell_nnz[tr] <= max_tile_row_nnz <= tile_col_cuts[n_tile_cols] << tile_row_shift`); `sum(cell_nnz) == total_nnz`.
-3. **Section 2 (`cell_excess`, `n_tile_rows` elements, `PFOR-64`):** Per-Tile-Row `cell_total[tr] - cell_nnz[tr]` (`uint64`).
-4. **Section 3 (`gene_nnz_st`, `G` elements, `PFOR-64`):** Per-stored-column nonzero count (`gene_nnz[src_of_stored[g]]`, `0 <= gene_nnz_st[g] <= N`; `gene_nnz_st[tile_col_cuts[n_tile_cols] .. G) == 0`).
-5. **Section 4 (`src_of_stored`, `G` elements, `Tile-SEF-64` / `RAW_I32`):** Bijective permutation of `0 .. G-1` mapping stored column ID -> logical source column ID, strictly ascending inside every active Tile Column `[tile_col_cuts[s], tile_col_cuts[s+1])`.
+1. **Section 0 (`grid_row_byte_off`, `grid_rows + 1` `uint64` offsets, `LFOR-64`):** `0` bytes when `grid_rows == 0` (yielding `[0]`); otherwise directly addressable `grid_row_byte_off[0..grid_rows]` with `grid_row_byte_off[0] == 0`, `grid_row_byte_off[gr] <= grid_row_byte_off[gr + 1]`, and `grid_row_byte_off[grid_rows] == data.payload_bytes`.
+2. **Section 1 (`grid_row_nnz`, `grid_rows` elements, `PFOR-64`):** Exact nonzero count of each horizontal grid row (`0 <= grid_row_nnz[gr] <= max_grid_row_nnz <= col_cuts[grid_cols] << tile_height_shift`); `sum(grid_row_nnz) == total_nnz`.
+3. **Section 2 (`grid_row_excess`, `grid_rows` elements, `PFOR-64`):** Per-grid-row `grid_row_sum[gr] - grid_row_nnz[gr]` (`uint64`).
+4. **Section 3 (`col_nnz_st`, `G` elements, `PFOR-64`):** Per-stored-column nonzero count (`col_nnz[src_of_stored[g]]`, `0 <= col_nnz_st[g] <= N`; `col_nnz_st[col_cuts[grid_cols] .. G) == 0`).
+5. **Section 4 (`src_of_stored`, `G` elements, `Tile-SEF-64` / `RAW_I32`):** Bijective permutation of `0 .. G-1` mapping stored column ID -> logical source column ID, strictly ascending inside each `[col_cuts[gc], col_cuts[gc + 1])`.
 6. **Section 5 (`row_order`, `0` bytes when `has_row_order == 0`, else `N` elements, `PFOR-64`):** Bijective permutation of `0 .. N-1` mapping stored row `r` -> logical source row `row_order[r]`.
+7. **Section 6 (`provenance`, `0` bytes when omitted, else `sec_len[6]` bytes, `sec_len[6] % 8 == 0`, `sec_len[6] <= 65536`):** Optional UTF-8 JSON object zero-padded (`0..7` NUL `0x00` bytes) to an 8-byte boundary (all bytes from the first `0x00` to `sec_len[6]` MUST be `0x00`; ignored by C/CUDA compute kernels).
 
 ---
 
@@ -94,14 +94,14 @@ Just like `data`, when `aux` is pinned zero-copy in RAM, implementations MUST en
 
 Every non-empty metadata section has `sec_len % 8 == 0`, and every section bitstream is padded with zero bits to an 8-byte boundary (`((total_bits + 63) >> 6) * 8` bytes; all padding bits MUST be `0`).
 
-### 2.1 `LFOR-64` Linear Frame-of-Reference (`Section 0`: `tile_row_byte_off[0..Np]`)
+### 2.1 `LFOR-64` Linear Frame-of-Reference (`Section 0`: `grid_row_byte_off[0..grid_rows]`)
 
-- Empty when `Np == 0` (`sec_len == 0`). For `Np >= 1`, `n_blk = (Np + 63) >> 6`:
-  - **Header (`0..16`):** `n_rows` (`uint64`, must equal `Np`), `total_bytes` (`uint64`, must equal `data.payload_bytes`).
-  - **Block Directory (`16 .. 16 + 16 * n_blk`):** For block `blk` (`i0 = 64 * blk`, `cnt = min(64, Np - i0)`):
+- Empty when `grid_rows == 0` (`sec_len == 0`). For `grid_rows >= 1`, `n_blk = (grid_rows + 63) >> 6`:
+  - **Header (`0..16`):** `n_rows` (`uint64`, must equal `grid_rows`), `total_bytes` (`uint64`, must equal `data.payload_bytes`).
+  - **Block Directory (`16 .. 16 + 16 * n_blk`):** For block `blk` (`i0 = 64 * blk`, `cnt = min(64, grid_rows - i0)`):
     - `B_blk` (`uint64`): unsigned 64-bit block base (`uint64` wraparound addition).
     - `meta` (`uint64`): `bit_off = meta & ((1 << 41) - 1)`, `b = (meta >> 41) & 0x7F` (`0..64`), `sc = (meta >> 48) & 0xFFFF` with `step = (sc & 0x7FF) << (sc >> 11)`.
-  - **Bitstream (`16 + 16 * n_blk .. sec_len`):** For each block `blk`, `cnt + 1` consecutive `b`-bit unsigned residuals `d[0..cnt]` at `bit_off`, reconstructing `off[i0 + j] = (B_blk + j * step + d[j]) mod 2^64`. Adjacent blocks overlap at seam `off[i0]` (which MUST match the previous block's `off[i0]`), enabling single-block `O(1)` pair reads `(off[r], off[r + 1])`.
+  - **Bitstream (`16 + 16 * n_blk .. sec_len`):** For each block `blk`, `cnt + 1` consecutive `b`-bit unsigned residuals `d[0..cnt]` at `bit_off`, reconstructing `off[i0 + j] = (B_blk + j * step + d[j]) mod 2^64`. Adjacent blocks overlap at seam `off[i0]` (which MUST match the previous block's `off[i0]`), enabling single-block `O(1)` pair reads `(off[gr], off[gr + 1])`.
 
 ### 2.2 `PFOR-64` Patched Frame-of-Reference (`Sections 1, 2, 3, 5`)
 
@@ -119,31 +119,30 @@ Every non-empty metadata section has `sec_len % 8 == 0`, and every section bitst
 
 - Empty when `G == 0` (`sec_len == 0`). For `G >= 1`, byte `0` selects `mode`:
   - **`mode == 2` (`RAW_I32`):** Bytes `1..16` are `0`, followed by `int32[G]` (`0 <= v < G`), padded with `4` zero bytes when `G` is odd (`sec_len == 16 + (((4 * G) + 7) & ~7)`).
-  - **`mode in {0 (SEF64), 1 (SEF64_DEAD_PACKED)}`:** Let `gnz = tile_col_cuts[n_tile_cols]`.
-    - `mode == 0`: `n_runs = n_tile_cols + (1 if G > gnz else 0)`, `dead_bw = 0` (the dead tail `[gnz, G)`, if non-empty, is also strictly ascending and encoded as run `n_tile_cols`).
-    - `mode == 1`: requires `G > gnz`, `n_runs = n_tile_cols`, `dead_bw = bit_length(G - 1)` (`0` if `G <= 1`).
+  - **`mode in {0 (SEF64), 1 (SEF64_DEAD_PACKED)}`:** Let `gnz = col_cuts[grid_cols]`.
+    - `mode == 0`: `n_runs = grid_cols + (1 if G > gnz else 0)`, `dead_bw = 0` (the dead tail `[gnz, G)`, if non-empty, is also strictly ascending and encoded as run `grid_cols`).
+    - `mode == 1`: requires `G > gnz`, `n_runs = grid_cols`, `dead_bw = bit_length(G - 1)` (`0` if `G <= 1`).
     - Header (`0..16`): `mode` (`uint8`), `n_runs` (`uint8`), `dead_bw` (`uint8`), `5` zero bytes (`3..8`), `total_bits` (`uint64` at `8..16`), followed by `uint64[n_runs + 1]` `run_bit_off` at `16 .. roff_end` (`roff_end = 16 + 8 * (n_runs + 1)`, `run_bit_off[0] == 0`).
     - Bitstream (`roff_end .. sec_len`): `n_runs` concatenated `SEF-64(src_of_stored[rlo:rhi], rhi - rlo, G)` runs (§3.2) at `run_bit_off[r] .. run_bit_off[r + 1]`, followed (when `mode == 1`) by `G - gnz` consecutive `dead_bw`-bit unsigned column IDs for `src_of_stored[gnz .. G)`.
 
 ---
 
-## 3. Tile Row Record Bitstream (`data[64 + tile_row_byte_off[tr] : 64 + tile_row_byte_off[tr+1]]`)
+## 3. Grid-Row Chunk Bitstream (`data[64 + grid_row_byte_off[gr] : 64 + grid_row_byte_off[gr + 1]]`)
 
-Let `b0 = tile_row_byte_off[tr]`, `b1 = tile_row_byte_off[tr+1]`, `rec_bytes = b1 - b0`, and `tile_rows = 1 << tile_row_shift`:
+Each horizontal row `gr` of the tile grid (`Tile(gr, 0) .. Tile(gr, grid_cols - 1)`) is serialized as one byte-aligned compressed chunk at `data[64 + grid_row_byte_off[gr] : 64 + grid_row_byte_off[gr + 1]]`. Let `b0 = grid_row_byte_off[gr]`, `b1 = grid_row_byte_off[gr + 1]`, `chunk_bytes = b1 - b0`, `tile_height = 1 << tile_height_shift`, and `tile_widths[gc] = col_cuts[gc + 1] - col_cuts[gc]`:
 
-- **Empty Tile Row (`tile_row_nnz[tr] == 0`):** `rec_bytes == 0` (`0` bits).
-- **Non-Empty Tile Row (`tile_row_nnz[tr] >= 1`):** `rec_bytes >= 1`, starting at bit `0` of `rec = data + 64 + b0`:
-  1. **Zone 0 — Tile Mask, Packed 1-Bit Sparse Tags, & Active Tile Directory:**
-     - **`tile_mask` (`n_tile_cols` bits):** Bit `s` (`0 <= s < n_tile_cols`) is `1` iff Tile `(tr, s)` has `m_s >= 1` nonzeros (`tile_mask != 0`).
-     - **`tag_bits` (`n_sp` bits, where `n_sp = popcount(tile_mask & ~((1 << ndense) - 1)) <= 64`):** A single contiguous `n_sp`-bit word (`0` bits when `n_sp == 0`). Bit `j` (`0 <= j < n_sp`) corresponds to the `j`-th active sparse Tile Column `s >= ndense` in ascending order:
+- **Empty Grid Row (`grid_row_nnz[gr] == 0`):** `chunk_bytes == 0` (`0` bits).
+- **Non-Empty Grid Row (`grid_row_nnz[gr] >= 1`):** `chunk_bytes >= 1`, starting at bit `0` of `chunk = data + 64 + b0`:
+  1. **Zone 0 — Tile Mask, Packed 1-Bit Position Tags, & Active Tile Directory:**
+     - **`tile_mask` (`grid_cols` bits):** Bit `gc` (`0 <= gc < grid_cols`) is `1` iff `Tile(gr, gc)` has `m_gc >= 1` nonzeros (`tile_mask != 0`).
+     - **`tag_bits` (`n_active` bits, where `n_active = popcount(tile_mask) <= 64`):** A single contiguous `n_active`-bit word. Bit `j` (`0 <= j < n_active`) corresponds to the `j`-th active grid column `gc` in ascending order:
        - `tbit == 0`: **`Bitmap-64`** (`SSCM_TAG_BITMAP64 = 0`).
-       - `tbit == 1`: **`Minority-SEF-64`**, whose polarity is implied by `(m_s, U_s)` with `0` extra bits:
-         - `2 * m_s <= U_s`: **`Present SEF-64`** (`SSCM_TAG_SEF64 = 1`).
-         - `2 * m_s > U_s`: **`Absent SEF-64`** (`SSCM_TAG_ABSEF64 = 2`).
-       - Dense Tile Columns (`s < ndense`) store `0` tag bits and always use **`Bitmap-64`** (`0`).
-     - **Active Tile `(m_s, L_s)` Entries** (for each set bit `s` of `tile_mask` in ascending order, where `U_s = (tile_col_cuts[s+1] - tile_col_cuts[s]) << tile_row_shift`):
-       - `(m_s - 1)` in `wm[s]` bits (`m_s = 1` when `wm[s] == 0`). Readers MUST verify `1 <= m_s <= U_s` and `m_s <= max_tile_row_nnz`.
-       - `L_s` in `wl[s]` bits: exact bit length of Tile `(tr, s)`'s payload in Zone 1.
+       - `tbit == 1`: **`Minority-SEF-64`**, whose polarity is implied by `(m_gc, U_gc)` with `0` extra bits:
+         - `2 * m_gc <= U_gc`: **`Present SEF-64`** (`SSCM_TAG_SEF64 = 1`).
+         - `2 * m_gc > U_gc`: **`Absent SEF-64`** (`SSCM_TAG_ABSEF64 = 2`).
+     - **Active Tile `(m_gc, L_gc)` Entries** (for each set bit `gc` of `tile_mask` in ascending order, where `U_gc = tile_widths[gc] << tile_height_shift`):
+       - `(m_gc - 1)` in `wm[gc]` bits (`m_gc = 1` when `wm[gc] == 0`). Readers MUST verify `1 <= m_gc <= U_gc` and `m_gc <= max_grid_row_nnz`.
+       - `L_gc` in `wl[gc]` bits: exact bit length of `Tile(gr, gc)`'s payload in Zone 1.
 
   2. **Strict Elias-Fano Primitive (`SEF-64(seq, k, U)` for strictly ascending `0 <= seq[0] < ... < seq[k-1] < U`):**
      - If `k == 0` or `k == U`: **`0` bits** (`seq[i] = i` when `k == U`).
@@ -156,19 +155,19 @@ Let `b0 = tile_row_byte_off[tr]`, `b1 = tile_row_byte_off[tr+1]`, `rec_bytes = b
          - `ncp` consecutive `pcw`-bit checkpoints storing `y[64 * (c + 1)] >> l` (`0 <= c < ncp`).
          - `(k + max_hq)`-bit unary high bit-array with `1` bits at `(y[i] >> l) + i` for `i = 0 .. k - 1` (`0`s elsewhere).
 
-  3. **Zone 1 — Active Tile Payloads** (for each set bit `s` of `tile_mask` in ascending order, `L_s` bits total; let `m = m_s`, `U = U_s`, `ncp = (m - 1) >> 6`):
+  3. **Zone 1 — Active Tile Payloads** (for each set bit `gc` of `tile_mask` in ascending order, `L_gc` bits total; let `m = m_gc`, `U = U_gc`, `ncp = (m - 1) >> 6`):
      - **Column-Major Intra-Tile Coordinates (`0 <= ids[0] < ... < ids[m-1] < U`):**
-       - Each local coordinate `ids[i] in [0, U)` encodes stored column `st_col = tile_col_cuts[s] + (ids[i] >> tile_row_shift)` and intra-tile row offset `r_sub = ids[i] & (tile_rows - 1)`, mapping to stored row `(tr << tile_row_shift) + r_sub`. On the final Tile Row `tr = n_tile_rows - 1`, readers MUST reject any `r_sub >= N - (tr << tile_row_shift)`.
+       - Each local coordinate `ids[i] in [0, U)` encodes stored column `st_col = col_cuts[gc] + (ids[i] >> tile_height_shift)` and row offset within the tile `r_sub = ids[i] & (tile_height - 1)`, mapping to stored row `(gr << tile_height_shift) + r_sub`. On the final horizontal grid tier `gr = grid_rows - 1`, readers MUST reject any `r_sub >= N - (gr << tile_height_shift)`.
        - **`Bitmap-64`** (`tag == 0`):
          - If `m > 64 && U > 1024`: `ncp` checkpoints of `bit_length(U - 1)` bits storing `ids[64 * (c + 1)]`.
          - `U`-bit presence bitmap (`bit g == 1` iff `g` is present; `popcount == m`).
-       - **`Present SEF-64`** (`tag == 1`, `s >= ndense && 2 * m <= U`):
+       - **`Present SEF-64`** (`tag == 1`, `2 * m <= U`):
          - `SEF-64(ids, m, U)`.
-       - **`Absent SEF-64`** (`tag == 2`, `s >= ndense && 2 * m > U`):
+       - **`Absent SEF-64`** (`tag == 2`, `2 * m > U`):
          - If `m == U`: **`0` bits** (`ids[i] = i`).
          - If `m < U` (`z = U - m`):
            - If `m > 64`: `ncp` present-coordinate checkpoints of `bit_length(U - 1)` bits storing `ids[64 * (c + 1)]`.
-           - `SEF-64(abs_ids, z, U)` over the `z` strictly ascending absent local IDs `[0, U) \ ids` (encoder selects `Absent SEF-64` iff `ab_bits * 5 <= bm_bits * 4`).
+           - `SEF-64(abs_ids, z, U)` over the `z` strictly ascending absent local IDs `[0, U) \ ids` (preset-configurable encoder crossover `ab_bits * 100 <= bm_bits * absef_guard_pct`; `"balanced"` default `absef_guard_pct = 80`, `"compact"` `100`, `"fast"` `50`).
      - **Value Block (`1 <= vals[0..m-1] <= max_value`):**
        - Bit `0` == `1`: **All-ones fast path** (`vals[0..m-1] = 1`, `1` bit total).
        - Bit `0` == `0`: **7-bit base header `vhdr`** (`k_hdr = (vhdr >> 1) & 7`, `np_u = (vhdr >> 4) & 3`, `has_ovf = (vhdr >> 6) & 1`):
@@ -187,7 +186,7 @@ Let `b0 = tile_row_byte_off[tr]`, `b1 = tile_row_byte_off[tr+1]`, `rec_bytes = b
              - `ovf_mask` (`m` bits, `popcount(ovf_mask) == n_ovf`).
              - If `m > 64`: `ncp` checkpoints of `bit_length(n_ovf)` bits storing cumulative `popcount(ovf_mask[0 : 64 * (c + 1)])`.
              - `n_ovf` consecutive `val_w`-bit unsigned `ov_ext` values (`0` bits when `val_w == 0`), setting `vals[i] = vmax_base + 1 + ov_ext[rank]` (`< 2^32`) at each set bit `i` of `ovf_mask`.
-  4. **Record Padding:** `(8 - (end_bit & 7)) & 7` zero bits; `((end_bit + 7) >> 3)` MUST equal `rec_bytes`, `sum_s m_s` MUST equal `tile_row_nnz[tr]`, and `sum_{s, j} vals_{s, j}` MUST equal `tile_row_total[tr]`.
+  4. **Chunk Padding:** `(8 - (end_bit & 7)) & 7` zero bits; `((end_bit + 7) >> 3)` MUST equal `chunk_bytes`, `sum_gc m_gc` MUST equal `grid_row_nnz[gr]`, and `sum_{gc, j} vals_{gc, j}` MUST equal `grid_row_sum[gr]`.
 
 ---
 
@@ -205,7 +204,7 @@ Inside an HDF5 group (`.h5ad`) or Zarr v2/v3 group (`.zarr`):
   - `transposed`: `bool` (`false` for canonical row-oriented `N x G`; `true` for a zero-copy `.T` view of logical shape `G x N` backed by an `N x G` `Store`)
 - Shared-`Store` deduplication across sibling groups (e.g., `adata.X` and `adata.layers["counts"]` sharing one immutable `Store`):
   - **HDF5 (`.h5ad`):** Sibling groups hard-link the `data` and `aux` datasets (`grp["data"] = f[prev_data_path]`, `grp["aux"] = f[prev_aux_path]`), storing `1x` bytes on disk and resolving back to `1x` shared `Store` in RAM via `(file_id, dataset_offset)`.
-  - **Zarr (`.zarr`):** Every group records `sscm_store_uid` (`32`-character hex UUID). The primary group stores `data` and `aux`; sibling groups referencing the same `Store` omit `data` and `aux` and set `sscm_store_ref` to the container-relative path of the primary group (e.g., `"X"` or `"layers/counts"`), resolving to `1x` shared `Store` in RAM via `(store_id, sscm_store_uid)`.
+  - **Zarr (`.zarr`):** Every group carries `sscm_store_uid` (`32`-character hex UUID). The primary group stores `data` and `aux`; sibling groups referencing the same `Store` omit `data` and `aux` and set `sscm_store_ref` to the container-relative path of the primary group (e.g., `"X"` or `"layers/counts"`), resolving to `1x` shared `Store` in RAM via `(store_id, sscm_store_uid)`.
 
 ### 4.2 Core Stream Datasets (`data` and `aux`)
 

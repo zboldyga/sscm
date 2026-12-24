@@ -5,6 +5,7 @@ Slabbed Spatial Moran's I, and Scverse/Squidpy Ecosystem Dispatch.
 from __future__ import annotations
 
 import gc
+import os
 import subprocess
 import sys
 import types
@@ -18,15 +19,27 @@ import scipy.sparse as sp
 from scipy.stats import norm
 
 import sscm
+try:
+    import sscm_methods
+except ImportError:
+    sscm_methods = None  # type: ignore[assignment]
+try:
+    import sscm_scverse
+except ImportError:
+    sscm_scverse = None  # type: ignore[assignment]
 from sscm._lib import M
-from sscm._transforms import CompositeOffset, DictVec, GroupOffset, LowRankOffset
+from sscm._transforms import CompositeOffset, DictVec, GroupOffset, LowRankOffset, TransformPipeline
+try:
+    from sscm_scverse import _bridge as _scv_bridge
+except ImportError:
+    _scv_bridge = None  # type: ignore[assignment]
 
 
 def _make_counts_and_norm(
     n_rows: int = 700,
     n_cols: int = 160,
     *,
-    tile_rows: int = 1,
+    tile_height: int = 1,
     seed: int = 42,
     dtype: np.dtype | type = np.float32,
 ) -> tuple[sp.csr_matrix, sscm.SSCMMatrix, sscm.SSCMMatrix]:
@@ -37,7 +50,7 @@ def _make_counts_and_norm(
     counts[7, :] = 0  # explicit empty row
     counts[:, 13] = 0  # explicit empty/constant col
     csr = sp.csr_matrix(counts)
-    st = sscm.encode_csr(csr, band=48, RG=64, tile_rows=tile_rows, validate=True)
+    st = sscm.Store.from_csr(csr, cut_step=48, tile_height=tile_height, validate=True)
     x_raw = sscm.SSCMMatrix(st, dtype=dtype)
 
     # Row scale with <= 64 unique values so len >= 512 triggers DictVec (`SSCMSV01`)
@@ -61,13 +74,13 @@ def _make_spatial_graph(n_obs: int, k: int = 6, *, seed: int = 19) -> sp.csr_mat
 
 
 # ---------------------------------------------------------------------------
-# Deliverable 1: Unified Two-Rule Slicing & Explicit Compaction Policy
+# 1. Unified Two-Rule Slicing & Explicit Compaction Policy
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_zero_copy_dictvec_slicing_never_reencodes(monkeypatch: pytest.MonkeyPatch, tile_rows: int) -> None:
-    _, _, x_norm = _make_counts_and_norm(720, 140, tile_rows=tile_rows, dtype=np.float64)
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_zero_copy_dictvec_slicing_never_reencodes(monkeypatch: pytest.MonkeyPatch, tile_height: int) -> None:
+    _, _, x_norm = _make_counts_and_norm(720, 140, tile_height=tile_height, dtype=np.float64)
     # Also attach a DictVec `r_post`
     rpost_vals = np.tile(np.array([0.5, 1.25, 2.0, 0.75], dtype=np.float64), 180)
     x_full = x_norm * rpost_vals[:, None]
@@ -142,12 +155,12 @@ def test_zero_copy_dictvec_slicing_never_reencodes(monkeypatch: pytest.MonkeyPat
     assert s_empty.toarray().shape == (0, len(fancy_c))
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_sliced_dictvec_plus_subsequent_fresh_dictvec_and_gpu_emu(tile_rows: int) -> None:
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_sliced_dictvec_plus_subsequent_fresh_dictvec_and_gpu_emu(tile_height: int) -> None:
     """Verify mixed `sv_rows != NULL` (from parent slice) + `sv_rows == NULL` (fresh transform on subset)
-    on both CPU C11 (`LUT16` and `INLINE`) and GPU emulator (`DeviceSSCMMatrix`).
+    on both CPU C11 (`EVAL_LUT` and `INLINE`) and GPU emulator (`DeviceSSCMMatrix`).
     """
-    _, _, x_norm = _make_counts_and_norm(1200, 128, tile_rows=tile_rows, dtype=np.float64)
+    _, _, x_norm = _make_counts_and_norm(1200, 128, tile_height=tile_height, dtype=np.float64)
     rng = np.random.default_rng(101)
     rows = rng.integers(0, 1200, size=600, dtype=np.int64)
     cols = rng.choice(128, size=96, replace=False)
@@ -171,16 +184,16 @@ def test_sliced_dictvec_plus_subsequent_fresh_dictvec_and_gpu_emu(tile_rows: int
     u = rng.standard_normal((600, 4))
     np.testing.assert_allclose(sub_mixed.T @ u, oracle.T @ u, rtol=1e-11, atol=1e-11)
 
-    if tile_rows == 1:
+    if tile_height == 1:
         # Also verify GPU emulator (`kernels.cu` + `_upload_gpu_pipe`) handles mixed view + non-view DictVecs!
-        dev = sub_mixed.to_device("emu")
+        dev = sub_mixed.to("emu")
         np.testing.assert_allclose(dev.toarray(), oracle, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(dev.tocsr().toarray(), oracle, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(dev @ v, oracle @ v, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(dev.sum(axis=0), oracle.sum(axis=0), rtol=1e-11, atol=1e-11)
 
         # Contiguous slice on `x_norm` uploaded to GPU emulator (`row_off != 0, row_idx == NULL`)
-        sub_contig = (x_norm[100:700] * 1.75).to_device("emu")
+        sub_contig = (x_norm[100:700] * 1.75).to("emu")
         np.testing.assert_allclose(sub_contig.toarray(), x_norm.toarray()[100:700] * 1.75, rtol=1e-12, atol=1e-12)
 
 
@@ -212,32 +225,33 @@ def test_dictvec_compaction_o_m_on_large_dictionary() -> None:
         assert len(comp.dict_vals) == 4  # only the 4 active entries retained!
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 def test_compaction_releases_all_parent_references_and_preserves_sumsq(
-    tmp_path: Path, tile_rows: int
+    tmp_path: Path, tile_height: int
 ) -> None:
     ad = pytest.importorskip("anndata")
-    sscm.scverse.register_all()
+    if sscm_scverse is not None:
+        sscm_scverse.enable()
 
-    csr, x_raw, x_norm = _make_counts_and_norm(800, 120, tile_rows=tile_rows, dtype=np.float64)
+    csr, x_raw, x_norm = _make_counts_and_norm(800, 120, tile_height=tile_height, dtype=np.float64)
 
     # Verify `M.scan_store_subset` `out_gsumsq_st` exactness on both full & subsetted stores
     st = x_raw.store
     r_sub = np.array([0, 7, 15, 16, 17, 200, 511, 512, 799], dtype=np.int64)
     c_keep = np.zeros(st.n_cols, dtype=np.uint8)
     c_keep[::2] = 1
-    gnnz = np.zeros(st.n_cols, dtype=np.uint64)
-    gsum = np.zeros(st.n_cols, dtype=np.uint64)
-    gssq = np.zeros(st.n_cols, dtype=np.float64)
-    M.scan_store_subset(st.core, r_sub, len(r_sub), c_keep, (1 << st.n_tile_cols) - 1, 4, gnnz, gsum, gssq)
+    cnnz = np.zeros(st.n_cols, dtype=np.uint64)
+    csum = np.zeros(st.n_cols, dtype=np.uint64)
+    cssq = np.zeros(st.n_cols, dtype=np.float64)
+    M.scan_store_subset(st.core, r_sub, len(r_sub), c_keep, (1 << st.grid_cols) - 1, 4, cnnz, csum, cssq)
     dense_sub = csr.toarray()[r_sub].astype(np.float64)
     expected_ssq_src = (dense_sub * dense_sub).sum(axis=0)
     for sid in range(st.n_cols):
         src_col = int(st.src_of_stored[sid])
         if c_keep[sid]:
-            assert gssq[sid] == pytest.approx(expected_ssq_src[src_col])
+            assert cssq[sid] == pytest.approx(expected_ssq_src[src_col])
         else:
-            assert gssq[sid] == 0.0
+            assert cssq[sid] == 0.0
 
     # Build a rich pipeline with Store + DictVec + GroupOffset (20 groups, subset uses only 2!) + LowRankOffset
     gid = np.repeat(np.arange(20, dtype=np.int32), 40)
@@ -245,7 +259,7 @@ def test_compaction_releases_all_parent_references_and_preserves_sumsq(
     grp_scale = np.tile(np.array([1.0, 2.0, 0.5, 1.5], dtype=np.float64), 200)  # DictVec on GroupOffset!
     goff = GroupOffset(gid, grp_table, grp_scale)
     loff = LowRankOffset(np.ones((800, 2), dtype=np.float64), np.full((120, 2), 0.25, dtype=np.float64))
-    pipe_rich = sscm.TransformPipeline(
+    pipe_rich = TransformPipeline(
         x_norm.pipeline.ops,
         x_norm.pipeline.r_post,
         np.linspace(0.5, 1.5, 120, dtype=np.float64),
@@ -313,16 +327,16 @@ def test_compaction_releases_all_parent_references_and_preserves_sumsq(
 
 
 # ---------------------------------------------------------------------------
-# Deliverable 2: Native C11 Sparse x Sparse & Slabbed Spatial Moran's I
+# 2. Native C11 Sparse x Sparse & Slabbed Spatial Moran's I
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
 def test_spgemm_right_and_left_all_modes(
-    monkeypatch: pytest.MonkeyPatch, tile_rows: int, dt: type
+    monkeypatch: pytest.MonkeyPatch, tile_height: int, dt: type
 ) -> None:
-    _, x_raw, x_norm = _make_counts_and_norm(520, 144, tile_rows=tile_rows, dtype=dt)
+    _, x_raw, x_norm = _make_counts_and_norm(520, 144, tile_height=tile_height, dtype=dt)
     rng = np.random.default_rng(314)
 
     # Build sparse right multiplier `M_roll [144, 60]` with ~70% empty rows so `m_want_mask` skips empty tiles!
@@ -336,7 +350,7 @@ def test_spgemm_right_and_left_all_modes(
     # Build sparse left multiplier `W_sp [90, 520]`
     w_sp = sp.random(90, 520, density=0.04, format="csr", random_state=271, dtype=dt)
 
-    # Construct 4 pipeline variants: RAW, LUT16 (sliced DictVec), INLINE (c_post + sqrt), and _multi (vstack)
+    # Construct 4 pipeline variants: RAW, EVAL_LUT (sliced DictVec), INLINE (c_post + sqrt), and _multi (vstack)
     c_post = np.linspace(0.5, 1.75, 144, dtype=np.float64)
     x_inline = (np.sqrt(x_norm) * c_post[None, :]).astype(dt)
     x_sliced = x_norm[15:485, ::-1].astype(dt)
@@ -363,7 +377,7 @@ def test_spgemm_right_and_left_all_modes(
         assert y_csr.has_sorted_indices
         ref_y = (oracle_csr @ m_csr).toarray()
         np.testing.assert_allclose(y_csr.toarray(), ref_y, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(sscm.spgemm(mat, m_csr).toarray(), ref_y, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(sscm.linalg.spgemm(mat, m_csr).toarray(), ref_y, rtol=rtol, atol=atol)
         np.testing.assert_allclose(mat.matmul_sparse(m_csr, dense=False).toarray(), ref_y, rtol=rtol, atol=atol)
 
         # Existing `@` contract: `X @ m_csr` returns 2D dense `np.ndarray`
@@ -378,7 +392,7 @@ def test_spgemm_right_and_left_all_modes(
         assert z_csr.has_sorted_indices
         ref_z = (w_sp @ oracle_csr).toarray()
         np.testing.assert_allclose(z_csr.toarray(), ref_z, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(sscm.spgemm(w_sp, mat).toarray(), ref_z, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(sscm.linalg.spgemm(w_sp, mat).toarray(), ref_z, rtol=rtol, atol=atol)
 
         for w_variant in (w_sp, w_sp.tocsc(), w_sp.tocoo(), sp.csr_array(w_sp)):
             z_op = w_variant @ mat
@@ -418,7 +432,7 @@ def test_spgemm_right_and_left_all_modes(
 
 
 def test_sparse_matmul_with_offsets_never_densifies_rhs(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, x_raw, x_norm = _make_counts_and_norm(540, 80, tile_rows=1, dtype=np.float64)
+    _, x_raw, x_norm = _make_counts_and_norm(540, 80, tile_height=1, dtype=np.float64)
     rng = np.random.default_rng(55)
     x_centered = x_norm - x_norm.mean(axis=0)  # LowRankOffset
     gid = (np.arange(540) % 5).astype(np.int32)
@@ -426,7 +440,7 @@ def test_sparse_matmul_with_offsets_never_densifies_rhs(monkeypatch: pytest.Monk
     goff = GroupOffset(gid, rng.standard_normal((5, 80)) * 0.2, np.linspace(0.5, 1.5, 540))
     x_comp = sscm.SSCMMatrix._from_parts(
         x_raw.store,
-        sscm.TransformPipeline(
+        TransformPipeline(
             x_norm.pipeline.ops,
             x_norm.pipeline.r_post,
             None,
@@ -452,11 +466,13 @@ def test_sparse_matmul_with_offsets_never_densifies_rhs(monkeypatch: pytest.Monk
     np.testing.assert_allclose(m_sp.T @ x_comp.T, m_sp.toarray().T @ oracle.T, rtol=1e-11, atol=1e-11)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
-def test_morans_i_exactness_across_pipelines_and_decode_limit(tile_rows: int, dt: type) -> None:
+def test_morans_i_exactness_across_pipelines_and_decode_limit(tile_height: int, dt: type) -> None:
+    if sscm_methods is None:
+        pytest.skip("sscm_methods not installed")
     sc = pytest.importorskip("scanpy")
-    _, x_raw, x_norm = _make_counts_and_norm(540, 96, tile_rows=tile_rows, dtype=dt)
+    _, x_raw, x_norm = _make_counts_and_norm(540, 96, tile_height=tile_height, dtype=dt)
     w = _make_spatial_graph(540, k=7, seed=88)
 
     # Include constant nonzero column via LowRankOffset as well
@@ -472,45 +488,48 @@ def test_morans_i_exactness_across_pipelines_and_decode_limit(tile_rows: int, dt
         with pytest.warns(UserWarning, match="constant"):
             ref_i = sc.metrics.morans_i(graph, dense_f64.T)
 
-        # Force tiny decode_limit (`16 KiB` -> `b_max` = 3..7 cols per slab!) to exercise Tile-Column sub-slabbing
+        # Force tiny decode_limit (`16 KiB` -> `b_max` = 3..7 cols per slab!) to exercise grid-column sub-slabbing
         with sscm.decode_limit(16 * 1024):
-            got_i = sscm.linalg.morans_i(mat, graph, slab_cols=32)
+            got_i = sscm_methods.morans_i(mat, graph, slab_cols=32)
         assert got_i.dtype == np.dtype("float64")
         assert np.array_equal(np.isnan(got_i), np.isnan(ref_i))
         valid = ~np.isnan(ref_i)
         np.testing.assert_allclose(got_i[valid], ref_i[valid], rtol=rtol, atol=atol)
 
-    # Also test `row_normalize=True` and `X.morans_i(W)` convenience method
+    # Also test `row_normalize=True`
     w_rn = w.copy().astype(np.float64)
     rs = np.asarray(w_rn.sum(axis=1)).ravel()
     w_rn = sp.diags(np.where(rs > 0, 1.0 / rs, 0.0)) @ w_rn
     with pytest.warns(UserWarning, match="constant"):
         ref_rn = sc.metrics.morans_i(w_rn.tocsr(), x_norm.toarray().astype(np.float64).T)
-    got_rn = x_norm.morans_i(w, row_normalize=True, slab_cols=16)
+    got_rn = sscm_methods.morans_i(x_norm, w, row_normalize=True, slab_cols=16)
     valid_rn = ~np.isnan(ref_rn)
     np.testing.assert_allclose(got_rn[valid_rn], ref_rn[valid_rn], rtol=rtol, atol=atol)
 
     # Spatial lag helper (`W @ X`)
-    lag_csr = sscm.spatial_lag(x_raw, w, row_normalize=True, dense=False)
+    lag_csr = sscm_methods.spatial_lag(x_raw, w, row_normalize=True, dense=False)
     assert isinstance(lag_csr, sp.csr_matrix)
     np.testing.assert_allclose(lag_csr.toarray(), w_rn @ x_raw.toarray(), rtol=1e-5, atol=1e-5)
 
     # Excessively tiny decode_limit (< 1 column) raises SSCMMemoryError
     with sscm.decode_limit(64), pytest.raises(sscm.SSCMMemoryError):
-        sscm.linalg.morans_i(x_raw, w)
+        sscm_methods.morans_i(x_raw, w)
 
 
 # ---------------------------------------------------------------------------
-# Deliverable 3: Scverse (`scanpy.metrics.morans_i`, `aggregate`, Squidpy, Upstream `.venv`)
+# 3. Scverse (`scanpy.metrics.morans_i`, `aggregate`, Squidpy, Upstream `.venv`)
 # ---------------------------------------------------------------------------
 
 
 def test_scanpy_morans_i_and_aggregate_and_mock_squidpy(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sscm_methods is None or sscm_scverse is None or _scv_bridge is None:
+        pytest.skip("sscm_methods/sscm_scverse not installed")
     ad = pytest.importorskip("anndata")
     sc = pytest.importorskip("scanpy")
-    sscm.scverse.register_all()
+    if sscm_scverse is not None:
+        sscm_scverse.enable()
 
-    csr, _, x_norm = _make_counts_and_norm(520, 48, tile_rows=1, dtype=np.float64)
+    csr, _, x_norm = _make_counts_and_norm(520, 48, tile_height=1, dtype=np.float64)
     w = _make_spatial_graph(520, k=5, seed=123)
     obs = pd.DataFrame(
         {"cluster": pd.Categorical(["A"] * 200 + ["B"] * 200 + ["C"] * 120)},
@@ -557,11 +576,11 @@ def test_scanpy_morans_i_and_aggregate_and_mock_squidpy(monkeypatch: pytest.Monk
     sq_mod.gr = sq_gr  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "squidpy", sq_mod)
     monkeypatch.setitem(sys.modules, "squidpy.gr", sq_gr)
-    sscm.scverse._REGISTERED.discard("squidpy")
+    _scv_bridge._REGISTERED.discard("squidpy")
 
     try:
-        assert sscm.scverse.register_squidpy() is True
-        status = sscm.scverse.register_all()
+        assert _scv_bridge.register_squidpy() is True
+        status = sscm_scverse.enable()
         assert status.get("squidpy") is True
 
         # Analytic Moran's I (`mode='moran', n_perms=None`) runs natively on SSCMMatrix without fallback!
@@ -580,8 +599,8 @@ def test_scanpy_morans_i_and_aggregate_and_mock_squidpy(monkeypatch: pytest.Monk
         assert np.isnan(df_m.loc["g_13", "I"])  # constant column
 
         # Verify exact Cliff & Ord normality variance & p-value on `g_0`
-        w_rn = sscm.linalg._prepare_spatial_graph(w, 520, row_normalize=True)
-        ref_i_sub = sscm.linalg.morans_i(x_norm[:, [0, 1, 13, 20]], w_rn, row_normalize=False)
+        w_rn = sscm_methods.prepare_spatial_graph(w, 520, row_normalize=True)
+        ref_i_sub = sscm_methods.morans_i(x_norm[:, [0, 1, 13, 20]], w_rn, row_normalize=False)
         assert df_m.loc["g_0", "I"] == pytest.approx(ref_i_sub[0], rel=1e-12)
         e_i = -1.0 / 519.0
         z0 = (ref_i_sub[0] - e_i) / np.sqrt(df_m.loc["g_0", "var_norm"])
@@ -593,11 +612,11 @@ def test_scanpy_morans_i_and_aggregate_and_mock_squidpy(monkeypatch: pytest.Monk
         assert len(fallback_calls) == 1 and fallback_calls[0] == ("geary", (520, 3))
         assert list(df_c.index) == ["g_0", "g_1", "g_2"]
     finally:
-        sscm.scverse._REGISTERED.discard("squidpy")
+        _scv_bridge._REGISTERED.discard("squidpy")
 
 
 def test_unmodified_upstream_scverse_subprocess() -> None:
-    """If the unmodified upstream `.venv` exists alongside `.venv-sscm`, verify `register_all()`
+    """If the unmodified upstream `.venv` exists alongside `.venv-sscm`, verify `sscm_scverse.enable()`
     works end-to-end against unmodified PyPI `anndata`, `fast-array-utils`, and `scanpy`.
     """
     wt_root = Path(__file__).resolve().parents[1]
@@ -609,8 +628,12 @@ def test_unmodified_upstream_scverse_subprocess() -> None:
 import os, numpy as np, pandas as pd, scipy.sparse as sp
 import anndata as ad, fast_array_utils as fau, scanpy as sc
 import sscm
+try:
+    import sscm_scverse
+except ImportError:
+    sscm_scverse = None  # type: ignore[assignment]
 
-status = sscm.scverse.register_all()
+status = sscm_scverse.enable()
 assert status == {"fast_array_utils": True, "anndata": True, "scanpy": True}, status
 
 rng = np.random.default_rng(17)
@@ -649,7 +672,14 @@ assert adata.obsm["X_pca"].shape == (530, 4)
 print("UPSTREAM_SCVERSE_OK")
 """
     env = dict(**__import__("os").environ)
-    env["PYTHONPATH"] = str(wt_root / "src")
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(p)
+        for p in (
+            wt_root / "src",
+            wt_root / "packages" / "sscm-scverse" / "src",
+            wt_root / "packages" / "sscm-methods" / "src",
+        )
+    )
     env["MPLCONFIGDIR"] = "/tmp/mpl"
     env["NUMBA_CACHE_DIR"] = "/tmp/numba_cache"
     proc = subprocess.run([str(upstream_py), "-c", code], env=env, capture_output=True, text=True, check=False)

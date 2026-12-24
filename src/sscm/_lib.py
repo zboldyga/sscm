@@ -1,11 +1,11 @@
-"""Runtime ISA dispatch and C11 extension loader for `sscm`.
+"""Runtime ISA dispatch, unified exception hierarchy, and C11 extension loader for `sscm`.
 
 Loads portable `sscm._sscm` first (which runs safely on every CPU and includes ARM64 NEON on Apple Silicon /
 aarch64), queries hardware CPUID / OS XGETBV / Linux `AT_HWCAP` state via `cpu_features()`, and promotes to
-`sscm._sscm_v4` (AVX-512 / AVX10.1-512), `sscm._sscm_v3` (AVX2 + BMI2), or `sscm._sscm_sve` (ARM64 SVE/SVE2)
+`sscm._sscm_avx512` (AVX-512 / AVX10.1-512), `sscm._sscm_avx2` (AVX2 + BMI2), or `sscm._sscm_sve` (ARM64 SVE/SVE2)
 when supported and built.
 
-Set `SSCM_CPU=portable|neon|sve|v3|v4` to force a specific backend in tests and benchmarks.
+Set `SSCM_CPU=portable|scalar|base|neon|sve|avx2|avx512` to force a specific backend in tests and benchmarks.
 """
 
 from __future__ import annotations
@@ -16,6 +16,36 @@ import warnings
 from types import ModuleType
 
 from . import _sscm as _portable
+
+
+class SSCMError(Exception):
+    """Base exception class for all SSCM errors."""
+
+
+class CorruptFormatError(SSCMError, ValueError):
+    """Raised when an SSCM byte stream or container fails integrity or format checks."""
+
+
+class UnsupportedVersionError(SSCMError, ValueError):
+    """Raised when an SSCM stream uses an unsupported format version."""
+
+
+class NonCountInputError(SSCMError, TypeError, ValueError):
+    """Raised when attempting to encode non-count values (negative, fractional, NaN/Inf, or non-numeric dtype)."""
+
+
+class SSCMMemoryError(SSCMError, MemoryError):
+    """Decoding or loading an SSCM matrix would exceed available memory or the active decode limit."""
+
+
+for _exc in (
+    SSCMError,
+    CorruptFormatError,
+    UnsupportedVersionError,
+    NonCountInputError,
+    SSCMMemoryError,
+):
+    _exc.__module__ = "sscm"
 
 
 def _select_backend() -> tuple[ModuleType, str]:
@@ -36,36 +66,37 @@ def _select_backend() -> tuple[ModuleType, str]:
         mod = importlib.import_module("._sscm_sve", __package__)
         return mod, "sve"
 
-    if req == "v4":
-        if not feats["v4"]:
-            raise RuntimeError("SSCM_CPU=v4 requested, but host CPU/OS does not support AVX-512 (x86-64-v4)")
-        mod = importlib.import_module("._sscm_v4", __package__)
-        return mod, "v4"
+    if req == "avx512":
+        if not feats.get("avx512"):
+            raise RuntimeError("SSCM_CPU=avx512 requested, but host CPU/OS does not support AVX-512")
+        mod = importlib.import_module("._sscm_avx512", __package__)
+        return mod, "avx512"
 
-    if req == "v3":
-        if not feats["v3"]:
-            raise RuntimeError("SSCM_CPU=v3 requested, but host CPU/OS does not support AVX2+BMI2 (x86-64-v3)")
-        mod = importlib.import_module("._sscm_v3", __package__)
-        return mod, "v3"
+    if req == "avx2":
+        if not feats.get("avx2"):
+            raise RuntimeError("SSCM_CPU=avx2 requested, but host CPU/OS does not support AVX2+BMI2")
+        mod = importlib.import_module("._sscm_avx2", __package__)
+        return mod, "avx2"
 
     if req:
         warnings.warn(
-            f"Unknown SSCM_CPU={req!r} (expected 'portable', 'neon', 'sve', 'v3', or 'v4'); using automatic ISA detection",
+            f"Unknown SSCM_CPU={req!r} (expected 'portable', 'neon', 'sve', 'avx2', or 'avx512'); "
+            "using automatic ISA detection",
             RuntimeWarning,
             stacklevel=2,
         )
 
-    if feats["v4"]:
+    if feats.get("avx512"):
         try:
-            mod = importlib.import_module("._sscm_v4", __package__)
-            return mod, "v4"
+            mod = importlib.import_module("._sscm_avx512", __package__)
+            return mod, "avx512"
         except ImportError:
             pass
 
-    if feats["v3"]:
+    if feats.get("avx2"):
         try:
-            mod = importlib.import_module("._sscm_v3", __package__)
-            return mod, "v3"
+            mod = importlib.import_module("._sscm_avx2", __package__)
+            return mod, "avx2"
         except ImportError:
             pass
 
@@ -85,7 +116,11 @@ lib = M
 if M.ABI_VERSION != _portable.ABI_VERSION:  # pragma: no cover
     raise RuntimeError(f"ABI mismatch between sscm C backends ({M.ABI_VERSION} != {_portable.ABI_VERSION})")
 
-CorruptFormatError = M.CorruptFormatError
+_portable.set_exception_types(CorruptFormatError, UnsupportedVersionError)
+if M is not _portable:
+    M.set_exception_types(CorruptFormatError, UnsupportedVersionError)
+
+C_API = M._C_API
 SscmBytes = M.SscmBytes
 CoreStore = M.CoreStore
 CoreView = M.CoreView
@@ -94,7 +129,7 @@ PAD_BYTES: int = M.PAD_BYTES
 
 
 def active_isa() -> str:
-    """Return the active C backend ISA identifier (`'neon'`, `'v4'`, `'v3'`, or `'portable'`)."""
+    """Return the active C backend ISA identifier (`'avx512'`, `'avx2'`, `'sve'`, `'neon'`, or `'portable'`)."""
     return BUILD
 
 

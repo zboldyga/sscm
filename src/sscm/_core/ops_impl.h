@@ -1,4 +1,4 @@
-/* ops_impl.h: Umbrella header for parallel compute, reduction, SpMM, conversion, and Wilcoxon kernels
+/* ops_impl.h: Umbrella header for parallel compute, reduction, SpMM, and conversion kernels
    over `sscm_store` and 2-layer `sscm_view` (`pool.h` + `decode.h` + `val_eval.h`). */
 #ifndef SSCM_OPS_IMPL_H
 #define SSCM_OPS_IMPL_H
@@ -68,6 +68,77 @@ SSCM_INLINE void sscm_write_u32(void *out, int out_kind, int64_t idx, uint32_t u
     }
 }
 
+SSCM_INLINE void sscm_zero_typed(void *out, int out_kind, size_t off_elems, size_t n_elems) {
+    if (n_elems == 0u) return;
+#ifdef __CPROVER__
+    switch (out_kind) {
+    case SSCM_OK_F64: {
+        double *p = (double *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0.0;
+        break;
+    }
+    case SSCM_OK_F32: {
+        float *p = (float *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0.0f;
+        break;
+    }
+    case SSCM_OK_I64: {
+        int64_t *p = (int64_t *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0;
+        break;
+    }
+    case SSCM_OK_U64: {
+        uint64_t *p = (uint64_t *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0ULL;
+        break;
+    }
+    case SSCM_OK_I32: {
+        int32_t *p = (int32_t *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0;
+        break;
+    }
+    case SSCM_OK_U32: {
+        uint32_t *p = (uint32_t *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0u;
+        break;
+    }
+    case SSCM_OK_BOOL: {
+        uint8_t *p = (uint8_t *)out;
+        for (size_t i = 0u; i < n_elems; i++) p[off_elems + i] = 0u;
+        break;
+    }
+    default:
+        break;
+    }
+#else
+    switch (out_kind) {
+    case SSCM_OK_F64:
+        memset((double *)out + off_elems, 0, n_elems * sizeof(double));
+        break;
+    case SSCM_OK_F32:
+        memset((float *)out + off_elems, 0, n_elems * sizeof(float));
+        break;
+    case SSCM_OK_I64:
+        memset((int64_t *)out + off_elems, 0, n_elems * sizeof(int64_t));
+        break;
+    case SSCM_OK_U64:
+        memset((uint64_t *)out + off_elems, 0, n_elems * sizeof(uint64_t));
+        break;
+    case SSCM_OK_I32:
+        memset((int32_t *)out + off_elems, 0, n_elems * sizeof(int32_t));
+        break;
+    case SSCM_OK_U32:
+        memset((uint32_t *)out + off_elems, 0, n_elems * sizeof(uint32_t));
+        break;
+    case SSCM_OK_BOOL:
+        memset((uint8_t *)out + off_elems, 0, n_elems);
+        break;
+    default:
+        break;
+    }
+#endif
+}
+
 typedef struct {
     int active;
     int has_col_dep;
@@ -76,13 +147,13 @@ typedef struct {
 } sscm_mono_info;
 
 static inline void sscm_build_mono_info(const sscm_store *St, const sscm_view *V, sscm_mono_info *M) {
-    memset(M, 0, sizeof(*M));
+    *M = (sscm_mono_info){0};
     if (V->eval_mode == SSCM_EVAL_RAW) {
         M->active = 1;
         return;
     }
     if (V->nops > 16 || V->has_dup_cols) return;
-    const int32_t G = St->L.G;
+    const int32_t G = St->L.n_cols;
     for (int32_t i = 0; i < V->nops; i++) {
         int32_t c = V->op_codes[i];
         double a = V->op_args[i];
@@ -184,7 +255,7 @@ static inline int sscm_row_is_strictly_nonzero_ex(
 }
 
 static inline int sscm_is_pos_monotone_chain(const sscm_view *V) {
-    if (V->eval_mode != SSCM_EVAL_LUT16 || V->c_post != NULL) return 0;
+    if (V->eval_mode != SSCM_EVAL_LUT || V->c_post != NULL) return 0;
     for (int32_t i = 0; i < V->nops; i++) {
         int32_t c = V->op_codes[i];
         double a = V->op_args[i];
@@ -209,23 +280,15 @@ static inline int sscm_is_pos_monotone_chain(const sscm_view *V) {
     return 1;
 }
 
-static inline int sscm_row_is_strictly_nonzero(const sscm_view *V, sscm_row_lut *lut, int64_t ro) {
-    if (V->r_post && !(sscm_rpost_at(V, ro) != 0.0)) return 0;
-    for (int32_t i = 0; i < V->nops; i++) {
-        if (V->op_codes[i] == SSCM_OP_ROWMUL && !(sscm_op_rvec_at(V, i, ro) > 0.0)) return 0;
-    }
-    return sscm_lut_eval_row(lut, V, 1u) != 0.0;
-}
-
 static inline int sscm_tr_share_next(
     const sscm_store *St, const sscm_view *V, int64_t ro, int64_t r1, int64_t sr
 ) {
     if (ro + 1 >= r1) return 0;
     int64_t next_tr = sscm_view_stored_row(St, V, ro + 1);
-    return (next_tr >> St->L.tile_row_shift) == (sr >> St->L.tile_row_shift);
+    return (next_tr >> St->L.tile_height_shift) == (sr >> St->L.tile_height_shift);
 }
 
-/* Forward declarations for Power-of-2 Tile Row (`L.tile_row_shift > 0`) worker kernels in `ops_row_tiles.h` */
+/* Forward declarations for multi-row tile (`L.tile_height_shift > 0`) worker kernels in `ops_row_tiles.h` */
 static void sscm_scan_raw_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_reduce_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_reduce_u64_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
@@ -236,14 +299,12 @@ static void sscm_matmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc
 static void sscm_spgemm_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_rmatmul_sparse_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_rspgemm_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
-static void sscm_moran_sp_extract_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_rmatmul_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static int sscm_rmatmul_tr_fast(
     const sscm_store *St, const sscm_view *V,
     const void *U_mat, int64_t ldu, int ncols, int dtype_tag, int nt,
     void *Z, int64_t ldz
 );
-static void sscm_shifted_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_csr_cnt_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_csc_win_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
@@ -251,7 +312,7 @@ static void sscm_dense_item_tr(void *vctx, int64_t blk, sscm_scratch *sc);
 #include "ops_reduce.h"
 #include "ops_spmm.h"
 #include "ops_convert.h"
-#include "ops_wilcoxon.h"
 #include "ops_row_tiles.h"
+#include "ops_cursor.h"
 
 #endif /* SSCM_OPS_IMPL_H */

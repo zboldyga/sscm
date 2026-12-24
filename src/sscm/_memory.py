@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
+from ._lib import SSCMMemoryError
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from typing import Literal
@@ -31,10 +33,6 @@ __all__ = [
 ]
 
 _MIN_AUTO_CHECK = 64 << 20
-
-
-class SSCMMemoryError(MemoryError):
-    """Decoding or loading an SSCM matrix would exceed available memory or the active decode limit."""
 
 
 def _parse(limit) -> int | Literal["auto"] | None:
@@ -301,7 +299,7 @@ def _caller() -> str:
 
 
 DECODE_ADVICE = (
-    "Operate directly on the compressed Matrix, decode a smaller slice (X[rows].tocsr(), X[:, cols].toarray()), "
+    "Operate directly on the compressed SSCMMatrix, decode a smaller slice (X[rows].tocsr(), X[:, cols].toarray()), "
     "or stream row chunks."
 )
 READ_ADVICE = "Read a row subset via sscm.read_rows or concatenate fewer shards in memory at once."

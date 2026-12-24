@@ -23,28 +23,42 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+
 #include "validate.c"
 #include "encode.c"
 #include "ops_impl.h"
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 static void init_full_raw_view(const sscm_store *St, sscm_view *V) {
     memset(V, 0, sizeof(*V));
     V->n_out_rows = St->n_rows;
     V->n_out_cols = St->n_cols;
-    V->want_mask = (St->L.n_tile_cols == 64) ? ~0ULL : ((1ULL << St->L.n_tile_cols) - 1ULL);
-    for (int s = 0; s < St->L.n_tile_cols; s++) V->tile_col_all[s] = 1u;
+    V->want_mask = (St->L.grid_cols == 64) ? ~0ULL : ((1ULL << St->L.grid_cols) - 1ULL);
+    for (int s = 0; s < St->L.grid_cols; s++) V->tile_col_all[s] = 1u;
     V->is_full_rows = 1u;
     V->is_full_cols = 1u;
     V->eval_mode = SSCM_EVAL_RAW;
     V->vt = SSCM_VT_F64;
 }
 
-/* Exercise read/decode kernels on a header-validated `sscm_store`, EVEN IF cell records are corrupt!
- * All kernels must cleanly handle corrupt records (`R.corrupt` / bounds clamping) without any
+/* Exercise read/decode kernels on a header-validated `sscm_store`, EVEN IF grid-row chunks are corrupt!
+ * All kernels must cleanly handle corrupt chunks (`R.corrupt` / bounds clamping) without any
  * out-of-bounds access, undefined shift, uninitialized read, or crash. */
 static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t selector) {
     int64_t bad_row = -1;
-    (void)sscm_validate_records(St, nt, &bad_row);
+    (void)sscm_validate_grid_rows(St, nt, &bad_row);
 
     const int64_t N = St->n_rows;
     const int64_t G = St->n_cols;
@@ -75,7 +89,7 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
     sscm_view V;
     init_full_raw_view(St, &V);
 
-    /* Optionally attach a LUT16 or INLINE transform pipeline (raw float64 or SSCMSV01 FIXED/DAC2/DAC3) */
+    /* Optionally attach a LUT or INLINE transform pipeline (raw float64 or SSCMSV01 FIXED/DAC2/DAC3) */
     int32_t op_codes[3] = {SSCM_OP_ROWMUL, SSCM_OP_LOG1P, SSCM_OP_COLMUL};
     double op_args[3] = {0.0, 0.0, 0.0};
     double op_args2[3] = {0.0, 0.0, 0.0};
@@ -117,8 +131,15 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
                 cvec[c] = 0.75 + 0.02 * (double)(c & 7);
                 cpost[c] = 0.5;
             }
-            for (int64_t sid = 0; sid < G; sid++) {
-                cpost_st[sid] = cpost[sscm_sos_get(St, (int32_t)sid)];
+            int32_t *tmp_sos = (int32_t *)malloc(sizeof(int32_t) * g_alloc);
+            if (tmp_sos) {
+                if (G > 0) sscm_sos_decode_range(St, (int32_t)G, 1, tmp_sos);
+                for (int64_t sid = 0; sid < G; sid++) {
+                    cpost_st[sid] = cpost[tmp_sos[sid]];
+                }
+                free(tmp_sos);
+            } else {
+                for (int64_t sid = 0; sid < G; sid++) cpost_st[sid] = cpost[sid];
             }
             int have_svec = 0;
             if (dict_pick >= 1u && N > 0) {
@@ -286,24 +307,8 @@ static void exercise_store_kernels(const sscm_store *St, int nt, uint32_t select
 
         size_t dense_elems = (size_t)(N * G > 0 ? N * G : 1);
         double *dense = (double *)calloc(dense_elems, sizeof(double));
-        float *shifted = (float *)calloc(dense_elems, sizeof(float));
-        double *accum_cs = (double *)calloc(g_alloc, sizeof(double));
         if (dense) (void)sscm_to_dense(St, &V, dense, SSCM_OK_F64, (int)(selector & 1u), nt);
-        if (shifted && accum_cs) (void)sscm_dense_f32_shifted(St, &V, 0, N, NULL, nt, shifted, accum_cs);
         free(dense);
-        free(shifted);
-        free(accum_cs);
-
-        if (N >= 4 && G >= 1 && G <= 256) {
-            int32_t *gid = (int32_t *)malloc(sizeof(int32_t) * n_alloc);
-            double *z = (double *)calloc(2u * g_alloc, sizeof(double));
-            if (gid && z) {
-                for (int64_t r = 0; r < N; r++) gid[r] = (int32_t)(r & 1);
-                (void)sscm_wilcoxon(St, &V, gid, 2, -1, 1, nt, z);
-            }
-            free(gid);
-            free(z);
-        }
     }
 
     free(rvec); free(cvec); free(rpost); free(cpost); free(cpost_st);
@@ -387,7 +392,7 @@ static uint64_t splitmix64(uint64_t *state) {
 }
 
 static void build_csr_seed_ex(
-    int64_t N, int32_t G, int32_t S, int32_t ndense, uint8_t pos_mode,
+    int64_t N, int32_t G, int32_t S,
     int with_row_order, int dense_heavy, int huge_vals, uint8_t tr_shift,
     seed_pair *out
 ) {
@@ -402,8 +407,8 @@ static void build_csr_seed_ex(
 
     int64_t nnz = 0;
     uint32_t max_val = 0u;
-    uint64_t *gene_nnz_src = (uint64_t *)calloc((size_t)(G > 0 ? G : 1), sizeof(uint64_t));
-    assert(gene_nnz_src);
+    uint64_t *col_nnz_src = (uint64_t *)calloc((size_t)(G > 0 ? G : 1), sizeof(uint64_t));
+    assert(col_nnz_src);
 
     for (int64_t r = 0; r < N; r++) {
         indptr[r] = nnz;
@@ -412,9 +417,9 @@ static void build_csr_seed_ex(
             uint64_t u = splitmix64(&rng) % 1000ULL;
             uint64_t thresh = 80ULL;
             if (dense_heavy) {
-                if (c < G / 3) thresh = 940ULL;      /* triggers Absent-EF-64 */
+                if (c < G / 3) thresh = 940ULL;            /* triggers Absent SEF-64 */
                 else if (c < (2 * G) / 3) thresh = 450ULL; /* triggers Bitmap-64 */
-                else thresh = 60ULL;                 /* triggers CRice-64 / EF-64 */
+                else thresh = 60ULL;                       /* triggers Present SEF-64 */
             } else {
                 if (c < G / 4) thresh = 350ULL;
                 else thresh = 45ULL;
@@ -424,13 +429,13 @@ static void build_csr_seed_ex(
                 if (r % 5 != 0) {
                     v = (uint32_t)(1u + (splitmix64(&rng) % 24ULL));
                     if (huge_vals && (splitmix64(&rng) % 37ULL == 0ULL)) {
-                        v = 3000000005u; /* > 2^31: exercises uint32 overflow & cell_exc_u64 */
+                        v = 3000000005u; /* > 2^31: exercises uint32 overflow & grid_row_excess */
                     }
                 }
                 indices[nnz] = c;
                 vals[nnz] = v;
                 nnz++;
-                gene_nnz_src[c]++;
+                col_nnz_src[c]++;
                 if (v > max_val) max_val = v;
             }
         }
@@ -439,33 +444,29 @@ static void build_csr_seed_ex(
 
     sscm_layout L;
     memset(&L, 0, sizeof(L));
-    L.G = G;
-    L.n_tile_cols = (nnz == 0) ? 0 : S;
-    L.ndense = (nnz == 0) ? 0 : ndense;
-    L.RG = 16;
-    L.band = 16;
+    L.n_cols = G;
+    L.grid_cols = (nnz == 0) ? 0 : S;
     L.max_value = max_val;
-    L.pos_mode = pos_mode;
-    L.gene_nnz_exact = 1u;
-    L.tile_row_shift = (nnz == 0) ? 0u : tr_shift;
+    L.col_nnz_exact = 1u;
+    L.tile_height_shift = (nnz == 0) ? 0u : tr_shift;
 
     int32_t *src_of_stored = (int32_t *)malloc(sizeof(int32_t) * (size_t)(G > 0 ? G : 1));
     int32_t *stored_of_src = (int32_t *)malloc(sizeof(int32_t) * (size_t)(G > 0 ? G : 1));
-    uint64_t *gene_nnz_st = (uint64_t *)calloc((size_t)(G > 0 ? G : 1), sizeof(uint64_t));
-    assert(src_of_stored && stored_of_src && gene_nnz_st);
+    uint64_t *col_nnz_st = (uint64_t *)calloc((size_t)(G > 0 ? G : 1), sizeof(uint64_t));
+    assert(src_of_stored && stored_of_src && col_nnz_st);
 
-    if (L.n_tile_cols > 0) {
-        for (int s = 0; s <= L.n_tile_cols; s++) {
-            L.tile_col_cuts[s] = (int32_t)(((int64_t)G * s) / L.n_tile_cols);
+    if (L.grid_cols > 0) {
+        for (int s = 0; s <= L.grid_cols; s++) {
+            L.col_cuts[s] = (int32_t)(((int64_t)G * s) / L.grid_cols);
         }
         /* Keep canonical ascending source columns within each tile */
         for (int32_t g = 0; g < G; g++) {
             src_of_stored[g] = g;
             stored_of_src[g] = g;
-            gene_nnz_st[g] = gene_nnz_src[g];
+            col_nnz_st[g] = col_nnz_src[g];
         }
-        for (int s = 0; s < L.n_tile_cols; s++) {
-            uint32_t u = (uint32_t)(L.tile_col_cuts[s + 1] - L.tile_col_cuts[s]) << L.tile_row_shift;
+        for (int s = 0; s < L.grid_cols; s++) {
+            uint32_t u = (uint32_t)(L.col_cuts[s + 1] - L.col_cuts[s]) << L.tile_height_shift;
             L.wm[s] = (uint8_t)sscm_bw32(u);
             L.wl[s] = 28u;
         }
@@ -478,12 +479,12 @@ static void build_csr_seed_ex(
     L.src_of_stored = src_of_stored;
     L.stored_of_src = stored_of_src;
 
-    int64_t n_tr = sscm_calc_n_tile_rows(N, L.tile_row_shift);
-    size_t n_meta = (size_t)(n_tr > 0 ? n_tr : 1);
+    int64_t n_gr = sscm_calc_grid_rows(N, L.tile_height_shift);
+    size_t n_meta = (size_t)(n_gr > 0 ? n_gr : 1);
     uint32_t *row_len = (uint32_t *)calloc(n_meta, sizeof(uint32_t));
-    uint32_t *cell_nnz = (uint32_t *)calloc(n_meta, sizeof(uint32_t));
-    uint64_t *cell_tot = (uint64_t *)calloc(n_meta, sizeof(uint64_t));
-    assert(row_len && cell_nnz && cell_tot);
+    uint32_t *gr_nnz = (uint32_t *)calloc(n_meta, sizeof(uint32_t));
+    uint64_t *gr_sum = (uint64_t *)calloc(n_meta, sizeof(uint64_t));
+    assert(row_len && gr_nnz && gr_sum);
 
     uint8_t *payload = NULL;
     size_t payload_len = 0u;
@@ -492,7 +493,7 @@ static void build_csr_seed_ex(
 
     int rc = sscm_encode_csr_payload(
         &L, N, nnz, indptr, 1, indices, 0, vals, SSCM_IN_U32, NULL,
-        4, &payload, &payload_len, row_len, cell_nnz, cell_tot, &stats
+        4, &payload, &payload_len, row_len, gr_nnz, gr_sum, &stats
     );
     assert(rc == SSCM_OK);
 
@@ -510,38 +511,48 @@ static void build_csr_seed_ex(
         for (int64_t r = 0; r < N; r++) row_order[r] = N - 1 - r;
     }
 
-    rc = sscm_build_aux(&L, N, (uint64_t)nnz, row_len, cell_nnz, cell_tot, gene_nnz_st,
-                        row_order, &out->aux, &out->aux_len);
+    static const char prov_json[] = "{\"producer\":\"sscm-fuzz\",\"version\":\"1.0\"}";
+    const uint8_t *prov_ptr = (dense_heavy || tr_shift > 0u) ? (const uint8_t *)prov_json : NULL;
+    size_t prov_len = prov_ptr ? (sizeof(prov_json) - 1u) : 0u;
+    rc = sscm_build_aux(&L, N, (uint64_t)nnz, row_len, gr_nnz, gr_sum, col_nnz_st,
+                        row_order, prov_ptr, prov_len, &out->aux, &out->aux_len);
     assert(rc == SSCM_OK);
+    if (N == 0 && G == 0) {
+        static const uint8_t bad_nul[5] = {'{', 'a', 0u, 'b', '}'};
+        uint8_t *bad_aux = NULL;
+        size_t bad_len = 0u;
+        assert(sscm_build_aux(&L, N, 0ULL, row_len, gr_nnz, gr_sum, col_nnz_st,
+                              NULL, bad_nul, sizeof(bad_nul), &bad_aux, &bad_len) == SSCM_EINVAL);
+    }
 
-    /* Verify round-trip open + deep record validation */
+    /* Verify round-trip open + deep grid-row chunk validation */
     sscm_store St;
     sscm_store_owned ow;
     rc = sscm_open_and_validate_store(out->data, out->data_len + SSCM_PAD, out->aux, out->aux_len + SSCM_PAD, 1, &St, &ow);
     assert(rc == SSCM_OK);
-    if (!with_row_order && !sscm_env_lazy_sos()) {
+    if (!with_row_order) {
         assert(ow.heap_bytes == 0u);
     }
     int64_t bad_row = -1;
-    rc = sscm_validate_records(&St, 4, &bad_row);
+    rc = sscm_validate_grid_rows(&St, 4, &bad_row);
     assert(rc == SSCM_OK && bad_row == -1);
     exercise_store_kernels(&St, 4, 0xFFu);
 
     /* Also exercise transcode_rows & shuffle_copy on non-empty stores */
-    if (N >= 8 && G >= 8 && L.n_tile_cols > 0) {
+    if (N >= 8 && G >= 8 && L.grid_cols > 0) {
         int64_t n_sub = N / 2;
-        int64_t n_sub_tr = sscm_calc_n_tile_rows(n_sub, St.L.tile_row_shift);
+        int64_t n_sub_gr = sscm_calc_grid_rows(n_sub, St.L.tile_height_shift);
         int64_t *st_rows = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_sub);
         int32_t *new_st = (int32_t *)malloc(sizeof(int32_t) * (size_t)G);
-        uint32_t *tr_len = (uint32_t *)calloc((size_t)n_sub_tr, sizeof(uint32_t));
-        uint32_t *tr_nnz = (uint32_t *)calloc((size_t)n_sub_tr, sizeof(uint32_t));
-        uint64_t *tr_tot = (uint64_t *)calloc((size_t)n_sub_tr, sizeof(uint64_t));
+        uint32_t *tr_len = (uint32_t *)calloc((size_t)n_sub_gr, sizeof(uint32_t));
+        uint32_t *tr_nnz = (uint32_t *)calloc((size_t)n_sub_gr, sizeof(uint32_t));
+        uint64_t *tr_tot = (uint64_t *)calloc((size_t)n_sub_gr, sizeof(uint64_t));
         assert(st_rows && new_st && tr_len && tr_nnz && tr_tot);
         for (int64_t r = 0; r < n_sub; r++) st_rows[r] = r * 2;
         for (int32_t g = 0; g < G; g++) new_st[g] = (g % 3 == 0) ? -1 : g;
         uint8_t *tr_data = NULL;
         size_t tr_dlen = 0u;
-        uint64_t wmask = (L.n_tile_cols == 64) ? ~0ULL : ((1ULL << L.n_tile_cols) - 1ULL);
+        uint64_t wmask = (L.grid_cols == 64) ? ~0ULL : ((1ULL << L.grid_cols) - 1ULL);
         rc = sscm_transcode_rows(&St, &St.L, st_rows, n_sub, new_st, NULL, NULL, wmask,
                                  2, &tr_data, &tr_dlen, tr_len, tr_nnz, tr_tot);
         assert(rc == SSCM_OK);
@@ -552,18 +563,18 @@ static void build_csr_seed_ex(
     sscm_store_owned_free(&ow);
     free(row_order);
     free(payload);
-    free(row_len); free(cell_nnz); free(cell_tot);
-    free(src_of_stored); free(stored_of_src); free(gene_nnz_st);
-    free(gene_nnz_src);
+    free(row_len); free(gr_nnz); free(gr_sum);
+    free(src_of_stored); free(stored_of_src); free(col_nnz_st);
+    free(col_nnz_src);
     free(indptr); free(indices); free(vals);
 }
 
 static void build_csr_seed(
-    int64_t N, int32_t G, int32_t S, int32_t ndense, uint8_t pos_mode,
+    int64_t N, int32_t G, int32_t S,
     int with_row_order, int dense_heavy, int huge_vals,
     seed_pair *out
 ) {
-    build_csr_seed_ex(N, G, S, ndense, pos_mode, with_row_order, dense_heavy, huge_vals, 0u, out);
+    build_csr_seed_ex(N, G, S, with_row_order, dense_heavy, huge_vals, 0u, out);
 }
 
 /* ---------------------------------------------------------------- 8-Thread TSan / ASan Contention Suite */
@@ -621,7 +632,7 @@ static void *thread_stress_worker(void *varg) {
         assert((uint64_t)indptr[N] == St->total_nnz);
 
         int64_t bad_row = -1;
-        rc = sscm_validate_records(St, nt, &bad_row);
+        rc = sscm_validate_grid_rows(St, nt, &bad_row);
         assert(rc == SSCM_OK && bad_row == -1);
     }
 
@@ -652,14 +663,14 @@ int main(int argc, char **argv) {
     printf("[1/3] Building & validating pure-C11 seed corpus across all codecs...\n");
     enum { N_SEEDS = 8 };
     seed_pair seeds[N_SEEDS];
-    build_csr_seed(0, 0, 0, 0, 0, 0, 0, 0, &seeds[0]);
-    build_csr_seed(24, 48, 0, 0, 0, 0, 0, 0, &seeds[1]); /* zero-nnz non-empty shape */
-    build_csr_seed(96, 192, 4, 1, 0, 1, 0, 0, &seeds[2]); /* CRice-64 + EF-64 + row_order */
-    build_csr_seed(80, 320, 4, 2, 1, 0, 1, 1, &seeds[3]); /* Bitmap-64 + Absent-EF-64 + >2^31 overflow */
-    build_csr_seed(48, 768, 3, 0, 0, 1, 1, 0, &seeds[4]); /* Wide U=256 Absent-EF-64 + CRice-64 */
-    build_csr_seed(64, 96, 6, 2, 0, 0, 0, 1, &seeds[5]);  /* Multi-tile mixed planes */
-    build_csr_seed_ex(99, 192, 4, 1, 0, 0, 0, 1, 4u, &seeds[6]); /* tile_rows=16 unaligned N=99 */
-    build_csr_seed_ex(70, 256, 3, 1, 0, 1, 1, 0, 2u, &seeds[7]); /* tile_rows=4 + row_order */
+    build_csr_seed(0, 0, 0, 0, 0, 0, &seeds[0]);
+    build_csr_seed(24, 48, 0, 0, 0, 0, &seeds[1]); /* zero-nnz non-empty shape */
+    build_csr_seed(96, 192, 4, 1, 0, 0, &seeds[2]); /* SEF-64 + row_order */
+    build_csr_seed(80, 320, 4, 0, 1, 1, &seeds[3]); /* Bitmap-64 + Absent SEF-64 + >2^31 overflow */
+    build_csr_seed(48, 768, 3, 1, 1, 0, &seeds[4]); /* Wide U=256 Absent SEF-64 */
+    build_csr_seed(64, 96, 6, 0, 0, 1, &seeds[5]);  /* Multi-tile mixed planes */
+    build_csr_seed_ex(99, 192, 4, 0, 0, 1, 4u, &seeds[6]); /* tile_height=16 unaligned N=99 */
+    build_csr_seed_ex(70, 256, 3, 1, 1, 0, 2u, &seeds[7]); /* tile_height=4 + row_order */
 
     printf("[2/3] Running 8-thread concurrent caller + SSCM_POOL contention stress test...\n");
     for (int st_idx = 0; st_idx < 2; st_idx++) {
@@ -672,7 +683,7 @@ int main(int argc, char **argv) {
         );
         assert(rc == SSCM_OK);
         double expected = 0.0;
-        for (int64_t r = 0; r < St.n_tile_rows; r++) expected += (double)sscm_cell_total_at(&St, r);
+        for (int64_t gr = 0; gr < St.grid_rows; gr++) expected += (double)sscm_grid_row_sum_at(&St, gr);
 
         enum { N_CALLERS = 8 };
         pthread_t th[N_CALLERS];

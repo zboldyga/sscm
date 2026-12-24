@@ -1,13 +1,13 @@
-/* kernels.cu: Hardened Unified 2-Codec Lean (`2codec-lean`) CUDA Kernels for `sscm`.
+/* kernels.cu: Hardened Unified Position & Value Codec CUDA Kernels for `sscm`.
  *
- * Reads the exact byte-identical `sscm` cell-record payload (`Store.payload_view()`) with:
+ * Reads the exact byte-identical `sscm` grid-row record payload (`Store.payload_view()`) with:
  * - Strict bounds-checked `rd64(W, nwords, pos)` + Zone-0 `tile_mask`, single-read 1-bit `tag_bits`, and `(wm, wl)` table.
- * - Runtime row bounds (`0 <= row < n_store_rows`), `n_tile_cols <= 64`, `m <= U_s`, `pay_end <= rec_end_bit`, and
+ * - Runtime row bounds (`0 <= row < n_store_rows`), `grid_cols <= 64`, `m <= U_s`, `pay_end <= rec_end_bit`, and
  *   pure-register checkpoint-bounded `Absent-SEF-64` sub-chunk decoding (`0` shared memory for `Absent-SEF-64` & `ovf_mode == 1`).
- * - Support for both compact row-group offsets (`rg_base[ng+1] + u32 rec_rel[N+1]`) and direct `u64 tile_row_byte_off[N+1]`
+ * - Support for both compact row-group offsets (`rg_base[ng+1] + u32 rec_rel[N+1]`) and direct `u64 grid_row_byte_off[N+1]`
  *   (`rg_base == nullptr`) for `> 4 GiB` row groups and pinned-host minibatch streaming.
- * - Full unified Layer-1 `SSCMGpuPipe` evaluator (`RAW`, 32-entry `LUT` precomputed in Warp 0 shared memory, and `INLINE`
- *   across all 16 opcodes + `r_post` + `c_post` + `vt` rounding).
+ * - Full unified Layer-1 `SSCMGpuPipe` evaluator (`RAW`, 64-entry `LUT` precomputed in Warp 0 shared memory, and `INLINE`
+ *   across all 18 opcodes + `r_post` + `c_post` + `vt` rounding).
  * - Compiles cleanly under both CuPy NVRTC (`-std=c++17`) and CPU warp emulator `emu.h` (`clang++ -std=c++20`).
  */
 
@@ -23,7 +23,9 @@ typedef unsigned long long u64;
 #define SSCM_KERNEL extern "C" __global__ void
 #endif
 
-#define SSCM_SENT_U32  0xffffffffu
+#define SSCM_SENT_U32      0xffffffffu
+#define SSCM_GPU_RG        2048
+#define SSCM_GPU_RG_SHIFT  11
 
 /* Warp / Wavefront parameterization:
  * - NVIDIA CUDA (`!defined(__HIP_PLATFORM_AMD__)`): 32-lane warps (`SSCM_ITEMS_PER_LANE = 2`), zero overhead.
@@ -85,14 +87,6 @@ SSCM_DEV u32 sscm_mask_popc(sscm_lane_mask_t m) {
 #endif
 }
 
-SSCM_DEV int sscm_mask_ffs(sscm_lane_mask_t m) {
-#if SSCM_WARP_SIZE == 64
-    return __ffsll((long long)m);
-#else
-    return __ffs((int)m);
-#endif
-}
-
 SSCM_DEV sscm_lane_mask_t sscm_lane_lt_mask(int lane) {
 #if SSCM_WARP_SIZE == 64
     return (lane <= 0) ? 0ull : ((1ull << lane) - 1ull);
@@ -126,7 +120,7 @@ SSCM_DEV sscm_lane_mask_t sscm_lane_lt_mask(int lane) {
 #define SSCM_OP_INT_CAST 18
 
 #define SSCM_EVAL_RAW     0
-#define SSCM_EVAL_LUT16   1
+#define SSCM_EVAL_LUT     1
 #define SSCM_EVAL_INLINE  2
 
 #define SSCM_VT_F64   0
@@ -138,6 +132,15 @@ SSCM_DEV sscm_lane_mask_t sscm_lane_lt_mask(int lane) {
 #define SSCM_INV_LN10 0.434294481903251827651128918916605082
 #define SSCM_LN2      0.693147180559945309417232121458176568
 #define SSCM_LN10     2.302585092994045684017991454684364208
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <stddef.h>
+#define SSCM_OFFSETOF(type, member) offsetof(type, member)
+#elif defined(offsetof)
+#define SSCM_OFFSETOF(type, member) offsetof(type, member)
+#else
+#define SSCM_OFFSETOF(type, member) __builtin_offsetof(type, member)
+#endif
 
 /* Fixed 1760-byte POD pipeline descriptor matching `SSCM_MAX_OPS = 32` across CPU & GPU. */
 #define SSCM_GPU_MAX_OPS 32
@@ -162,6 +165,26 @@ struct SSCMGpuPipe {
     u64    op_vec_row_idxs[SSCM_GPU_MAX_OPS];  /* 1496..1751 : `const i64*` device row_idx ptr when kind != 0 (0 if NULL) */
     u64    r_post_row_idx;                     /* 1752..1759 : `const i64*` device row_idx ptr when r_post_kind != 0 */
 };
+
+static_assert(sizeof(SSCMGpuPipe) == 1760, "SSCMGpuPipe size mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_args) == 0, "SSCMGpuPipe.op_args offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_args2) == 256, "SSCMGpuPipe.op_args2 offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_vecs) == 512, "SSCMGpuPipe.op_vecs offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, r_post) == 768, "SSCMGpuPipe.r_post offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, c_post_st) == 776, "SSCMGpuPipe.c_post_st offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_codes) == 784, "SSCMGpuPipe.op_codes offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, nops) == 912, "SSCMGpuPipe.nops offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, eval_mode) == 916, "SSCMGpuPipe.eval_mode offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, vt) == 920, "SSCMGpuPipe.vt offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, per_slot_row) == 924, "SSCMGpuPipe.per_slot_row offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_vec_codes) == 928, "SSCMGpuPipe.op_vec_codes offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, r_post_codes) == 1184, "SSCMGpuPipe.r_post_codes offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_vec_kinds) == 1192, "SSCMGpuPipe.op_vec_kinds offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, r_post_kind) == 1224, "SSCMGpuPipe.r_post_kind offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_vec_row_offs) == 1232, "SSCMGpuPipe.op_vec_row_offs offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, r_post_row_off) == 1488, "SSCMGpuPipe.r_post_row_off offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, op_vec_row_idxs) == 1496, "SSCMGpuPipe.op_vec_row_idxs offset mismatch");
+static_assert(SSCM_OFFSETOF(SSCMGpuPipe, r_post_row_idx) == 1752, "SSCMGpuPipe.r_post_row_idx offset mismatch");
 
 /* ============================================================================
  * 1. Bounds-Safe Bit Primitives & Warp Collectives
@@ -573,7 +596,7 @@ SSCM_DEV double gpu_eval_entry(
     if (!P || P->eval_mode == SSCM_EVAL_RAW) {
         return (double)x;
     }
-    if (P->eval_mode == SSCM_EVAL_LUT16) {
+    if (P->eval_mode == SSCM_EVAL_LUT) {
         double v = (x < 64u) ? sh_lut[x] : gpu_eval_row_scalar(P, r_idx, x);
         if (P->c_post_st) {
             const double* cp = reinterpret_cast<const double*>(P->c_post_st);
@@ -594,17 +617,17 @@ SSCM_DEV double gpu_eval_entry(
 }
 
 /* ============================================================================
- * 3. Hardened 2-Codec Lean Record Header & 64-Entry Sub-Chunk Decoder
+ * 3. Hardened Grid-Row Record Header & 64-Entry Sub-Chunk Decoder
  * ============================================================================ */
 
 template <int NWARPS>
 struct SSCMShared {
-    u64    seg_pos[64];
-    u32    seg_m[64];
+    u64    tile_pos[64];
+    u32    tile_nnz[64];
     u32    elem_off[65];
     u32    chunk_off[65];
     u8     dtag[64];
-    u8     active_segs[64];
+    u8     active_tiles[64];
     u32    n_act;
     double lut[64];
     u32    ovf_v[NWARPS][64]; /* 64 u32 = 2,048 bits per warp */
@@ -614,7 +637,7 @@ SSCM_DEV bool sscm_row_bounds(
     const u64* __restrict__ rg_base,
     const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row,
-    i32 n_store_rows, i32 RG, i32 row,
+    i32 n_store_rows, i32 row,
     u64 nwords, u64& b0, u64& b1, i32* err_out
 ) {
     if (row < 0 || row >= n_store_rows) {
@@ -632,8 +655,8 @@ SSCM_DEV bool sscm_row_bounds(
     }
     if (rg_base != nullptr) {
         const u32* rel = reinterpret_cast<const u32*>(rec_off);
-        b0 = rg_base[st_row / RG] + (u64)rel[st_row];
-        b1 = rg_base[(st_row + 1) / RG] + (u64)rel[st_row + 1];
+        b0 = rg_base[st_row >> SSCM_GPU_RG_SHIFT] + (u64)rel[st_row];
+        b1 = rg_base[(st_row + 1) >> SSCM_GPU_RG_SHIFT] + (u64)rel[st_row + 1];
     } else {
         const u64* rbo = reinterpret_cast<const u64*>(rec_off);
         b0 = rbo[st_row];
@@ -649,31 +672,31 @@ SSCM_DEV bool sscm_row_bounds(
 }
 
 template <int NWARPS>
-SSCM_DEV void sscm_warp0_parse_cell(
+SSCM_DEV void sscm_warp0_parse_grid_row(
     SSCMShared<NWARPS>& sh,
     const u64* __restrict__ W, u64 nwords,
     const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row,
     const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts,
-    i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    i32 row, i64 r_idx, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts,
+    i32 n_store_rows, i32 grid_cols,
+    i32 row, i64 r_idx, const i32* __restrict__ tile_keep,
     const SSCMGpuPipe* __restrict__ pipe, i32* err_out, int lane
 ) {
-    if (pipe && pipe->eval_mode == SSCM_EVAL_LUT16) {
+    if (pipe && pipe->eval_mode == SSCM_EVAL_LUT) {
         sh.lut[lane] = (lane == 0) ? 0.0 : gpu_eval_row_scalar(pipe, r_idx, (u32)lane);
 #if SSCM_WARP_SIZE == 32
         sh.lut[lane + 32] = gpu_eval_row_scalar(pipe, r_idx, (u32)(lane + 32));
 #endif
     }
 
-    if (n_tile_cols <= 0 || n_tile_cols > 64 || nd < 0 || nd > n_tile_cols) {
+    if (grid_cols <= 0 || grid_cols > 64) {
         if (lane == 0) {
             sh.elem_off[0] = 0u;
-            if (n_tile_cols >= 0 && n_tile_cols <= 64) sh.elem_off[n_tile_cols] = 0u;
+            if (grid_cols >= 0 && grid_cols <= 64) sh.elem_off[grid_cols] = 0u;
             sh.chunk_off[0] = 0u;
             sh.n_act = 0u;
-            if (n_tile_cols > 64 || n_tile_cols < 0 || nd < 0 || nd > n_tile_cols) {
+            if (grid_cols > 64 || grid_cols < 0) {
                 if (err_out) atomicExch(err_out, SSCM_GPU_ERR_CORRUPT);
             }
         }
@@ -681,10 +704,10 @@ SSCM_DEV void sscm_warp0_parse_cell(
     }
 
     u64 b0 = 0ull, b1 = 0ull;
-    const bool row_ok = sscm_row_bounds(rg_base, rec_off, stored_of_row, n_store_rows, RG, row, nwords, b0, b1, err_out);
+    const bool row_ok = sscm_row_bounds(rg_base, rec_off, stored_of_row, n_store_rows, row, nwords, b0, b1, err_out);
     if (!row_ok || b0 == b1) {
         if (lane == 0) {
-            sh.elem_off[n_tile_cols] = 0u;
+            sh.elem_off[grid_cols] = 0u;
             sh.chunk_off[0] = 0u;
             sh.n_act = 0u;
         }
@@ -693,14 +716,13 @@ SSCM_DEV void sscm_warp0_parse_cell(
 
     const u64 rec = b0 * 8ull;
     const u64 rec_end = b1 * 8ull;
-    const u64 smask = rd(W, nwords, rec, (unsigned)n_tile_cols);
-    const u64 sp_mask = smask & ~lowmask((unsigned)nd);
-    const u32 n_sp = (u32)__popcll(sp_mask);
-    const u64 tag_bits = n_sp ? rd(W, nwords, rec + (u64)n_tile_cols, n_sp) : 0ull;
-    const u64 tab_base = rec + (u64)n_tile_cols + (u64)n_sp;
+    const u64 tmask = rd(W, nwords, rec, (unsigned)grid_cols);
+    const u32 n_act_tags = (u32)__popcll(tmask);
+    const u64 tag_bits = n_act_tags ? rd(W, nwords, rec + (u64)grid_cols, n_act_tags) : 0ull;
+    const u64 tab_base = rec + (u64)grid_cols + (u64)n_act_tags;
 
     const int s0 = lane;
-    const bool p0 = (s0 < n_tile_cols) && (((smask >> s0) & 1ull) != 0ull);
+    const bool p0 = (s0 < grid_cols) && (((tmask >> s0) & 1ull) != 0ull);
     const u32 eb0 = p0 ? ((u32)wm_arr[s0] + (u32)wl_arr[s0]) : 0u;
     const u32 inc_eb0 = warp_scan_inc(eb0, lane);
     const u32 tab_off0 = inc_eb0 - eb0;
@@ -708,7 +730,7 @@ SSCM_DEV void sscm_warp0_parse_cell(
 
 #if SSCM_WARP_SIZE == 32
     const int s1 = lane + 32;
-    const bool p1 = (s1 < n_tile_cols) && (((smask >> s1) & 1ull) != 0ull);
+    const bool p1 = (s1 < grid_cols) && (((tmask >> s1) & 1ull) != 0ull);
     const u32 eb1 = p1 ? ((u32)wm_arr[s1] + (u32)wl_arr[s1]) : 0u;
     const u32 inc_eb1 = warp_scan_inc(eb1, lane);
     const u32 tab_off1 = tot_eb0 + inc_eb1 - eb1;
@@ -730,30 +752,28 @@ SSCM_DEV void sscm_warp0_parse_cell(
             const u64 pbit = tab_base + (u64)tab_off0;
             m0 = (wm ? (u32)rd(W, nwords, pbit, wm) : 0u) + 1u;
             L0 = (u32)rd(W, nwords, pbit + wm, wl);
-            const u32 U0 = (u32)(tile_col_cuts[s0 + 1] - tile_col_cuts[s0]);
+            const u32 U0 = (u32)(col_cuts[s0 + 1] - col_cuts[s0]);
             if (m0 > U0) bad = true;
-            if (s0 >= nd) {
-                const u32 tbit = (u32)((tag_bits >> __popcll(sp_mask & lowmask((unsigned)s0))) & 1ull);
-                dt0 = (u8)(tbit + (tbit & (u32)(2ull * (u64)m0 > (u64)U0)));
-            }
+            const u32 tbit = (u32)((tag_bits >> __popcll(tmask & lowmask((unsigned)s0))) & 1ull);
+            dt0 = (u8)(tbit + (tbit & (u32)(2ull * (u64)m0 > (u64)U0)));
         }
     }
     const u64 inc_L0 = warp_scan_inc64((u64)L0, lane);
     const u32 inc_m0 = warp_scan_inc(m0, lane);
-    const bool kp0 = p0 && (tile_col_keep == nullptr || tile_col_keep[s0] != 0);
+    const bool kp0 = p0 && (tile_keep == nullptr || tile_keep[s0] != 0);
     const u32 chk0 = kp0 ? ((m0 + 63u) >> 6) : 0u;
     const u32 inc_chk0 = warp_scan_inc(chk0, lane);
     const sscm_lane_mask_t act_mask0 = sscm_ballot(kp0);
     const u32 act_idx0 = sscm_mask_popc(act_mask0 & sscm_lane_lt_mask(lane));
     const u32 n_act0 = sscm_mask_popc(act_mask0);
 
-    if (s0 < n_tile_cols) {
-        sh.seg_pos[s0] = pay_base + (inc_L0 - (u64)L0);
-        sh.seg_m[s0] = m0;
+    if (s0 < grid_cols) {
+        sh.tile_pos[s0] = pay_base + (inc_L0 - (u64)L0);
+        sh.tile_nnz[s0] = m0;
         sh.elem_off[s0] = inc_m0 - m0;
         sh.dtag[s0] = dt0;
         if (kp0) {
-            sh.active_segs[act_idx0] = (u8)s0;
+            sh.active_tiles[act_idx0] = (u8)s0;
             sh.chunk_off[act_idx0] = inc_chk0 - chk0;
         }
     }
@@ -763,7 +783,7 @@ SSCM_DEV void sscm_warp0_parse_cell(
     u32 n_act = n_act0;
 
 #if SSCM_WARP_SIZE == 32
-    if (n_tile_cols > 32) {
+    if (grid_cols > 32) {
         u32 m1 = 0u, L1 = 0u;
         u8 dt1 = 0u;
         if (p1) {
@@ -774,30 +794,28 @@ SSCM_DEV void sscm_warp0_parse_cell(
                 const u64 pbit = tab_base + (u64)tab_off1;
                 m1 = (wm ? (u32)rd(W, nwords, pbit, wm) : 0u) + 1u;
                 L1 = (u32)rd(W, nwords, pbit + wm, wl);
-                const u32 U1 = (u32)(tile_col_cuts[s1 + 1] - tile_col_cuts[s1]);
+                const u32 U1 = (u32)(col_cuts[s1 + 1] - col_cuts[s1]);
                 if (m1 > U1) bad = true;
-                if (s1 >= nd) {
-                    const u32 tbit = (u32)((tag_bits >> __popcll(sp_mask & lowmask((unsigned)s1))) & 1ull);
-                    dt1 = (u8)(tbit + (tbit & (u32)(2ull * (u64)m1 > (u64)U1)));
-                }
+                const u32 tbit = (u32)((tag_bits >> __popcll(tmask & lowmask((unsigned)s1))) & 1ull);
+                dt1 = (u8)(tbit + (tbit & (u32)(2ull * (u64)m1 > (u64)U1)));
             }
         }
         const u64 inc_L1 = warp_scan_inc64((u64)L1, lane);
         const u32 inc_m1 = warp_scan_inc(m1, lane);
-        const bool kp1 = p1 && (tile_col_keep == nullptr || tile_col_keep[s1] != 0);
+        const bool kp1 = p1 && (tile_keep == nullptr || tile_keep[s1] != 0);
         const u32 chk1 = kp1 ? ((m1 + 63u) >> 6) : 0u;
         const u32 inc_chk1 = warp_scan_inc(chk1, lane);
         const sscm_lane_mask_t act_mask1 = sscm_ballot(kp1);
         const u32 act_idx1 = n_act0 + sscm_mask_popc(act_mask1 & sscm_lane_lt_mask(lane));
         const u32 n_act1 = sscm_mask_popc(act_mask1);
 
-        if (s1 < n_tile_cols) {
-            sh.seg_pos[s1] = pay_base + tot_L + (inc_L1 - (u64)L1);
-            sh.seg_m[s1] = m1;
+        if (s1 < grid_cols) {
+            sh.tile_pos[s1] = pay_base + tot_L + (inc_L1 - (u64)L1);
+            sh.tile_nnz[s1] = m1;
             sh.elem_off[s1] = tot_m + inc_m1 - m1;
             sh.dtag[s1] = dt1;
             if (kp1) {
-                sh.active_segs[act_idx1] = (u8)s1;
+                sh.active_tiles[act_idx1] = (u8)s1;
                 sh.chunk_off[act_idx1] = tot_chk + inc_chk1 - chk1;
             }
         }
@@ -814,12 +832,12 @@ SSCM_DEV void sscm_warp0_parse_cell(
     const bool any_bad = (sscm_ballot(bad) != 0);
     if (lane == 0) {
         if (any_bad) {
-            sh.elem_off[n_tile_cols] = 0u;
+            sh.elem_off[grid_cols] = 0u;
             sh.chunk_off[0] = 0u;
             sh.n_act = 0u;
             if (err_out) atomicExch(err_out, SSCM_GPU_ERR_CORRUPT);
         } else {
-            sh.elem_off[n_tile_cols] = tot_m;
+            sh.elem_off[grid_cols] = tot_m;
             sh.chunk_off[n_act] = tot_chk;
             sh.n_act = n_act;
         }
@@ -1229,6 +1247,49 @@ SSCM_DEV void sscm_decode_subchunk(
     }
 }
 
+template <int NWARPS>
+SSCM_DEV void sscm_locate_and_decode_subchunk(
+    SSCMShared<NWARPS>& sh,
+    const u64* __restrict__ W, u64 nwords,
+    const i32* __restrict__ col_cuts,
+    u32 n_act, u32 cid, int wid, int lane, i32* err_out,
+    int& s_out, u32& c_out, i32& lo_col_out,
+    u32& id0, u32& id1, u32& v0, u32& v1, u32& e_out
+) {
+    u32 lo_k = 0u, hi_k = n_act;
+    while (lo_k + 1u < hi_k) {
+        const u32 mid = (lo_k + hi_k) >> 1;
+        if (sh.chunk_off[mid] <= cid) lo_k = mid;
+        else hi_k = mid;
+    }
+    const int s = (int)sh.active_tiles[lo_k];
+    const u32 c = cid - sh.chunk_off[lo_k];
+    const i32 lo_col = col_cuts[s];
+    const u32 U = (u32)(col_cuts[s + 1] - lo_col);
+    const u32 m = sh.tile_nnz[s];
+    s_out = s;
+    c_out = c;
+    lo_col_out = lo_col;
+    sscm_decode_subchunk(W, nwords, sh.tile_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
+                         id0, id1, v0, v1, e_out);
+}
+
+template <int NWARPS>
+SSCM_DEV void sscm_locate_and_decode_subchunk(
+    SSCMShared<NWARPS>& sh,
+    const u64* __restrict__ W, u64 nwords,
+    const i32* __restrict__ col_cuts,
+    u32 n_act, u32 cid, int wid, int lane, i32* err_out,
+    i32& lo_col_out, u32& id0, u32& id1, u32& v0, u32& v1, u32& e_out
+) {
+    int s_unused = 0;
+    u32 c_unused = 0u;
+    sscm_locate_and_decode_subchunk<NWARPS>(
+        sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+        s_unused, c_unused, lo_col_out, id0, id1, v0, v1, e_out
+    );
+}
+
 /* ============================================================================
  * 4. Dense (`T1`/`T2`), Sparse CSR (`T4_csr`), & Token (`T4_tok`) Batch Kernels
  * ============================================================================ */
@@ -1239,10 +1300,10 @@ SSCM_DEV void sscm_batch_impl(
     const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row,
     const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts,
-    i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts,
+    i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot,
-    const i32* __restrict__ col_or_sos, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_or_sos, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe,
     OutT* __restrict__ out_dense, i64 ncol,
@@ -1260,9 +1321,9 @@ SSCM_DEV void sscm_batch_impl(
     const bool has_dup = (dup_ptr != nullptr);
 
     if (wid == 0) {
-        sscm_warp0_parse_cell<NWARPS>(
-            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-            n_store_rows, n_tile_cols, nd, RG, row, r_idx, (MODE == 0) ? tile_col_keep : nullptr, pipe, err_out, lane
+        sscm_warp0_parse_grid_row<NWARPS>(
+            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+            n_store_rows, grid_cols, row, r_idx, (MODE == 0) ? tile_keep : nullptr, pipe, err_out, lane
         );
     }
     __syncthreads();
@@ -1276,9 +1337,9 @@ SSCM_DEV void sscm_batch_impl(
 
     if constexpr (MODE == 2) {
         if (blockIdx.y == 0 && threadIdx.x == 0) {
-            const u32 cell_m = (n_tile_cols > 0 && n_tile_cols <= 64) ? sh.elem_off[n_tile_cols] : 0u;
+            const u32 row_m = (grid_cols > 0 && grid_cols <= 64) ? sh.elem_off[grid_cols] : 0u;
             const u32 cap = (max_tok > 0) ? (u32)max_tok : 0u;
-            lengths[slot] = (i32)(cell_m < cap ? cell_m : cap);
+            lengths[slot] = (i32)(row_m < cap ? row_m : cap);
         }
     }
 
@@ -1286,21 +1347,13 @@ SSCM_DEV void sscm_batch_impl(
     const u32 warp_stride = (u32)gridDim.y * (u32)NWARPS;
 
     for (u32 cid = warp_global; cid < total_chunks; cid += warp_stride) {
-        u32 lo_k = 0u, hi_k = n_act;
-        while (lo_k + 1u < hi_k) {
-            const u32 mid = (lo_k + hi_k) >> 1;
-            if (sh.chunk_off[mid] <= cid) lo_k = mid;
-            else hi_k = mid;
-        }
-        const int s = (int)sh.active_segs[lo_k];
-        const u32 c = cid - sh.chunk_off[lo_k];
-        const i32 lo_gene = tile_col_cuts[s];
-        const u32 U = (u32)(tile_col_cuts[s + 1] - lo_gene);
-        const u32 m = sh.seg_m[s];
-
-        u32 id0, id1, v0, v1, e;
-        sscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
-                             id0, id1, v0, v1, e);
+        int s;
+        u32 c, id0, id1, v0, v1, e;
+        i32 lo_col;
+        sscm_locate_and_decode_subchunk<NWARPS>(
+            sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+            s, c, lo_col, id0, id1, v0, v1, e
+        );
 
         const u32 o = c * 64u;
 #pragma unroll
@@ -1309,7 +1362,7 @@ SSCM_DEV void sscm_batch_impl(
             if (j_in < e) {
                 const u32 id_h = (half == 0) ? id0 : id1;
                 const u32 v_h = (half == 0) ? v0 : v1;
-                const i32 sid = lo_gene + (i32)id_h;
+                const i32 sid = lo_col + (i32)id_h;
                 if (MODE == 0) {
                     if (!has_dup) {
                         const i32 col = col_or_sos[sid];
@@ -1345,8 +1398,8 @@ SSCM_DEV void sscm_batch_impl(
     }
 
     if (MODE == 2 && max_tok > 0) {
-        const i32 cell_m = (n_tile_cols > 0 && n_tile_cols <= 64) ? (i32)sh.elem_off[n_tile_cols] : 0;
-        const i32 start_pad = (cell_m < max_tok) ? cell_m : max_tok;
+        const i32 row_m = (grid_cols > 0 && grid_cols <= 64) ? (i32)sh.elem_off[grid_cols] : 0;
+        const i32 start_pad = (row_m < max_tok) ? row_m : max_tok;
         const i32 tid_all = (i32)blockIdx.y * (NWARPS * SSCM_WARP_SIZE) + (i32)threadIdx.x;
         const i32 stride_all = (i32)gridDim.y * (NWARPS * SSCM_WARP_SIZE);
         for (i32 t = start_pad + tid_all; t < max_tok; t += stride_all) {
@@ -1359,136 +1412,136 @@ SSCM_DEV void sscm_batch_impl(
 SSCM_KERNEL sscm_dense_4w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, float* __restrict__ out, i64 ncol, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<0, 4, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                 n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_batch_impl<0, 4, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                 n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                                  pipe, out, ncol, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_dense_8w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, float* __restrict__ out, i64 ncol, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<0, 8, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                 n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_batch_impl<0, 8, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                 n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                                  pipe, out, ncol, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_dense_4w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, double* __restrict__ out, i64 ncol, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<0, 4, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                  n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_batch_impl<0, 4, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                  n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                                   pipe, out, ncol, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_dense_8w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, double* __restrict__ out, i64 ncol, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<0, 8, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                  n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_batch_impl<0, 8, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                  n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                                   pipe, out, ncol, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_csr_4w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ src_of_stored,
     const SSCMGpuPipe* __restrict__ pipe, const i64* __restrict__ out_indptr,
     i32* __restrict__ out_idx, float* __restrict__ out_val, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<1, 4, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                 n_store_rows, n_tile_cols, nd, RG, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
+    sscm_batch_impl<1, 4, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                 n_store_rows, grid_cols, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
                                  pipe, nullptr, 0, out_indptr, out_idx, out_val, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_csr_8w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ src_of_stored,
     const SSCMGpuPipe* __restrict__ pipe, const i64* __restrict__ out_indptr,
     i32* __restrict__ out_idx, float* __restrict__ out_val, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<1, 8, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                 n_store_rows, n_tile_cols, nd, RG, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
+    sscm_batch_impl<1, 8, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                 n_store_rows, grid_cols, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
                                  pipe, nullptr, 0, out_indptr, out_idx, out_val, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_csr_4w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ src_of_stored,
     const SSCMGpuPipe* __restrict__ pipe, const i64* __restrict__ out_indptr,
     i32* __restrict__ out_idx, double* __restrict__ out_val, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<1, 4, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                  n_store_rows, n_tile_cols, nd, RG, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
+    sscm_batch_impl<1, 4, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                  n_store_rows, grid_cols, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
                                   pipe, nullptr, 0, out_indptr, out_idx, out_val, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_csr_8w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ src_of_stored,
     const SSCMGpuPipe* __restrict__ pipe, const i64* __restrict__ out_indptr,
     i32* __restrict__ out_idx, double* __restrict__ out_val, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<1, 8, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                  n_store_rows, n_tile_cols, nd, RG, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
+    sscm_batch_impl<1, 8, double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                  n_store_rows, grid_cols, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
                                   pipe, nullptr, 0, out_indptr, out_idx, out_val, nullptr, nullptr, nullptr, nullptr, err_out);
 }
 
 SSCM_KERNEL sscm_tok_4w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ src_of_stored,
     const SSCMGpuPipe* __restrict__ pipe, const i32* __restrict__ d_max_tok,
     i32* __restrict__ tok_ids, float* __restrict__ tok_vals, i32* __restrict__ lengths, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<2, 4, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                 n_store_rows, n_tile_cols, nd, RG, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
+    sscm_batch_impl<2, 4, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                 n_store_rows, grid_cols, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
                                  pipe, nullptr, 0, nullptr, nullptr, nullptr, d_max_tok, tok_ids, tok_vals, lengths, err_out);
 }
 
 SSCM_KERNEL sscm_tok_8w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
     const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ src_of_stored,
     const SSCMGpuPipe* __restrict__ pipe, const i32* __restrict__ d_max_tok,
     i32* __restrict__ tok_ids, float* __restrict__ tok_vals, i32* __restrict__ lengths, i32* __restrict__ err_out
 ) {
-    sscm_batch_impl<2, 8, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                 n_store_rows, n_tile_cols, nd, RG, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
+    sscm_batch_impl<2, 8, float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                 n_store_rows, grid_cols, rows, nslot, src_of_stored, nullptr, nullptr, nullptr,
                                  pipe, nullptr, 0, nullptr, nullptr, nullptr, d_max_tok, tok_ids, tok_vals, lengths, err_out);
 }
 
 /* Multi-CTA token-length cap reduction (replaces single-SM `grid=(1,)` `u32_max_tok`). */
 SSCM_KERNEL sscm_max_tok(
-    const u32* __restrict__ cell_nnz, i32 n_store_rows,
+    const u32* __restrict__ row_nnz, i32 n_store_rows,
     const i32* __restrict__ rows, i32 nslot, i32 cap_tok,
     i32* __restrict__ out_max_tok, i32* __restrict__ err_out
 ) {
@@ -1501,7 +1554,7 @@ SSCM_KERNEL sscm_max_tok(
             if (err_out) atomicExch(err_out, SSCM_GPU_ERR_ROW_OOB);
             continue;
         }
-        i32 c = (i32)cell_nnz[r];
+        i32 c = (i32)row_nnz[r];
         if (c > cap_tok) c = cap_tok;
         if (c > local_max) local_max = c;
     }
@@ -1522,8 +1575,8 @@ SSCM_KERNEL sscm_max_tok(
 SSCM_KERNEL sscm_csr_sub_count_4w(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, i32 nz_only,
     i64* __restrict__ row_counts, i32* __restrict__ err_out
@@ -1539,9 +1592,9 @@ SSCM_KERNEL sscm_csr_sub_count_4w(
     const bool has_dup = (dup_ptr != nullptr);
 
     if (wid == 0) {
-        sscm_warp0_parse_cell<4>(
-            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-            n_store_rows, n_tile_cols, nd, RG, row, r_idx, tile_col_keep, pipe, err_out, lane
+        sscm_warp0_parse_grid_row<4>(
+            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+            n_store_rows, grid_cols, row, r_idx, tile_keep, pipe, err_out, lane
         );
     }
     __syncthreads();
@@ -1551,27 +1604,18 @@ SSCM_KERNEL sscm_csr_sub_count_4w(
     i64 my_cnt = 0ll;
 
     for (u32 cid = (u32)wid; cid < total_chunks; cid += 4u) {
-        u32 lo_k = 0u, hi_k = n_act;
-        while (lo_k + 1u < hi_k) {
-            const u32 mid = (lo_k + hi_k) >> 1;
-            if (sh.chunk_off[mid] <= cid) lo_k = mid;
-            else hi_k = mid;
-        }
-        const int s = (int)sh.active_segs[lo_k];
-        const u32 c = cid - sh.chunk_off[lo_k];
-        const i32 lo_gene = tile_col_cuts[s];
-        const u32 U = (u32)(tile_col_cuts[s + 1] - lo_gene);
-        const u32 m = sh.seg_m[s];
-
+        i32 lo_col;
         u32 id0, id1, v0, v1, e;
-        sscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
-                             id0, id1, v0, v1, e);
+        sscm_locate_and_decode_subchunk<4>(
+            sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+            lo_col, id0, id1, v0, v1, e
+        );
 
 #pragma unroll
         for (int half = 0; half < SSCM_ITEMS_PER_LANE; half++) {
             const u32 j_in = (u32)lane + (u32)(half * SSCM_WARP_SIZE);
             if (j_in < e) {
-                const i32 sid = lo_gene + (i32)((half == 0) ? id0 : id1);
+                const i32 sid = lo_col + (i32)((half == 0) ? id0 : id1);
                 const u32 v_h = (half == 0) ? v0 : v1;
                 if (!has_dup) {
                     const i32 col = colmap[sid];
@@ -1611,8 +1655,8 @@ template <typename OutT>
 SSCM_DEV void sscm_csr_sub_fill_impl(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, i32 nz_only,
     const i64* __restrict__ out_indptr, i32* __restrict__ out_idx, OutT* __restrict__ out_val,
@@ -1630,9 +1674,9 @@ SSCM_DEV void sscm_csr_sub_fill_impl(
 
     if (wid == 0) {
         if (lane == 0) row_cursor = 0u;
-        sscm_warp0_parse_cell<4>(
-            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-            n_store_rows, n_tile_cols, nd, RG, row, r_idx, tile_col_keep, pipe, err_out, lane
+        sscm_warp0_parse_grid_row<4>(
+            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+            n_store_rows, grid_cols, row, r_idx, tile_keep, pipe, err_out, lane
         );
     }
     __syncthreads();
@@ -1643,21 +1687,12 @@ SSCM_DEV void sscm_csr_sub_fill_impl(
     const i64 max_out = out_indptr[slot + 1] - base_out;
 
     for (u32 cid = (u32)wid; cid < total_chunks; cid += 4u) {
-        u32 lo_k = 0u, hi_k = n_act;
-        while (lo_k + 1u < hi_k) {
-            const u32 mid = (lo_k + hi_k) >> 1;
-            if (sh.chunk_off[mid] <= cid) lo_k = mid;
-            else hi_k = mid;
-        }
-        const int s = (int)sh.active_segs[lo_k];
-        const u32 c = cid - sh.chunk_off[lo_k];
-        const i32 lo_gene = tile_col_cuts[s];
-        const u32 U = (u32)(tile_col_cuts[s + 1] - lo_gene);
-        const u32 m = sh.seg_m[s];
-
+        i32 lo_col;
         u32 id0, id1, v0, v1, e;
-        sscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
-                             id0, id1, v0, v1, e);
+        sscm_locate_and_decode_subchunk<4>(
+            sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+            lo_col, id0, id1, v0, v1, e
+        );
 
 #pragma unroll
         for (int half = 0; half < SSCM_ITEMS_PER_LANE; half++) {
@@ -1667,7 +1702,7 @@ SSCM_DEV void sscm_csr_sub_fill_impl(
                 double vf = 0.0;
                 bool emit = false;
                 if (j_in < e) {
-                    const i32 sid = lo_gene + (i32)((half == 0) ? id0 : id1);
+                    const i32 sid = lo_col + (i32)((half == 0) ? id0 : id1);
                     const u32 v_h = (half == 0) ? v0 : v1;
                     col = colmap[sid];
                     if (col >= 0) {
@@ -1689,7 +1724,7 @@ SSCM_DEV void sscm_csr_sub_fill_impl(
                     }
                 }
             } else if (j_in < e) {
-                const i32 sid = lo_gene + (i32)((half == 0) ? id0 : id1);
+                const i32 sid = lo_col + (i32)((half == 0) ? id0 : id1);
                 const u32 v_h = (half == 0) ? v0 : v1;
                 const i64 d0 = dup_ptr[sid], d1 = dup_ptr[sid + 1];
                 for (i64 d = d0; d < d1; d++) {
@@ -1711,30 +1746,30 @@ SSCM_DEV void sscm_csr_sub_fill_impl(
 SSCM_KERNEL sscm_csr_sub_fill_4w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, i32 nz_only,
     const i64* __restrict__ out_indptr, i32* __restrict__ out_idx, float* __restrict__ out_val,
     i32* __restrict__ err_out
 ) {
-    sscm_csr_sub_fill_impl<float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                  n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_csr_sub_fill_impl<float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                  n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                                   pipe, nz_only, out_indptr, out_idx, out_val, err_out);
 }
 
 SSCM_KERNEL sscm_csr_sub_fill_4w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, i32 nz_only,
     const i64* __restrict__ out_indptr, i32* __restrict__ out_idx, double* __restrict__ out_val,
     i32* __restrict__ err_out
 ) {
-    sscm_csr_sub_fill_impl<double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                                   n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_csr_sub_fill_impl<double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                                   n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                                    pipe, nz_only, out_indptr, out_idx, out_val, err_out);
 }
 
@@ -1746,8 +1781,8 @@ template <typename T>
 SSCM_DEV void sscm_spmm_impl(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe,
     const T* __restrict__ rhs, i32 K, T* __restrict__ out_y, i32* __restrict__ err_out
@@ -1762,9 +1797,9 @@ SSCM_DEV void sscm_spmm_impl(
     const bool has_dup = (dup_ptr != nullptr);
 
     if (wid == 0) {
-        sscm_warp0_parse_cell<4>(
-            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-            n_store_rows, n_tile_cols, nd, RG, row, r_idx, tile_col_keep, pipe, err_out, lane
+        sscm_warp0_parse_grid_row<4>(
+            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+            n_store_rows, grid_cols, row, r_idx, tile_keep, pipe, err_out, lane
         );
     }
     __syncthreads();
@@ -1774,28 +1809,19 @@ SSCM_DEV void sscm_spmm_impl(
     T* y_row = out_y + (i64)slot * (i64)K;
 
     for (u32 cid = (u32)wid; cid < total_chunks; cid += 4u) {
-        u32 lo_k = 0u, hi_k = n_act;
-        while (lo_k + 1u < hi_k) {
-            const u32 mid = (lo_k + hi_k) >> 1;
-            if (sh.chunk_off[mid] <= cid) lo_k = mid;
-            else hi_k = mid;
-        }
-        const int s = (int)sh.active_segs[lo_k];
-        const u32 c = cid - sh.chunk_off[lo_k];
-        const i32 lo_gene = tile_col_cuts[s];
-        const u32 U = (u32)(tile_col_cuts[s + 1] - lo_gene);
-        const u32 m = sh.seg_m[s];
-
+        i32 lo_col;
         u32 id0, id1, v0, v1, e;
-        sscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
-                             id0, id1, v0, v1, e);
+        sscm_locate_and_decode_subchunk<4>(
+            sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+            lo_col, id0, id1, v0, v1, e
+        );
 
         /* Cooperatively broadcast each decoded nonzero in the sub-chunk so all warp/wavefront lanes stride across `0..K-1`! */
 #pragma unroll
         for (int half = 0; half < SSCM_ITEMS_PER_LANE; half++) {
             const u32 base_j = (u32)(half * SSCM_WARP_SIZE);
             const u32 rem_e = (e > base_j) ? ((e - base_j < (u32)SSCM_WARP_SIZE) ? (e - base_j) : (u32)SSCM_WARP_SIZE) : 0u;
-            const i32 my_sid = lo_gene + (i32)((half == 0) ? id0 : id1);
+            const i32 my_sid = lo_col + (i32)((half == 0) ? id0 : id1);
             const u32 my_v = (half == 0) ? v0 : v1;
 
             for (u32 t = 0u; t < rem_e; t++) {
@@ -1833,36 +1859,36 @@ SSCM_DEV void sscm_spmm_impl(
 SSCM_KERNEL sscm_spmm_4w_f32(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, const float* __restrict__ rhs, i32 K,
     float* __restrict__ out_y, i32* __restrict__ err_out
 ) {
-    sscm_spmm_impl<float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                          n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_spmm_impl<float>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                          n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                           pipe, rhs, K, out_y, err_out);
 }
 
 SSCM_KERNEL sscm_spmm_4w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, const double* __restrict__ rhs, i32 K,
     double* __restrict__ out_y, i32* __restrict__ err_out
 ) {
-    sscm_spmm_impl<double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-                           n_store_rows, n_tile_cols, nd, RG, rows, nslot, colmap, tile_col_keep, dup_ptr, dup_cols,
+    sscm_spmm_impl<double>(W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+                           n_store_rows, grid_cols, rows, nslot, colmap, tile_keep, dup_ptr, dup_cols,
                            pipe, rhs, K, out_y, err_out);
 }
 
 SSCM_KERNEL sscm_rspmm_4w_f64(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, const double* __restrict__ lhs_u, i32 K,
     double* __restrict__ out_z, i32* __restrict__ err_out
@@ -1877,9 +1903,9 @@ SSCM_KERNEL sscm_rspmm_4w_f64(
     const bool has_dup = (dup_ptr != nullptr);
 
     if (wid == 0) {
-        sscm_warp0_parse_cell<4>(
-            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-            n_store_rows, n_tile_cols, nd, RG, row, r_idx, tile_col_keep, pipe, err_out, lane
+        sscm_warp0_parse_grid_row<4>(
+            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+            n_store_rows, grid_cols, row, r_idx, tile_keep, pipe, err_out, lane
         );
     }
     __syncthreads();
@@ -1889,27 +1915,18 @@ SSCM_KERNEL sscm_rspmm_4w_f64(
     const double* u_row = lhs_u + (i64)slot * (i64)K;
 
     for (u32 cid = (u32)wid; cid < total_chunks; cid += 4u) {
-        u32 lo_k = 0u, hi_k = n_act;
-        while (lo_k + 1u < hi_k) {
-            const u32 mid = (lo_k + hi_k) >> 1;
-            if (sh.chunk_off[mid] <= cid) lo_k = mid;
-            else hi_k = mid;
-        }
-        const int s = (int)sh.active_segs[lo_k];
-        const u32 c = cid - sh.chunk_off[lo_k];
-        const i32 lo_gene = tile_col_cuts[s];
-        const u32 U = (u32)(tile_col_cuts[s + 1] - lo_gene);
-        const u32 m = sh.seg_m[s];
-
+        i32 lo_col;
         u32 id0, id1, v0, v1, e;
-        sscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
-                             id0, id1, v0, v1, e);
+        sscm_locate_and_decode_subchunk<4>(
+            sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+            lo_col, id0, id1, v0, v1, e
+        );
 
 #pragma unroll
         for (int half = 0; half < SSCM_ITEMS_PER_LANE; half++) {
             const u32 base_j = (u32)(half * SSCM_WARP_SIZE);
             const u32 rem_e = (e > base_j) ? ((e - base_j < (u32)SSCM_WARP_SIZE) ? (e - base_j) : (u32)SSCM_WARP_SIZE) : 0u;
-            const i32 my_sid = lo_gene + (i32)((half == 0) ? id0 : id1);
+            const i32 my_sid = lo_col + (i32)((half == 0) ? id0 : id1);
             const u32 my_v = (half == 0) ? v0 : v1;
 
             for (u32 t = 0u; t < rem_e; t++) {
@@ -1947,8 +1964,8 @@ SSCM_KERNEL sscm_rspmm_4w_f64(
 SSCM_KERNEL sscm_reduce_4w(
     const u64* __restrict__ W, u64 nwords, const u64* __restrict__ rg_base, const void* __restrict__ rec_off,
     const i32* __restrict__ stored_of_row, const u8* __restrict__ wm_arr, const u8* __restrict__ wl_arr,
-    const i32* __restrict__ tile_col_cuts, i32 n_store_rows, i32 n_tile_cols, i32 nd, i32 RG,
-    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_col_keep,
+    const i32* __restrict__ col_cuts, i32 n_store_rows, i32 grid_cols,
+    const i32* __restrict__ rows, i32 nslot, const i32* __restrict__ colmap, const i32* __restrict__ tile_keep,
     const i64* __restrict__ dup_ptr, const i32* __restrict__ dup_cols,
     const SSCMGpuPipe* __restrict__ pipe, i32 nz_only,
     double* __restrict__ row_sum, double* __restrict__ row_sumsq, i64* __restrict__ row_nnz,
@@ -1969,9 +1986,9 @@ SSCM_KERNEL sscm_reduce_4w(
     const bool has_dup = (dup_ptr != nullptr);
 
     if (wid == 0) {
-        sscm_warp0_parse_cell<4>(
-            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, tile_col_cuts,
-            n_store_rows, n_tile_cols, nd, RG, row, r_idx, tile_col_keep, pipe, err_out, lane
+        sscm_warp0_parse_grid_row<4>(
+            sh, W, nwords, rg_base, rec_off, stored_of_row, wm_arr, wl_arr, col_cuts,
+            n_store_rows, grid_cols, row, r_idx, tile_keep, pipe, err_out, lane
         );
     }
     __syncthreads();
@@ -1982,27 +1999,18 @@ SSCM_KERNEL sscm_reduce_4w(
     i64 rnnz = 0ll;
 
     for (u32 cid = (u32)wid; cid < total_chunks; cid += 4u) {
-        u32 lo_k = 0u, hi_k = n_act;
-        while (lo_k + 1u < hi_k) {
-            const u32 mid = (lo_k + hi_k) >> 1;
-            if (sh.chunk_off[mid] <= cid) lo_k = mid;
-            else hi_k = mid;
-        }
-        const int s = (int)sh.active_segs[lo_k];
-        const u32 c = cid - sh.chunk_off[lo_k];
-        const i32 lo_gene = tile_col_cuts[s];
-        const u32 U = (u32)(tile_col_cuts[s + 1] - lo_gene);
-        const u32 m = sh.seg_m[s];
-
+        i32 lo_col;
         u32 id0, id1, v0, v1, e;
-        sscm_decode_subchunk(W, nwords, sh.seg_pos[s], U, m, sh.dtag[s], c, lane, sh.ovf_v[wid], err_out,
-                             id0, id1, v0, v1, e);
+        sscm_locate_and_decode_subchunk<4>(
+            sh, W, nwords, col_cuts, n_act, cid, wid, lane, err_out,
+            lo_col, id0, id1, v0, v1, e
+        );
 
 #pragma unroll
         for (int half = 0; half < SSCM_ITEMS_PER_LANE; half++) {
             const u32 j_in = (u32)lane + (u32)(half * SSCM_WARP_SIZE);
             if (j_in < e) {
-                const i32 sid = lo_gene + (i32)((half == 0) ? id0 : id1);
+                const i32 sid = lo_col + (i32)((half == 0) ? id0 : id1);
                 const u32 v_h = (half == 0) ? v0 : v1;
                 if (!has_dup) {
                     const i32 col = colmap[sid];

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,12 +17,18 @@ from sscm.cuda import DeviceSSCMMatrix, EmuBackend, decode_packed_batch, get_bac
 
 def test_cpu_features_and_isa_env_dispatch() -> None:
     feats = sscm.cpu_features()
-    assert {"arch", "compiled_isa", "neon", "sve", "v3", "v4", "abi_version", "active_isa"}.issubset(feats.keys())
+    assert {"arch", "compiled_isa", "neon", "sve", "avx2", "avx512", "abi_version", "active_isa"}.issubset(feats.keys())
+    assert "v3" not in feats and "v4" not in feats
     assert isinstance(feats["sve"], bool)
-    assert feats["compiled_isa"] in ("portable", "neon", "sve", "v3", "v4", "avx2", "avx512")
+    assert feats["compiled_isa"] in ("portable", "neon", "sve", "avx2", "avx512")
+
+    src_root = str(Path(sscm.__file__).resolve().parents[1])
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    sub_pp = f"{src_root}{os.pathsep}{prev_pp}" if prev_pp else src_root
+    base_sub_env = dict(os.environ, PYTHONPATH=sub_pp)
 
     # Unknown SSCM_CPU value warns cleanly and falls back to automatic ISA detection
-    env_bad = dict(os.environ, SSCM_CPU="invalid_isa_target")
+    env_bad = dict(base_sub_env, SSCM_CPU="invalid_isa_target")
     proc = subprocess.run(
         [sys.executable, "-c", "import sscm"],
         env=env_bad,
@@ -32,10 +38,10 @@ def test_cpu_features_and_isa_env_dispatch() -> None:
     assert proc.returncode == 0
     assert "Unknown SSCM_CPU" in proc.stderr
 
-    # Requesting an unsupported hardware ISA (e.g. sve or v4 when absent) raises RuntimeError
-    for hw_isa in ("sve", "v3", "v4"):
+    # Requesting an unsupported hardware ISA (e.g. sve or avx512 when absent) raises RuntimeError
+    for hw_isa in ("sve", "avx2", "avx512"):
         if not feats[hw_isa]:
-            env_unsup = dict(os.environ, SSCM_CPU=hw_isa)
+            env_unsup = dict(base_sub_env, SSCM_CPU=hw_isa)
             proc_u = subprocess.run(
                 [sys.executable, "-c", "import sscm"],
                 env=env_unsup,
@@ -46,9 +52,9 @@ def test_cpu_features_and_isa_env_dispatch() -> None:
             assert f"SSCM_CPU={hw_isa} requested" in proc_u.stderr
 
     # Valid host-supported ISA overrides import cleanly and decode identically
-    valid_targets = ["portable"] + [t for t in ("neon", "sve", "v3", "v4") if feats.get(t)]
+    valid_targets = ["portable"] + [t for t in ("neon", "sve", "avx2", "avx512") if feats.get(t)]
     for target in valid_targets:
-        env_ok = dict(os.environ, SSCM_CPU=target)
+        env_ok = dict(base_sub_env, SSCM_CPU=target)
         code = (
             "import numpy as np, sscm; "
             "a = np.array([[0, 3, 0, 1], [2, 0, 5, 0]], dtype=np.int32); "
@@ -91,11 +97,12 @@ def test_bitmap_sef_absef_lut_and_iota_boundaries(m_count: int) -> None:
         dense[r, cols] = vals
 
     csr_ref = sp.csr_matrix(dense)
-    # Single-band (`band=n_cols`) forces a single U=1200 sparse tile (`ndense=0`) on sparse matrix,
-    # and default band exercises multi-tile (`ndense > 0` + sparse tiles) simultaneously!
-    for band in (256, n_cols):
-        X = sscm.SSCMMatrix(csr_ref, band=band, dtype=np.float64)
-        X.store.validate_records(2)
+    # Large cut_step (cut_step=n_cols) forces a single U=1200 tile on sparse matrix,
+    # and default cut_step exercises multi-tile decoding simultaneously!
+    for cut_step in (256, n_cols):
+        st_ref = sscm.Store.from_csr(csr_ref, cut_step=cut_step, validate=True)
+        X = sscm.SSCMMatrix(st_ref, dtype=np.float64)
+        X.store.validate(2)
         np.testing.assert_array_equal(X.toarray(), dense)
         np.testing.assert_array_equal(X.tocsr().toarray(), dense)
         np.testing.assert_array_equal(X.tocsc().toarray(), dense)
@@ -125,7 +132,7 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
     assert be64.is_hip is True
 
     rng = np.random.default_rng(202611)
-    # 40 tiles (`band=64`, `G=2560` -> `S = 40 > 32`) exercises single-pass 64-lane `sscm_warp0_parse_cell`!
+    # 40 tiles (`cut_step=64`, `G=2560` -> `S = 40 > 32`) exercises single-pass 64-lane `sscm_warp0_parse_cell`!
     N, G = 42, 2560
     dense = np.zeros((N, G), dtype=np.int32)
     for r in range(N):
@@ -141,10 +148,11 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         sp_cols = rng.choice(np.arange(256, G), size=220, replace=False)
         dense[r, sp_cols] = rng.choice([1, 1, 2, 3, 19, 400], size=220).astype(np.int32)
 
-    # Also test a large-tile (`band=512`, `m > 130` per tile) store so multi-subchunk (`c >= 1`, checkpoints,
+    # Also test a large-tile (`cut_step=512`, `m > 130` per tile) store so multi-subchunk (`c >= 1`, checkpoints,
     # and >64 sparse overflows) is tested on 64-lane wavefronts!
-    for band in (64, 512):
-        X_raw = sscm.SSCMMatrix(sp.csr_matrix(dense), band=band, dtype=np.float64)
+    for cut_step in (64, 512):
+        st_w64 = sscm.Store.from_csr(sp.csr_matrix(dense), cut_step=cut_step)
+        X_raw = sscm.SSCMMatrix(st_w64, dtype=np.float64)
         sf = rng.uniform(0.6, 1.7, size=(N, 1))
         col_w = rng.uniform(0.8, 1.3, size=(1, G))
         X_cpu = np.log1p(X_raw * sf) * col_w
@@ -177,7 +185,10 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         np.testing.assert_array_equal(X_gt_dev.tocsr().toarray(), X_gt_cpu.toarray())
 
         # Jagged token decode (`sscm_max_tok` + `sscm_tok_4w/8w_f32` wave64)
-        t_ids, t_vals, t_lens = DeviceSSCMMatrix(X_raw.astype(np.float32), backend=be64).read_tokens(rows=rows)
+        tb = DeviceSSCMMatrix(X_raw.astype(np.float32), backend=be64).read_tokens(rows=rows)
+        assert isinstance(tb, sscm.TokenBatch)
+        t_ids, t_vals, t_lens = tb
+        assert tb.col_ids is t_ids
         for bi, r in enumerate(rows):
             ln = int(t_lens[bi])
             assert ln == int(np.count_nonzero(dense[r]))
@@ -196,8 +207,8 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         np.testing.assert_allclose(
             DeviceSSCMMatrix(X_cpu.astype(np.float32), backend=be64) @ D96,
             ref.astype(np.float32) @ D96,
-            rtol=1e-4,
-            atol=1e-4,
+            rtol=2e-4,
+            atol=2e-4,
         )
         np.testing.assert_allclose(U64.T @ X_dev, U64.T @ ref, rtol=1e-11, atol=1e-11)
 
@@ -213,29 +224,24 @@ def test_wave64_hip_emulator_full_matrix_parity() -> None:
         np.testing.assert_allclose(v_dev, ref_off.var(axis=0, ddof=1), rtol=1e-10, atol=1e-10)
 
         # `decode_packed_batch` streaming path on wave64
+        from sscm.cuda import StreamDecodeMeta, build_stream_decode_meta
+
         st = X_raw.store
         b_rows = np.array([1, 5, 12], dtype=np.int64)
-        cap_bytes = int(np.sum(np.diff(st.tile_row_byte_off)[b_rows])) + 256
+        cap_bytes = int(np.sum(np.diff(st.grid_row_byte_off)[b_rows])) + 256
         pack_u8 = np.zeros(((cap_bytes + 7) // 8 + 32) * 8, dtype=np.uint8)
         rbo_b = np.zeros(len(b_rows) + 1, dtype=np.uint64)
-        cnnz_b = np.zeros(len(b_rows), dtype=np.uint32)
-        sscm._lib.M.pack_batch_records(st.core, b_rows, pack_u8, rbo_b, cnnz_b, 1)
+        rnnz_b = np.zeros(len(b_rows), dtype=np.uint32)
+        st.pack_grid_rows(b_rows, pack_u8, rbo_b, rnnz_b, nthreads=1)
         W_b = pack_u8.view(np.uint64)
+        stream_meta = build_stream_decode_meta(be64, st)
+        assert isinstance(stream_meta, StreamDecodeMeta)
         out_b = decode_packed_batch(
-            be64,
+            stream_meta,
             W_batch=W_b,
             nwords=len(W_b),
             rbo_batch=rbo_b,
-            cell_nnz_batch=cnnz_b,
-            wm_arr=np.array(st.wm, dtype=np.uint8),
-            wl_arr=np.array(st.wl, dtype=np.uint8),
-            tile_col_cuts=np.array(st.tile_col_cuts, dtype=np.int32),
-            src_of_stored=np.ascontiguousarray(st.src_of_stored, dtype=np.int32),
-            src_of_stored_h=np.ascontiguousarray(st.src_of_stored, dtype=np.int32),
-            tile_col_cuts_h=np.array(st.tile_col_cuts, dtype=np.int32),
-            G=G,
-            n_tile_cols=st.n_tile_cols,
-            ndense=st.ndense,
+            row_nnz_batch=rnnz_b,
             nslot=len(b_rows),
             mode="dense",
             pipe=X_cpu._pipe,

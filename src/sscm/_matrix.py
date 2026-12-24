@@ -2,7 +2,7 @@
 
 Key guarantees:
 - Strict non-negative integer count ingestion (`0 <= x <= 2^32 - 1`), raising `NonCountInputError`
-  (a subclass of both `TypeError` and `ValueError`) on negative, fractional, or `NaN`/`Inf` inputs.
+  (a subclass of `SSCMError`, `TypeError`, and `ValueError`) on negative, fractional, or `NaN`/`Inf` inputs.
 - Self-contained RAM ownership (`Store`) with zero assumptions about external HDF5/Zarr buffer lifetimes.
 - `.copy()` compacts slice views `(row_idx, col_idx)` into a fresh self-owned `Store` without CSR materialization
   so dropping the parent matrix frees parent RAM immediately.
@@ -14,9 +14,10 @@ Key guarantees:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator, Sequence
+import sys
+from typing import Any, Literal
 import warnings
-from collections.abc import Iterator, Sequence
-from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
@@ -29,7 +30,7 @@ from ._advisory import (
     _build_performance_report,
     _fmt_bytes,
 )
-from ._lib import M
+from ._lib import M, NonCountInputError
 from ._matrix_stats import SSCMStatsMixin
 from ._matrix_ufunc import (
     SSCMUfuncMixin,
@@ -37,7 +38,7 @@ from ._matrix_ufunc import (
     _MultiPipelineState,
     _promote_arith_dtype,
 )
-from ._plan import CodecPreset, plan_layout, resolve_codec_preset
+from ._plan import CodecPreset, _tile_height_shift_of, plan_layout, resolve_codec_preset
 from ._store import Store
 from ._threads import get_num_threads
 from ._transforms import (
@@ -51,10 +52,19 @@ from ._transforms import (
     OffsetTerm,
     TransformPipeline,
     _make_row_vec,
+    _ops_guarantee_nonneg_finite,
     _ro_f64,
+    _vec_all_finite,
     coalesce_stacked_pipelines,
 )
-from ._writer import NonCountInputError, compact_store_subset, concat_stores, encode_any
+from ._types import TokenBatch
+from ._writer import (
+    _encode_csr_chunks_impl,
+    _validate_raw_count_values_1d,
+    compact_store_subset,
+    concat_stores,
+    encode_any,
+)
 
 _OUT_KIND: dict[np.dtype, int] = {
     np.dtype("float64"): M.OK_F64,
@@ -65,6 +75,40 @@ _OUT_KIND: dict[np.dtype, int] = {
     np.dtype("uint32"): M.OK_U32,
     np.dtype("bool"): M.OK_BOOL,
 }
+
+_DTYPE_SPEC_NAMES: frozenset[str] = frozenset(
+    {
+        "float16",
+        "float32",
+        "float64",
+        "bfloat16",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "bool",
+        "bool_",
+        "f2",
+        "f4",
+        "f8",
+        "i1",
+        "i2",
+        "i4",
+        "i8",
+        "u1",
+        "u2",
+        "u4",
+        "u8",
+    }
+)
+
+_DEVICE_DTYPE_TYPE_ERR = (
+    "SSCMMatrix.to() expects a device ('cpu', 'cuda', 'cuda:0', 'emu'); use .astype(dtype) to cast dtype"
+)
 
 _CSR_PROBE = sp.csr_matrix(
     (np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)),
@@ -94,8 +138,109 @@ def _make_canonical_csr(
     return sp.csr_matrix((data, indices, indptr), shape=shape)
 
 
+def _is_int_scalar(x: Any) -> bool:
+    return isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_))
+
+
+_ANNDATA_HOOK_DONE = False
+
+
+def _maybe_register_anndata() -> None:
+    global _ANNDATA_HOOK_DONE
+    if _ANNDATA_HOOK_DONE or "anndata" not in sys.modules:
+        return
+    _ANNDATA_HOOK_DONE = True
+    from ._io import _ensure_anndata_support
+
+    _ensure_anndata_support()
+
+
+def _validate_shape_arg(shape: Any) -> tuple[int, int]:
+    if not isinstance(shape, (tuple, list)) or len(shape) != 2:
+        raise ValueError(f"shape must be a 2-tuple of non-negative integers, got {shape!r}")
+    if not (_is_int_scalar(shape[0]) and _is_int_scalar(shape[1])):
+        raise TypeError(f"shape entries must be integers, got {shape!r}")
+    r, c = int(shape[0]), int(shape[1])
+    if r < 0 or c < 0:
+        raise ValueError(f"shape entries must be non-negative, got {(r, c)}")
+    return (r, c)
+
+
+def _parse_device_specifier(device: Any, *, allow_cpu: bool) -> tuple[str, int]:
+    """Validate `device` for `to`, `to_device`, and `to_gpu`, returning `(backend_kind, device_id)`."""
+    if isinstance(device, (np.dtype, type)):
+        raise TypeError(_DEVICE_DTYPE_TYPE_ERR)
+    cls_t = type(device)
+    if cls_t.__module__.startswith("torch") and cls_t.__name__ == "dtype":
+        raise TypeError(_DEVICE_DTYPE_TYPE_ERR)
+    if isinstance(device, (bool, np.bool_)):
+        raise ValueError(f"Invalid boolean device specifier {device!r}")
+
+    if isinstance(device, (int, np.integer)):
+        idx = int(device)
+        if idx < 0:
+            raise ValueError(f"Device index must be >= 0, got {idx}")
+        return ("cupy", idx)
+
+    if not isinstance(device, str) and hasattr(device, "type"):
+        dev_type = getattr(device, "type", None)
+        if not isinstance(dev_type, str):
+            raise ValueError(f"Invalid device object {device!r}")
+        dev_idx = getattr(device, "index", None)
+        if dev_idx is not None:
+            if not _is_int_scalar(dev_idx) or int(dev_idx) < 0:
+                raise ValueError(f"Invalid device index {dev_idx!r} in {device!r}")
+            spec = f"{dev_type.strip().lower()}:{int(dev_idx)}"
+        else:
+            spec = dev_type.strip().lower()
+    elif isinstance(device, str):
+        spec = device.strip().lower()
+    else:
+        raise ValueError(f"Unsupported device specifier {device!r}")
+
+    if spec in _DTYPE_SPEC_NAMES:
+        raise TypeError(_DEVICE_DTYPE_TYPE_ERR)
+
+    if spec == "cpu":
+        if allow_cpu:
+            return ("cpu", 0)
+        raise ValueError("to_gpu() requires a GPU or emulator device, got 'cpu'; use .to('cpu') instead")
+    if spec in ("emu", "emu32"):
+        return ("emu32", 0)
+    if spec == "emu64":
+        return ("emu64", 0)
+    if spec in ("cuda", "gpu", "hip"):
+        return ("cupy", 0)
+    if ":" in spec:
+        prefix, rest = spec.split(":", 1)
+        if prefix in ("cuda", "gpu", "hip") and rest.isascii() and rest.isdigit():
+            return ("cupy", int(rest))
+    raise ValueError(
+        f"Unsupported device specifier {device!r}; expected 'cpu', 'cuda', 'cuda:<id>', 'gpu', 'hip', 'emu', or 'emu64'"
+    )
+
+
+def _offset_guarantees_finite(off: OffsetTerm) -> bool:
+    if isinstance(off, LowRankOffset):
+        return bool(
+            np.all(np.isfinite(off.u))
+            and np.all(np.isfinite(off.v))
+            and np.all(np.isfinite(off.col_sums()))
+        )
+    if isinstance(off, GroupOffset):
+        return bool(
+            np.all(np.isfinite(off.table))
+            and (off.row_scale is None or _vec_all_finite(off.row_scale))
+            and np.all(np.isfinite(off.col_sums()))
+        )
+    return all(_offset_guarantees_finite(t) for t in off.terms)
+
+
 def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
     """Convert slice / bool mask / int sequence into `int64` 1D index array, or `None` if identity `:`."""
+    if isinstance(idx, (bool, np.bool_)):
+        raise IndexError("Boolean scalar indexing is not supported; pass a 1D boolean mask, slice, or integer indices")
+
     if isinstance(idx, slice):
         start, stop, step = idx.indices(axis_len)
         if start == 0 and stop == axis_len and step == 1:
@@ -103,6 +248,11 @@ def _normalize_1d_indexer(idx, axis_len: int) -> np.ndarray | None:
         out = np.arange(start, stop, step, dtype=np.int64)
         out.setflags(write=False)
         return out
+
+    if isinstance(idx, (list, tuple)) and len(idx) == 0:
+        out = np.empty(0, dtype=np.int64)
+        out.setflags(write=False)
+        return None if axis_len == 0 else out
 
     if type(idx) is np.ndarray and idx.ndim == 1 and idx.dtype == np.int64 and idx.flags.c_contiguous:
         n = idx.shape[0]
@@ -180,6 +330,96 @@ def _normalize_1d_indexer_with_slice(
     return norm, norm
 
 
+def _grid_grouped_col_slabs(
+    X: SSCMMatrix,
+    b_max: int,
+    *,
+    max_slab_nnz: int | None = None,
+    hard_slab_nnz: int | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Partition `0..G-1` into slabs `(out_positions, col_selector)` aligned to SSCM Grid Columns."""
+    G = X.shape[1]
+    if X._T or X._multi is not None or G == 0:
+        return [
+            (np.arange(c0, min(c0 + b_max, G), dtype=np.int64), np.arange(c0, min(c0 + b_max, G), dtype=np.int64))
+            for c0 in range(0, G, b_max)
+        ]
+
+    st = X._store
+    cuts = st.col_cuts
+    col_nnz_st = st.col_nnz_stored if st.col_nnz_exact else None
+    row_frac = 1.0 if X._row_idx is None else min(1.0, len(X._row_idx) / max(st.n_rows, 1))
+
+    tile_buckets: list[tuple[np.ndarray, int]] = []
+    if X._col_idx is None:
+        sos = st.src_of_stored
+        for s in range(st.grid_cols):
+            lo, hi = int(cuts[s]), int(cuts[s + 1])
+            if lo >= hi:
+                continue
+            cols_s = np.ascontiguousarray(sos[lo:hi], dtype=np.int64)
+            est_nnz = (
+                int(col_nnz_st[lo:hi].sum() * row_frac)
+                if col_nnz_st is not None
+                else int(st.nnz * (hi - lo) * row_frac // max(st.n_cols, 1))
+            )
+            tile_buckets.append((cols_s, max(0, est_nnz)))
+    else:
+        cidx = X._col_idx
+        sids = st.stored_of_src[cidx]
+        cuts_arr = np.asarray(cuts, dtype=np.int32)
+        tile_ids = np.searchsorted(cuts_arr[1:], sids, side="right")
+        order = np.argsort(tile_ids, kind="mergesort")
+        sorted_t = tile_ids[order]
+        splits = np.flatnonzero(sorted_t[1:] != sorted_t[:-1]) + 1
+        for bucket in np.split(order, splits):
+            if len(bucket) == 0:
+                continue
+            pos = np.ascontiguousarray(bucket, dtype=np.int64)
+            est_nnz = (
+                int(col_nnz_st[sids[pos]].sum() * row_frac)
+                if col_nnz_st is not None
+                else int(st.nnz * len(pos) * row_frac // max(st.n_cols, 1))
+            )
+            tile_buckets.append((pos, max(0, est_nnz)))
+
+    slabs: list[tuple[np.ndarray, np.ndarray]] = []
+    cur_parts: list[np.ndarray] = []
+    cur_cols = 0
+    cur_nnz = 0
+
+    def _flush() -> None:
+        nonlocal cur_parts, cur_cols, cur_nnz
+        if not cur_parts:
+            return
+        merged = cur_parts[0] if len(cur_parts) == 1 else np.concatenate(cur_parts)
+        slabs.append((merged, merged))
+        cur_parts = []
+        cur_cols = 0
+        cur_nnz = 0
+
+    for arr, b_nnz in tile_buckets:
+        eff_b = b_max
+        if hard_slab_nnz is not None and b_nnz > hard_slab_nnz and len(arr) > 1:
+            eff_b = max(1, min(b_max, int((len(arr) * hard_slab_nnz) // max(b_nnz, 1))))
+        if len(arr) > eff_b:
+            _flush()
+            for p in range(0, len(arr), eff_b):
+                sub = np.ascontiguousarray(arr[p : p + eff_b], dtype=np.int64)
+                slabs.append((sub, sub))
+            continue
+        if cur_cols > 0 and (
+            cur_cols + len(arr) > b_max
+            or (max_slab_nnz is not None and cur_nnz + b_nnz > max_slab_nnz)
+        ):
+            _flush()
+        cur_parts.append(arr)
+        cur_cols += len(arr)
+        cur_nnz += b_nnz
+    _flush()
+    return slabs
+
+
 class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     """Succinct Sparse Count Matrix (`SSCM` v1.0) with lazy two-layer transformations."""
 
@@ -188,45 +428,116 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     def __init__(
         self,
         data: Store | SSCMMatrix | sp.spmatrix | sp.sparray | np.ndarray | Sequence[Any],
+        shape: tuple[int, int] | None = None,
         *,
         dtype: Any = None,
         copy: bool = False,
-        RG: int = 2048,
-        band: int = 256,
-        dense_p: float = 0.28,
-        max_tile_cols: int | None = None,
-        row_order: np.ndarray | Sequence[int] | None = None,
-        pos_mode: int = 0,
-        tile_rows: int | None = None,
         codec_preset: CodecPreset | None = None,
+        tile_height: int | None = None,
+        row_order: np.ndarray | Sequence[int] | None = None,
         validate: bool = False,
     ) -> None:
         if codec_preset is not None:
             resolve_codec_preset(codec_preset)
+        if tile_height is not None:
+            _ = _tile_height_shift_of(tile_height)
+        exp_shape = _validate_shape_arg(shape) if shape is not None else None
+
+        # Support SciPy-style constructor tuples:
+        # - `(M, N)` empty shape tuple
+        # - `(vals, (rows, cols))` COO tuple (with optional `shape`)
+        # - `(vals, indices, indptr)` CSR tuple (when `shape` is provided)
+        if isinstance(data, tuple):
+            if len(data) == 2 and _is_int_scalar(data[0]) and _is_int_scalar(data[1]) and exp_shape is None:
+                r0, c0 = _validate_shape_arg(data)
+                dt0 = np.dtype("uint32") if dtype is None else np.dtype(dtype)
+                if dt0.kind not in ("b", "i", "u", "f"):
+                    raise NonCountInputError(f"Unsupported SSCMMatrix dtype {dt0!r}")
+                data = sp.csr_array((r0, c0), dtype=np.uint32 if dt0 == np.dtype("float16") else dt0)
+            elif len(data) == 2 and isinstance(data[1], (tuple, list)) and len(data[1]) == 2:
+                vals_arr = np.asarray(data[0])
+                _validate_raw_count_values_1d(vals_arr)
+                data = sp.coo_matrix((vals_arr, (data[1][0], data[1][1])), shape=exp_shape)
+            elif len(data) == 3 and exp_shape is not None:
+                vals_arr = np.asarray(data[0])
+                _validate_raw_count_values_1d(vals_arr)
+                data = sp.csr_matrix((vals_arr, data[1], data[2]), shape=exp_shape)
+
         if isinstance(data, SSCMMatrix):
-            src = SSCMMatrix.copy(data, codec_preset=codec_preset) if (copy or codec_preset is not None) else data
+            if exp_shape is not None and data.shape != exp_shape:
+                raise ValueError(f"shape={exp_shape} does not match SSCMMatrix shape {data.shape}")
+            if row_order is not None:
+                target_dt = data.dtype if dtype is None else np.dtype(dtype)
+                if target_dt.kind not in ("b", "i", "u", "f"):
+                    raise NonCountInputError(f"Unsupported SSCMMatrix dtype {target_dt!r}")
+                if target_dt == np.dtype("float16"):
+                    target_dt = np.dtype("float32")
+                st_ro = encode_any(
+                    data,
+                    codec_preset=codec_preset,
+                    tile_height=tile_height,
+                    row_order=row_order,
+                    validate=validate,
+                )
+                self._init_raw(st_ro, target_dt)
+                return
+            need_copy = (
+                copy
+                or codec_preset is not None
+                or (tile_height is not None and data._store.tile_height != int(tile_height))
+            )
+            src = SSCMMatrix.copy(data, codec_preset=codec_preset, tile_height=tile_height) if need_copy else data
+            if validate:
+                src._store.validate()
             self._assign_from(src)
             if dtype is not None and np.dtype(dtype) != self.dtype:
                 self._assign_from(self.astype(dtype))
             return
 
         if isinstance(data, Store):
+            data._check_open()
+            if exp_shape is not None and data.shape != exp_shape:
+                raise ValueError(f"shape={exp_shape} does not match Store shape {data.shape}")
             in_dt = np.dtype("uint32") if dtype is None else np.dtype(dtype)
             if in_dt.kind not in ("b", "i", "u", "f"):
                 raise NonCountInputError(f"Unsupported SSCMMatrix dtype {in_dt!r}")
-            st = (
-                compact_store_subset(data, tile_rows=tile_rows, codec_preset=codec_preset, validate=validate)
-                if (copy or codec_preset is not None or (tile_rows is not None and data.tile_rows != int(tile_rows)))
-                else data
-            )
+            if in_dt == np.dtype("float16"):
+                in_dt = np.dtype("float32")
+            if row_order is not None:
+                st = encode_any(
+                    data,
+                    codec_preset=codec_preset,
+                    tile_height=tile_height,
+                    row_order=row_order,
+                    validate=validate,
+                )
+            elif (
+                copy
+                or codec_preset is not None
+                or (tile_height is not None and data.tile_height != int(tile_height))
+            ):
+                st = compact_store_subset(
+                    data,
+                    codec_preset=codec_preset,
+                    tile_height=tile_height,
+                    validate=validate,
+                )
+            else:
+                if validate:
+                    data.validate()
+                st = data
             self._init_raw(st, in_dt)
             return
 
         if sp.issparse(data):
             orig_dt = np.dtype(data.dtype)
+            if exp_shape is not None and tuple(int(d) for d in data.shape) != exp_shape:
+                raise ValueError(f"shape={exp_shape} does not match sparse input shape {data.shape}")
         else:
             arr_peek = np.asarray(data)
             orig_dt = np.dtype(arr_peek.dtype)
+            if exp_shape is not None and tuple(int(d) for d in arr_peek.shape) != exp_shape:
+                raise ValueError(f"shape={exp_shape} does not match array input shape {arr_peek.shape}")
             data = arr_peek
 
         target_dt = orig_dt if dtype is None else np.dtype(dtype)
@@ -237,19 +548,54 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         st = encode_any(
             data,
-            RG=RG,
-            band=band,
-            dense_p=dense_p,
-            max_tile_cols=max_tile_cols,
-            row_order=row_order,
-            pos_mode=pos_mode,
-            tile_rows=tile_rows,
             codec_preset=codec_preset,
+            tile_height=tile_height,
+            row_order=row_order,
             validate=validate,
         )
         self._init_raw(st, target_dt)
 
+    @classmethod
+    def from_csr_chunks(
+        cls,
+        chunks: (
+            Sequence[sp.spmatrix | sp.sparray]
+            | Iterable[sp.spmatrix | sp.sparray]
+            | Callable[[], Iterable[sp.spmatrix | sp.sparray]]
+        ),
+        n_cols: int | None = None,
+        *,
+        shape: tuple[int, int] | None = None,
+        dtype: Any = None,
+        codec_preset: CodecPreset = "balanced",
+        tile_height: int | None = None,
+        validate: bool = False,
+    ) -> SSCMMatrix:
+        """Stream an iterable or zero-arg callable of CSR row blocks directly into a compressed `SSCMMatrix`."""
+        exp_shape = _validate_shape_arg(shape) if shape is not None else None
+        if exp_shape is not None:
+            if n_cols is not None and int(n_cols) != exp_shape[1]:
+                raise ValueError(f"n_cols={n_cols} does not match shape[1]={exp_shape[1]}")
+            n_cols = exp_shape[1]
+
+        st, inferred_dt = _encode_csr_chunks_impl(
+            chunks,
+            n_cols=n_cols,
+            codec_preset=codec_preset,
+            tile_height=tile_height,
+            validate=validate,
+        )
+        if exp_shape is not None and st.shape != exp_shape:
+            raise ValueError(f"Chunks produced shape {st.shape}, expected shape={exp_shape}")
+        out_dt = inferred_dt if dtype is None else np.dtype(dtype)
+        if out_dt.kind not in ("b", "i", "u", "f"):
+            raise NonCountInputError(f"Unsupported SSCMMatrix dtype {out_dt!r}")
+        if out_dt == np.dtype("float16"):
+            out_dt = np.dtype("float32")
+        return cls(st, dtype=out_dt)
+
     def _init_raw(self, store: Store, dtype: np.dtype) -> None:
+        _maybe_register_anndata()
         self._store: Store = store
         self._pipe: TransformPipeline = TransformPipeline(dtype=np.dtype(dtype))._materialize_quantization(
             max_value=int(store.max_value)
@@ -274,6 +620,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         multi: _MultiPipelineState | None = None,
     ) -> SSCMMatrix:
         _ = cls
+        _maybe_register_anndata()
         obj = SSCMMatrix.__new__(SSCMMatrix)
         obj._store = store
         obj._pipe = pipe
@@ -342,8 +689,12 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         raise AttributeError("SSCMMatrix has no CSR '.indptr' array; call .tocsr() if CSR arrays are required.")
 
     # ------------------------------------------------------------------
-    # Core Shape, Dtype, Metadata, & View Helpers
+    # Core Shape, Dtype, Device, Metadata, & View Helpers
     # ------------------------------------------------------------------
+
+    @property
+    def device(self) -> str:
+        return "cpu"
 
     @property
     def store(self) -> Store:
@@ -403,6 +754,40 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return self._row_idx is not None or self._col_idx is not None or self._has_pipe_views()
 
     @property
+    def is_transposed(self) -> bool:
+        return self._T
+
+    @property
+    def is_multi_pipeline(self) -> bool:
+        return self._multi is not None
+
+    @property
+    def has_index_view(self) -> bool:
+        return self._row_idx is not None or self._col_idx is not None
+
+    @property
+    def guarantees_finite_values(self) -> bool:
+        pipes_m = self._multi.pipes if self._multi is not None else (self._pipe,)
+        return all(
+            _ops_guarantee_nonneg_finite(p.ops)
+            and (p.r_post is None or _vec_all_finite(p.r_post))
+            and (p.c_post is None or bool(np.all(np.isfinite(p.c_post))))
+            and (p.offset is None or _offset_guarantees_finite(p.offset))
+            for p in pipes_m
+        )
+
+    def shallow_copy(self) -> SSCMMatrix:
+        """Return an `O(1)` wrapper clone sharing `self._store` and immutable pipeline/index views."""
+        return SSCMMatrix._from_parts(
+            self._store,
+            self._pipe,
+            row_idx=self._row_idx,
+            col_idx=self._col_idx,
+            transposed=self._T,
+            multi=self._multi,
+        )
+
+    @property
     def T(self) -> SSCMMatrix:
         return SSCMMatrix._from_parts(
             self._store,
@@ -459,8 +844,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if self._row_idx is None:
                 self._cached_nnz = self._store.nnz
                 return self._cached_nnz
-            if self._store.tile_rows == 1 or "row_nnz_stored" in self._store.__dict__:
-                val = int(self._store.cell_nnz[self._row_idx].sum(dtype=np.uint64))
+            if self._store._has_cached_row_nnz:
+                val = int(self._store.row_nnz[self._row_idx].sum(dtype=np.uint64))
                 self._cached_nnz = val
                 return val
         val = int(self.axis_nnz(axis=1 if not self._T else 0).sum(dtype=np.int64))
@@ -500,6 +885,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             force_f64=force_f64,
             max_value=self._store.max_value,
         )
+        self._store._register_view_owner(self)
         if force_f64:
             self._cached_core_view_f64 = cv
             if same_vt and self._cached_core_view is None:
@@ -509,6 +895,47 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if same_vt and self._cached_core_view_f64 is None:
                 self._cached_core_view_f64 = cv
         return cv
+
+    def core_view(
+        self,
+        *,
+        force_f64: bool = False,
+        strip_constant_col_offset: bool = False,
+    ) -> Any | None:
+        """Public low-level C `CoreView` hook for extension packages (returns `None` when ineligible)."""
+        if self._T or self._multi is not None:
+            return None
+        if not self.has_offset:
+            return self._core_view(force_f64=force_f64)
+        if not strip_constant_col_offset:
+            return None
+        if not (force_f64 or self.dtype == np.dtype("float64")):
+            return None
+        off = self._pipe.offset
+        if not isinstance(off, LowRankOffset):
+            return None
+        c_const = off.is_constant_across_rows()
+        if c_const is None or not bool(np.all(np.isfinite(c_const))):
+            return None
+        mv_w = int(self._store.max_value)
+        z_pipe = TransformPipeline(
+            self._pipe.ops,
+            self._pipe.r_post,
+            self._pipe.c_post,
+            None,
+            self._pipe.dtype,
+        )._materialize_quantization(max_value=mv_w)
+        if force_f64:
+            z_pipe = z_pipe.with_dtype(np.dtype("float64"), max_value=mv_w)
+        return z_pipe.build_core_view(
+            self._store.core,
+            self._base_rows,
+            self._base_cols,
+            self._row_idx,
+            self._col_idx,
+            force_f64=force_f64,
+            max_value=mv_w,
+        )
 
     def _iter_partitions(self) -> Iterator[tuple[SSCMMatrix, np.ndarray]]:
         """Yield `(single_pipe_base_matrix, out_rows_int64)` for each unique formula partition."""
@@ -534,16 +961,29 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     # Compaction `.copy()` & Chunk Iteration
     # ------------------------------------------------------------------
 
-    def copy(self, *, codec_preset: CodecPreset | None = None) -> SSCMMatrix:
+    def copy(
+        self,
+        *,
+        codec_preset: CodecPreset | None = None,
+        tile_height: int | None = None,
+    ) -> SSCMMatrix:
         """Return an independent `SSCMMatrix`, compacting `Store`, `DictVec`, and pipeline views into self-owned buffers."""
         if codec_preset is not None:
             resolve_codec_preset(codec_preset)
+        if tile_height is not None:
+            _ = _tile_height_shift_of(tile_height)
         if self._multi is not None:
             base_ridx = np.empty(self._base_rows, dtype=np.int64)
             for p_idx in range(self._multi.n_pipes):
                 out_r = self._multi.formula_out_rows[p_idx]
                 base_ridx[out_r] = self._multi.formula_store_rows[p_idx]
-            new_st = compact_store_subset(self._store, base_ridx, self._col_idx, codec_preset=codec_preset)
+            new_st = compact_store_subset(
+                self._store,
+                base_ridx,
+                self._col_idx,
+                codec_preset=codec_preset,
+                tile_height=tile_height,
+            )
             new_f_store = tuple(out_r.copy() for out_r in self._multi.formula_out_rows)
             for a in new_f_store:
                 a.setflags(write=False)
@@ -562,10 +1002,24 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return SSCMMatrix._from_parts(new_st, comp_pipes[0], transposed=self._T, multi=new_multi)
 
         comp_pipe = self._pipe.compact()
-        if codec_preset is None and self._row_idx is None and self._col_idx is None and not self._store.has_row_order:
+        th_same = tile_height is None or self._store.tile_height == int(tile_height)
+        if (
+            codec_preset is None
+            and th_same
+            and self._row_idx is None
+            and self._col_idx is None
+            and not self._store.has_row_order
+            and not self._store._mmap_handles
+        ):
             return SSCMMatrix._from_parts(self._store, comp_pipe, transposed=self._T)
 
-        new_st = compact_store_subset(self._store, self._row_idx, self._col_idx, codec_preset=codec_preset)
+        new_st = compact_store_subset(
+            self._store,
+            self._row_idx,
+            self._col_idx,
+            codec_preset=codec_preset,
+            tile_height=tile_height,
+        )
         return SSCMMatrix._from_parts(new_st, comp_pipe, transposed=self._T)
 
     def chunk_ranges(
@@ -590,40 +1044,53 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             budget = _memory.chunk_bytes(64 << 20)
             max_nnz = max(1, budget // 16)
         if self._multi is None and not self.has_offset:
-            cnnz = self._store.cell_nnz if self._row_idx is None else self._store.cell_nnz[self._row_idx]
-            cum = np.empty(n + 1, dtype=np.int64)
-            cum[0] = 0
-            np.cumsum(cnnz, dtype=np.int64, out=cum[1:])
-            ranges: list[tuple[int, int]] = []
-            lo = 0
-            while lo < n:
-                target = cum[lo] + max_nnz
-                hi = int(np.searchsorted(cum, target, side="right")) - 1
-                hi = max(lo + 1, min(hi, lo + max_rows, n))
-                ranges.append((lo, hi))
-                lo = hi
-            return ranges
+            if self._store._has_cached_row_nnz:
+                rnnz = self._store.row_nnz if self._row_idx is None else self._store.row_nnz[self._row_idx]
+                cum = np.empty(n + 1, dtype=np.int64)
+                cum[0] = 0
+                np.cumsum(rnnz, dtype=np.int64, out=cum[1:])
+                ranges: list[tuple[int, int]] = []
+                lo = 0
+                while lo < n:
+                    target = cum[lo] + max_nnz
+                    hi = int(np.searchsorted(cum, target, side="right")) - 1
+                    hi = max(lo + 1, min(hi, lo + max_rows, n))
+                    ranges.append((lo, hi))
+                    lo = hi
+                return ranges
+            mean_nnz = max(1, self._store.nnz // max(self._store.n_rows, 1))
+            step_est = max(1, min(max_rows, max_nnz // mean_nnz))
+            return [(i, min(i + step_est, n)) for i in range(0, n, step_est)]
 
         step = max(1, min(max_rows, _memory.chunk_bytes(64 << 20) // max(self.shape[1 - ax] * 8, 1)))
         return [(i, min(i + step, n)) for i in range(0, n, step)]
 
-    def column_slabs(self, max_cols: int = 256, *, max_nnz: int | None = None) -> list[np.ndarray]:
-        """Partition columns `0..shape[1]-1` into index slabs aligned to SSCM Tile Columns.
-
-        Each returned 1D `int64` array selects columns belonging to one or more complete SSCM Tile Columns
-        (bounded by ``max_cols`` and optional ``max_nnz``), so streaming column-wise kernels over
-        ``for cols in X.iter_column_slabs(max_cols): sub = X[:, cols]`` decode each compressed Tile Column
-        at most once instead of revisiting overlapping tiles across arbitrary contiguous column slices.
-        """
+    def column_slabs(
+        self,
+        max_cols: int = 256,
+        *,
+        max_nnz: int | None = None,
+        hard_slab_nnz: int | None = None,
+    ) -> list[np.ndarray]:
+        """Partition columns `0..shape[1]-1` into index slabs aligned to SSCM Grid Columns."""
         if max_cols < 1:
             raise ValueError(f"max_cols must be >= 1, got {max_cols}")
-        from .linalg import _tile_grouped_col_slabs
+        return [
+            cols
+            for cols, _ in _grid_grouped_col_slabs(
+                self, int(max_cols), max_slab_nnz=max_nnz, hard_slab_nnz=hard_slab_nnz
+            )
+        ]
 
-        return [cols for cols, _ in _tile_grouped_col_slabs(self, int(max_cols), max_slab_nnz=max_nnz)]
-
-    def iter_column_slabs(self, max_cols: int = 256, *, max_nnz: int | None = None) -> Iterator[np.ndarray]:
-        """Yield disjoint 1D `int64` column index arrays aligned to SSCM Tile Columns (up to ``max_cols`` wide)."""
-        yield from self.column_slabs(max_cols=max_cols, max_nnz=max_nnz)
+    def iter_column_slabs(
+        self,
+        max_cols: int = 256,
+        *,
+        max_nnz: int | None = None,
+        hard_slab_nnz: int | None = None,
+    ) -> Iterator[np.ndarray]:
+        """Yield disjoint 1D `int64` column index arrays aligned to SSCM Grid Columns (up to ``max_cols`` wide)."""
+        yield from self.column_slabs(max_cols=max_cols, max_nnz=max_nnz, hard_slab_nnz=hard_slab_nnz)
 
     # ------------------------------------------------------------------
     # Indexing (`__getitem__`, `__setitem__`, `reindex`)
@@ -744,7 +1211,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return SSCMMatrix._from_parts(self._store, new_pipes_list[0], col_idx=new_cidx, multi=new_multi)
 
     def __getitem__(self, key):
-        if key is Ellipsis or (isinstance(key, slice) and key == slice(None)):
+        if key is Ellipsis or (isinstance(key, tuple) and len(key) == 0) or (isinstance(key, slice) and key == slice(None)):
             return self
 
         if not isinstance(key, tuple):
@@ -760,10 +1227,12 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             raise IndexError(f"Too many indices ({len(key)}) for 2D SSCMMatrix")
 
         k0, k1 = key
+        if isinstance(k0, (bool, np.bool_)) or isinstance(k1, (bool, np.bool_)):
+            raise IndexError("Boolean scalar indexing is not supported; pass a 1D boolean mask, slice, or integer indices")
         R, C = self.shape
 
         # Scalar element `X[i, j]`
-        if isinstance(k0, (int, np.integer)) and isinstance(k1, (int, np.integer)):
+        if _is_int_scalar(k0) and _is_int_scalar(k1):
             i = int(k0)
             j = int(k1)
             if i < 0:
@@ -775,8 +1244,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             sub = self[i : i + 1, j : j + 1].toarray()
             return sub[0, 0]
 
-        single_0 = isinstance(k0, (int, np.integer))
-        single_1 = isinstance(k1, (int, np.integer))
+        single_0 = _is_int_scalar(k0)
+        single_1 = _is_int_scalar(k1)
         if single_0:
             i = int(k0)
             if i < 0:
@@ -792,10 +1261,18 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 raise IndexError(f"Column index {k1} out of bounds for {C} columns")
             k1 = np.array([j], dtype=np.int64)
 
-        # Handle SciPy outer indexing `X[rows[:, None], cols]`
+        # Handle SciPy outer indexing `X[rows[:, None], cols]` / `X[np.ix_(rows, cols)]`
         is_outer = False
-        a0 = None if isinstance(k0, slice) else np.asarray(k0)
-        a1 = None if isinstance(k1, slice) else np.asarray(k1)
+        a0 = (
+            None
+            if isinstance(k0, slice)
+            else (np.empty(0, dtype=np.int64) if isinstance(k0, (list, tuple)) and len(k0) == 0 else np.asarray(k0))
+        )
+        a1 = (
+            None
+            if isinstance(k1, slice)
+            else (np.empty(0, dtype=np.int64) if isinstance(k1, (list, tuple)) and len(k1) == 0 else np.asarray(k1))
+        )
         if a0 is not None and a0.ndim == 2 and a0.dtype != np.bool_:
             if a0.shape[1] == 1 and (a1 is None or a1.ndim == 1 or (a1.ndim == 2 and a1.shape[0] == 1)):
                 is_outer = True
@@ -817,28 +1294,37 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             and not single_1
             and a0 is not None
             and a1 is not None
-            and a0.dtype != np.bool_
-            and a1.dtype != np.bool_
+            and a0.dtype.kind in ("i", "u")
+            and a1.dtype.kind in ("i", "u")
             and a0.ndim == 1
             and a1.ndim == 1
         ):
             r_pts = np.asarray(a0, dtype=np.int64).copy()
             c_pts = np.asarray(a1, dtype=np.int64).copy()
+            if len(r_pts) > 0:
+                r_pts[r_pts < 0] += R
+                if int(r_pts.min()) < 0 or int(r_pts.max()) >= R:
+                    raise IndexError(f"Pointwise row indices out of bounds for shape {self.shape}")
+            if len(c_pts) > 0:
+                c_pts[c_pts < 0] += C
+                if int(c_pts.min()) < 0 or int(c_pts.max()) >= C:
+                    raise IndexError(f"Pointwise column indices out of bounds for shape {self.shape}")
             if len(r_pts) != len(c_pts):
-                raise IndexError(
-                    f"Pointwise fancy indexing requires equal-length index arrays, got {len(r_pts)} and {len(c_pts)} "
-                    f"(use X[rows][:, cols] or X[rows[:, None], cols] for rectangular submatrices)"
-                )
+                if len(r_pts) == 1:
+                    r_pts = np.repeat(r_pts, len(c_pts))
+                elif len(c_pts) == 1:
+                    c_pts = np.repeat(c_pts, len(r_pts))
+                else:
+                    raise IndexError(
+                        f"Pointwise fancy indexing requires equal-length index arrays, got {len(r_pts)} and {len(c_pts)} "
+                        f"(use X.slice_rect(rows, cols) or X[rows[:, None], cols] for rectangular submatrices)"
+                    )
             n_pts = len(r_pts)
             if n_pts == 0:
                 return np.empty(0, dtype=self.dtype)
-            r_pts[r_pts < 0] += R
-            c_pts[c_pts < 0] += C
-            if int(r_pts.min()) < 0 or int(r_pts.max()) >= R or int(c_pts.min()) < 0 or int(c_pts.max()) >= C:
-                raise IndexError(f"Pointwise indices out of bounds for shape {self.shape}")
             u_rows, inv_r = np.unique(r_pts, return_inverse=True)
             u_cols, inv_c = np.unique(c_pts, return_inverse=True)
-            sub_mat = self[u_rows, :][:, u_cols]
+            sub_mat = self.slice_rect(u_rows, u_cols)
             if sub_mat.has_offset:
                 out = np.empty(n_pts, dtype=self.dtype)
                 for r0, r1 in sub_mat.chunk_ranges(axis=0):
@@ -862,9 +1348,37 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return sliced.T
         return base._slice_base(idx0, idx1, r_pipe=pipe0, c_pipe=pipe1)
 
-    def _slice_rect(self, rows, cols) -> SSCMMatrix:
-        """Rectangular 2D subset `(rows, cols)` in a single view pass (used by AnnData `_subset_sscm`)."""
+    def take_rows(self, rows: np.ndarray | Sequence[int] | slice) -> SSCMMatrix:
+        """Fast 1D row gather along axis 0 returning a lazy `SSCMMatrix` view."""
+        idx0, pipe0 = _normalize_1d_indexer_with_slice(rows, self.shape[0])
+        if idx0 is None:
+            return self
+        base = self._base_matrix()
+        if self._T:
+            return base._slice_base(None, idx0, c_pipe=pipe0).T
+        return base._slice_base(idx0, None, r_pipe=pipe0)
+
+    def slice_rect(self, rows: Any, cols: Any) -> SSCMMatrix:
+        """Rectangular 2D subset `(rows, cols)` in a single view pass."""
         R, C = self.shape
+        if not isinstance(rows, slice) and not _is_int_scalar(rows):
+            a_r = np.empty(0, dtype=np.int64) if isinstance(rows, (list, tuple)) and len(rows) == 0 else np.asarray(rows)
+            if a_r.ndim == 2 and a_r.dtype != np.bool_ and a_r.shape[1] == 1:
+                rows = a_r[:, 0]
+        if not isinstance(cols, slice) and not _is_int_scalar(cols):
+            a_c = np.empty(0, dtype=np.int64) if isinstance(cols, (list, tuple)) and len(cols) == 0 else np.asarray(cols)
+            if a_c.ndim == 2 and a_c.dtype != np.bool_ and a_c.shape[0] == 1:
+                cols = a_c[0, :]
+        if _is_int_scalar(rows):
+            i = int(rows) + (R if int(rows) < 0 else 0)
+            if i < 0 or i >= R:
+                raise IndexError(f"Row index {rows} out of bounds for {R} rows")
+            rows = np.array([i], dtype=np.int64)
+        if _is_int_scalar(cols):
+            j = int(cols) + (C if int(cols) < 0 else 0)
+            if j < 0 or j >= C:
+                raise IndexError(f"Column index {cols} out of bounds for {C} columns")
+            cols = np.array([j], dtype=np.int64)
         idx0, pipe0 = _normalize_1d_indexer_with_slice(rows, R)
         idx1, pipe1 = _normalize_1d_indexer_with_slice(cols, C)
         if idx0 is None and idx1 is None:
@@ -873,6 +1387,9 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if self._T:
             return base._slice_base(idx1, idx0, r_pipe=pipe1, c_pipe=pipe0).T
         return base._slice_base(idx0, idx1, r_pipe=pipe0, c_pipe=pipe1)
+
+    def _slice_rect(self, rows, cols) -> SSCMMatrix:
+        return self.slice_rect(rows, cols)
 
     def reindex(self, indexer: np.ndarray | Sequence[int], axis: int = 1) -> SSCMMatrix:
         """Reorder/subset `axis` (`0` or `1`), inserting all-zero rows/columns wherever `indexer == -1`."""
@@ -959,9 +1476,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         # Row reindex (`ax == 0`) with `-1` zero rows: append 1 empty row to store and gather!
         empty_lay = plan_layout(np.zeros(K_cols, dtype=np.int64), np.zeros(K_cols, dtype=np.float64), 1, max_value=0)
-        fr_e = M.frame_data_chunks(empty_lay, empty_lay.src_of_stored, empty_lay.stored_of_src, 1, 0, ())
+        empty_lt = empty_lay.c_tuple()
+        fr_e = M.frame_data_chunks(empty_lt, empty_lay.src_of_stored, empty_lay.stored_of_src, 1, 0, ())
         aux_e = M.build_aux(
-            empty_lay,
+            empty_lt,
             empty_lay.src_of_stored,
             empty_lay.stored_of_src,
             1,
@@ -1073,7 +1591,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return SSCMMatrix._from_parts(final_store, new_pipes_list[0], multi=new_multi)
 
     # ------------------------------------------------------------------
-    # Materialization & Type Conversion (`.tocsr`, `.tocsc`, `.toarray`, `.astype`)
+    # Materialization, Device Transfer, & Type Conversion
     # ------------------------------------------------------------------
 
     def astype(self, dtype, copy: bool = False) -> SSCMMatrix:
@@ -1103,27 +1621,40 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             transposed=base._T,
         )
 
-    def to_gpu(self, device: int | str = 0, *, backend: str = "cupy"):
-        """Upload this `SSCMMatrix` (and its backing compressed `Store`) to a CUDA GPU (`DeviceSSCMMatrix`)."""
+    def to_gpu(self, device: Any = 0, *, backend: str = "cupy"):
+        """Upload this `SSCMMatrix` (and its backing compressed `Store`) to a GPU or warp emulator (`DeviceSSCMMatrix`)."""
+        kind, dev_id = _parse_device_specifier(device, allow_cpu=False)
+        if kind in ("emu32", "emu64"):
+            eff_backend = kind
+        else:
+            if not isinstance(backend, str):
+                raise ValueError(f"Unsupported GPU backend {backend!r}")
+            b_low = backend.strip().lower()
+            if b_low in ("emu", "emu32"):
+                eff_backend = "emu32"
+            elif b_low == "emu64":
+                eff_backend = "emu64"
+            elif b_low in ("cupy", "cuda", "gpu", "hip"):
+                eff_backend = "cupy"
+            else:
+                raise ValueError(f"Unsupported GPU backend {backend!r}")
+
         from .cuda import DeviceSSCMMatrix
 
-        dev_id = (
-            int(device.split(":", 1)[1])
-            if isinstance(device, str) and ":" in device
-            else int(device)
-            if isinstance(device, int)
-            else 0
-        )
-        eff_backend = device if (isinstance(device, str) and device == "emu") else backend
         return DeviceSSCMMatrix(self, backend=eff_backend, device_id=dev_id)
 
-    def to_device(self, device: str | int):
-        """Array-API style device transfer (`'cpu'`, `'cuda'`, `'cuda:0'`, or `'emu'`)."""
-        if isinstance(device, str) and device.strip().lower() == "cpu":
+    def to_device(self, device: Any):
+        """Array-API style device transfer (`'cpu'`, `'cuda'`, `'cuda:0'`, `'emu'`, or `'emu64'`)."""
+        kind, dev_id = _parse_device_specifier(device, allow_cpu=True)
+        if kind == "cpu":
             return self
-        if isinstance(device, str) and device.strip().lower() == "emu":
-            return self.to_gpu(0, backend="emu")
-        return self.to_gpu(device)
+        from .cuda import DeviceSSCMMatrix
+
+        return DeviceSSCMMatrix(self, backend=kind, device_id=dev_id)
+
+    def to(self, device: Any = "cuda") -> SSCMMatrix | Any:
+        """Transfer this matrix to `device` (`'cpu'` returns `self`, else `self.to_device(device)`)."""
+        return self.to_device(device)
 
     @staticmethod
     def _resolve_out_kind(dt: np.dtype) -> tuple[np.dtype, int]:
@@ -1138,12 +1669,12 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return np.dtype("bool"), M.OK_BOOL
         return np.dtype("float64"), M.OK_F64
 
-    def _tocsr_raw(self, *, indptr_i64: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _tocsr_raw(self, *, indptr_int64: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Materialize canonical sorted `(indptr, indices, data)` arrays via C `M.to_csr`."""
         R, C = self.shape
         if self._T or self.has_offset or self._multi is not None:
             csr = self.tocsr()
-            ip = np.ascontiguousarray(csr.indptr, dtype=np.int64) if indptr_i64 else csr.indptr
+            ip = np.ascontiguousarray(csr.indptr, dtype=np.int64) if indptr_int64 else csr.indptr
             return ip, csr.indices, csr.data
 
         nt = get_num_threads()
@@ -1153,16 +1684,16 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         ub_bytes = (R + 1) * 8 + R * C * (8 + c_dt.itemsize)
         max_bytes = _memory.max_decode_bytes_for_bound(ub_bytes)
 
-        idx_i64, total_nnz, sb_ip, sb_idx, sb_dat = M.to_csr(cv, nz_only, ok_tag, nt, indptr_i64, max_bytes)
+        idx_i64, total_nnz, sb_ip, sb_idx, sb_dat = M.to_csr(cv, nz_only, ok_tag, nt, indptr_int64, max_bytes)
         idx_dt = np.dtype("int64") if idx_i64 else np.dtype("int32")
-        ip_dt = np.dtype("int64") if (indptr_i64 or idx_i64) else np.dtype("int32")
+        ip_dt = np.dtype("int64") if (indptr_int64 or idx_i64) else np.dtype("int32")
         if sb_ip is None:
             need_bytes = (R + 1) * ip_dt.itemsize + total_nnz * (idx_dt.itemsize + c_dt.itemsize)
             _memory.check(
                 need_bytes,
                 lambda: f"Decoding SSCMMatrix {self.shape} ({total_nnz:,} nnz) to CSR",
             )
-            idx_i64, total_nnz, sb_ip, sb_idx, sb_dat = M.to_csr(cv, nz_only, ok_tag, nt, indptr_i64, -1)
+            idx_i64, total_nnz, sb_ip, sb_idx, sb_dat = M.to_csr(cv, nz_only, ok_tag, nt, indptr_int64, -1)
 
         ip_out = np.frombuffer(sb_ip, dtype=ip_dt, count=R + 1)
         indices = np.frombuffer(sb_idx, dtype=idx_dt, count=total_nnz)
@@ -1170,6 +1701,49 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if c_dt != self.dtype:
             data = data.astype(self.dtype)
         return ip_out, indices, data
+
+    def tocsr_arrays(self, *, indptr_int64: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Materialize canonical sorted `(indptr, indices, data)` CSR arrays."""
+        return self._tocsr_raw(indptr_int64=indptr_int64)
+
+    def pack_tokens(
+        self,
+        rows: Sequence[int] | np.ndarray | None = None,
+        *,
+        max_tokens: int | None = None,
+        truncate_policy: Literal["top_values", "first"] = "top_values",
+    ) -> TokenBatch:
+        """Pack sparse rows into a padded `TokenBatch(col_ids, values, lengths)` (`-1` / `0.0f` padded)."""
+        if self.has_offset:
+            raise ValueError("pack_tokens requires a sparse SSCMMatrix without a dense additive offset")
+        if truncate_policy not in ("top_values", "first"):
+            raise ValueError(f"truncate_policy must be 'top_values' or 'first', got {truncate_policy!r}")
+        sub = self if rows is None else self.take_rows(rows)
+        if sub._T:
+            sub = sub.copy()
+        B = int(sub.shape[0])
+        if B == 0:
+            w0 = 0 if max_tokens is None else max(int(max_tokens), 0)
+            return TokenBatch(
+                np.empty((0, w0), dtype=np.int32),
+                np.empty((0, w0), dtype=np.float32),
+                np.empty(0, dtype=np.int32),
+            )
+        ip, idx, dat = sub.tocsr_arrays(indptr_int64=True)
+        if max_tokens is None:
+            cap = int((ip[1:] - ip[:-1]).max(initial=0))
+            width = max(cap, 1)
+        else:
+            width = max(int(max_tokens), 0)
+        tok_ids = np.empty((B, width), dtype=np.int32)
+        tok_vals = np.empty((B, width), dtype=np.float32)
+        lengths = np.empty(B, dtype=np.int32)
+        idx_i32 = np.ascontiguousarray(idx, dtype=np.int32)
+        dat_f32 = np.ascontiguousarray(dat, dtype=np.float32)
+        M.pack_csr_tokens(
+            B, width, ip, idx_i32, dat_f32, tok_ids, tok_vals, lengths, 1 if truncate_policy == "top_values" else 0
+        )
+        return TokenBatch(tok_ids, tok_vals, lengths)
 
     def tocsr(self, copy: bool = False) -> sp.csr_matrix:  # noqa: ARG002
         """Materialize a canonical sorted `scipy.sparse.csr_matrix` (checked against `decode_limit`)."""
@@ -1184,7 +1758,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         c_dt, _ = self._resolve_out_kind(self.dtype)
         if self._multi is not None:
             part_csrs: list[tuple[np.ndarray, sp.csr_matrix]] = []
-            est_nnz = int(self._store.cell_nnz.sum())
+            est_nnz = int(self._store.nnz)
             _memory.check(
                 (R + 1) * 8 + est_nnz * (4 + c_dt.itemsize),
                 lambda: f"Decoding SSCMMatrix {self.shape} to CSR",
@@ -1211,7 +1785,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             ip_out = indptr.astype(np.int32) if total_nnz < 0x7FFFFFFF else indptr
             return _make_canonical_csr(data, indices, ip_out, (R, C))
 
-        ip_out, indices, data = self._tocsr_raw(indptr_i64=False)
+        ip_out, indices, data = self._tocsr_raw(indptr_int64=False)
         return _make_canonical_csr(data, indices, ip_out, (R, C))
 
     def tocsc(self, copy: bool = False) -> sp.csc_matrix:  # noqa: ARG002
@@ -1563,16 +2137,16 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         if self._multi is not None:
             parts: list[sp.csr_matrix] = []
-            row_order: list[np.ndarray] = []
+            row_order_parts: list[np.ndarray] = []
             for sub, out_r in self._iter_partitions():
                 nr = len(out_r)
                 out_ip_s = np.zeros(nr + 1, dtype=np.int64)
                 cv = sub._core_view(force_f64=(c_dt == np.dtype("float64")))
                 idx_sb, dat_sb, is_i64 = M.matmul_sparse_csr(cv, ip, idx, dat, m_nnz, k, tag, nt, out_ip_s)
                 parts.append(self._assemble_csr_from_c(nr, k, out_ip_s, idx_sb, is_i64, dat_sb, c_dt))
-                row_order.append(out_r)
+                row_order_parts.append(out_r)
             stacked = sp.vstack(parts, format="csr", dtype=c_dt)
-            perm = np.concatenate(row_order)
+            perm = np.concatenate(row_order_parts)
             inv_perm = np.empty_like(perm)
             inv_perm[perm] = np.arange(R, dtype=np.int64)
             res = stacked[inv_perm].tocsr()
@@ -1694,14 +2268,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         dense: bool = True,
         dtype: Any = None,
     ) -> np.ndarray | sp.csr_matrix:
-        """Compute `self @ W_sparse` directly from compressed records without materializing `self.tocsr()`.
-
-        Parameters
-        ----------
-        dense
-            If `True` (default), returns a 2D dense `np.ndarray` (supporting implicit `Offset` terms).
-            If `False`, returns a canonical `scipy.sparse.csr_matrix` via Gustavson SPA (`matmul_sparse_csr`).
-        """
+        """Compute `self @ W_sparse` directly from compressed records without materializing `self.tocsr()`."""
         if not sp.issparse(other):
             return self.__matmul__(other)
         if not dense:
@@ -1773,18 +2340,6 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                     res += sub._pipe.offset.rmatmat(w_csr[:, out_r].T).T
         return res.astype(out_dt, copy=False)
 
-    def morans_i(
-        self,
-        W: sp.spmatrix | sp.sparray,
-        *,
-        row_normalize: bool = False,
-        slab_cols: int | None = None,
-    ) -> np.ndarray:
-        """Compute per-feature spatial Moran's I across columns of `self` (`[N, G]`) in bounded column slabs."""
-        from .linalg import morans_i
-
-        return morans_i(self, W, row_normalize=row_normalize, slab_cols=slab_cols)
-
     def __matmul__(self, other) -> np.ndarray:
         if sp.issparse(other):
             return self.matmul_sparse(other)  # type: ignore[return-value]
@@ -1846,7 +2401,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return self.__matmul__(arr)
 
     # ------------------------------------------------------------------
-    # Three Introspection Surfaces (§3.3.3): `__repr__`, `check_performance`, `diagnostics`
+    # Three Introspection Surfaces: `__repr__`, `check_performance`, `diagnostics`
     # ------------------------------------------------------------------
 
     def __repr__(self) -> str:
@@ -1855,8 +2410,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if not self.has_offset and self._multi is None and self._col_idx is None:
             if self._row_idx is None:
                 nnz_part = f" nnz={self._store.nnz:,}"
-            elif self._store.tile_rows == 1 or "row_nnz_stored" in self._store.__dict__:
-                nnz_val = int(self._store.cell_nnz[self._row_idx].sum(dtype=np.uint64))
+            elif self._store._has_cached_row_nnz:
+                nnz_val = int(self._store.row_nnz[self._row_idx].sum(dtype=np.uint64))
                 nnz_part = f" nnz={nnz_val:,}"
             elif self._cached_nnz is not None:
                 nnz_part = f" nnz={self._cached_nnz:,}"
@@ -1896,19 +2451,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return _build_diagnostics(self)
 
 
-# Alias matching concise `sscm.Matrix` ergonomics alongside `sscm.SSCMMatrix`
-Matrix = SSCMMatrix
-
-
 def _install_scipy_sparse_matmul_hook() -> None:
-    """Allow `scipy.sparse @ SSCMMatrix` to delegate cleanly to `SSCMMatrix.__rmatmul__`.
-
-    SciPy's `_spbase.__matmul__` / `_matmul_dispatch` calls `np.asanyarray(other)` before checking
-    whether `other` is a custom matrix whose `__array__` guards against accidental densification.
-    Returning `NotImplemented` from `_spbase.__matmul__` when `isinstance(other, SSCMMatrix)` lets
-    Python invoke `SSCMMatrix.__rmatmul__` for all sparse formats (`CSR`, `CSC`, `COO`, `BSR`, `DIA`,
-    `LIL`, `DOK`, both `spmatrix` and `sparray`) while keeping `np.asarray(X)` strictly guarded.
-    """
+    """Allow `scipy.sparse @ SSCMMatrix` to delegate cleanly to `SSCMMatrix.__rmatmul__`."""
     try:
         from scipy.sparse._base import _spbase
     except Exception:
@@ -1930,7 +2474,7 @@ _install_scipy_sparse_matmul_hook()
 
 
 # ---------------------------------------------------------------------------
-# Multi-Matrix Stacking (`vstack` & `hstack`) & Chunk Streaming (`from_csr_chunks`)
+# Multi-Matrix Stacking (`vstack` & `hstack`)
 # ---------------------------------------------------------------------------
 
 
@@ -2140,17 +2684,19 @@ def hstack(
         )
         for m in mats
     ]
-    step = max(1, min(8192, _memory.chunk_bytes(64 << 20) // max(sum(m.shape[1] for m in mats) * 4, 1)))
+    G_tot = sum(m.shape[1] for m in mats)
+    step = max(1, min(8192, _memory.chunk_bytes(64 << 20) // max(G_tot * 4, 1)))
     from ._writer import encode_csr_chunks
 
-    if R == 0:
-        csr_chunks = [sp.csr_matrix((0, sum(m.shape[1] for m in mats)), dtype=np.uint32)]
-    else:
-        csr_chunks = [
-            sp.hstack([rm[r0 : min(r0 + step, R)].tocsr() for rm in raw_mats], format="csr")
-            for r0 in range(0, R, step)
-        ]
-    new_store = encode_csr_chunks(csr_chunks)
+    def _gen_hchunks():
+        if R == 0:
+            yield sp.csr_matrix((0, G_tot), dtype=np.uint32)
+            return
+        for r0 in range(0, R, step):
+            r1 = min(r0 + step, R)
+            yield sp.hstack([rm[r0:r1].tocsr() for rm in raw_mats], format="csr")
+
+    new_store = encode_csr_chunks(_gen_hchunks, n_cols=G_tot)
 
     cp_any = any(m._pipe.c_post is not None for m in mats)
     cp_merged = (
@@ -2164,7 +2710,6 @@ def hstack(
     )
     off_merged: OffsetTerm | None = None
     col_cur = 0
-    G_tot = sum(m.shape[1] for m in mats)
     for m in mats:
         gm = m.shape[1]
         if isinstance(m._pipe.offset, LowRankOffset) and m._pipe.offset.rank > 0:
@@ -2177,58 +2722,19 @@ def hstack(
     return SSCMMatrix._from_parts(new_store, TransformPipeline((), None, cp_merged, off_merged, out_dt))
 
 
-def from_csr_chunks(
-    chunks: Any,
-    n_cols: int | None = None,
-    *,
-    shape: tuple[int, int] | None = None,
-    dtype: Any = None,
-    RG: int = 2048,
-    band: int = 256,
-    dense_p: float = 0.28,
-    max_tile_cols: int | None = None,
-    pos_mode: int = 0,
-    tile_rows: int | None = None,
-    codec_preset: CodecPreset = "balanced",
-    validate: bool = False,
-) -> SSCMMatrix:
-    """Stream an iterable or zero-arg callable of CSR row blocks directly into a compressed `SSCMMatrix`."""
-    from ._writer import _encode_csr_chunks_impl
-
-    if n_cols is None and shape is not None:
-        n_cols = int(shape[1])
-
-    st, inferred_dt = _encode_csr_chunks_impl(
-        chunks,
-        n_cols=n_cols,
-        RG=RG,
-        band=band,
-        dense_p=dense_p,
-        max_tile_cols=max_tile_cols,
-        pos_mode=pos_mode,
-        tile_rows=tile_rows,
-        codec_preset=codec_preset,
-        validate=validate,
-    )
-    out_dt = inferred_dt if dtype is None else np.dtype(dtype)
-    if out_dt == np.dtype("float16"):
-        out_dt = np.dtype("float32")
-    return SSCMMatrix(st, dtype=out_dt)
-
-
 __all__ = [
     "SSCMMatrix",
-    "Matrix",
     "SSCMUfuncMixin",
     "SSCMStatsMixin",
     "PerformanceAdvisory",
     "PerformanceReport",
     "vstack",
     "hstack",
-    "from_csr_chunks",
+    "_grid_grouped_col_slabs",
     "_float_out_dtype",
     "_promote_arith_dtype",
     "_fmt_bytes",
     "_MultiPipelineState",
     "_normalize_1d_indexer",
+    "_is_int_scalar",
 ]

@@ -43,13 +43,21 @@ if "MPLCONFIGDIR" not in os.environ:
         _mpl_dir.mkdir(parents=True, exist_ok=True)
         os.environ["MPLCONFIGDIR"] = str(_mpl_dir)
 
-# Ensure local `sscm/src` checkout is importable if run directly without editable install
-_REPO_SRC = Path(__file__).resolve().parent.parent / "src"
-if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
-    sys.path.insert(0, str(_REPO_SRC))
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+for _p in (
+    _REPO_ROOT / "src",
+    _REPO_ROOT / "packages" / "sscm-torch" / "src",
+    _REPO_ROOT / "packages" / "sscm-scverse" / "src",
+    _REPO_ROOT / "packages" / "sscm-methods" / "src",
+):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import sscm  # noqa: E402
-from sscm.torch import SSCMDataLoader  # noqa: E402
+from sscm import Store  # noqa: E402
+from sscm_methods import wilcoxon  # noqa: E402
+import sscm_scverse  # noqa: E402
+from sscm_torch import SSCMDataLoader  # noqa: E402
 
 
 def _has_module(name: str) -> bool:
@@ -134,21 +142,25 @@ def load_csr_dataset(path: str) -> sp.csr_matrix:
 
 def verify_cross_isa_bit_identity(X: sscm.SSCMMatrix) -> dict[str, Any]:
     """Verify portable C11 == SIMD backends (NEON / AVX2 / AVX-512) via public `sscm.write` / `sscm.read`."""
-    feats = sscm.cpu_features()
+    cpu_features_fn = getattr(sscm, "cpu_features", None) or sscm._lib.cpu_features
+    active_isa_fn = getattr(sscm, "active_isa", None) or sscm._lib.active_isa
+    feats = cpu_features_fn()
     targets = ["portable"]
     for cand in ("neon", "sve", "v3", "v4"):
         if feats.get(cand):
             targets.append(cand)
 
     sub = X[: min(512, X.shape[0])].copy()
+    repo_src = str(_REPO_ROOT / "src")
     with tempfile.TemporaryDirectory(prefix="sscm_ci_isa_") as td:
         sscm_p = str(Path(td) / "isa.sscm")
         sscm.write(sscm_p, sub, overwrite=True)
 
         code = (
             "import json, sys, numpy as np; "
-            f"sys.path.insert(0, {str(_REPO_SRC)!r}); "
+            f"sys.path.insert(0, {repo_src!r}); "
             "import sscm; "
+            "active_isa = getattr(sscm, 'active_isa', None) or sscm._lib.active_isa; "
             f"X = sscm.read({sscm_p!r}); "
             "rng = np.random.default_rng(42); "
             "W = rng.standard_normal((X.shape[1], 4), dtype=np.float64); "
@@ -156,7 +168,7 @@ def verify_cross_isa_bit_identity(X: sscm.SSCMMatrix) -> dict[str, Any]:
             "mv = X.mean_var(axis=0); "
             "mm = X @ W; rmm = X.T @ U; "
             "csr = X.tocsr(); csc = X.tocsc(); "
-            "print(json.dumps({'isa': sscm.active_isa(), 'mv0': mv[0].tolist(), 'mv1': mv[1].tolist(), "
+            "print(json.dumps({'isa': active_isa(), 'mv0': mv[0].tolist(), 'mv1': mv[1].tolist(), "
             "'mm': float(mm.sum()), 'rmm': float(rmm.sum()), 'csr_sum': int(csr.data.sum()), 'csc_sum': int(csc.data.sum())}))"
         )
         ref = None
@@ -181,7 +193,7 @@ def verify_cross_isa_bit_identity(X: sscm.SSCMMatrix) -> dict[str, Any]:
             tested.append(f"{tgt}->{rec['isa']}")
 
     return {
-        "active_isa": sscm.active_isa(),
+        "active_isa": active_isa_fn(),
         "cpu_features": feats,
         "verified_backends": tested,
     }
@@ -219,7 +231,7 @@ def median_sec(fn, warmup: int = 1, repeats: int = 3) -> float:
 
 def bench_streaming_io(csr: sp.csr_matrix, chunk_rows: int = 2048) -> dict[str, Any]:
     """Benchmark `sscm.write` & `sscm.read` streaming across `.h5ad`, `.zarr`, and `.sscm` with `tracemalloc` bounds."""
-    sscm.scverse.register_all()
+    sscm_scverse.enable()
     n_rows, n_cols = csr.shape
     nnz = int(csr.nnz)
     dense_f32_bytes = n_rows * n_cols * 4
@@ -418,10 +430,7 @@ def bench_dataloader(X_raw: sscm.SSCMMatrix, N_norm: sscm.SSCMMatrix, gpu_backen
         entropies: list[float] = []
         for x_b, obs_b in ldr_blk:
             s_arr = obs_b["study_id"]
-            if hasattr(s_arr, "detach"):
-                s_np = s_arr.detach().cpu().numpy()
-            else:
-                s_np = np.asarray(s_arr)
+            s_np = s_arr.detach().cpu().numpy() if hasattr(s_arr, "detach") else np.asarray(s_arr)
             seen_cells += len(s_np)
             counts = np.bincount(s_np.astype(np.int64), minlength=4)
             probs = counts[counts > 0] / float(len(s_np))
@@ -452,7 +461,7 @@ def bench_core_kernels(name: str, csr: sp.csr_matrix, gpu_backend: str, nthreads
     nnz = int(csr.nnz)
 
     t0 = time.perf_counter()
-    X = sscm.SSCMMatrix(csr, dtype=np.int32)
+    X = sscm.SSCMMatrix(Store.from_csr(csr, tile_height=1), dtype=np.int32)
     encode_s = time.perf_counter() - t0
     sscm_bytes = int(X.store.nbytes)
     bpnz = (8.0 * sscm_bytes) / max(1, nnz)
@@ -485,12 +494,12 @@ def bench_core_kernels(name: str, csr: sp.csr_matrix, gpu_backend: str, nthreads
     if n_cols <= 25_000 and nnz <= 400_000_000:
         n_comp = min(32, n_rows - 1, n_cols - 1)
         pca_t0 = time.perf_counter()
-        pca_res = sscm.pca(N_norm, n_components=n_comp, zero_center=True, random_state=0)
+        pca_res = sscm.linalg.pca(N_norm, n_components=n_comp, zero_center=True, random_state=0)
         kernels["pca32_zero_center_ms"] = round(1e3 * (time.perf_counter() - pca_t0), 2)
         assert pca_res.X_pca.shape == (n_rows, n_comp) and np.all(np.isfinite(pca_res.variance))
 
         w_t0 = time.perf_counter()
-        z_scores = N_norm.wilcoxon(groups, n_groups)
+        z_scores = wilcoxon(N_norm, groups, n_groups)
         kernels["wilcoxon_16g_ms"] = round(1e3 * (time.perf_counter() - w_t0), 2)
         assert z_scores.shape == (n_groups, n_cols) and np.all(np.isfinite(z_scores))
 
@@ -539,7 +548,10 @@ def main() -> int:
     else:
         datasets_to_run.append(("synthetic_ci_16k_x_1k", make_synthetic_csr(n_rows=args.n_rows, n_cols=args.n_cols)))
 
-    X_isa = sscm.SSCMMatrix(datasets_to_run[0][1][: min(512, datasets_to_run[0][1].shape[0])], dtype=np.int32)
+    X_isa = sscm.SSCMMatrix(
+        Store.from_csr(datasets_to_run[0][1][: min(512, datasets_to_run[0][1].shape[0])], tile_height=1),
+        dtype=np.int32,
+    )
     isa_res = verify_cross_isa_bit_identity(X_isa)
     print(f"[isa] active={isa_res['active_isa']} verified={isa_res['verified_backends']}", flush=True)
 

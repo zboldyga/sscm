@@ -2,5 +2,5 @@ include LICENSE
 include README.md
 recursive-include spec *.md
 recursive-include src/sscm/_core *.c *.h
-recursive-include src/sscm/cuda *.cu *.h
-recursive-include tests *.py
+recursive-include src/sscm/cuda *.cu
+recursive-include tests *.py *.h

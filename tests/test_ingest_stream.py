@@ -227,19 +227,19 @@ def test_unsorted_duplicates_and_explicit_zeros_rollback_parity(val_dtype, idx_d
         np.testing.assert_array_equal(gsum, ref_gsum)
         np.testing.assert_array_equal(gsumsq, ref_gsumsq)
 
-    # Full `encode_csr` parity against pre-canonicalized CSR
+    # Full `Store.from_csr` parity against pre-canonicalized CSR
     canon_csr = sp.csr_array((dat_arr.copy(), idx_arr.copy(), ip_arr.copy()), shape=(N, G))
     canon_csr.sum_duplicates()
     canon_csr.eliminate_zeros()
     canon_csr.sort_indices()
 
-    st_raw = sscm.encode_csr(raw_csr, validate=True)
-    st_can = sscm.encode_csr(canon_csr, validate=True)
+    st_raw = sscm.Store.from_csr(raw_csr, validate=True)
+    st_can = sscm.Store.from_csr(canon_csr, validate=True)
     assert st_raw.max_value == 2400
     assert st_raw.nnz == st_can.nnz
-    np.testing.assert_array_equal(st_raw.cell_nnz, st_can.cell_nnz)
-    np.testing.assert_array_equal(st_raw.cell_total, st_can.cell_total)
-    np.testing.assert_array_equal(st_raw.gene_nnz, st_can.gene_nnz)
+    np.testing.assert_array_equal(st_raw.row_nnz, st_can.row_nnz)
+    np.testing.assert_array_equal(st_raw.row_sum, st_can.row_sum)
+    np.testing.assert_array_equal(st_raw.col_nnz, st_can.col_nnz)
     np.testing.assert_array_equal(sscm.SSCMMatrix(st_raw).toarray(), sscm.SSCMMatrix(st_can).toarray())
     assert bytes(st_raw.framed_data_view()) == bytes(st_can.framed_data_view())
     assert bytes(st_raw.framed_aux_view()) == bytes(st_can.framed_aux_view())
@@ -384,18 +384,18 @@ class _TrackingChunkIterable:
                 del chunk
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_rows: int) -> None:
-    """Test `encode_csr_chunks` & `from_csr_chunks` on:
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_height: int) -> None:
+    """Test `Store.from_csr_chunks` & `SSCMMatrix.from_csr_chunks` on:
     (a) `list` of chunks,
     (b) custom repeatable `Iterable` (`iter_calls == 2`, `max_alive <= 1`),
     (c) zero-arg `Callable` (`calls == 2`, `max_alive <= 1`),
     (d) one-shot generator expression,
-    and verify 100% bit-identical `SSCMDAT` & `SSCMAUX` wire bytes to single-shot `encode_csr`!
+    and verify 100% bit-identical `SSCMDAT` & `SSCMAUX` wire bytes to single-shot `Store.from_csr`!
     """
-    rng = np.random.default_rng(777 + tile_rows)
+    rng = np.random.default_rng(777 + tile_height)
     G = 160
-    # Include unaligned chunk heights (37, 0, 80, 115 -> 232 rows) to test `tile_rows=16` carry alignment too!
+    # Include unaligned chunk heights (37, 0, 80, 115 -> 232 rows) to test `tile_height=16` carry alignment too!
     heights = [37, 0, 80, 115]
     dense_blocks = [
         np.where(rng.random((h, G)) < 0.06, rng.integers(1, 20, size=(h, G)).astype(np.float32), 0.0).astype(np.float32)
@@ -404,39 +404,53 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
     full_dense = np.vstack(dense_blocks)
     full_csr = sp.csr_matrix(full_dense)
 
-    st_ref = sscm.encode_csr(full_csr, tile_rows=tile_rows, validate=True)
+    st_ref = sscm.Store.from_csr(full_csr, tile_height=tile_height, validate=True)
     ref_data_bytes = bytes(st_ref.framed_data_view())
-    ref_aux_bytes = bytes(st_ref.framed_aux_view())
+
+    def _aux_sections_0_to_5(st: sscm.Store) -> bytes:
+        import struct
+
+        mv = memoryview(st.framed_aux_view()).cast("B")
+        sec_lens = struct.unpack_from("<7Q", mv, 464)
+        # Layout table bytes 64..520 (excluding sec_len[6] at 512..520) + sections 0..5 bytes
+        s05_len = sum(sec_lens[:6])
+        return bytes(mv[64:512]) + bytes(mv[520:536]) + bytes(mv[536 : 536 + s05_len])
+
+    ref_aux_s05 = _aux_sections_0_to_5(st_ref)
 
     # (a) `list` of chunks
     chunk_list = [sp.csr_matrix(b) for b in dense_blocks]
-    st_list = sscm.encode_csr_chunks(chunk_list, tile_rows=tile_rows, validate=True)
-    X_list = sscm.from_csr_chunks(chunk_list, tile_rows=tile_rows, validate=True)
+    st_list = sscm.Store.from_csr_chunks(chunk_list, tile_height=tile_height, validate=True)
+    X_list = sscm.SSCMMatrix.from_csr_chunks(chunk_list, tile_height=tile_height, validate=True)
     assert X_list.dtype == np.dtype("float32")
     assert bytes(st_list.framed_data_view()) == ref_data_bytes
-    assert bytes(st_list.framed_aux_view()) == ref_aux_bytes
+    assert _aux_sections_0_to_5(st_list) == ref_aux_s05
+    assert {**st_list.provenance, "origin": st_ref.provenance["origin"]} == st_ref.provenance
+    chunks_aux_bytes = bytes(st_list.framed_aux_view())
     assert bytes(X_list.store.framed_data_view()) == ref_data_bytes
+    assert bytes(X_list.store.framed_aux_view()) == chunks_aux_bytes
 
-    # (b) Custom repeatable `Iterable` — `encode_csr_chunks` AND `from_csr_chunks`
+    # (b) Custom repeatable `Iterable` — `Store.from_csr_chunks` AND `SSCMMatrix.from_csr_chunks`
     rep_enc = _TrackingChunkIterable(dense_blocks, dtype=np.float32)
-    st_rep = sscm.encode_csr_chunks(rep_enc, tile_rows=tile_rows, validate=True)
+    st_rep = sscm.Store.from_csr_chunks(rep_enc, tile_height=tile_height, validate=True)
     assert rep_enc.iter_calls == 2
     assert rep_enc.max_alive_during_yield == 1
     assert rep_enc._count_alive() == 0
     assert bytes(st_rep.framed_data_view()) == ref_data_bytes
-    assert bytes(st_rep.framed_aux_view()) == ref_aux_bytes
+    assert bytes(st_rep.framed_aux_view()) == chunks_aux_bytes
 
     rep_mat = _TrackingChunkIterable(dense_blocks, dtype=np.float32)
-    X_rep = sscm.from_csr_chunks(rep_mat, tile_rows=tile_rows, validate=True)
+    X_mat_rep = sscm.SSCMMatrix.from_csr_chunks(rep_mat, tile_height=tile_height, validate=True)
+    X_rep = X_mat_rep
     assert rep_mat.iter_calls == 2
     assert rep_mat.max_alive_during_yield == 1
     assert rep_mat._count_alive() == 0
     assert X_rep.dtype == np.dtype("float32")
     assert bytes(X_rep.store.framed_data_view()) == ref_data_bytes
-    assert bytes(X_rep.store.framed_aux_view()) == ref_aux_bytes
+    assert bytes(X_rep.store.framed_aux_view()) == chunks_aux_bytes
     np.testing.assert_array_equal(X_rep.toarray(), full_dense)
 
-    # (c) Zero-arg `Callable` — `encode_csr_chunks` AND `from_csr_chunks`
+    # (c) Zero-arg `Callable` — `Store.from_csr_chunks` AND `SSCMMatrix.from_csr_chunks`
     call_tracker_enc = _TrackingChunkIterable(dense_blocks, dtype=np.float32)
     call_count_enc = 0
 
@@ -445,12 +459,12 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
         call_count_enc += 1
         return iter(call_tracker_enc)
 
-    st_call = sscm.encode_csr_chunks(_make_enc_iter, tile_rows=tile_rows, validate=True)
+    st_call = sscm.Store.from_csr_chunks(_make_enc_iter, tile_height=tile_height, validate=True)
     assert call_count_enc == 2
     assert call_tracker_enc.max_alive_during_yield == 1
     assert call_tracker_enc._count_alive() == 0
     assert bytes(st_call.framed_data_view()) == ref_data_bytes
-    assert bytes(st_call.framed_aux_view()) == ref_aux_bytes
+    assert bytes(st_call.framed_aux_view()) == chunks_aux_bytes
 
     call_tracker_mat = _TrackingChunkIterable(dense_blocks, dtype=np.int32)
     call_count_mat = 0
@@ -460,7 +474,7 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
         call_count_mat += 1
         return iter(call_tracker_mat)
 
-    X_call = sscm.from_csr_chunks(_make_mat_iter, tile_rows=tile_rows, validate=True)
+    X_call = sscm.SSCMMatrix.from_csr_chunks(_make_mat_iter, tile_height=tile_height, validate=True)
     assert call_count_mat == 2
     assert call_tracker_mat.max_alive_during_yield == 1
     assert call_tracker_mat._count_alive() == 0
@@ -468,8 +482,8 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
     np.testing.assert_array_equal(X_call.toarray(), full_dense.astype(np.int32))
 
     # (d) One-shot generator expression (fallback path)
-    st_gen = sscm.encode_csr_chunks((sp.csr_matrix(b) for b in dense_blocks), tile_rows=tile_rows, validate=True)
-    X_gen = sscm.from_csr_chunks((sp.csr_matrix(b) for b in dense_blocks), tile_rows=tile_rows, validate=True)
+    st_gen = sscm.Store.from_csr_chunks((sp.csr_matrix(b) for b in dense_blocks), tile_height=tile_height, validate=True)
+    X_gen = sscm.SSCMMatrix.from_csr_chunks((sp.csr_matrix(b) for b in dense_blocks), tile_height=tile_height, validate=True)
     assert bytes(st_gen.framed_data_view()) == ref_data_bytes
     assert bytes(X_gen.store.framed_data_view()) == ref_data_bytes
 
@@ -479,20 +493,22 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
     # Empty chunks without n_cols raises ValueError
     for empty_src in ([], (), lambda: iter(()), (x for x in ())):
         with pytest.raises(ValueError, match="n_cols"):
-            sscm.encode_csr_chunks(empty_src)
+            sscm.Store.from_csr_chunks(empty_src)
     for empty_src in ([], (), lambda: iter(()), (x for x in ())):
         with pytest.raises(ValueError, match="n_cols"):
-            sscm.from_csr_chunks(empty_src)
+            sscm.SSCMMatrix.from_csr_chunks(empty_src)
 
     # Empty chunks WITH n_cols / shape succeeds across all 4 modes
     for empty_src in ([], (), lambda: iter(())):
-        st0 = sscm.encode_csr_chunks(empty_src, n_cols=25, validate=True)
+        st0 = sscm.Store.from_csr_chunks(empty_src, n_cols=25, validate=True)
         assert st0.shape == (0, 25) and st0.nnz == 0
-        X0 = sscm.from_csr_chunks(empty_src, shape=(0, 25), validate=True)
+        X0 = sscm.SSCMMatrix.from_csr_chunks(empty_src, shape=(0, 25), validate=True)
         assert X0.shape == (0, 25) and X0.nnz == 0
 
     # All-zero-row chunks in streaming mode
-    X_zrows = sscm.from_csr_chunks(lambda: [sp.csr_matrix((0, 12), dtype=np.int64), sp.csr_matrix((0, 12), dtype=np.int64)])
+    X_zrows = sscm.SSCMMatrix.from_csr_chunks(
+        lambda: [sp.csr_matrix((0, 12), dtype=np.int64), sp.csr_matrix((0, 12), dtype=np.int64)]
+    )
     assert X_zrows.shape == (0, 12) and X_zrows.dtype == np.dtype("int64")
 
     # Non-deterministic iterable: mismatched row count on Pass 2
@@ -504,7 +520,7 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
         yield sp.csr_matrix(np.ones((10 if pass_num == 1 else 11, 8), dtype=np.uint32))
 
     with pytest.raises(ValueError, match="Pass 2 shape"):
-        sscm.encode_csr_chunks(_bad_rows)
+        sscm.Store.from_csr_chunks(_bad_rows)
 
     # Non-deterministic iterable: mismatched col count on Pass 2
     pass_num = 0
@@ -516,7 +532,7 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
         yield sp.csr_matrix(np.ones((10, 8 if pass_num == 1 else 9), dtype=np.uint32))
 
     with pytest.raises(ValueError, match="Pass 2 shape"):
-        sscm.from_csr_chunks(_bad_cols)
+        sscm.SSCMMatrix.from_csr_chunks(_bad_cols)
 
     # Non-deterministic iterable: fewer chunks on Pass 2
     pass_num = 0
@@ -529,7 +545,7 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
             yield sp.csr_matrix(np.ones((5, 8), dtype=np.uint32))
 
     with pytest.raises(ValueError, match="Pass 2 yielded 1 chunks, expected 2"):
-        sscm.encode_csr_chunks(_fewer_chunks)
+        sscm.Store.from_csr_chunks(_fewer_chunks)
 
     # Non-deterministic iterable: extra chunks on Pass 2
     pass_num = 0
@@ -542,19 +558,22 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
             yield sp.csr_matrix(np.ones((5, 8), dtype=np.uint32))
 
     with pytest.raises(ValueError, match="Pass 2 yielded more than 1 chunks"):
-        sscm.encode_csr_chunks(_more_chunks)
+        sscm.Store.from_csr_chunks(_more_chunks)
 
 
 def test_frame_builder_streaming_xxh64_all_boundary_splits() -> None:
     """Verify `M.FrameBuilder` (`hash_only=False` and `True`) across 0..100 KB and tricky 32B stripe boundaries."""
     rng = np.random.default_rng(20261126)
     csr = sp.csr_matrix(rng.integers(0, 4, size=(32, 24), dtype=np.uint32))
-    st = sscm.encode_csr(csr)
+    st = sscm.Store.from_csr(csr)
     lay = st.layout
+    lay_tup = lay.c_tuple()
 
     for total_len in (0, 1, 7, 31, 32, 33, 63, 64, 65, 131_079):
         raw = rng.integers(0, 256, size=total_len, dtype=np.uint8).tobytes()
-        ref = bytes(M.frame_data_chunks(lay, lay.src_of_stored, lay.stored_of_src, 32, st.nnz, (raw,) if total_len else ()))
+        ref = bytes(
+            M.frame_data_chunks(lay_tup, lay.src_of_stored, lay.stored_of_src, 32, st.nnz, (raw,) if total_len else ())
+        )
 
         for step in (1, 7, 31, 32, 65537):
             if total_len > 256 and step < 31:
@@ -567,44 +586,51 @@ def test_frame_builder_streaming_xxh64_all_boundary_splits() -> None:
                 fb_hash.append(p)
             assert len(fb) == total_len
             assert len(fb_hash) == total_len
-            got = bytes(fb.finish(lay, lay.src_of_stored, lay.stored_of_src, 32, st.nnz))
-            got_hdr = bytes(fb_hash.finish(lay, lay.src_of_stored, lay.stored_of_src, 32, st.nnz))
+            got = bytes(fb.finish(lay_tup, lay.src_of_stored, lay.stored_of_src, 32, st.nnz))
+            got_hdr = bytes(fb_hash.finish(lay_tup, lay.src_of_stored, lay.stored_of_src, 32, st.nnz))
             assert got == ref
             assert len(got_hdr) == 64
             assert got_hdr == ref[:64]
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_sha256_identity_across_full_chunks_stream_and_convert_h5ad(tmp_path, tile_rows: int) -> None:
-    """Verify exact SHA-256 `data` & `aux` parity across `encode_csr`, `encode_csr_chunks`, and `convert_h5ad`."""
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_sha256_identity_across_full_chunks_stream_and_convert_h5ad(tmp_path, tile_height: int) -> None:
+    """Verify exact SHA-256 `data` & core `aux` parity across `Store.from_csr`, `Store.from_csr_chunks`, and `convert_h5ad`."""
     import hashlib
+    import struct
     import h5py
 
-    rng = np.random.default_rng(900 + tile_rows)
+    def _aux_core_sha256(aux_buf: bytes | memoryview) -> str:
+        mv = memoryview(aux_buf).cast("B")
+        sec_lens = struct.unpack_from("<7Q", mv, 64 + 400)
+        s0_to_5 = sum(sec_lens[:6])
+        return hashlib.sha256(bytes(mv[:40]) + bytes(mv[64 : 64 + 448]) + bytes(mv[536 : 536 + s0_to_5])).hexdigest()
+
+    rng = np.random.default_rng(900 + tile_height)
     N, G = 620, 180
     dense = np.where(rng.random((N, G)) < 0.07, rng.integers(1, 35, size=(N, G), dtype=np.int32), 0).astype(np.int32)
     dense[100:130, :] = 0  # include all-zero row run
     full_csr = sp.csr_matrix(dense)
 
-    st_full = sscm.encode_csr(full_csr, tile_rows=tile_rows, validate=True)
+    st_full = sscm.Store.from_csr(full_csr, tile_height=tile_height, validate=True)
     sha_data = hashlib.sha256(st_full.framed_data_view()).hexdigest()
-    sha_aux = hashlib.sha256(st_full.framed_aux_view()).hexdigest()
+    sha_aux_core = _aux_core_sha256(st_full.framed_aux_view())
 
     cuts = [0, 113, 250, 250, 471, N]
     chunk_list = [full_csr[cuts[i] : cuts[i + 1]] for i in range(len(cuts) - 1)]
-    st_list = sscm.encode_csr_chunks(chunk_list, tile_rows=tile_rows, validate=True)
-    st_iter = sscm.encode_csr_chunks(
+    st_list = sscm.Store.from_csr_chunks(chunk_list, tile_height=tile_height, validate=True)
+    st_iter = sscm.Store.from_csr_chunks(
         lambda: (full_csr[cuts[i] : cuts[i + 1]].copy() for i in range(len(cuts) - 1)),
-        tile_rows=tile_rows,
+        tile_height=tile_height,
         validate=True,
     )
     assert hashlib.sha256(st_list.framed_data_view()).hexdigest() == sha_data
-    assert hashlib.sha256(st_list.framed_aux_view()).hexdigest() == sha_aux
+    assert _aux_core_sha256(st_list.framed_aux_view()) == sha_aux_core
     assert hashlib.sha256(st_iter.framed_data_view()).hexdigest() == sha_data
-    assert hashlib.sha256(st_iter.framed_aux_view()).hexdigest() == sha_aux
+    assert hashlib.sha256(st_iter.framed_aux_view()).hexdigest() == hashlib.sha256(st_list.framed_aux_view()).hexdigest()
 
     # Convert from CSR .h5ad (both multi-chunk out-of-core `chunk_rows=113` and single-chunk `chunk_rows=1024`)
-    src_csr_h5 = tmp_path / f"src_csr_{tile_rows}.h5ad"
+    src_csr_h5 = tmp_path / f"src_csr_{tile_height}.h5ad"
     with h5py.File(src_csr_h5, "w") as f:
         xg = f.create_group("X")
         xg.attrs["encoding-type"] = "csr_matrix"
@@ -614,24 +640,28 @@ def test_sha256_identity_across_full_chunks_stream_and_convert_h5ad(tmp_path, ti
         xg.create_dataset("indices", data=full_csr.indices)
         xg.create_dataset("indptr", data=full_csr.indptr)
 
+    h5_aux_hashes: list[str] = []
     for cr in (113, 1024):
-        dst_h5 = tmp_path / f"dst_csr_{tile_rows}_{cr}.h5ad"
-        sscm.write(dst_h5, src_csr_h5, chunk_rows=cr, tile_rows=tile_rows, validate=True)
+        dst_h5 = tmp_path / f"dst_csr_{tile_height}_{cr}.h5ad"
+        sscm.write(dst_h5, src_csr_h5, chunk_rows=cr, tile_height=tile_height, validate=True)
         with h5py.File(dst_h5, "r") as f:
+            raw_aux = f["X/aux"][:].tobytes()
             assert hashlib.sha256(f["X/data"][:].tobytes()).hexdigest() == sha_data
-            assert hashlib.sha256(f["X/aux"][:].tobytes()).hexdigest() == sha_aux
-            X_loaded = sscm._io.read_elem(f["X"], verify_checksum=True)
+            assert _aux_core_sha256(raw_aux) == sha_aux_core
+            h5_aux_hashes.append(hashlib.sha256(raw_aux).hexdigest())
+            X_loaded = sscm.io.read_elem(f["X"], verify_checksum=True)
         np.testing.assert_array_equal(X_loaded.toarray(), dense)
+    assert h5_aux_hashes[0] == h5_aux_hashes[1]
 
     # Convert from dense .h5ad (`chunk_rows=113`)
-    src_dense_h5 = tmp_path / f"src_dense_{tile_rows}.h5ad"
-    dst_dense_h5 = tmp_path / f"dst_dense_{tile_rows}.h5ad"
+    src_dense_h5 = tmp_path / f"src_dense_{tile_height}.h5ad"
+    dst_dense_h5 = tmp_path / f"dst_dense_{tile_height}.h5ad"
     with h5py.File(src_dense_h5, "w") as f:
         f.create_dataset("X", data=dense)
-    sscm.write(dst_dense_h5, src_dense_h5, chunk_rows=113, tile_rows=tile_rows, validate=True)
+    sscm.write(dst_dense_h5, src_dense_h5, chunk_rows=113, tile_height=tile_height, validate=True)
     with h5py.File(dst_dense_h5, "r") as f:
         assert hashlib.sha256(f["X/data"][:].tobytes()).hexdigest() == sha_data
-        assert hashlib.sha256(f["X/aux"][:].tobytes()).hexdigest() == sha_aux
+        assert _aux_core_sha256(f["X/aux"][:].tobytes()) == sha_aux_core
 
 
 def test_convert_h5ad_parallel_pread_fast_path_and_selective_rows(tmp_path, monkeypatch) -> None:
@@ -669,22 +699,22 @@ def test_convert_h5ad_parallel_pread_fast_path_and_selective_rows(tmp_path, monk
         return orig_pieces(handles, pieces, out_u8_view, n_workers)
 
     monkeypatch.setattr(h5p, "_read_pieces_into_view", _spy_pieces)
-    sscm._io._H5_READ_CACHE.clear()
+    sscm.io.clear_read_cache()
     with h5py.File(dst_h5, "r") as f:
         assert f["X/data"].chunks is not None
-        X1 = sscm._io.read_elem(f["X"])
-        X2 = sscm._io.read_elem(f["X"])
+        X1 = sscm.io.read_elem(f["X"])
+        X2 = sscm.io.read_elem(f["X"])
         assert X1.store is X2.store  # weakref cache hit via h5o.get_info(ds.id).addr!
     assert len(pread_calls) >= 1
     np.testing.assert_array_equal(X1.toarray(), csr.toarray())
 
-    sub = sscm._io.read_rows(dst_h5, np.array([999, 0, 513, 128, 513], dtype=np.int64))
+    sub = sscm.io.read_rows(dst_h5, np.array([999, 0, 513, 128, 513], dtype=np.int64))
     np.testing.assert_array_equal(sub.toarray(), csr[[999, 0, 513, 128, 513]].toarray())
 
 
 @pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="POSIX resource RSS check")
-def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None:
-    """Verify `encode_csr_chunks` scales at ~1x compressed Store RAM (down from 2x) and `convert_h5ad` is O(1 chunk)."""
+def test_peak_rss_1x_from_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None:
+    """Verify `Store.from_csr_chunks` scales at ~1x compressed Store RAM (down from 2x) and `convert_h5ad` is O(1 chunk)."""
     import os
     import subprocess
     import sys
@@ -724,7 +754,7 @@ def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> No
     _write_src(src_large, 18)  # 147,456 rows (~77 MB compressed Store, ~707 MB raw CSR)
 
     sscm_root = str(__import__("pathlib").Path(sscm.__file__).resolve().parent.parent)
-    env = {**os.environ, "PYTHONPATH": sscm_root}
+    env = {**os.environ, "PYTHONPATH": sscm_root, "SSCM_NUM_THREADS": "4"}
 
     conv_probe = (
         "import resource, sys, tracemalloc, h5py, sscm\n"
@@ -761,6 +791,8 @@ def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> No
 
     enc_probe = (
         "import resource, sys, h5py, numpy as np, scipy.sparse as sp, sscm\n"
+        "bi = np.empty(1024 * 600, dtype=np.int32)\n"
+        "bd = np.empty(1024 * 600, dtype=np.int32)\n"
         "def gen():\n"
         "    with h5py.File(sys.argv[1], 'r') as f:\n"
         "        xg = f['X']\n"
@@ -770,12 +802,15 @@ def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> No
         "            r1 = min(r0 + 1024, N)\n"
         "            ip = np.asarray(ip_ds[r0:r1+1], dtype=np.int64)\n"
         "            p0, p1 = int(ip[0]), int(ip[-1])\n"
-        "            c = sp.csr_array((np.asarray(dat_ds[p0:p1]), np.asarray(idx_ds[p0:p1]), ip - p0), shape=(r1-r0, G))\n"
+        "            n = p1 - p0\n"
+        "            idx_ds.read_direct(bi, np.s_[p0:p1], np.s_[:n])\n"
+        "            dat_ds.read_direct(bd, np.s_[p0:p1], np.s_[:n])\n"
+        "            c = sp.csr_array((bd[:n], bi[:n], (ip - p0).astype(np.int32)), shape=(r1-r0, G), copy=False)\n"
         "            try:\n"
         "                yield c\n"
         "            finally:\n"
         "                del c\n"
-        "st = sscm.encode_csr_chunks(gen)\n"
+        "st = sscm.Store.from_csr_chunks(gen)\n"
         "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "scale = 1 if sys.platform == 'darwin' else 1024\n"
         "print(rss * scale, st.nbytes)\n"
@@ -788,7 +823,8 @@ def test_peak_rss_1x_encode_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> No
         int(x)
         for x in subprocess.check_output([sys.executable, "-c", enc_probe, str(src_large)], env=env, text=True).split()
     ]
-    assert st_e2 - st_e1 == d_store
-    # `encode_csr_chunks` marginal RSS growth must be ~1.0x Store size (well below the old 2.0x double-buffering)!
+    # Section 6 provenance `origin` ("write" vs "from_csr_chunks") can differ by one 8-byte alignment word
+    assert abs((st_e2 - st_e1) - d_store) <= 16
+    # `Store.from_csr_chunks` marginal RSS growth must be ~1.0x Store size (well below the old 2.0x double-buffering)!
     enc_growth_ratio = (rss_e2 - rss_e1) / float(d_store)
-    assert enc_growth_ratio < 1.35, f"encode_csr_chunks RSS grew {enc_growth_ratio:.2f}x with Store size (expected ~1.0x)"
+    assert enc_growth_ratio < 1.35, f"Store.from_csr_chunks RSS grew {enc_growth_ratio:.2f}x with Store size (expected ~1.0x)"

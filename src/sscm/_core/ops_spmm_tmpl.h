@@ -57,12 +57,14 @@ SSCM_INLINE void SSCM_SFX(sscm_spmm_inline_sids_chunk)(
 
 static inline void SSCM_SFX(sscm_matmul_fast_tile)(
     const sscm_matmul_ctx *ctx, const sscm_store *St, const sscm_view *V,
-    sscm_rec *Rs, const uint8_t *const *bufs, sscm_row_lut *luts, const double *w1_d,
+    sscm_rec *Rs, const uint8_t *const *bufs, SSCM_LUT_ARR_T luts, const double *w1_d,
     int64_t cb0, int nb, uint64_t any_mask, sscm_scratch *sc
 ) {
     const int K = ctx->ncols;
     const SSCM_SCALAR *SSCM_RESTRICT W_st = (const SSCM_SCALAR *)ctx->W_st;
-    SSCM_SCALAR *SSCM_RESTRICT acc1 = (SSCM_SCALAR *)sc->extra;
+    SSCM_SCALAR *SSCM_RESTRICT Y_base = (SSCM_SCALAR *)ctx->Y;
+    SSCM_SCALAR acc1_stk[16];
+    SSCM_SCALAR *SSCM_RESTRICT acc1 = (K <= 16) ? acc1_stk : (SSCM_SCALAR *)sc->extra;
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
     uint32_t vv[64];
     uint8_t gpos[64];
@@ -70,8 +72,8 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
 
     for (uint64_t smk = any_mask; smk; smk &= smk - 1ULL) {
         int s = ctz64(smk);
-        uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
-        uint32_t U = sscm_tile_cols(St, s);
+        uint32_t glo = (uint32_t)St->L.col_cuts[s];
+        uint32_t U = sscm_tile_width(St, s);
         const int tile_col_all = V->col_of_stored ? V->tile_col_all[s] : 1;
 
         for (int bi = 0; bi < nb; bi++) {
@@ -83,7 +85,7 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
             sscm_vhdr(bufs[bi], vpos, Rs[bi].tile_end[s], m, &H);
 
             int64_t ro = cb0 + bi;
-            SSCM_SCALAR *SSCM_RESTRICT yrow = (SSCM_SCALAR *)ctx->Y + ro * ctx->ldy;
+            size_t y_off = (size_t)(ro * ctx->ldy);
 
             if (is_inline) {
                 if (!H.all_ones) sscm_values_from_vh(bufs[bi], &H, m, sc->vals);
@@ -95,9 +97,9 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                         SSCM_SFX(sscm_spmm_inline_chunk)(V, ro, glo, id, vc, e, wv_arr);
                         for (unsigned j = 0; j < e; j++) {
                             SSCM_SCALAR wv = wv_arr[j];
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)(glo + id[j]) * (size_t)K;
+                            size_t w_off = (size_t)(glo + id[j]) * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                            for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += wv * W_st[w_off + (size_t)k];
                         }
                     }
                 } else {
@@ -113,9 +115,9 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                             SSCM_SFX(sscm_spmm_inline_sids_chunk)(V, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, wv_arr);
                             for (unsigned u = 0; u < 64u; u++) {
                                 SSCM_SCALAR wv = wv_arr[u];
-                                const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sel_sid[u] * (size_t)K;
+                                size_t w_off = (size_t)sel_sid[u] * (size_t)K;
                                 SSCM_VEC_LOOP
-                                for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                                for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += wv * W_st[w_off + (size_t)k];
                             }
                             ns = 0u;
                         }
@@ -124,9 +126,9 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                         SSCM_SFX(sscm_spmm_inline_sids_chunk)(V, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, wv_arr);
                         for (unsigned u = 0; u < ns; u++) {
                             SSCM_SCALAR wv = wv_arr[u];
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sel_sid[u] * (size_t)K;
+                            size_t w_off = (size_t)sel_sid[u] * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                            for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += wv * W_st[w_off + (size_t)k];
                         }
                     }
                 }
@@ -139,21 +141,21 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
             if (H.all_ones) {
                 if (tile_col_all) {
                     for (uint32_t j = 0; j < m; j++) {
-                        const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)(glo + sc->ids[j]) * (size_t)K;
+                        size_t w_off = (size_t)(glo + sc->ids[j]) * (size_t)K;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < K; k++) acc1[k] += wr[k];
+                        for (int k = 0; k < K; k++) acc1[k] += W_st[w_off + (size_t)k];
                     }
                 } else {
                     for (uint32_t j = 0; j < m; j++) {
                         uint32_t sid = glo + sc->ids[j];
                         if (V->col_of_stored[sid] < 0) continue;
-                        const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                        size_t w_off = (size_t)sid * (size_t)K;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < K; k++) acc1[k] += wr[k];
+                        for (int k = 0; k < K; k++) acc1[k] += W_st[w_off + (size_t)k];
                     }
                 }
                 SSCM_VEC_LOOP
-                for (int k = 0; k < K; k++) yrow[k] += w1 * acc1[k];
+                for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += w1 * acc1[k];
                 continue;
             }
 
@@ -167,17 +169,17 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                 if (gt1 == 0ULL) {
                     if (tile_col_all) {
                         for (unsigned j = 0; j < e; j++) {
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)(glo + id[j]) * (size_t)K;
+                            size_t w_off = (size_t)(glo + id[j]) * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) acc1[k] += wr[k];
+                            for (int k = 0; k < K; k++) acc1[k] += W_st[w_off + (size_t)k];
                         }
                     } else {
                         for (unsigned j = 0; j < e; j++) {
                             uint32_t sid = glo + id[j];
                             if (V->col_of_stored[sid] < 0) continue;
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                            size_t w_off = (size_t)sid * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) acc1[k] += wr[k];
+                            for (int k = 0; k < K; k++) acc1[k] += W_st[w_off + (size_t)k];
                         }
                     }
                 } else {
@@ -185,18 +187,18 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                     if (tile_col_all) {
                         for (; eq; eq &= eq - 1ULL) {
                             unsigned u = (unsigned)ctz64(eq);
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)(glo + id[u]) * (size_t)K;
+                            size_t w_off = (size_t)(glo + id[u]) * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) acc1[k] += wr[k];
+                            for (int k = 0; k < K; k++) acc1[k] += W_st[w_off + (size_t)k];
                         }
                     } else {
                         for (; eq; eq &= eq - 1ULL) {
                             unsigned u = (unsigned)ctz64(eq);
                             uint32_t sid = glo + id[u];
                             if (V->col_of_stored[sid] < 0) continue;
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                            size_t w_off = (size_t)sid * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) acc1[k] += wr[k];
+                            for (int k = 0; k < K; k++) acc1[k] += W_st[w_off + (size_t)k];
                         }
                         for (uint64_t w = gt1; w; w &= w - 1ULL) {
                             unsigned u = (unsigned)ctz64(w);
@@ -209,15 +211,16 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                             unsigned u = (unsigned)ctz64(gt1);
                             uint32_t sid = glo + id[u];
                             SSCM_SCALAR wv = (SSCM_SCALAR)vv[u];
-                            const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                            size_t w_off = (size_t)sid * (size_t)K;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                            for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += wv * W_st[w_off + (size_t)k];
                         }
                     } else {
+                        sscm_row_lut *lp = SSCM_LUT_AT(luts, bi);
                         uint64_t cold = gt1;
-                        if (!luts[bi].has_hi && !luts[bi].has_c) {
-                            uint64_t vm = luts[bi].valid_mask;
-                            const double *SSCM_RESTRICT tbl = luts[bi].lut;
+                        if (!lp->has_hi && !lp->has_c) {
+                            uint64_t vm = lp->valid_mask;
+                            const double *SSCM_RESTRICT tbl = lp->lut;
                             cold = 0ULL;
                             for (uint64_t w = gt1; w; w &= w - 1ULL) {
                                 unsigned u = (unsigned)ctz64(w);
@@ -225,29 +228,29 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                                 if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
                                     uint32_t sid = glo + id[u];
                                     SSCM_SCALAR wv = (SSCM_SCALAR)tbl[x];
-                                    const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                                    size_t w_off = (size_t)sid * (size_t)K;
                                     SSCM_VEC_LOOP
-                                    for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                                    for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += wv * W_st[w_off + (size_t)k];
                                 } else {
                                     cold |= (1ULL << u);
                                 }
                             }
                         }
                         if (cold) {
-                            unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(&luts[bi], V, cold, e, vv, gpos, wv_arr);
+                            unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(lp, V, cold, e, vv, gpos, wv_arr);
                             for (unsigned gi = 0; gi < ng; gi++) {
                                 uint32_t sid = glo + id[gpos[gi]];
                                 SSCM_SCALAR wv = wv_arr[gi];
-                                const SSCM_SCALAR *SSCM_RESTRICT wr = W_st + (size_t)sid * (size_t)K;
+                                size_t w_off = (size_t)sid * (size_t)K;
                                 SSCM_VEC_LOOP
-                                for (int k = 0; k < K; k++) yrow[k] += wv * wr[k];
+                                for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += wv * W_st[w_off + (size_t)k];
                             }
                         }
                     }
                 }
             }
             SSCM_VEC_LOOP
-            for (int k = 0; k < K; k++) yrow[k] += w1 * acc1[k];
+            for (int k = 0; k < K; k++) Y_base[y_off + (size_t)k] += w1 * acc1[k];
         }
     }
 }
@@ -259,7 +262,8 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
 ) {
     const int64_t *st_ptr = ctx->st_ptr;
     const int32_t *st_col = ctx->st_col;
-    SSCM_SCALAR *yr = (SSCM_SCALAR *)ctx->Y + ro * ctx->ldy;
+    SSCM_SCALAR *Y_base = (SSCM_SCALAR *)ctx->Y;
+    size_t y_off = (size_t)(ro * ctx->ldy);
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
     SSCM_SCALAR w1 = (SSCM_SCALAR)w1_d;
     uint32_t vv[64];
@@ -268,8 +272,8 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
 
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
-        uint32_t U = sscm_tile_cols(St, s);
+        uint32_t glo = (uint32_t)St->L.col_cuts[s];
+        uint32_t U = sscm_tile_width(St, s);
         size_t vpos = 0u;
         uint32_t m = sscm_tile(buf, R, s, U, sc->ids, NULL, sc, &vpos);
         if (!m) continue;
@@ -286,7 +290,7 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
                 for (unsigned j = 0; j < e; j++) {
                     uint32_t sid = glo + id[j];
                     SSCM_SCALAR wv = wv_arr[j];
-                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += wv * sv[p];
+                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) Y_base[y_off + (size_t)st_col[p]] += wv * sv[p];
                 }
             }
             continue;
@@ -295,7 +299,7 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
         if (H.all_ones) {
             for (uint32_t j = 0; j < m; j++) {
                 uint32_t sid = glo + sc->ids[j];
-                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1 * sv[p];
+                for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) Y_base[y_off + (size_t)st_col[p]] += w1 * sv[p];
             }
             continue;
         }
@@ -308,19 +312,19 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
             if (gt1 == 0ULL) {
                 for (unsigned j = 0; j < e; j++) {
                     uint32_t sid = glo + id[j];
-                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1 * sv[p];
+                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) Y_base[y_off + (size_t)st_col[p]] += w1 * sv[p];
                 }
             } else {
                 uint64_t eq = (~gt1) & sscm_lowmask(e);
                 for (; eq; eq &= eq - 1ULL) {
                     uint32_t sid = glo + id[(unsigned)ctz64(eq)];
-                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += w1 * sv[p];
+                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) Y_base[y_off + (size_t)st_col[p]] += w1 * sv[p];
                 }
                 unsigned ng = SSCM_SFX(sscm_spmm_eval_gt1)(lut, V, gt1, e, vv, gpos, wv_arr);
                 for (unsigned gi = 0; gi < ng; gi++) {
                     uint32_t sid = glo + id[gpos[gi]];
                     SSCM_SCALAR wv = wv_arr[gi];
-                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) yr[st_col[p]] += wv * sv[p];
+                    for (int64_t p = st_ptr[sid]; p < st_ptr[sid + 1]; p++) Y_base[y_off + (size_t)st_col[p]] += wv * sv[p];
                 }
             }
         }
@@ -330,14 +334,16 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
 static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
     const sscm_rmatmul_ctx *ctx, const sscm_store *St, const sscm_view *V,
     const uint8_t *buf, sscm_rec *R, uint64_t mk, double w1_d,
-    sscm_row_lut *lut, int64_t ro, void *Z_loc, sscm_scratch *sc
+    sscm_row_lut *lut, int64_t ro, size_t z_slot_off, sscm_scratch *sc
 ) {
     const int kt = ctx->kt;
     const int k0 = ctx->k0;
     const int is_inline = (V->eval_mode == SSCM_EVAL_INLINE);
-    SSCM_SCALAR *SSCM_RESTRICT Zs = (SSCM_SCALAR *)Z_loc;
-    const SSCM_SCALAR *SSCM_RESTRICT ur = (const SSCM_SCALAR *)ctx->U_mat + ro * ctx->ldu + k0;
-    SSCM_SCALAR *SSCM_RESTRICT u_w1 = (SSCM_SCALAR *)sc->extra;
+    SSCM_SCALAR *SSCM_RESTRICT Z_base = (SSCM_SCALAR *)ctx->slot_Z;
+    const SSCM_SCALAR *SSCM_RESTRICT U_base = (const SSCM_SCALAR *)ctx->U_mat;
+    size_t u_off = (size_t)(ro * ctx->ldu + k0);
+    SSCM_SCALAR u_w1_stk[64];
+    SSCM_SCALAR *SSCM_RESTRICT u_w1 = (kt <= 64) ? u_w1_stk : (SSCM_SCALAR *)sc->extra;
     SSCM_SCALAR w1 = (SSCM_SCALAR)w1_d;
     uint32_t vv[64];
     uint8_t gpos[64];
@@ -345,13 +351,13 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
 
     if (!is_inline) {
         SSCM_VEC_LOOP
-        for (int k = 0; k < kt; k++) u_w1[k] = ur[k] * w1;
+        for (int k = 0; k < kt; k++) u_w1[k] = U_base[u_off + (size_t)k] * w1;
     }
 
     for (; mk; mk &= mk - 1ULL) {
         int s = ctz64(mk);
-        uint32_t glo = (uint32_t)St->L.tile_col_cuts[s];
-        uint32_t U = sscm_tile_cols(St, s);
+        uint32_t glo = (uint32_t)St->L.col_cuts[s];
+        uint32_t U = sscm_tile_width(St, s);
         const int tile_col_all = V->col_of_stored ? V->tile_col_all[s] : 1;
         size_t vpos = 0u;
         uint32_t m = sscm_tile(buf, R, s, U, sc->ids, NULL, sc, &vpos);
@@ -370,9 +376,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     for (unsigned j = 0; j < e; j++) {
                         uint32_t sid = glo + id[j];
                         SSCM_SCALAR wv = wv_arr[j];
-                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                        size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                     }
                 }
             } else {
@@ -388,9 +394,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                         SSCM_SFX(sscm_spmm_inline_sids_chunk)(V, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, wv_arr);
                         for (unsigned u = 0; u < 64u; u++) {
                             SSCM_SCALAR wv = wv_arr[u];
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sel_sid[u] * (size_t)kt;
+                            size_t z_off = z_slot_off + (size_t)sel_sid[u] * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                            for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                         }
                         ns = 0u;
                     }
@@ -399,9 +405,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     SSCM_SFX(sscm_spmm_inline_sids_chunk)(V, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, wv_arr);
                     for (unsigned u = 0; u < ns; u++) {
                         SSCM_SCALAR wv = wv_arr[u];
-                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sel_sid[u] * (size_t)kt;
+                        size_t z_off = z_slot_off + (size_t)sel_sid[u] * (size_t)kt;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                     }
                 }
             }
@@ -412,9 +418,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
             for (uint32_t j = 0; j < m; j++) {
                 uint32_t sid = glo + sc->ids[j];
                 if (!tile_col_all && V->col_of_stored[sid] < 0) continue;
-                SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                 SSCM_VEC_LOOP
-                for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += u_w1[k];
             }
             continue;
         }
@@ -430,9 +436,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                 for (unsigned j = 0; j < e; j++) {
                     uint32_t sid = glo + id[j];
                     if (!tile_col_all && V->col_of_stored[sid] < 0) continue;
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                    size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                     SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                    for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += u_w1[k];
                 }
             } else {
                 uint64_t eq = (~gt1) & sscm_lowmask(e);
@@ -440,9 +446,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     unsigned u = (unsigned)ctz64(eq);
                     uint32_t sid = glo + id[u];
                     if (!tile_col_all && V->col_of_stored[sid] < 0) continue;
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                    size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                     SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                    for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += u_w1[k];
                 }
                 if (!tile_col_all) {
                     for (uint64_t w = gt1; w; w &= w - 1ULL) {
@@ -456,9 +462,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                         unsigned u = (unsigned)ctz64(gt1);
                         uint32_t sid = glo + id[u];
                         SSCM_SCALAR wv = (SSCM_SCALAR)vv[u];
-                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                        size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                     }
                 } else {
                     uint64_t cold = gt1;
@@ -472,9 +478,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                             if (SSCM_LIKELY(x < 64u && ((vm >> x) & 1ULL))) {
                                 uint32_t sid = glo + id[u];
                                 SSCM_SCALAR wv = (SSCM_SCALAR)tbl[x];
-                                SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                                size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                                 SSCM_VEC_LOOP
-                                for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                                for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                             } else {
                                 cold |= (1ULL << u);
                             }
@@ -485,9 +491,9 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                         for (unsigned gi = 0; gi < ng; gi++) {
                             uint32_t sid = glo + id[gpos[gi]];
                             SSCM_SCALAR wv = wv_arr[gi];
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)sid * (size_t)kt;
+                            size_t z_off = z_slot_off + (size_t)sid * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                            for (int k = 0; k < kt; k++) Z_base[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                         }
                     }
                 }
@@ -502,15 +508,16 @@ static inline void SSCM_SFX(sscm_rmm_seg_flush)(
     const int32_t *tile_sos, const SSCM_SCALAR *SSCM_RESTRICT Zs
 ) {
     if (needs_lock) mutex_lock(&ctx->seg_mu[s]);
+    SSCM_SCALAR *SSCM_RESTRICT Z_base = (SSCM_SCALAR *)ctx->Z;
     for (uint32_t id = 0; id < U; id++) {
         int32_t sid = (int32_t)(glo + id);
         int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[id];
         if (co < 0) continue;
         SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
-        SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz + k0;
-        const SSCM_SCALAR *SSCM_RESTRICT src = Zs + (size_t)id * (size_t)kt;
+        size_t d_off = (size_t)((int64_t)co * ctx->ldz + k0);
+        size_t s_off = (size_t)id * (size_t)kt;
         SSCM_VEC_LOOP
-        for (int k = 0; k < kt; k++) dst[k] += src[k] * cm;
+        for (int k = 0; k < kt; k++) Z_base[d_off + (size_t)k] += Zs[s_off + (size_t)k] * cm;
     }
     if (needs_lock) mutex_unlock(&ctx->seg_mu[s]);
 }
@@ -529,7 +536,8 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
     sscm_vhdr(ctx->win_buf[i], vpos, ctx->win_R[i].tile_end[s], m, &H);
 
     int64_t ro = ctx->w0 + i;
-    const SSCM_SCALAR *SSCM_RESTRICT ur = (const SSCM_SCALAR *)ctx->U_mat + ro * ctx->ldu;
+    const SSCM_SCALAR *SSCM_RESTRICT U_base = (const SSCM_SCALAR *)ctx->U_mat;
+    size_t u_off = (size_t)(ro * ctx->ldu);
     uint32_t eq_start = record_tape ? *p_eq_cnt : 0u;
     uint32_t gt_start = record_tape ? *p_gt_cnt : 0u;
     SSCM_SCALAR *SSCM_RESTRICT gt_vals = record_tape ? (SSCM_SCALAR *)tp->gt_vals : NULL;
@@ -553,9 +561,9 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                         tp->gt_ids[g] = (uint16_t)idj;
                         gt_vals[g] = wv;
                     }
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idj * (size_t)kt;
+                    size_t z_off = (size_t)idj * (size_t)kt;
                     SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                    for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                 }
             }
         } else {
@@ -580,9 +588,9 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                             tp->gt_ids[g] = (uint16_t)idu;
                             gt_vals[g] = wv;
                         }
-                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                        size_t z_off = (size_t)idu * (size_t)kt;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                     }
                     ns = 0u;
                 }
@@ -597,34 +605,34 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                         tp->gt_ids[g] = (uint16_t)idu;
                         gt_vals[g] = wv;
                     }
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                    size_t z_off = (size_t)idu * (size_t)kt;
                     SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                    for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                 }
             }
         }
     } else {
         SSCM_SCALAR w1 = (SSCM_SCALAR)ctx->win_w1[i];
         SSCM_VEC_LOOP
-        for (int k = 0; k < kt; k++) u_w1[k] = ur[k] * w1;
+        for (int k = 0; k < kt; k++) u_w1[k] = U_base[u_off + (size_t)k] * w1;
 
         if (H.all_ones) {
             if (tile_col_all) {
                 for (uint32_t j = 0; j < m; j++) {
                     uint32_t idj = sc->ids[j];
                     if (record_tape) tp->eq_ids[(*p_eq_cnt)++] = (uint16_t)idj;
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idj * (size_t)kt;
+                    size_t z_off = (size_t)idj * (size_t)kt;
                     SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                    for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                 }
             } else {
                 for (uint32_t j = 0; j < m; j++) {
                     uint32_t idj = sc->ids[j];
                     if (V->col_of_stored[glo + idj] < 0) continue;
                     if (record_tape) tp->eq_ids[(*p_eq_cnt)++] = (uint16_t)idj;
-                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idj * (size_t)kt;
+                    size_t z_off = (size_t)idj * (size_t)kt;
                     SSCM_VEC_LOOP
-                    for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                    for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                 }
             }
         } else {
@@ -642,18 +650,18 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                         for (unsigned j = 0; j < e; j++) {
                             uint32_t idj = id[j];
                             if (record_tape) tp->eq_ids[(*p_eq_cnt)++] = (uint16_t)idj;
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idj * (size_t)kt;
+                            size_t z_off = (size_t)idj * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                         }
                     } else {
                         for (unsigned j = 0; j < e; j++) {
                             uint32_t idj = id[j];
                             if (V->col_of_stored[glo + idj] < 0) continue;
                             if (record_tape) tp->eq_ids[(*p_eq_cnt)++] = (uint16_t)idj;
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idj * (size_t)kt;
+                            size_t z_off = (size_t)idj * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                         }
                     }
                 } else {
@@ -662,18 +670,18 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                         for (; eq; eq &= eq - 1ULL) {
                             uint32_t idu = id[(unsigned)ctz64(eq)];
                             if (record_tape) tp->eq_ids[(*p_eq_cnt)++] = (uint16_t)idu;
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                            size_t z_off = (size_t)idu * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                         }
                     } else {
                         for (; eq; eq &= eq - 1ULL) {
                             uint32_t idu = id[(unsigned)ctz64(eq)];
                             if (V->col_of_stored[glo + idu] < 0) continue;
                             if (record_tape) tp->eq_ids[(*p_eq_cnt)++] = (uint16_t)idu;
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                            size_t z_off = (size_t)idu * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                         }
                         for (uint64_t w = gt1; w; w &= w - 1ULL) {
                             unsigned u = (unsigned)ctz64(w);
@@ -691,12 +699,12 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                                 tp->gt_ids[g] = (uint16_t)idu;
                                 gt_vals[g] = wv;
                             }
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                            size_t z_off = (size_t)idu * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                         }
                     } else {
-                        if (V->eval_mode == SSCM_EVAL_LUT16 && !lut_ready) {
+                        if (V->eval_mode == SSCM_EVAL_LUT && !lut_ready) {
                             sscm_lut_init_with_w1(&lut, V, ro, ctx->win_w1[i]);
                             lut_ready = 1;
                         }
@@ -716,9 +724,9 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                                         tp->gt_ids[g] = (uint16_t)idu;
                                         gt_vals[g] = wv;
                                     }
-                                    SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                                    size_t z_off = (size_t)idu * (size_t)kt;
                                     SSCM_VEC_LOOP
-                                    for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                                    for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                                 } else {
                                     cold |= (1ULL << u);
                                 }
@@ -734,9 +742,9 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                                     tp->gt_ids[g] = (uint16_t)idu;
                                     gt_vals[g] = wv;
                                 }
-                                SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)idu * (size_t)kt;
+                                size_t z_off = (size_t)idu * (size_t)kt;
                                 SSCM_VEC_LOOP
-                                for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                                for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                             }
                         }
                     }
@@ -769,7 +777,12 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
     const int32_t *tile_sos = NULL;
     if (!V->col_of_stored) {
         if (St->L.src_of_stored) {
+#ifdef __CPROVER__
+            for (uint32_t j = 0u; j < U; j++) tile_sos_buf[j] = St->L.src_of_stored[glo + j];
+            tile_sos = tile_sos_buf;
+#else
             tile_sos = St->L.src_of_stored + glo;
+#endif
         } else {
             sscm_sos_decode_tile(St, s, tile_sos_buf);
             tile_sos = tile_sos_buf;
@@ -797,7 +810,7 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
             uint32_t m_sum = 0u;
             while (ib1 < i1 && (uint32_t)(ib1 - ib0) < SSCM_RMM_TAPE_ROWS) {
                 if ((ctx->win_R[ib1].tile_mask >> s) & 1ULL) {
-                    uint32_t ms = ctx->win_R[ib1].m[s];
+                    uint32_t ms = ctx->win_R[ib1].tile_nnz[s];
                     if (ms > SSCM_RMM_TAPE_NNZ) ms = SSCM_RMM_TAPE_NNZ;
                     if (m_sum > 0u && m_sum + ms > SSCM_RMM_TAPE_NNZ) break;
                     m_sum += ms;
@@ -829,25 +842,25 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                 memset(Zs, 0, (size_t)U * (size_t)kt * sizeof(SSCM_SCALAR));
                 for (uint32_t r = 0u; r < n_act; r++) {
                     int64_t i = (int64_t)tp->act_i[r];
-                    const SSCM_SCALAR *SSCM_RESTRICT ur =
-                        (const SSCM_SCALAR *)ctx->U_mat + (ctx->w0 + i) * ctx->ldu + k0;
+                    const SSCM_SCALAR *SSCM_RESTRICT U_base = (const SSCM_SCALAR *)ctx->U_mat;
+                    size_t u_off = (size_t)((ctx->w0 + i) * ctx->ldu + k0);
                     uint32_t e0 = tp->row_eq[r], e1 = tp->row_eq[r + 1u];
                     if (e0 < e1) {
                         SSCM_SCALAR w1 = (SSCM_SCALAR)ctx->win_w1[i];
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) u_w1[k] = ur[k] * w1;
+                        for (int k = 0; k < kt; k++) u_w1[k] = U_base[u_off + (size_t)k] * w1;
                         for (uint32_t e = e0; e < e1; e++) {
-                            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)tp->eq_ids[e] * (size_t)kt;
+                            size_t z_off = (size_t)tp->eq_ids[e] * (size_t)kt;
                             SSCM_VEC_LOOP
-                            for (int k = 0; k < kt; k++) zr[k] += u_w1[k];
+                            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += u_w1[k];
                         }
                     }
                     uint32_t g0 = tp->row_gt[r], g1 = tp->row_gt[r + 1u];
                     for (uint32_t g = g0; g < g1; g++) {
                         SSCM_SCALAR wv = gt_vals[g];
-                        SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)tp->gt_ids[g] * (size_t)kt;
+                        size_t z_off = (size_t)tp->gt_ids[g] * (size_t)kt;
                         SSCM_VEC_LOOP
-                        for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+                        for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
                     }
                     if ((r & 63u) == 63u && sscm_job_stop_often(sc)) return;
                 }
@@ -869,8 +882,10 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
         sscm_vh H;
         sscm_vhdr(ctx->win_buf[i], vpos, ctx->win_R[i].tile_end[s], m, &H);
         if (!H.all_ones) sscm_values_from_vh(ctx->win_buf[i], &H, m, sc->vals);
-        if (V->eval_mode == SSCM_EVAL_LUT16) sscm_lut_init_with_w1(&lut, V, ro, ctx->win_w1[i]);
-        const SSCM_SCALAR *SSCM_RESTRICT ur = (const SSCM_SCALAR *)ctx->U_mat + ro * ctx->ldu;
+        if (V->eval_mode == SSCM_EVAL_LUT) sscm_lut_init_with_w1(&lut, V, ro, ctx->win_w1[i]);
+        const SSCM_SCALAR *SSCM_RESTRICT U_base = (const SSCM_SCALAR *)ctx->U_mat;
+        size_t u_off = (size_t)(ro * ctx->ldu);
+        SSCM_SCALAR *SSCM_RESTRICT Z_base = (SSCM_SCALAR *)ctx->Z;
 
         for (uint32_t o = 0; o < m; o += 64u) {
             unsigned e = (m - o < 64u) ? (m - o) : 64u;
@@ -887,9 +902,9 @@ static inline void SSCM_SFX(sscm_rmm_seg_run)(
                 int32_t co = V->col_of_stored ? V->col_of_stored[sid] : tile_sos[idj];
                 if (co < 0) continue;
                 SSCM_SCALAR wv = wv_arr[j];
-                SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)ctx->Z + (int64_t)co * ctx->ldz;
+                size_t d_off = (size_t)((int64_t)co * ctx->ldz);
                 SSCM_VEC_LOOP
-                for (int k = 0; k < ncols; k++) dst[k] += wv * ur[k];
+                for (int k = 0; k < ncols; k++) Z_base[d_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
             }
         }
         if (sscm_job_stop_often(sc)) return;
@@ -905,6 +920,8 @@ static inline void SSCM_SFX(sscm_rmm_tr_acc_panels)(
 ) {
     SSCM_SCALAR *SSCM_RESTRICT Zs = (SSCM_SCALAR *)ws_base;
     const SSCM_SCALAR *SSCM_RESTRICT bwv = (const SSCM_SCALAR *)bkt_wv;
+    const SSCM_SCALAR *SSCM_RESTRICT U_base = (const SSCM_SCALAR *)U_mat;
+    SSCM_SCALAR *SSCM_RESTRICT Z_base = (SSCM_SCALAR *)Z;
     for (int p = 0; p < n_panels; p++) {
         int k0 = (int)(((int64_t)p * ncols) / n_panels);
         int k1 = (int)(((int64_t)(p + 1) * ncols) / n_panels);
@@ -914,10 +931,10 @@ static inline void SSCM_SFX(sscm_rmm_tr_acc_panels)(
             uint32_t rc = brc[e];
             int64_t ro = ro_w0 + (int64_t)(rc >> 16);
             SSCM_SCALAR wv = bwv[e];
-            SSCM_SCALAR *SSCM_RESTRICT zr = Zs + (size_t)(rc & 0xFFFFu) * (size_t)kt;
-            const SSCM_SCALAR *SSCM_RESTRICT ur = (const SSCM_SCALAR *)U_mat + ro * ldu + k0;
+            size_t z_off = (size_t)(rc & 0xFFFFu) * (size_t)kt;
+            size_t u_off = (size_t)(ro * ldu + k0);
             SSCM_VEC_LOOP
-            for (int k = 0; k < kt; k++) zr[k] += wv * ur[k];
+            for (int k = 0; k < kt; k++) Zs[z_off + (size_t)k] += wv * U_base[u_off + (size_t)k];
             if ((e & 4095u) == 4095u && sscm_job_stop_often(sc)) return;
         }
         for (uint32_t id = 0; id < U; id++) {
@@ -925,10 +942,10 @@ static inline void SSCM_SFX(sscm_rmm_tr_acc_panels)(
             int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
             if (co < 0) continue;
             SSCM_SCALAR cm = V->c_post ? (SSCM_SCALAR)V->c_post_st[sid] : (SSCM_SCALAR)1.0;
-            SSCM_SCALAR *SSCM_RESTRICT dst = (SSCM_SCALAR *)Z + (int64_t)co * ldz + k0;
-            const SSCM_SCALAR *SSCM_RESTRICT src = Zs + (size_t)id * (size_t)kt;
+            size_t d_off = (size_t)((int64_t)co * ldz + k0);
+            size_t s_off = (size_t)id * (size_t)kt;
             SSCM_VEC_LOOP
-            for (int k = 0; k < kt; k++) dst[k] += src[k] * cm;
+            for (int k = 0; k < kt; k++) Z_base[d_off + (size_t)k] += Zs[s_off + (size_t)k] * cm;
         }
     }
 }

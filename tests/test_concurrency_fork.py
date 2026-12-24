@@ -72,7 +72,7 @@ def _fork_worker_check(mat_csr_tuple: tuple[np.ndarray, np.ndarray, np.ndarray, 
         X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * 1.25)
         m, v = X.mean_var(axis=0, correction=1)
         gid = (np.arange(shape[0], dtype=np.int32) % 3)
-        z = X.wilcoxon(gid, 3, ref_group=-1, tie_correct=True)
+        z = X.group_reduce(gid, 3)["sum"]
         return float(m.sum()), float(v.sum() + z.sum()), int(X.nnz)
 
 
@@ -88,7 +88,7 @@ def test_multithread_shared_store_contention() -> None:
     rhs = rng.standard_normal((G, 5))
     ref_mm = ref_dense @ rhs
     gid = (np.arange(N, dtype=np.int32) % 4)
-    ref_z = X_log.wilcoxon(gid, 4, ref_group=-1, tie_correct=True)
+    ref_z = X_log.group_reduce(gid, 4)["sum"]
 
     def _hammer(tid: int) -> None:
         local_rng = np.random.default_rng(1000 + tid)
@@ -104,16 +104,16 @@ def test_multithread_shared_store_contention() -> None:
             elif op == 2:
                 np.testing.assert_allclose(X_log @ rhs, ref_mm, rtol=1e-11, atol=1e-11)
             elif op == 3:
-                z = X_log.wilcoxon(gid, 4, ref_group=-1, tie_correct=True)
+                z = X_log.group_reduce(gid, 4)["sum"]
                 np.testing.assert_allclose(z, ref_z, rtol=1e-12, atol=1e-12)
             elif op == 4:
                 rows = local_rng.integers(0, N, size=32, dtype=np.int64)
                 buf = np.empty(65536, dtype=np.uint8)
                 rbo = np.empty(33, dtype=np.uint64)
-                cnnz = np.empty(32, dtype=np.uint32)
-                nb = sscm._lib.M.pack_batch_records(X_raw.store.core, rows, buf, rbo, cnnz, 2)
+                rnnz = np.empty(32, dtype=np.uint32)
+                nb = sscm._lib.M.pack_grid_rows(X_raw.store.core, rows, buf, rbo, rnnz, 2)
                 assert nb > 0
-                np.testing.assert_array_equal(cnnz, X_raw.store.cell_nnz[rows])
+                np.testing.assert_array_equal(rnnz, X_raw.store.row_nnz[rows])
             else:
                 sub = X_log[10:90, 5:45].copy()
                 np.testing.assert_allclose(sub.toarray(), ref_dense[10:90, 5:45], rtol=1e-12, atol=1e-12)

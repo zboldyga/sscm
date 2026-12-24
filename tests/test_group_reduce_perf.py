@@ -1,14 +1,14 @@
 """Comprehensive correctness and regime-coverage tests for optimized `group_reduce` (`ops_reduce.h`).
 
 Covers:
-- `K = 1, 4, 8, 16, 32, 384, 1000` across `tile_rows = 1, 16, 64` and `nthreads = 1, 4, 8`
+- `K = 1, 4, 8, 16, 32, 384, 1000` across `tile_height = 1, 16, 64` and `nthreads = 1, 4, 8`
 - `use_slot = 1` (including parallel slot merge + `stored_of_src` permutation at `KG >= 32,768`)
-- `by_group = 2` sequential L1/L2-slabbed streaming (`tile_rows == 1` & `tile_rows > 1`), including `uint32` raw-sum
+- `by_group = 2` sequential L1/L2-slabbed streaming (`tile_height == 1` & `tile_height > 1`), including `uint32` raw-sum
   slab accumulation, `m == U` dense tiles, and automatic `double` fallback above `UINT32_MAX`
 - Unselected rows (`codes == -1`, negative/out-of-range codes, all-excluded), empty groups & empty slabs
-- All `(want_nnz, want_sum, want_sumsq)` combinations
+- All `(nnz, sum, sumsq)` combinations
 - `clip_hi` inactive, 1D per-column, and 2D per-(group, column)
-- `EVAL_RAW`, `EVAL_LUT16` (with and without `c_post` / `OP_GT` zeroing), and `EVAL_INLINE` (`OP_COLMUL`)
+- `EVAL_RAW`, `EVAL_LUT` (with and without `c_post` / `OP_GT` zeroing), and `EVAL_INLINE` (`OP_COLMUL`)
 - Row-reordered stores (`enable_row_order=True`), row slices `mat[rows]` (sorted, unsorted, duplicate rows),
   column slices `mat[:, cols]` (contiguous tiles, sparse markers, unsorted cols, duplicate cols).
 """
@@ -22,7 +22,6 @@ import pytest
 import scipy.sparse as sp
 
 import sscm
-from sscm._writer import encode_csr
 
 
 def test_worktree_import_origin() -> None:
@@ -93,16 +92,16 @@ def _make_mixed_density_csr(n_rows: int, n_cols: int, seed: int = 123) -> sp.csr
     return csr
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16, 64])
+@pytest.mark.parametrize("tile_height", [1, 16, 64])
 @pytest.mark.parametrize("K", [1, 4, 8, 16, 32, 384, 1000])
-def test_group_reduce_k_sweep_and_tile_rows(tile_rows: int, K: int) -> None:
-    rng = np.random.default_rng(1000 + tile_rows * 31 + K)
+def test_group_reduce_k_sweep_and_tile_height(tile_height: int, K: int) -> None:
+    rng = np.random.default_rng(1000 + tile_height * 31 + K)
     N, G = 330, 195
-    csr = _make_mixed_density_csr(N, G, seed=40 + tile_rows)
+    csr = _make_mixed_density_csr(N, G, seed=40 + tile_height)
     dense_u32 = csr.toarray()
     dense_f64 = dense_u32.astype(np.float64)
 
-    st = encode_csr(csr, tile_rows=tile_rows, validate=True)
+    st = sscm.Store.from_csr(csr, tile_height=tile_height, validate=True)
     X_raw = sscm.SSCMMatrix(st)
     sf = rng.uniform(0.4, 2.2, size=N)
     X_nrm = np.log1p(X_raw.astype(np.float64) * sf[:, None])
@@ -135,7 +134,7 @@ def test_group_reduce_k_sweep_and_tile_rows(tile_rows: int, K: int) -> None:
             np.testing.assert_allclose(got_r3["sum"], ref_sum_raw, rtol=1e-13, atol=1e-13)
             np.testing.assert_allclose(got_r3["sumsq"], ref_sumsq_raw, rtol=1e-12, atol=1e-12)
 
-            # 3. Normalized LUT16 nnz + sum + sumsq (`grouped_clusters` hot path)
+            # 3. Normalized EVAL_LUT nnz + sum + sumsq (`grouped_clusters` hot path)
             got_n3 = X_nrm.group_reduce(codes, K, nnz=True, sum=True, sumsq=True)
             np.testing.assert_array_equal(got_n3["nnz"], ref_nnz)
             np.testing.assert_allclose(got_n3["sum"], ref_sum_nrm, rtol=1e-12, atol=1e-12)
@@ -162,8 +161,8 @@ def test_parallel_slot_merge_wide_kg() -> None:
     prev_nt = sscm.get_num_threads()
     try:
         sscm.set_num_threads(8)
-        for tr in (1, 16):
-            X = sscm.SSCMMatrix(encode_csr(csr, tile_rows=tr, validate=True))
+        for th in (1, 16):
+            X = sscm.SSCMMatrix(sscm.Store.from_csr(csr, tile_height=th, validate=True))
             codes = rng.integers(-1, K, size=N, dtype=np.int32)
             ref_nnz, ref_sum, ref_sumsq = _ref_group_reduce(dense, codes, K)
 
@@ -192,7 +191,7 @@ def test_want_output_combinations_and_u32_overflow_fallback() -> None:
     N, G, K = 180, 140, 32
     csr = _make_mixed_density_csr(N, G, seed=808)
     dense = csr.toarray().astype(np.float64)
-    X_raw = sscm.SSCMMatrix(csr, tile_rows=1)
+    X_raw = sscm.SSCMMatrix(csr, tile_height=1)
     X_nrm = np.log1p(X_raw.astype(np.float64) * 1.3)
     ref_nrm = np.log1p(dense * 1.3)
     codes = rng.integers(-1, K, size=N, dtype=np.int32)
@@ -222,7 +221,7 @@ def test_want_output_combinations_and_u32_overflow_fallback() -> None:
         big_dense = np.zeros((40, 48), dtype=np.uint32)
         big_dense[:, 0] = np.uint32(3_000_000_000)  # 40 * 3e9 = 1.2e11 >> 4.29e9!
         big_dense[:, 17] = np.uint32(2_500_000_000)
-        X_big = sscm.SSCMMatrix(sp.csr_matrix(big_dense), tile_rows=1)
+        X_big = sscm.SSCMMatrix(sp.csr_matrix(big_dense), tile_height=1)
         codes_big = np.zeros(40, dtype=np.int32)  # all 40 rows in group 0, groups 1..31 empty
         got_big = X_big.group_reduce(codes_big, 32, nnz=False, sum=True, sumsq=False)["sum"]
         ref_big = np.zeros((32, 48), dtype=np.float64)
@@ -232,7 +231,7 @@ def test_want_output_combinations_and_u32_overflow_fallback() -> None:
         sscm.set_num_threads(prev_nt)
 
 
-@pytest.mark.parametrize("eval_tier", ["raw", "lut16", "lut16_cpost", "lut16_gt_zero", "inline_colmul"])
+@pytest.mark.parametrize("eval_tier", ["raw", "lut", "lut_cpost", "lut_gt_zero", "inline_colmul"])
 @pytest.mark.parametrize("clip_mode", ["none", "1d", "2d_per_group"])
 def test_eval_tiers_clipping_row_order_and_slicing(eval_tier: str, clip_mode: str) -> None:
     rng = np.random.default_rng(909)
@@ -244,7 +243,7 @@ def test_eval_tiers_clipping_row_order_and_slicing(eval_tier: str, clip_mode: st
     perm_ro = rng.permutation(N).astype(np.int64)
     if np.array_equal(perm_ro, np.arange(N, dtype=np.int64)):
         perm_ro = perm_ro[::-1].copy()
-    X_base = sscm.SSCMMatrix(encode_csr(csr, tile_rows=1, row_order=perm_ro, validate=True))
+    X_base = sscm.SSCMMatrix(sscm.Store.from_csr(csr, tile_height=1, row_order=perm_ro, validate=True))
     assert X_base.store.has_row_order
 
     row_sf = rng.uniform(0.5, 1.8, size=N)
@@ -255,11 +254,11 @@ def test_eval_tiers_clipping_row_order_and_slicing(eval_tier: str, clip_mode: st
         X_mat = X_base
         ref_full = dense_raw.astype(np.float64)
         nz_only = False
-    elif eval_tier == "lut16":
+    elif eval_tier == "lut":
         X_mat = np.log1p(X_base.astype(np.float64) * row_sf[:, None])
         ref_full = np.log1p(dense_raw.astype(np.float64) * row_sf[:, None])
         nz_only = True
-    elif eval_tier == "lut16_cpost":
+    elif eval_tier == "lut_cpost":
         X_mat = np.log1p(X_base.astype(np.float64) * row_sf[:, None]) * c_post[None, :]
         ref_full = np.where(
             dense_raw > 0,
@@ -267,7 +266,7 @@ def test_eval_tiers_clipping_row_order_and_slicing(eval_tier: str, clip_mode: st
             0.0,
         )
         nz_only = True
-    elif eval_tier == "lut16_gt_zero":
+    elif eval_tier == "lut_gt_zero":
         X_mat = (X_base.astype(np.float64) > 2.0).astype(np.float64)
         ref_full = (dense_raw.astype(np.float64) > 2.0).astype(np.float64)
         nz_only = True
@@ -349,7 +348,7 @@ def test_edge_cases_all_excluded_empty_matrix_and_zero_nnz() -> None:
         sscm.set_num_threads(8)
         # 1. All rows excluded (`codes == -1`) on large `KG` (`K = 384, G = 512 -> KG = 196,608 >= 65,536`)
         csr = sp.random(120, 512, density=0.1, format="csr", random_state=11, data_rvs=lambda n: np.ones(n, np.uint32))
-        X = sscm.SSCMMatrix(csr, tile_rows=1)
+        X = sscm.SSCMMatrix(csr, tile_height=1)
         codes_neg = np.full(120, -1, dtype=np.int32)
         got = X.group_reduce(codes_neg, 384, nnz=True, sum=True, sumsq=True)
         assert np.all(got["nnz"] == 0)
@@ -357,7 +356,7 @@ def test_edge_cases_all_excluded_empty_matrix_and_zero_nnz() -> None:
         assert np.all(got["sumsq"] == 0.0)
 
         # 2. Zero-nnz store (`total_nnz == 0`) with large `KG`
-        X_zero = sscm.SSCMMatrix(sp.csr_matrix((100, 300), dtype=np.uint32), tile_rows=1)
+        X_zero = sscm.SSCMMatrix(sp.csr_matrix((100, 300), dtype=np.uint32), tile_height=1)
         codes = np.arange(100, dtype=np.int32) % 384
         got_z = X_zero.group_reduce(codes, 384, nnz=True, sum=True, sumsq=True)
         assert np.all(got_z["nnz"] == 0)
@@ -399,8 +398,8 @@ def test_wide_sparse_per_group_direct_s2o_and_row_order() -> None:
     try:
         sscm.set_num_threads(8)
         for st in (
-            encode_csr(csr, tile_rows=1, validate=True),
-            encode_csr(csr, tile_rows=1, row_order=perm_ro, validate=True),
+            sscm.Store.from_csr(csr, tile_height=1, validate=True),
+            sscm.Store.from_csr(csr, tile_height=1, row_order=perm_ro, validate=True),
         ):
             X_raw = sscm.SSCMMatrix(st)
             rn_r, rs_r, rss_r = _ref_group_reduce(dense.astype(np.float64), codes, K, raw_nz=raw_nz, nz_only=False)

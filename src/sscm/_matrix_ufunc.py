@@ -34,6 +34,12 @@ from ._transforms import (
 )
 
 
+def _vals_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    if a.dtype.kind == "f" or b.dtype.kind == "f":
+        return bool(np.array_equal(a, b, equal_nan=True))
+    return bool(np.array_equal(a, b))
+
+
 def _float_out_dtype(dt: np.dtype) -> np.dtype:
     dt = np.dtype(dt)
     if dt == np.dtype("float32"):
@@ -463,21 +469,26 @@ class SSCMUfuncMixin:
     def __ne__(self: Any, other):  # type: ignore[override]
         if isinstance(other, SSCMUfuncMixin):
             return not self.__eq__(other)
-        if isinstance(other, (int, float, np.number, np.ndarray)):
-            arr = np.asarray(other)
-            if arr.ndim == 0 or arr.size == 1:
-                val = float(arr.reshape(-1)[0])
-                if val == 0.0 and not self.has_offset:
-                    return self.astype(bool)
-                raise ValueError(
-                    "Lazy '!=' on SSCMMatrix requires scalar 0 without additive offset so structural zeros evaluate to False."
-                )
-            raise ValueError("Lazy '!=' on SSCMMatrix only supports scalar 0 without additive offset.")
-        return True
+        if isinstance(other, (int, float, bool, np.number, np.bool_, np.ndarray)) or sp.issparse(other):
+            if not sp.issparse(other):
+                arr = np.asarray(other)
+                if arr.ndim == 0 or arr.size == 1:
+                    val = float(arr.reshape(-1)[0])
+                    if val == 0.0 and not self.has_offset:
+                        return self.astype(bool)
+                    raise ValueError(
+                        "Lazy '!=' on SSCMMatrix requires scalar 0 without additive offset so structural zeros evaluate to False."
+                    )
+            raise ValueError("Lazy '!=' on SSCMMatrix only supports scalar 0 without additive offset, or another SSCMMatrix.")
+        return NotImplemented
 
     def __eq__(self: Any, other):  # type: ignore[override]
         if isinstance(other, SSCMUfuncMixin):
-            return (
+            if self is other:
+                return True
+            if self.shape != other.shape:
+                return False
+            if (
                 self._store is other._store
                 and self._T == other._T
                 and self._pipe == other._pipe
@@ -490,8 +501,36 @@ class SSCMUfuncMixin:
                     self._col_idx if self._col_idx is not None else np.empty(0),
                     other._col_idx if other._col_idx is not None else np.empty(0),
                 )
+            ):
+                return True
+            if self.shape[0] == 0 or self.shape[1] == 0:
+                return True
+            if not self.has_offset and not other.has_offset:
+                for r0, r1 in self.chunk_ranges(axis=0):
+                    ca = self[r0:r1].tocsr()
+                    cb = other[r0:r1].tocsr()
+                    ca.eliminate_zeros()
+                    cb.eliminate_zeros()
+                    if ca.nnz != cb.nnz:
+                        return False
+                    if not np.array_equal(ca.indptr, cb.indptr):
+                        return False
+                    if not np.array_equal(ca.indices, cb.indices):
+                        return False
+                    if not _vals_equal(ca.data, cb.data):
+                        return False
+                return True
+            for r0, r1 in self.chunk_ranges(axis=0):
+                if not _vals_equal(self[r0:r1].toarray(), other[r0:r1].toarray()):
+                    return False
+            return True
+        if isinstance(other, (int, float, bool, np.number, np.bool_, np.ndarray)) or sp.issparse(other):
+            raise ValueError(
+                "Elementwise '==' against scalars or arrays is not supported on SSCMMatrix "
+                "(true-for-zero comparisons cannot be represented sparsely); compare against another SSCMMatrix, "
+                "use 'X != 0' for nonzero masks, or call '.toarray() == ...' explicitly."
             )
-        return False
+        return NotImplemented
 
     def __array_ufunc__(self: Any, ufunc, method, *inputs, **kwargs):
         if method != "__call__":
@@ -559,6 +598,8 @@ class SSCMUfuncMixin:
                 res = self.__lt__(b)
             elif name == "less_equal" and a is self:
                 res = self.__le__(b)
+            elif name == "equal":
+                res = self.__eq__(b) if a is self else self.__eq__(a)
             elif name == "not_equal":
                 res = self.__ne__(b) if a is self else self.__ne__(a)
         elif len(inputs) == 3 and name == "clip" and inputs[0] is self:

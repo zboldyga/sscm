@@ -1,6 +1,6 @@
 """Verification suite for general 1-decode `X.T @ Q` (`sscm_rmatmul`), `X @ W`, and `sscm.linalg.pca`
 across narrow and wide column panels (`ncols / n_components in {32..512}`), `f32`/`f64`,
-`RAW`/`LUT16`/`INLINE`/`Offset`, `tile_rows == 1` & `tile_rows == 16`, subsetted views, 0-ULP panel
+`RAW`/`LUT`/`INLINE`/`Offset`, `tile_height == 1` & `tile_height == 16`, subsetted views, 0-ULP panel
 reproducibility, and 0 persistent RSS leak."""
 
 from __future__ import annotations
@@ -55,19 +55,19 @@ def _make_sparse_counts(
 
 
 def _build_mode_view(
-    csr: sp.csr_matrix, mode: str, dt: np.dtype, *, tile_rows: int = 1, seed: int = 7
+    csr: sp.csr_matrix, mode: str, dt: np.dtype, *, tile_height: int = 1, seed: int = 7
 ) -> sscm.SSCMMatrix:
     rng = np.random.default_rng(seed)
     N, G = csr.shape
-    base = sscm.SSCMMatrix(csr, dtype=dt, tile_rows=tile_rows)
+    base = sscm.SSCMMatrix(csr, dtype=dt, tile_height=tile_height)
     if mode == "raw":
         return base
     # Quantized palette row scale exercises `V->w1_dict` + `svec`
     palette = np.linspace(0.5, 2.25, 32, dtype=np.float64)
     r_scale = palette[rng.integers(0, len(palette), size=N)].reshape(N, 1).astype(dt)
-    if mode == "lut16":
+    if mode == "lut":
         return np.log1p(base * r_scale).astype(dt)
-    if mode == "lut16_cpost":
+    if mode == "lut_cpost":
         c_post = rng.uniform(0.4, 1.8, size=(1, G)).astype(dt)
         return (np.log1p(base * r_scale) * c_post).astype(dt)
     if mode == "inline":
@@ -86,18 +86,18 @@ def _build_mode_view(
     raise ValueError(f"Unknown mode {mode!r}")
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
-@pytest.mark.parametrize("mode", ["raw", "lut16", "lut16_cpost", "inline", "offset"])
-def test_rmatmul_widths_modes_and_subsets(tile_rows: int, dt, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["raw", "lut", "lut_cpost", "inline", "offset"])
+def test_rmatmul_widths_modes_and_subsets(tile_height: int, dt, mode: str) -> None:
     dt = np.dtype(dt)
-    # N > 4096 exercises multiple 4096-row windows on tile_rows=1;
-    # G = 1200 (tr=1) / 4200 (tr=16) exercises multi-tile Z_seg and 1-decode tr_fast slab bucketing!
-    N = 4500 if tile_rows == 1 else 2048
-    G = 1024 if tile_rows == 1 else 4200
-    density = 0.025 if tile_rows == 1 else 0.008
-    csr = _make_sparse_counts(seed=101 + tile_rows, n_rows=N, n_cols=G, density=density)
-    X = _build_mode_view(csr, mode, dt, tile_rows=tile_rows, seed=202)
+    # N > 4096 exercises multiple 4096-row windows on tile_height=1;
+    # G = 1200 (th=1) / 4200 (th=16) exercises multi-tile Z_seg and 1-decode tr_fast slab bucketing!
+    N = 4500 if tile_height == 1 else 2048
+    G = 1024 if tile_height == 1 else 4200
+    density = 0.025 if tile_height == 1 else 0.008
+    csr = _make_sparse_counts(seed=101 + tile_height, n_rows=N, n_cols=G, density=density)
+    X = _build_mode_view(csr, mode, dt, tile_height=tile_height, seed=202)
     ref = X.toarray()
 
     rng = np.random.default_rng(303)
@@ -114,7 +114,7 @@ def test_rmatmul_widths_modes_and_subsets(tile_rows: int, dt, mode: str) -> None
         assert got.dtype == dt
         np.testing.assert_allclose(got, ref_max[:, :ncols], rtol=rtol, atol=atol)
 
-    # Column-subsetted view (`tile_col_all == 0` + dropped tile columns) across single-panel & multi-panel widths
+    # Column-subsetted view (`grid_col_all == 0` + dropped grid columns) across single-panel & multi-panel widths
     sub_cols = np.sort(rng.choice(G, size=min(180, G // 2), replace=False))
     X_sub = X[:, sub_cols]
     ref_sub = ref[:, sub_cols]
@@ -140,7 +140,7 @@ def test_rmatmul_widths_modes_and_subsets(tile_rows: int, dt, mode: str) -> None
 
 
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
-@pytest.mark.parametrize("mode", ["raw", "lut16", "inline"])
+@pytest.mark.parametrize("mode", ["raw", "lut", "inline"])
 def test_rmatmul_zero_ulp_panel_invariance_and_dense_subblocks(dt, mode: str) -> None:
     """Verify Panel 0 and replayed Panels 1..P-1 produce 0-ULP identical results for identical columns of Q,
     including high-density tiles where sub-blocking (`SSCM_RMM_TAPE_NNZ`) splits `[i0, i1)`."""
@@ -148,7 +148,7 @@ def test_rmatmul_zero_ulp_panel_invariance_and_dense_subblocks(dt, mode: str) ->
     N, G = 1200, 768
     # 25% density forces `m_sum > 65536` within a window so tape sub-blocking is exercised!
     csr = _make_sparse_counts(seed=555, n_rows=N, n_cols=G, density=0.25)
-    X = _build_mode_view(csr, mode, dt, tile_rows=1, seed=556)
+    X = _build_mode_view(csr, mode, dt, tile_height=1, seed=556)
 
     rng = np.random.default_rng(557)
     q_col = rng.standard_normal(N).astype(dt)
@@ -176,7 +176,7 @@ def test_rmatmul_wide_single_tile_unbuffered_fallback() -> None:
     """Verify `U > SSCM_RMM_SEG_CAP` (`use_zseg == 0`) 1-pass unbuffered scatter across wide `ncols`."""
     N, G = 600, 18000
     csr = _make_sparse_counts(seed=707, n_rows=N, n_cols=G, density=0.002)
-    store = sscm.encode_csr(csr, max_tile_cols=1, tile_rows=1)
+    store = sscm.Store.from_csr(csr, max_grid_cols=1, tile_height=1)
     X = np.log1p(sscm.SSCMMatrix(store, dtype=np.float32))
     rng = np.random.default_rng(708)
     Q = rng.standard_normal((N, 265)).astype(np.float32)
@@ -185,14 +185,14 @@ def test_rmatmul_wide_single_tile_unbuffered_fallback() -> None:
     np.testing.assert_allclose(got, ref, rtol=2e-4, atol=2e-4)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
 @pytest.mark.parametrize("n_components", NCOLS_SWEEP)
-def test_pca_randomized_across_component_widths(tile_rows: int, dt, n_components: int) -> None:
+def test_pca_randomized_across_component_widths(tile_height: int, dt, n_components: int) -> None:
     """Verify `sscm.linalg.pca(..., svd_solver='randomized')` across `n_components in {32..300}`."""
     dt = np.dtype(dt)
     N, G = 384, 360
-    rng = np.random.default_rng(800 + tile_rows)
+    rng = np.random.default_rng(800 + tile_height)
     # Disjoint orthogonal cell-state / gene-module blocks so top-6 PCs have well-separated singular values
     rates = rng.uniform(0.05, 0.25, size=(N, G))
     amps = [52.0, 36.0, 24.0, 16.0, 10.5, 6.5]
@@ -208,7 +208,7 @@ def test_pca_randomized_across_component_widths(tile_rows: int, dt, n_components
     csr = sp.csr_matrix(counts)
 
     r_scale = rng.uniform(0.7, 1.5, size=(N, 1)).astype(dt)
-    X = np.log1p(sscm.SSCMMatrix(csr, dtype=dt, tile_rows=tile_rows) * r_scale).astype(dt)
+    X = np.log1p(sscm.SSCMMatrix(csr, dtype=dt, tile_height=tile_height) * r_scale).astype(dt)
 
     res = sscm.linalg.pca(
         X,
@@ -234,18 +234,18 @@ def test_pca_randomized_across_component_widths(tile_rows: int, dt, n_components
 
 
 def test_rmatmul_no_persistent_rss_leak() -> None:
-    """Verify repeated wide `X.T @ Q` calls (`ncols = 265, 512`, `tile_rows = 1 & 16`) leave 0 persistent RSS growth."""
+    """Verify repeated wide `X.T @ Q` calls (`ncols = 265, 512`, `tile_height = 1 & 16`) leave 0 persistent RSS growth."""
     N, G = 4200, 6000
     csr = _make_sparse_counts(seed=909, n_rows=N, n_cols=G, density=0.015)
-    X1 = _build_mode_view(csr, "lut16", np.dtype("float64"), tile_rows=1, seed=910)
-    X16 = _build_mode_view(csr, "lut16", np.dtype("float64"), tile_rows=16, seed=910)
+    X1 = _build_mode_view(csr, "lut", np.dtype("float64"), tile_height=1, seed=910)
+    X16 = _build_mode_view(csr, "lut", np.dtype("float64"), tile_height=16, seed=910)
     Q64 = np.ones((N, 512), dtype=np.float64)
     Q32 = np.ones((N, 512), dtype=np.float32)
     X1_32 = X1.astype(np.float32)
     X16_32 = X16.astype(np.float32)
 
-    # Warm up worker pool and one-time output/tape arenas once so `ru_maxrss` reflects steady-state RSS
-    for _ in range(2):
+    # Warm up worker pool arenas and OS allocator magazine caches (e.g. macOS 16-zone MALLOC_LARGE ring)
+    for _ in range(48):
         z = X1.T @ Q64[:, :265]
         z = X1.T @ Q64
         z = X1_32.T @ Q32
@@ -255,7 +255,7 @@ def test_rmatmul_no_persistent_rss_leak() -> None:
     gc.collect()
     rss_before = _current_rss_bytes()
 
-    for _ in range(12):
+    for _ in range(20):
         z = X1.T @ Q64[:, :265]
         z = X1.T @ Q64
         z = X1_32.T @ Q32
@@ -271,14 +271,14 @@ def test_rmatmul_no_persistent_rss_leak() -> None:
 
 
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
-@pytest.mark.parametrize("mode", ["raw", "lut16", "lut16_cpost", "inline"])
+@pytest.mark.parametrize("mode", ["raw", "lut", "lut_cpost", "inline"])
 def test_rmatmul_tr_row_subsets_and_permutations(dt, mode: str) -> None:
-    """Verify `tile_rows > 1` (`sscm_rmatmul_tr_fast`) across sorted, unsorted, duplicate, and 1-row subsets,
+    """Verify `tile_height > 1` (`sscm_rmatmul_tr_fast`) across sorted, unsorted, duplicate, and 1-row subsets,
     `row_order` physical permutations (`St->row_of_stored != NULL`), 0-ULP panel invariance, and 0-ULP thread invariance."""
     dt = np.dtype(dt)
     N, G = 768, 1600
     csr = _make_sparse_counts(seed=1201, n_rows=N, n_cols=G, density=0.015)
-    X = _build_mode_view(csr, mode, dt, tile_rows=16, seed=1202)
+    X = _build_mode_view(csr, mode, dt, tile_height=16, seed=1202)
     ref = X.toarray()
 
     rng = np.random.default_rng(1203)
@@ -328,7 +328,7 @@ def test_rmatmul_tr_row_subsets_and_permutations(dt, mode: str) -> None:
             Z_mt = Xs.T @ Q_full
         for c in (64, 164, 264):
             assert np.array_equal(Z_mt[:, c], Z_mt[:, 0]), f"Panel ULP mismatch on {cname} col {c}"
-        if not (mode == "lut16_cpost" and dt == np.float32):
+        if not (mode == "lut_cpost" and dt == np.float32):
             # `fast_gt1` (`sscm_rmatmul_tr_fast`) preserves deterministic row order regardless of thread count
             assert np.array_equal(Z_st, Z_mt), f"Thread-count ULP drift on {cname} ({mode}, {dt})"
 
@@ -339,10 +339,10 @@ def test_rmatmul_tr_row_subsets_and_permutations(dt, mode: str) -> None:
 
     # 2) Physical `row_order` permutation (`St->row_of_stored != NULL` with `V->st_rows == NULL` and `!= NULL`)
     perm = rng.permutation(N)
-    st_perm = sscm.encode_csr(csr, row_order=perm, tile_rows=16)
+    st_perm = sscm.Store.from_csr(csr, row_order=perm, tile_height=16)
     assert st_perm.has_row_order
     X_perm = np.log1p(sscm.SSCMMatrix(st_perm, dtype=dt) * rng.uniform(0.6, 1.7, size=(N, 1)).astype(dt)).astype(dt)
-    if mode == "lut16_cpost":
+    if mode == "lut_cpost":
         X_perm = (X_perm * rng.uniform(0.5, 1.5, size=(1, G)).astype(dt)).astype(dt)
     elif mode == "inline":
         X_perm = np.log1p(sscm.SSCMMatrix(st_perm, dtype=dt) * rng.uniform(0.5, 1.6, size=(1, G)).astype(dt)).astype(dt)
@@ -363,13 +363,13 @@ def test_rmatmul_tr_row_subsets_and_permutations(dt, mode: str) -> None:
 
 @pytest.mark.parametrize("dt", [np.float32, np.float64])
 def test_rmatmul_tr_65537_plus_rows_window_boundary(dt) -> None:
-    """Verify `tile_rows > 1` row subsets with `> 65,536` rows (crossing the 16-bit `ro_rel` window cap AND
+    """Verify `tile_height > 1` row subsets with `> 65,536` rows (crossing the 16-bit `ro_rel` window cap AND
     the `512,000` `nnz_win_cap` cap) on sorted, unsorted, and duplicate row indices."""
     dt = np.dtype(dt)
     N, G = 70000, 320
     # ~13 nonzeros/row -> ~890k total nnz across 70k rows (exercises BOTH `max_span = 65536` and `nnz_win_cap = 768k`!)
     csr = _make_sparse_counts(seed=1401, n_rows=N, n_cols=G, density=13.0 / G)
-    X = _build_mode_view(csr, "lut16", dt, tile_rows=16, seed=1402)
+    X = _build_mode_view(csr, "lut", dt, tile_height=16, seed=1402)
     ref_csr = sp.csr_matrix(X.toarray())
 
     rng = np.random.default_rng(1403)

@@ -1,5 +1,5 @@
 """Tests for local Zarr parallel raw chunk `pread`, `32 MiB` Zarr chunks, repeatable `convert_h5ad` iterables,
-and wide `tile_rows > 1` Tile Column planning (`< 0.02 bits/nnz` overhead).
+and wide `tile_height > 1` grid-column planning (`< 0.02 bits/nnz` overhead).
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import zarr
 
 import sscm
 import sscm._io as _io_mod
-from sscm._io import read_elem, read_rows, write_elem
+from sscm.io import clear_read_cache, read_elem, read_rows, write_elem
 from sscm._plan import plan_layout
 from sscm._transforms import DictVec
 
@@ -58,7 +58,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
     assert _count_zarr_chunk_files(z_small / "X" / "data") == 1
     assert _count_zarr_chunk_files(z_small / "X" / "aux") == 1
 
-    _io_mod._ZARR_READ_CACHE.clear()
+    clear_read_cache()
     g_r = zarr.open_group(str(z_small), mode="r")
     probe_dst = np.empty(X_small.store.data_bytes, dtype=np.uint8)
     assert _io_mod._read_zarr_u8_slice_into(g_r["X/data"], 0, X_small.store.data_bytes, probe_dst) is True
@@ -97,7 +97,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
         f"Zarr balanced chunk tail padding exceeded 4 KiB/chunk: disk={disk_data_bytes:,} vs logical={d_bytes:,}"
     )
 
-    _io_mod._ZARR_READ_CACHE.clear()
+    clear_read_cache()
     gb_r = zarr.open_group(str(z_big), mode="r")
     loaded_big = read_elem(gb_r["X"])
     np.testing.assert_array_equal(
@@ -133,7 +133,7 @@ def test_zarr_v2_and_v3_local_pread_and_chunk_key_encodings(tmp_path: Path, zarr
         assert (z_path / "X" / "data" / "zarr.json").is_file()
         assert (z_path / "X" / "data" / "c" / "0").is_file()
 
-    _io_mod._ZARR_READ_CACHE.clear()
+    clear_read_cache()
     grp_r = zarr.open_group(str(z_path), mode="r")
     info = _io_mod._resolve_local_zarr_u8_1d(grp_r["X/data"])
     assert info is not None
@@ -177,7 +177,7 @@ def test_zarr_safety_fallbacks_missing_chunk_truncated_compressed_and_memory_sto
     mem_store = zarr.storage.MemoryStore()
     mg = zarr.open_group(store=mem_store, mode="w")
     write_elem(mg, "X", X)
-    _io_mod._ZARR_READ_CACHE.clear()
+    clear_read_cache()
     mg_r = zarr.open_group(store=mem_store, mode="r")
     assert _io_mod._resolve_local_zarr_u8_1d(mg_r["X/data"]) is None
     loaded_mem = read_elem(mg_r["X"])
@@ -219,16 +219,16 @@ def test_zarr_safety_fallbacks_missing_chunk_truncated_compressed_and_memory_sto
     ds_comp[:] = raw_d
     meta_c = json.loads((z_comp / "X" / "data" / "zarr.json").read_text())
     assert len(meta_c["codecs"]) > 1
-    _io_mod._ZARR_READ_CACHE.clear()
+    clear_read_cache()
     cg_r = zarr.open_group(str(z_comp), mode="r")
     assert _io_mod._resolve_local_zarr_u8_1d(cg_r["X/data"]) is None
     loaded_comp = read_elem(cg_r["X"])
     np.testing.assert_array_equal(loaded_comp.toarray(), csr.toarray())
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Path, tile_rows: int) -> None:
-    rng = np.random.default_rng(505 + tile_rows)
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Path, tile_height: int) -> None:
+    rng = np.random.default_rng(505 + tile_height)
     # N = 270,000 produces a > 128 KB SSCMSV01 blob (`DAC3`), exercising BOTH single-chunk write AND selective read!
     N, G = 270_000, 24
     rows = rng.integers(0, N, size=N * 2, dtype=np.int32)
@@ -238,7 +238,7 @@ def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Pat
     csr.sum_duplicates()
     csr.sort_indices()
 
-    X_raw = sscm.SSCMMatrix(csr, tile_rows=tile_rows, dtype=np.int32)
+    X_raw = sscm.SSCMMatrix(csr, tile_height=tile_height, dtype=np.int32)
     palette = 1e4 / np.arange(1, 350, dtype=np.float64)
     u_draw = rng.random(N)
     sf_idx = np.where(
@@ -253,7 +253,7 @@ def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Pat
     vec0 = X_norm.pipeline.ops[0].vec
     assert isinstance(vec0, DictVec) and vec0.nbytes > 131072
 
-    z_path = tmp_path / f"svec_tr{tile_rows}.zarr"
+    z_path = tmp_path / f"svec_th{tile_height}.zarr"
     zg = zarr.open_group(str(z_path), mode="w")
     write_elem(zg, "X", X_norm)
 
@@ -261,7 +261,7 @@ def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Pat
     assert _count_zarr_chunk_files(z_path / "X" / "pipeline" / "op_vec_0") == 1
     assert _count_zarr_chunk_files(z_path / "X" / "pipeline" / "r_post") == 1
 
-    _io_mod._ZARR_READ_CACHE.clear()
+    clear_read_cache()
     zg_r = zarr.open_group(str(z_path), mode="r")
     loaded = read_elem(zg_r["X"])
     assert isinstance(loaded.pipeline.ops[0].vec, DictVec)
@@ -282,8 +282,7 @@ def test_convert_h5ad_repeatable_iterables_csr_dense_and_empty(tmp_path: Path) -
     dense = rng.choice([0, 0, 0, 0, 1, 2, 5], size=(115, 48)).astype(np.int32)
     csr = sp.csr_matrix(dense)
 
-    # 1. Explicitly verify `_H5CSRChunkIterable` and `_H5DenseChunkIterable` are repeatable across 2+ passes
-    # AND compatible with `list(chunks)`!
+    # 1. CSR & CSC `.h5ad` streaming conversion via `sscm.io.convert_h5ad` and `sscm.write`
     h5_src_csr = tmp_path / "in_csr.h5ad"
     with h5py.File(h5_src_csr, "w") as f:
         g = f.create_group("X")
@@ -295,33 +294,19 @@ def test_convert_h5ad_repeatable_iterables_csr_dense_and_empty(tmp_path: Path) -
         g.create_dataset("indptr", data=csr.indptr)
         f.create_group("obs").create_dataset("_index", data=np.arange(115, dtype=np.int64))
 
-    with h5py.File(h5_src_csr, "r") as f:
-        gx = f["X"]
-        ip = np.asarray(gx["indptr"][...], dtype=np.int64)
-        it_csr = _io_mod._H5CSRChunkIterable(ip, gx["indices"], gx["data"], 115, 48, 30, csr.dtype)
-        pass1 = sp.vstack(list(it_csr)).toarray()
-        pass2 = sp.vstack([c for c in it_csr]).toarray()
-        np.testing.assert_array_equal(pass1, dense)
-        np.testing.assert_array_equal(pass2, dense)
-
     h5_dst_csr = tmp_path / "out_csr.h5ad"
-    sscm.write(h5_dst_csr, h5_src_csr, chunk_rows=25, validate=True)
+    sscm.io.convert_h5ad(h5_src_csr, h5_dst_csr, chunk_rows=25, validate=True)
     with h5py.File(h5_dst_csr, "r") as f:
         np.testing.assert_array_equal(read_elem(f["X"]).toarray(), dense)
 
-    # 2. Dense `.h5ad` roundtrip + repeatable `_H5DenseChunkIterable`
+    # 2. Dense `.h5ad` streaming roundtrip
     h5_src_dn = tmp_path / "in_dense.h5ad"
     with h5py.File(h5_src_dn, "w") as f:
         f.create_dataset("X", data=dense)
         f.create_group("var").create_dataset("_index", data=np.arange(48, dtype=np.int64))
 
-    with h5py.File(h5_src_dn, "r") as f:
-        it_dn = _io_mod._H5DenseChunkIterable(f["X"], 115, 48, 40, dense.dtype)
-        np.testing.assert_array_equal(sp.vstack(list(it_dn)).toarray(), dense)
-        np.testing.assert_array_equal(sp.vstack([c for c in it_dn]).toarray(), dense)
-
     h5_dst_dn = tmp_path / "out_dense.h5ad"
-    sscm.write(h5_dst_dn, h5_src_dn, chunk_rows=32, validate=True)
+    sscm.io.convert_h5ad(h5_src_dn, h5_dst_dn, chunk_rows=32, validate=True)
     with h5py.File(h5_dst_dn, "r") as f:
         assert "_index" in f["var"]
         np.testing.assert_array_equal(read_elem(f["X"]).toarray(), dense)
@@ -346,15 +331,15 @@ def test_convert_h5ad_repeatable_iterables_csr_dense_and_empty(tmp_path: Path) -
             assert m0.shape == (0, 30) and m0.nnz == 0
 
 
-@pytest.mark.parametrize("n_cols,mean_nnz,tile_rows", [(65_536, 55.0, 16), (150_000, 60.0, 64), (354_000, 180.0, 16)])
-def test_wide_tile_rows_planner_width_cap_overhead_and_roundtrip(
-    n_cols: int, mean_nnz: float, tile_rows: int
+@pytest.mark.parametrize("n_cols,mean_nnz,tile_height", [(65_536, 55.0, 16), (150_000, 60.0, 64), (354_000, 180.0, 16)])
+def test_wide_tile_height_planner_width_cap_overhead_and_roundtrip(
+    n_cols: int, mean_nnz: float, tile_height: int
 ) -> None:
-    rng = np.random.default_rng(707 + tile_rows)
+    rng = np.random.default_rng(707 + tile_height)
     n_rows = 8_192
     nnz_t = int(round(n_rows * mean_nnz))
     rows = rng.integers(0, n_rows, size=nnz_t, dtype=np.int32)
-    # Modest genomic-bin dispersion (`sigma = 0.35`) that previously collapsed into 1-2 giant Tile Columns!
+    # Modest genomic-bin dispersion (`sigma = 0.35`) that previously collapsed into 1-2 giant grid columns!
     probs = np.exp(rng.normal(0.0, 0.35, size=n_cols))
     probs /= probs.sum()
     cols = rng.choice(n_cols, size=nnz_t, replace=True, p=probs).astype(np.int32)
@@ -363,23 +348,23 @@ def test_wide_tile_rows_planner_width_cap_overhead_and_roundtrip(
     csr.sum_duplicates()
     csr.sort_indices()
 
-    st_capped = sscm.encode_csr(csr, tile_rows=tile_rows, validate=True)
-    assert st_capped.tile_rows == tile_rows
-    assert st_capped.n_tile_cols >= 2
-    assert max(st_capped.tile_cols) <= max(32_768, -(-n_cols // 2))
+    st_capped = sscm.Store.from_csr(csr, tile_height=tile_height, validate=True)
+    assert st_capped.tile_height == tile_height
+    assert st_capped.grid_cols >= 2
+    assert max(st_capped.tile_widths) <= max(32_768, -(-n_cols // 2))
 
-    # Compare bits/nnz against both `max_tile_span = n_cols` and 1-tile (`max_tile_cols = 1`) stores
-    gnnz = np.bincount(csr.indices, minlength=n_cols).astype(np.int64)
-    gsum = np.bincount(csr.indices, weights=csr.data.astype(np.float64), minlength=n_cols)
+    # Compare bits/nnz against both `max_tile_width = n_cols` and 1-tile (`max_grid_cols = 1`) stores
+    cnnz = np.bincount(csr.indices, minlength=n_cols).astype(np.int64)
+    csum = np.bincount(csr.indices, weights=csr.data.astype(np.float64), minlength=n_cols)
     import sscm._writer as _wr
 
     orig_wr_plan = _wr.plan_layout
-    _wr.plan_layout = lambda *a, **kw: orig_wr_plan(*a, **{**kw, "max_tile_span": n_cols})
+    _wr.plan_layout = lambda *a, **kw: orig_wr_plan(*a, **{**kw, "max_tile_width": n_cols})
     try:
-        st_uncapped = sscm.encode_csr(csr, tile_rows=tile_rows)
+        st_uncapped = sscm.Store.from_csr(csr, tile_height=tile_height)
     finally:
         _wr.plan_layout = orig_wr_plan
-    st_single = sscm.encode_csr(csr, tile_rows=tile_rows, max_tile_cols=1)
+    st_single = sscm.Store.from_csr(csr, tile_height=tile_height, max_grid_cols=1)
 
     bpn_capped = 8.0 * st_capped.data_bytes / csr.nnz
     bpn_uncapped = 8.0 * st_uncapped.data_bytes / csr.nnz
@@ -390,28 +375,28 @@ def test_wide_tile_rows_planner_width_cap_overhead_and_roundtrip(
     # Bit-exact full & selective column roundtrip
     X = sscm.SSCMMatrix(st_capped, dtype=np.uint32)
     assert (X.tocsr() != csr).nnz == 0
-    markers = np.sort(np.argsort(gnnz, kind="stable")[-64:]).astype(np.int64)
+    markers = np.sort(np.argsort(cnnz, kind="stable")[-64:]).astype(np.int64)
     np.testing.assert_array_equal(X[:, markers].tocsc().toarray(), csr[:, markers].toarray())
     np.testing.assert_array_equal(X[:, markers].toarray(), csr[:, markers].toarray())
 
-    # Ultra-sparse guardrail: zero forced splits when Tile Row expected nnz <= _TR_SPLIT_NNZ_FLOOR,
+    # Ultra-sparse guardrail: zero forced splits when grid-row expected nnz <= split floor,
     # both for transcriptomic (`G = 20k..26k`, e.g. `stereo` / `visiumhd_2um` / `crispr_grna`) AND
-    # supra-transcriptomic (`G = 80,000 > 32,768` at ~3.2 nnz/row, `tile_rows = 64` -> ~205 nnz/Tile-Row)!
-    gnnz_small = gnnz[:20_000]
-    gsum_small = gsum[:20_000]
-    lay_sm_auto = plan_layout(gnnz_small, gsum_small, n_rows, tile_rows=16)
-    lay_sm_ref = plan_layout(gnnz_small, gsum_small, n_rows, tile_rows=16, max_tile_span=20_000)
-    np.testing.assert_array_equal(lay_sm_auto.tile_col_cuts, lay_sm_ref.tile_col_cuts)
+    # supra-transcriptomic (`G = 80,000 > 32,768` at ~3.2 nnz/row, `tile_height = 64` -> ~205 nnz/grid-row)!
+    cnnz_small = cnnz[:20_000]
+    csum_small = csum[:20_000]
+    lay_sm_auto = plan_layout(cnnz_small, csum_small, n_rows, tile_height=16)
+    lay_sm_ref = plan_layout(cnnz_small, csum_small, n_rows, tile_height=16, max_tile_width=20_000)
+    np.testing.assert_array_equal(lay_sm_auto.col_cuts, lay_sm_ref.col_cuts)
 
-    if tile_rows == 64:
+    if tile_height == 64:
         g_us = 80_000
         ranks_us = np.arange(1, g_us + 1, dtype=np.float64)
-        gnnz_us = np.maximum(1, np.rint(520_000.0 * ((ranks_us + 25.0) ** -1.15) / np.sum((ranks_us + 25.0) ** -1.15))).astype(
-            np.int64
-        )
+        cnnz_us = np.maximum(
+            1, np.rint(520_000.0 * ((ranks_us + 25.0) ** -1.15) / np.sum((ranks_us + 25.0) ** -1.15))
+        ).astype(np.int64)
         # Scale total nnz to ~3.2 nnz/row over 262,144 rows (`m_rec ~ 205 <= 640`)
-        gnnz_us = np.maximum(1, (gnnz_us * (262_144 * 3) // max(1, int(gnnz_us.sum())))).astype(np.int64)
-        gsum_us = (gnnz_us * 1.4).astype(np.float64)
-        lay_us_auto = plan_layout(gnnz_us, gsum_us, 262_144, tile_rows=64)
-        lay_us_ref = plan_layout(gnnz_us, gsum_us, 262_144, tile_rows=64, max_tile_span=g_us)
-        np.testing.assert_array_equal(lay_us_auto.tile_col_cuts, lay_us_ref.tile_col_cuts)
+        cnnz_us = np.maximum(1, (cnnz_us * (262_144 * 3) // max(1, int(cnnz_us.sum())))).astype(np.int64)
+        csum_us = (cnnz_us * 1.4).astype(np.float64)
+        lay_us_auto = plan_layout(cnnz_us, csum_us, 262_144, tile_height=64)
+        lay_us_ref = plan_layout(cnnz_us, csum_us, 262_144, tile_height=64, max_tile_width=g_us)
+        np.testing.assert_array_equal(lay_us_auto.col_cuts, lay_us_ref.col_cuts)

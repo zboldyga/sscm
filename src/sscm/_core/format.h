@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "port.h"
 
-#define SSCM_ABI_VERSION      1
+#define SSCM_ABI_VERSION      3
 #define SSCM_VERSION_MAJOR    1
 #define SSCM_VERSION_MINOR    0
 
@@ -20,6 +20,7 @@
 #define SSCM_EOVERFLOW       -5
 #define SSCM_ENEG            -6
 #define SSCM_ENONINT         -7
+#define SSCM_EVERSION        -8
 
 /* Input element kinds for `sscm_scan_csr_chunk` / `sscm_encode_csr` */
 #define SSCM_IN_I32   0
@@ -36,31 +37,28 @@
 
 /* Framing & bitstream limits (`spec/FORMAT.md`) */
 #define SSCM_HEADER_BYTES     64
-#define SSCM_AUX_TABLE_BYTES  480
-#define SSCM_AUX_SEC_OFFSET   544
+#define SSCM_AUX_TABLE_BYTES  472
+#define SSCM_AUX_SEC_OFFSET   536
+#define SSCM_AUX_MAX_PROV_BYTES 65536u
 #define SSCM_PAD              64
-#define SSCM_MAX_TILE_COLS    64
+#define SSCM_ROW_GROUP        2048
+#define SSCM_MAX_GRID_COLS    64
 #define SSCM_MAX_K            22
 #define SSCM_MAX_OPS          32
 
-/* In-memory tile position container tags (active tile columns gated by `R->tile_mask`) */
+/* In-memory tile position container tags (active grid columns gated by `R->tile_mask`) */
 #define SSCM_TAG_BITMAP64     0
 #define SSCM_TAG_SEF64        1  /* Present Strict-EF-64 (`2 * m <= U`, 0 bits when `m == U`) */
 #define SSCM_TAG_ABSEF64      2  /* Absent Strict-EF-64 (`2 * m > U`, 0 bits when `m == U`) */
 
-/* Speed guard for `Absent-SEF-64`: selected iff `ab * SSCM_ABSEF_GUARD_NUM <= bmb * SSCM_ABSEF_GUARD_DEN` */
-#define SSCM_ABSEF_GUARD_NUM  5
-#define SSCM_ABSEF_GUARD_DEN  4
-
 /* Stream header flags (`spec/FORMAT.md` §1.1 & §1.2) */
-#define SSCM_FLAG_POS_MODE        0x01u
-#define SSCM_FLAG_GENE_NNZ_EXACT  0x02u
-#define SSCM_FLAG_HAS_ROW_ORDER   0x04u
-#define SSCM_FLAG_ROW_TILES       0x40u
-#define SSCM_DATA_FLAG_MASK       0x41u
-#define SSCM_AUX_FLAG_MASK        0x47u
-#define SSCM_MAX_TILE_ROW_SHIFT   6u
-#define SSCM_MAX_TILE_ROWS        (1u << SSCM_MAX_TILE_ROW_SHIFT)
+#define SSCM_FLAG_COL_NNZ_EXACT      0x02u
+#define SSCM_FLAG_HAS_ROW_ORDER      0x04u
+#define SSCM_FLAG_MULTIROW_TILES     0x40u
+#define SSCM_DATA_FLAG_MASK          0x40u
+#define SSCM_AUX_FLAG_MASK           0x46u
+#define SSCM_MAX_TILE_HEIGHT_SHIFT   6u
+#define SSCM_MAX_TILE_HEIGHT         (1u << SSCM_MAX_TILE_HEIGHT_SHIFT)
 
 /* Unified Succinct `SSCMAUX\x01` section modes (`aux_codec.h`) */
 #define SSCM_PFOR_CONST           0u
@@ -128,8 +126,8 @@ typedef struct {
 typedef struct {
     const uint8_t *hdr;           /* [16 * n_blk] block headers (`sec0 + 16`), or NULL when n_rows == 0 */
     const uint8_t *bits;          /* bitstream (`sec0 + 16 + 16 * n_blk`, followed by >= 64B zero pad) */
-    uint64_t n_rows;              /* Np */
-    uint64_t total_bytes;         /* off[Np] == data.payload_bytes */
+    uint64_t n_rows;              /* grid_rows */
+    uint64_t total_bytes;         /* off[grid_rows] == data.payload_bytes */
     uint64_t bit_limit;           /* readable bit capacity of `bits` */
 } sscm_lfor64;
 
@@ -144,32 +142,28 @@ typedef struct {
 } sscm_pfor64;
 
 typedef struct {
-    const uint8_t *base;          /* section 4 start (`sec4`), or NULL when G == 0 */
+    const uint8_t *base;          /* section 4 start (`sec4`), or NULL when n_cols == 0 */
     const uint8_t *sef_base;      /* bitstream start (`sec4 + 16 + 8 * (n_runs + 1)`) for modes 0 & 1 */
-    uint64_t run_bit_off[SSCM_MAX_TILE_COLS + 2]; /* [0..n_runs] bit offsets from sef_base */
+    uint64_t run_bit_off[SSCM_MAX_GRID_COLS + 2]; /* [0..n_runs] bit offsets from sef_base */
     uint64_t total_bits;          /* total bitstream bits from sef_base */
-    int32_t G;                    /* total columns */
+    int32_t n_cols;               /* total columns */
     uint8_t mode;                 /* SSCM_SOS_{SEF64=0, SEF64_DEAD_PACKED=1, RAW_I32=2} */
     uint8_t n_runs;               /* 1..65 for mode 0; 0..64 for mode 1; 0 for mode 2 */
-    uint8_t dead_bw;              /* bw32(G - 1) for mode 1, else 0 */
+    uint8_t dead_bw;              /* bw32(n_cols - 1) for mode 1, else 0 */
 } sscm_sos_sec;
 
 typedef struct {
-    int32_t G;
-    int32_t n_tile_cols;          /* active Tile Columns (<= SSCM_MAX_TILE_COLS) */
-    int32_t ndense;
-    int32_t RG;
-    int32_t band;
+    int32_t n_cols;
+    int32_t grid_cols;            /* active grid columns (<= SSCM_MAX_GRID_COLS) */
     uint32_t max_value;
-    uint8_t pos_mode;
-    uint8_t gene_nnz_exact;
+    uint8_t col_nnz_exact;
     uint8_t has_row_order;
-    uint8_t tile_row_shift;       /* log2(tile_rows) in 0..6 (0 -> tile_rows=1, 1..6 -> tile_rows = 1 << tile_row_shift) */
-    int32_t tile_col_cuts[SSCM_MAX_TILE_COLS + 1];
-    uint8_t wm[SSCM_MAX_TILE_COLS];
-    uint8_t wl[SSCM_MAX_TILE_COLS];
-    const int32_t *src_of_stored; /* [G] stored col -> logical source col (NULL in Pure SEF mode) */
-    const int32_t *stored_of_src; /* [G] encoder-only logical source col -> stored col (NULL on open) */
+    uint8_t tile_height_shift;    /* log2(tile_height) in 0..6 (0 -> tile_height=1, 1..6 -> tile_height = 1 << tile_height_shift) */
+    int32_t col_cuts[SSCM_MAX_GRID_COLS + 1];
+    uint8_t wm[SSCM_MAX_GRID_COLS];
+    uint8_t wl[SSCM_MAX_GRID_COLS];
+    const int32_t *src_of_stored; /* [n_cols] stored col -> logical source col (NULL in Pure SEF mode) */
+    const int32_t *stored_of_src; /* [n_cols] encoder-only logical source col -> stored col (NULL on open) */
     uint16_t sef_guard_pct;       /* encoder-only: SEF-64 iff 100*sb < sef_guard_pct*bmb (0/100 -> 1.00) */
     uint16_t absef_guard_pct;     /* encoder-only: ABSEF-64 iff 100*ab <= absef_guard_pct*bmb (0/80 -> 0.80) */
 } sscm_layout;
@@ -177,20 +171,20 @@ typedef struct {
 typedef struct {
     sscm_layout L;
     int64_t n_rows;               /* N logical rows */
-    int64_t n_tile_rows;          /* ceil(N / tile_rows) Tile Row records (== N when L.tile_row_shift == 0) */
-    int64_t n_cols;               /* G */
+    int64_t grid_rows;            /* ceil(N / tile_height) grid-row chunks (== N when L.tile_height_shift == 0) */
+    int64_t n_cols;               /* G logical columns */
     uint64_t total_nnz;
     uint64_t payload_bytes;
-    int64_t ng;                   /* ceil(n_tile_rows / RG) */
-    uint32_t max_tile_u;          /* max_{0 <= s < n_tile_cols} ((tile_col_cuts[s+1] - tile_col_cuts[s]) << L.tile_row_shift) */
-    uint32_t max_tile_row_nnz;    /* max_{0 <= tr < n_tile_rows} cell_nnz[tr] */
-    const uint8_t *data;          /* points to record payload (64B after SSCMDAT header), followed by >= 64 zero bytes */
+    int64_t ng;                   /* ceil(grid_rows / SSCM_ROW_GROUP) */
+    uint32_t max_tile_cap;        /* max_{0 <= t < grid_cols} ((col_cuts[t+1] - col_cuts[t]) << L.tile_height_shift) */
+    uint32_t max_grid_row_nnz;    /* max_{0 <= gr < grid_rows} grid_row_nnz[gr] */
+    const uint8_t *data;          /* points to tile-grid payload (64B after SSCMDAT header), followed by >= 64 zero bytes */
     const uint8_t *aux;           /* points to 64B SSCMAUX header, followed by payload + >= 64 zero bytes */
-    sscm_lfor64 rbo;              /* Section 0: succinct LFOR-64 tile_row_byte_off[0 .. n_tile_rows] */
-    sscm_pfor64 cnnz_pfor;        /* Section 1: succinct PFOR-64 cell_nnz[0 .. n_tile_rows) */
-    sscm_pfor64 cexc_pfor;        /* Section 2: succinct PFOR-64 cell_excess[0 .. n_tile_rows) */
-    sscm_pfor64 gnnz_pfor;        /* Section 3: succinct PFOR-64 gene_nnz_st[0 .. G) */
-    sscm_sos_sec sos_sec;         /* Section 4: succinct Tile-SEF-64 / RAW_I32 src_of_stored[0 .. G) */
+    sscm_lfor64 rbo;              /* Section 0: succinct LFOR-64 grid_row_byte_off[0 .. grid_rows] */
+    sscm_pfor64 gr_nnz_pfor;      /* Section 1: succinct PFOR-64 grid_row_nnz[0 .. grid_rows) */
+    sscm_pfor64 gr_exc_pfor;      /* Section 2: succinct PFOR-64 grid_row_excess[0 .. grid_rows) */
+    sscm_pfor64 col_nnz_pfor;     /* Section 3: succinct PFOR-64 col_nnz_st[0 .. n_cols) */
+    sscm_sos_sec sos_sec;         /* Section 4: succinct Tile-SEF-64 / RAW_I32 src_of_stored[0 .. n_cols) */
     sscm_pfor64 rord_pfor;        /* Section 5: succinct PFOR-64 row_of_stored[0 .. N) when L.has_row_order == 1 */
     const uint32_t *stored_of_row_u32; /* [N] logical row -> stored row when L.has_row_order && N <= 0xFFFFFFFF */
     const int64_t *stored_of_row_i64;  /* [N] logical row -> stored row when L.has_row_order && N > 0xFFFFFFFF */
@@ -204,18 +198,18 @@ typedef struct {
     int64_t n_out_rows;
     int64_t n_out_cols;
     const int64_t *st_rows;       /* [n_out_rows] output row -> stored row in [0, N), or NULL when full logical rows */
-    const int32_t *col_of_stored; /* [G] stored col -> output col in [0, n_out_cols) (-1 = dropped), or NULL when full cols */
-    const int64_t *col_dup_ptr;   /* [G + 1] when has_dup_cols == 1, else NULL */
+    const int32_t *col_of_stored; /* [n_cols] stored col -> output col in [0, n_out_cols) (-1 = dropped), or NULL when full cols */
+    const int64_t *col_dup_ptr;   /* [n_cols + 1] when has_dup_cols == 1, else NULL */
     const int32_t *col_dup_out;   /* [n_out_cols] output column indices per stored col when has_dup_cols == 1, else NULL */
-    uint64_t want_mask;           /* bit s == 1 iff Tile Column s contains >= 1 selected stored column */
-    uint8_t tile_col_all[SSCM_MAX_TILE_COLS];/* 1 iff every stored col in Tile Column s is selected exactly once */
+    uint64_t want_mask;           /* bit t == 1 iff grid column t contains >= 1 selected stored column */
+    uint8_t tile_col_all[SSCM_MAX_GRID_COLS]; /* 1 iff every stored col in grid column t is selected exactly once */
     uint8_t is_full_rows;         /* 1 iff st_rows == NULL (all N rows in logical order) */
-    uint8_t is_full_cols;         /* 1 iff all G columns in identity source order 0..G-1 */
+    uint8_t is_full_cols;         /* 1 iff all n_cols columns in identity source order 0..n_cols-1 */
     uint8_t has_dup_cols;         /* 1 iff >= 1 stored column maps to >= 2 output columns */
     uint8_t is_monotone_cols;     /* 1 iff selected columns are strictly ascending in source order (intra-tile order preserved) */
-    uint8_t eval_mode;            /* SSCM_EVAL_RAW, SSCM_EVAL_LUT16, or SSCM_EVAL_INLINE */
+    uint8_t eval_mode;            /* SSCM_EVAL_RAW, SSCM_EVAL_LUT, or SSCM_EVAL_INLINE */
     uint8_t vt;                   /* SSCM_VT_* logical dtype rounding semantics */
-    uint8_t is_scale_log1p;       /* 1 iff eval_mode == LUT16 and phi_core is [ROWMUL|MUL]{0..2} -> LOG1P */
+    uint8_t is_scale_log1p;       /* 1 iff eval_mode == LUT and phi_core is [ROWMUL|MUL]{0..2} -> LOG1P */
     uint8_t scale_s1_mode;        /* 0 = 1.0, 1 = op_vecs[0][ro], 2 = op_args[0] */
     uint8_t scale_s2_mode;        /* 0 = none, 1 = op_vecs[1][ro], 2 = op_args[1] */
     uint8_t log_base_mode;        /* 0 = natural ln, 1 = base 2, 2 = base 10 */
@@ -224,31 +218,31 @@ typedef struct {
     const int32_t *op_codes;      /* [nops] SSCM_OP_* */
     const double *op_args;        /* [nops] primary scalar parameter */
     const double *op_args2;       /* [nops] secondary scalar parameter (e.g. clip hi) */
-    const double *const *op_vecs; /* [nops] per-op vector: [n_out_rows] for row ops, [G] (stored order!) for col ops when !has_dup_cols else [n_out_cols] */
+    const double *const *op_vecs; /* [nops] per-op vector: [n_out_rows] for row ops, [n_cols] (stored order!) for col ops when !has_dup_cols else [n_out_cols] */
 
     const double *r_post;         /* [n_out_rows] post-core row scale (or dict[n_dict] when r_post_kind != 0), or NULL */
     const double *c_post;         /* [n_out_cols] post-core col scale (logical output order), or NULL */
-    const double *c_post_st;      /* [G] post-core col scale in stored-column order (when !has_dup_cols && c_post != NULL), else NULL */
+    const double *c_post_st;      /* [n_cols] post-core col scale in stored-column order (when !has_dup_cols && c_post != NULL), else NULL */
 
     const void *const *op_vec_codes; /* [nops] `const sscm_svec *` when `op_vec_kinds[i] == SSCM_VEC_SVEC` */
     const uint8_t *op_vec_kinds;     /* [nops] SSCM_VEC_* (NULL -> all SSCM_VEC_RAW) */
     const void *r_post_codes;        /* `const sscm_svec *` when `r_post_kind == SSCM_VEC_SVEC` */
     uint8_t r_post_kind;             /* SSCM_VEC_* */
     uint8_t all_rows_strictly_nz;    /* 1 iff monotone positive chain with strictly nonzero row scales on all `n_out_rows` */
-    const double *w1_dict;           /* optional [U] precomputed LUT16 `w1` for single dict-coded `op_vecs[0]` */
-    const double *w1_row;            /* optional [n_out_rows] precomputed LUT16 `w1` for small minibatches (`<= 4096` rows) */
+    const double *w1_dict;           /* optional [U] precomputed LUT `w1` for single dict-coded `op_vecs[0]` */
+    const double *w1_row;            /* optional [n_out_rows] precomputed LUT `w1` for small minibatches (`<= 4096` rows) */
 } sscm_view;
 
 /* Optional compression diagnostics accumulated during encoding */
 typedef struct {
     uint64_t tab_mask;
-    uint64_t tab_m[SSCM_MAX_TILE_COLS];
-    uint64_t tab_tag[SSCM_MAX_TILE_COLS];
-    uint64_t tab_L[SSCM_MAX_TILE_COLS];
-    uint64_t pos_bits[SSCM_MAX_TILE_COLS];
-    uint64_t val_bits[SSCM_MAX_TILE_COLS];
-    uint64_t tile_col_nnz[SSCM_MAX_TILE_COLS];
-    uint64_t n_tag[SSCM_MAX_TILE_COLS][3];
+    uint64_t tab_m[SSCM_MAX_GRID_COLS];
+    uint64_t tab_tag[SSCM_MAX_GRID_COLS];
+    uint64_t tab_L[SSCM_MAX_GRID_COLS];
+    uint64_t pos_bits[SSCM_MAX_GRID_COLS];
+    uint64_t val_bits[SSCM_MAX_GRID_COLS];
+    uint64_t grid_col_nnz[SSCM_MAX_GRID_COLS];
+    uint64_t n_tag[SSCM_MAX_GRID_COLS][3];
     uint64_t pad_bits;
     uint64_t n_vblocks;
     uint64_t n_all_ones;
@@ -260,7 +254,7 @@ typedef struct {
 
 /* Per-worker-thread scratch carved in O(1) from the persistent 64 MiB `sscm_arena` in `pool.h` */
 typedef struct {
-    uint32_t tile_buf;    /* >= min(max_tile_row_nnz, max_tile_u) + 128 (0 if unused) */
+    uint32_t tile_buf;   /* >= min(max_grid_row_nnz, max_tile_cap) + 128 (0 if unused) */
     size_t extra_bytes;  /* additional 64-byte-aligned bytes carved into `s->extra` */
 } sscm_scratch_spec;
 
@@ -270,8 +264,8 @@ typedef struct {
     uint32_t *ids;       /* [tile_buf] decoded local IDs */
     uint32_t *vals;      /* [tile_buf] decoded uint32 counts */
     uint32_t *aux;       /* [tile_buf] auxiliary uint32 workspace */
-    uint32_t *x;         /* [tile_buf] Absent-EF absent IDs */
-    uint64_t *qbm;       /* [(tile_buf + 63)/64 + 4] Absent-EF complement word bitmap */
+    uint32_t *x;         /* [tile_buf] Absent SEF-64 absent IDs */
+    uint64_t *qbm;       /* [(tile_buf + 63)/64 + 4] Absent SEF-64 complement word bitmap */
     uint64_t *kr;        /* [(tile_buf + 63)/64 + 4] kept-rank mask */
     void *extra;         /* 64-byte-aligned kernel-specific scratch (`spec->extra_bytes`) */
     size_t qw;
@@ -281,31 +275,34 @@ typedef struct {
     uint32_t ticks;
 } sscm_scratch;
 
-static inline uint32_t sscm_tile_cols(const sscm_store *St, int s) {
-    return (uint32_t)(St->L.tile_col_cuts[s + 1] - St->L.tile_col_cuts[s]);
+static inline uint32_t sscm_tile_width(const sscm_store *St, int t) {
+    return (uint32_t)(St->L.col_cuts[t + 1] - St->L.col_cuts[t]);
 }
 
-static inline uint32_t sscm_tile_buf_len(const sscm_store *S) {
-    uint32_t bound = (S->max_tile_row_nnz < S->max_tile_u) ? S->max_tile_row_nnz : S->max_tile_u;
+static inline uint32_t sscm_tile_buf_len(const sscm_store *St) {
+    uint32_t bound = (St->max_grid_row_nnz < St->max_tile_cap) ? St->max_grid_row_nnz : St->max_tile_cap;
+#ifdef __CPROVER__
+    if (St->max_tile_cap <= 28u && St->max_grid_row_nnz <= 28u) return 32u;
+#endif
     uint64_t u64 = (uint64_t)bound + 128ULL;
     if (u64 < 256ULL) u64 = 256ULL;
     if (u64 > 0x7FFFFFFFULL) u64 = 0x7FFFFFFFULL;
     return (uint32_t)u64;
 }
 
-static inline int64_t sscm_calc_n_tile_rows(int64_t n_rows, unsigned tile_row_shift) {
-    return (n_rows > 0) ? (((n_rows - 1) >> tile_row_shift) + 1) : 0;
+static inline int64_t sscm_calc_grid_rows(int64_t n_rows, unsigned tile_height_shift) {
+    return (n_rows > 0) ? (((n_rows - 1) >> tile_height_shift) + 1) : 0;
 }
 
-static inline int64_t sscm_stored_of_row_at(const sscm_store *S, int64_t lr) {
-    if (S->stored_of_row_u32) return (int64_t)S->stored_of_row_u32[lr];
-    if (S->stored_of_row_i64) return S->stored_of_row_i64[lr];
+static inline int64_t sscm_stored_of_row_at(const sscm_store *St, int64_t lr) {
+    if (St->stored_of_row_u32) return (int64_t)St->stored_of_row_u32[lr];
+    if (St->stored_of_row_i64) return St->stored_of_row_i64[lr];
     return lr;
 }
 
-static inline int64_t sscm_view_stored_row(const sscm_store *S, const sscm_view *V, int64_t ro) {
+static inline int64_t sscm_view_stored_row(const sscm_store *St, const sscm_view *V, int64_t ro) {
     if (V->st_rows) return V->st_rows[ro];
-    return sscm_stored_of_row_at(S, ro);
+    return sscm_stored_of_row_at(St, ro);
 }
 
 #endif /* SSCM_FORMAT_H */

@@ -1,11 +1,11 @@
-"""Write-time scale-aware Tile Row and Tile Column layout planner for `sscm`.
+"""Write-time scale-aware Tile Grid and column layout planner for `sscm`.
 
 Key properties:
 - Physical occupancy regimes (`>= 0.94` and `0.84..0.94` for guarded `Absent-SEF-64`, `0.62..0.84`, `0.42..0.62`,
   and `dense_p..0.42` for `Bitmap-64`, plus half-octave `< dense_p` tiers for `Present-SEF-64`) paired with
   half-octave conditional count-scale stratification (`is_pure1 -> -1`, `floor(2 * log2(mu))`).
 - Analytical `log1p`-variance cohort isolation on wide (`Gnz >= 16,384`) matrices: groups top high-variance marker
-  columns and sparse variable columns into dedicated tiers from `(gene_nnz, gene_sum, col_sumsq)` alone so selective
+  columns and sparse variable columns into dedicated tiers from `(col_nnz, col_sum, col_sumsq)` alone so selective
   column queries avoid decoding wide background tiles.
 - Closed-form 1D Negative Binomial 3-point octave mass split (`P(X == 1)` at octave `0`, mid-scale mass at
   `ceil(log2(mu))`, and tail mass at `ceil(log2(v95))`) reduced directly onto candidate intervals via `bincount`.
@@ -16,25 +16,25 @@ Key properties:
 
 from __future__ import annotations
 
-import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+import json
+import math
+from typing import Any, Literal
 
 import numpy as np
 
-from ._lib import M as _sscm
+from ._lib import M as _sscm, active_isa
 
-MAX_TILE_COLS: int = _sscm.MAX_TILE_COLS
+MAX_GRID_COLS: int = _sscm.MAX_GRID_COLS
 MAX_K: int = _sscm.MAX_K
-MAX_TILE_ROW_SHIFT: int = getattr(_sscm, "MAX_TILE_ROW_SHIFT", 6)
-MAX_TILE_ROWS: int = getattr(_sscm, "MAX_TILE_ROWS", 1 << MAX_TILE_ROW_SHIFT)
+MAX_TILE_HEIGHT_SHIFT: int = _sscm.MAX_TILE_HEIGHT_SHIFT
+MAX_TILE_HEIGHT: int = _sscm.MAX_TILE_HEIGHT
 SSCM_MAX_K: int = MAX_K
-ABSEF_GUARD_NUM: int = _sscm.ABSEF_GUARD_NUM
-ABSEF_GUARD_DEN: int = _sscm.ABSEF_GUARD_DEN
 _N_VAL_OCT = SSCM_MAX_K + 3
 _K_CANDS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 19, SSCM_MAX_K)
 _TILE_DECODE_AMORT_BITS = 6.0
-_TR_SPLIT_NNZ_FLOOR = 640.0
+_TH_SPLIT_NNZ_FLOOR = 640.0
 
 CodecPreset = Literal["compact", "balanced", "fast"]
 CODEC_PRESETS: dict[str, tuple[int, int, float]] = {
@@ -56,22 +56,22 @@ def _bw(x: int) -> int:
     return int(x).bit_length()
 
 
-def _tile_row_shift_of(tile_rows: int) -> int:
-    tr = int(tile_rows)
-    if tr < 1 or tr > MAX_TILE_ROWS or (tr & (tr - 1)) != 0:
-        valid = ", ".join(str(1 << k) for k in range(MAX_TILE_ROW_SHIFT + 1))
-        raise ValueError(f"tile_rows must be a power of 2 in {{{valid}}}, got {tile_rows!r}")
-    return (tr - 1).bit_length()
+def _tile_height_shift_of(tile_height: int) -> int:
+    th = int(tile_height)
+    if th < 1 or th > MAX_TILE_HEIGHT or (th & (th - 1)) != 0:
+        valid = ", ".join(str(1 << k) for k in range(MAX_TILE_HEIGHT_SHIFT + 1))
+        raise ValueError(f"tile_height must be a power of 2 in {{{valid}}}, got {tile_height!r}")
+    return (th - 1).bit_length()
 
 
-def choose_tile_rows(
+def choose_tile_height(
     n_rows: int,
     n_cols: int,
     total_nnz: int,
     *,
     nnz_weighted_row_nnz: float | None = None,
 ) -> int:
-    """Select uniform Tile Row height `tile_rows in {1, 2, 4, 8, 16, 32, 64}` from matrix sparsity."""
+    """Select uniform tile height `tile_height in {1, 2, 4, 8, 16, 32, 64}` from matrix sparsity."""
     if n_rows < 2048 or n_cols <= 0 or total_nnz <= 0:
         return 1
     mean_nnz = float(total_nnz) / float(n_rows)
@@ -79,70 +79,67 @@ def choose_tile_rows(
         return 1
     if nnz_weighted_row_nnz is not None and nnz_weighted_row_nnz >= 90.0:
         return 1
-    target_tr = max(2.0, 180.0 / max(mean_nnz, 1e-6))
-    tr_shift = min(MAX_TILE_ROW_SHIFT, max(1, int(round(math.log2(target_tr)))))
-    while tr_shift > 0 and ((int(n_cols) << tr_shift) > 0x7FFFFFFF or (1 << tr_shift) > n_rows):
-        tr_shift -= 1
-    return 1 << tr_shift
+    target_th = max(2.0, 180.0 / max(mean_nnz, 1e-6))
+    th_shift = min(MAX_TILE_HEIGHT_SHIFT, max(1, int(round(math.log2(target_th)))))
+    while th_shift > 0 and ((int(n_cols) << th_shift) > 0x7FFFFFFF or (1 << th_shift) > n_rows):
+        th_shift -= 1
+    return 1 << th_shift
 
 
-def resolve_tile_rows(
+def resolve_tile_height(
     n_rows: int,
     n_cols: int,
     total_nnz: int,
-    tile_rows: int | None = None,
+    tile_height: int | None = None,
     *,
     nnz_weighted_row_nnz: float | None = None,
 ) -> int:
-    """Validate an explicit `tile_rows` (`1, 2, 4, 8, 16, 32, 64`) or auto-select when `tile_rows is None`."""
-    if tile_rows is None:
-        return choose_tile_rows(n_rows, n_cols, total_nnz, nnz_weighted_row_nnz=nnz_weighted_row_nnz)
-    tr_shift = _tile_row_shift_of(tile_rows)
-    if tr_shift == 0 or n_rows <= 0 or n_cols <= 0 or total_nnz <= 0:
+    """Validate an explicit `tile_height` (`1, 2, 4, 8, 16, 32, 64`) or auto-select when `tile_height is None`."""
+    if tile_height is None:
+        return choose_tile_height(n_rows, n_cols, total_nnz, nnz_weighted_row_nnz=nnz_weighted_row_nnz)
+    th_shift = _tile_height_shift_of(tile_height)
+    if th_shift == 0 or n_rows <= 0 or n_cols <= 0 or total_nnz <= 0:
         return 1
-    if (int(n_cols) << tr_shift) > 0x7FFFFFFF:
-        raise ValueError(f"(n_cols * tile_rows) = ({n_cols} * {1 << tr_shift}) exceeds int32 maximum")
-    return 1 << tr_shift
+    if (int(n_cols) << th_shift) > 0x7FFFFFFF:
+        raise ValueError(f"(n_cols * tile_height) = ({n_cols} * {1 << th_shift}) exceeds int32 maximum")
+    return 1 << th_shift
 
 
 def compute_widths(
-    tile_col_cuts: np.ndarray | list[int] | tuple[int, ...],
-    ndense: int,
-    max_row_nnz: int | None = None,
+    col_cuts: np.ndarray | list[int] | tuple[int, ...],
+    max_grid_row_nnz: int | None = None,
     max_value: int | None = None,
-    max_cell_excess: int | None = None,
+    max_grid_row_excess: int | None = None,
     *,
-    tile_rows: int = 1,
+    tile_height: int = 1,
     sef_guard_pct: int = 100,
     absef_guard_pct: int = 80,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute provably safe, tight store-wide `(wm[n_tc], wl[n_tc])` bit widths for Tile Row headers."""
-    cuts_arr = np.asarray(tile_col_cuts, dtype=np.int64)
-    n_tc = max(0, len(cuts_arr) - 1)
-    if n_tc == 0:
+    """Compute provably safe, tight store-wide `(wm[n_gc], wl[n_gc])` bit widths for grid-row headers."""
+    cuts_arr = np.asarray(col_cuts, dtype=np.int64)
+    n_gc = max(0, len(cuts_arr) - 1)
+    if n_gc == 0:
         return np.zeros(0, dtype=np.uint8), np.zeros(0, dtype=np.uint8)
 
-    wm = np.zeros(n_tc, dtype=np.uint8)
-    wl = np.ones(n_tc, dtype=np.uint8)
-    m_row = max(1, int(max_row_nnz)) if max_row_nnz is not None else (1 << 30)
+    wm = np.zeros(n_gc, dtype=np.uint8)
+    wl = np.ones(n_gc, dtype=np.uint8)
+    m_row = max(1, int(max_grid_row_nnz)) if max_grid_row_nnz is not None else (1 << 30)
     vmax = max(1, int(max_value)) if max_value is not None else (1 << 30)
-    emax = max(0, int(max_cell_excess)) if max_cell_excess is not None else (m_row * max(vmax - 1, 0))
-    tr_sh = _tile_row_shift_of(tile_rows)
+    emax = max(0, int(max_grid_row_excess)) if max_grid_row_excess is not None else (m_row * max(vmax - 1, 0))
+    th_sh = _tile_height_shift_of(tile_height)
     sg = int(sef_guard_pct)
     ag = int(absef_guard_pct)
     base_cap = 1 << SSCM_MAX_K
 
-    for s in range(n_tc):
-        U = max(1, int(cuts_arr[s + 1] - cuts_arr[s]) << tr_sh)
+    for s in range(n_gc):
+        U = max(1, int(cuts_arr[s + 1] - cuts_arr[s]) << th_sh)
         M = min(U, m_row)
         wm[s] = 0 if U <= 1 else _bw(U - 1)
 
         ncp_m = (M - 1) >> 6
         bm_cp = ncp_m * _bw(U - 1) if (M > 64 and U > 1024) else 0
         bm_max = U + bm_cp
-        if s < ndense:
-            pos_max = bm_max
-        elif sg == 100 and ag <= 100:
+        if sg == 100 and ag <= 100:
             bw_u1 = _bw(max(U - 1, 1))
             sef_ub = M * bw_u1 + ncp_m * bw_u1
             pos_max = min(bm_max, sef_ub)
@@ -184,64 +181,57 @@ def compute_widths(
     return wm, wl
 
 
-def _enforce_intratile_ascending(order: np.ndarray, tile_col_cuts: np.ndarray, G: int) -> tuple[np.ndarray, np.ndarray]:
-    """Sort `src_of_stored` ascending within each active tile column `[tile_col_cuts[s], tile_col_cuts[s+1])` and dead tail `[tile_col_cuts[S], G)`, and invert."""
+def _enforce_intratile_ascending(order: np.ndarray, col_cuts: np.ndarray, n_cols: int) -> tuple[np.ndarray, np.ndarray]:
+    """Sort `src_of_stored` ascending within each active grid column `[col_cuts[s], col_cuts[s+1])` and dead tail `[col_cuts[S], n_cols)`, and invert."""
     order = np.array(order, dtype=np.int32, copy=True)
-    n_tc = max(0, len(tile_col_cuts) - 1)
-    for s in range(n_tc):
-        a_s, b_s = int(tile_col_cuts[s]), int(tile_col_cuts[s + 1])
+    n_gc = max(0, len(col_cuts) - 1)
+    for s in range(n_gc):
+        a_s, b_s = int(col_cuts[s]), int(col_cuts[s + 1])
         if b_s - a_s > 1:
             order[a_s:b_s] = np.sort(order[a_s:b_s])
-    a_dead = int(tile_col_cuts[n_tc]) if len(tile_col_cuts) > n_tc else 0
-    if G - a_dead > 1:
-        order[a_dead:G] = np.sort(order[a_dead:G])
-    inv = np.empty(G, dtype=np.int32)
-    if G > 0:
-        inv[order] = np.arange(G, dtype=np.int32)
+    a_dead = int(col_cuts[n_gc]) if len(col_cuts) > n_gc else 0
+    if n_cols - a_dead > 1:
+        order[a_dead:n_cols] = np.sort(order[a_dead:n_cols])
+    inv = np.empty(n_cols, dtype=np.int32)
+    if n_cols > 0:
+        inv[order] = np.arange(n_cols, dtype=np.int32)
     return np.ascontiguousarray(order, dtype=np.int32), np.ascontiguousarray(inv, dtype=np.int32)
 
 
 @dataclass
 class Layout:
-    """In-memory Tile grid and column permutation descriptor matching `sscm_layout` in C."""
+    """In-memory Tile Grid and column permutation descriptor matching `sscm_layout` in C."""
 
     n_rows: int
-    G: int
-    tile_col_cuts: np.ndarray  # int32 [n_tile_cols + 1]
-    src_of_stored: np.ndarray  # int32 [G]
-    stored_of_src: np.ndarray  # int32 [G]
-    RG: int = 2048
-    band: int = 256
+    n_cols: int
+    col_cuts: np.ndarray  # int32 [grid_cols + 1]
+    src_of_stored: np.ndarray  # int32 [n_cols]
+    stored_of_src: np.ndarray  # int32 [n_cols]
     max_value: int = 0
-    ndense: int = 0
     wm: np.ndarray | None = None
     wl: np.ndarray | None = None
-    pos_mode: int = 0
-    gene_nnz_exact: bool = True
+    col_nnz_exact: bool = True
     has_row_order: bool = False
-    tile_rows: int = 1
+    tile_height: int = 1
     sef_guard_pct: int = 100
     absef_guard_pct: int = 80
 
     def __post_init__(self) -> None:
-        self.RG = max(1, int(self.RG))
-        self.band = max(1, int(self.band))
         self.max_value = max(0, int(self.max_value))
-        _ = _tile_row_shift_of(self.tile_rows)
-        self.tile_rows = int(self.tile_rows)
+        _ = _tile_height_shift_of(self.tile_height)
+        self.tile_height = int(self.tile_height)
         self.sef_guard_pct = int(self.sef_guard_pct)
         self.absef_guard_pct = int(self.absef_guard_pct)
         if not (1 <= self.sef_guard_pct <= 10000 and 1 <= self.absef_guard_pct <= 10000):
             raise ValueError("Layout guard percentages must be in 1..10000")
-        self.tile_col_cuts = np.ascontiguousarray(self.tile_col_cuts, dtype=np.int32)
+        self.col_cuts = np.ascontiguousarray(self.col_cuts, dtype=np.int32)
         self.src_of_stored = np.ascontiguousarray(self.src_of_stored, dtype=np.int32)
         self.stored_of_src = np.ascontiguousarray(self.stored_of_src, dtype=np.int32)
         if self.wm is None or self.wl is None:
             wm, wl = compute_widths(
-                self.tile_col_cuts,
-                self.ndense,
+                self.col_cuts,
                 max_value=max(1, self.max_value),
-                tile_rows=self.tile_rows,
+                tile_height=self.tile_height,
                 sef_guard_pct=self.sef_guard_pct,
                 absef_guard_pct=self.absef_guard_pct,
             )
@@ -253,52 +243,101 @@ class Layout:
         self.wl = np.ascontiguousarray(self.wl, dtype=np.uint8)
 
     @property
-    def tile_row_shift(self) -> int:
-        return (int(self.tile_rows) - 1).bit_length()
+    def tile_height_shift(self) -> int:
+        return (int(self.tile_height) - 1).bit_length()
 
     @property
-    def n_tile_rows(self) -> int:
-        return 0 if self.n_rows <= 0 else (((int(self.n_rows) - 1) >> self.tile_row_shift) + 1)
+    def grid_rows(self) -> int:
+        return 0 if self.n_rows <= 0 else (((int(self.n_rows) - 1) >> self.tile_height_shift) + 1)
 
     @property
-    def tile_cols(self) -> tuple[int, ...]:
-        return tuple(int(self.tile_col_cuts[i + 1] - self.tile_col_cuts[i]) for i in range(self.n_tile_cols))
+    def grid_cols(self) -> int:
+        return max(0, len(self.col_cuts) - 1)
 
     @property
-    def n_tile_cols(self) -> int:
-        return max(0, len(self.tile_col_cuts) - 1)
+    def tile_grid_shape(self) -> tuple[int, int]:
+        return (self.grid_rows, self.grid_cols)
 
     @property
-    def D(self) -> int:
-        return int(self.tile_col_cuts[self.ndense]) if (self.n_tile_cols > 0 and self.ndense > 0) else 0
-
-    @property
-    def col_nnz_exact(self) -> bool:
-        return bool(self.gene_nnz_exact)
+    def tile_widths(self) -> tuple[int, ...]:
+        return tuple(int(self.col_cuts[i + 1] - self.col_cuts[i]) for i in range(self.grid_cols))
 
     def c_tuple(self) -> tuple:
-        """Return the 12-tuple (or 13-tuple when `tile_rows > 1`) accepted by `sscm_parse_layout` in `module.c`."""
+        """Return the 8-tuple (or 11-tuple with extended fields) accepted by `sscm_parse_layout` in `module.c`."""
         base = (
-            int(self.G),
-            int(self.n_tile_cols),
-            int(self.ndense),
-            int(self.RG),
-            int(self.band),
+            int(self.n_cols),
+            int(self.grid_cols),
             int(self.max_value),
-            int(self.pos_mode),
-            1 if self.gene_nnz_exact else 0,
+            1 if self.col_nnz_exact else 0,
             1 if self.has_row_order else 0,
-            tuple(int(x) for x in self.tile_col_cuts),
+            tuple(int(x) for x in self.col_cuts),
             tuple(int(x) for x in self.wm),
             tuple(int(x) for x in self.wl),
         )
-        tr_sh = self.tile_row_shift
-        if self.sef_guard_pct != 100 or self.absef_guard_pct != 80:
-            return (*base, int(tr_sh), int(self.sef_guard_pct), int(self.absef_guard_pct))
-        return (*base, int(tr_sh)) if tr_sh > 0 else base
+        th_sh = self.tile_height_shift
+        if th_sh == 0 and self.sef_guard_pct == 100 and self.absef_guard_pct == 80:
+            return base
+        return (*base, int(th_sh), int(self.sef_guard_pct), int(self.absef_guard_pct))
 
 
-def _gene_octaves(mu: np.ndarray, col_std: np.ndarray | None = None) -> np.ndarray:
+def build_provenance_bytes(
+    *,
+    origin: str,
+    planner: str,
+    preset: str | None,
+    lay: Layout,
+    tile_height_req: int | None = None,
+    cut_step: int | None = 256,
+    dense_p: float | None = None,
+    max_grid_cols: int | None = None,
+    enc_stats: Mapping[str, int] | None = None,
+) -> bytes:
+    """Build deterministic UTF-8 JSON provenance bytes for `SSCMAUX\\x01` Section 6."""
+    from . import __version__
+
+    if preset is not None:
+        _, _, def_dp = resolve_codec_preset(preset)  # type: ignore[arg-type]
+        eff_dp: float | None = def_dp if dense_p is None else float(dense_p)
+    else:
+        eff_dp = None if dense_p is None else float(dense_p)
+
+    eff_mgc = MAX_GRID_COLS if max_grid_cols is None else min(MAX_GRID_COLS, int(max_grid_cols))
+    plan_dict: dict[str, Any] = {
+        "tile_height": "auto" if (planner != "inherit" and tile_height_req is None) else int(lay.tile_height),
+        "sef_guard_pct": int(lay.sef_guard_pct),
+        "absef_guard_pct": int(lay.absef_guard_pct),
+        "max_grid_cols": int(eff_mgc),
+    }
+    if cut_step is not None:
+        plan_dict["cut_step"] = int(cut_step)
+    if eff_dp is not None:
+        plan_dict["dense_p"] = round(float(eff_dp), 6)
+
+    doc: dict[str, Any] = {
+        "sscm": __version__,
+        "writer_isa": active_isa(),
+        "origin": str(origin),
+        "planner": str(planner),
+        "preset": preset,
+        "plan": plan_dict,
+    }
+    if enc_stats is not None:
+        doc["stats"] = {
+            "tiles": [
+                int(enc_stats["n_bitmap64"]),
+                int(enc_stats["n_sef64"]),
+                int(enc_stats["n_absef64"]),
+            ],
+            "all_ones": int(enc_stats["n_all_ones"]),
+            "ovf_blocks": [
+                int(enc_stats["n_ovf_mode0"]),
+                int(enc_stats["n_ovf_mode1"]),
+            ],
+        }
+    return json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _col_octaves(mu: np.ndarray, col_std: np.ndarray | None = None) -> np.ndarray:
     """Map conditional nonzero column mean `mu >= 1` (and optional `col_std`) to 95th-percentile count octave `0 .. 24`."""
     is_one = mu <= 1.0 + 1e-12
     v95 = np.where(is_one, 1.0, 1.0 + 2.2 * (mu - 1.0))
@@ -315,24 +354,24 @@ def _gene_octaves(mu: np.ndarray, col_std: np.ndarray | None = None) -> np.ndarr
 
 def _nb_octave_masses(
     p_rec: np.ndarray,
-    gn_f: np.ndarray,
-    gsum_act: np.ndarray | None,
-    gssq_act: np.ndarray | None,
+    cn_f: np.ndarray,
+    csum_act: np.ndarray | None,
+    cssq_act: np.ndarray | None,
     vmax: int,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Closed-form 1D Negative Binomial 3-point octave mass split from `(gnnz, gsum, gssq)`."""
+    """Closed-form 1D Negative Binomial 3-point octave mass split from `(cnnz, csum, cssq)`."""
     n_oct = min(_N_VAL_OCT, max(2, _bw(max(1, vmax - 1)) + 2))
     Gnz = len(p_rec)
-    if vmax <= 1 or Gnz == 0 or gsum_act is None:
+    if vmax <= 1 or Gnz == 0 or csum_act is None:
         zeros_i = np.zeros(Gnz, dtype=np.int64)
         zeros_f = np.zeros(Gnz, dtype=np.float64)
         return n_oct, p_rec, zeros_i, zeros_f, zeros_i, zeros_f, zeros_i
 
-    mu = np.maximum(1.0, gsum_act / gn_f)
-    is_pure1 = gsum_act <= gn_f + 0.5
+    mu = np.maximum(1.0, csum_act / cn_f)
+    is_pure1 = csum_act <= cn_f + 0.5
     lam = np.maximum(0.0, mu - 1.0)
-    if gssq_act is not None:
-        var = np.maximum(0.0, gssq_act / gn_f - mu * mu)
+    if cssq_act is not None:
+        var = np.maximum(0.0, cssq_act / cn_f - mu * mu)
         std: np.ndarray | None = np.sqrt(var)
     else:
         var = lam * (1.0 + 0.5 * lam)
@@ -347,7 +386,7 @@ def _nb_octave_masses(
         1.0,
     )
 
-    o_tail = np.minimum(_gene_octaves(mu, std), n_oct - 1)
+    o_tail = np.minimum(_col_octaves(mu, std), n_oct - 1)
     o_mid = np.where(
         is_pure1 | (mu <= 1.05), 0, np.clip(np.ceil(np.log2(np.maximum(mu, 1.0001))).astype(np.int64), 1, n_oct - 1)
     )
@@ -439,13 +478,13 @@ def _tile_cost_matrix(
     m_row: int,
     vmax: int,
     *,
-    tr_shift: int = 0,
+    th_shift: int = 0,
     n_markers: int = 0,
     n_head: int = 0,
     n_var_end: int = 0,
     max_head_u: int = 0,
     Gnz: int = 0,
-    max_tc: int = MAX_TILE_COLS,
+    max_gc: int = MAX_GRID_COLS,
     max_mu: float = 1.0,
     enforce_tile_caps: bool = True,
     sef_pct: int = 100,
@@ -455,10 +494,10 @@ def _tile_cost_matrix(
     INF = np.inf
     K_pts = len(pts)
     U_2d = pts[None, :] - pts[:, None]
-    tr_sh = max(0, int(tr_shift))
+    th_sh = max(0, int(th_shift))
 
-    base_min_u = max(1, 64 >> tr_sh)
-    base_min_u0 = max(1, 24 >> tr_sh)
+    base_min_u = max(1, 64 >> th_sh)
+    base_min_u0 = max(1, 24 >> th_sh)
     min_u = min(base_min_u, max(1, max_span // 3))
     min_u0 = min(base_min_u0, min_u) if max_mu > 16.0 else min_u
     a_idx = np.arange(K_pts)[:, None]
@@ -468,15 +507,15 @@ def _tile_cost_matrix(
     valid = ((U_2d >= u_req) | small_rem) & (U_2d <= max_span)
     mbar_2d = np.maximum(0.0, cp_pts[None, :] - cp_pts[:, None])
     if enforce_tile_caps:
-        if Gnz >= 16384 and cp_pts[-1] > 0.0 and max_tc >= 8:
-            m_floor = _TR_SPLIT_NNZ_FLOOR if tr_sh > 0 else 0.0
-            nnz_cap = max(m_floor, cp_pts[-1] * max(0.105, 1.5 / float(max_tc)))
+        if Gnz >= 16384 and cp_pts[-1] > 0.0 and max_gc >= 8:
+            m_floor = _TH_SPLIT_NNZ_FLOOR if th_sh > 0 else 0.0
+            nnz_cap = max(m_floor, cp_pts[-1] * max(0.105, 1.5 / float(max_gc)))
             valid = valid & ((mbar_2d <= nnz_cap) | (b_idx == a_idx + 1))
-        if n_markers >= 64 and max_tc >= 16:
+        if n_markers >= 64 and max_gc >= 16:
             valid = valid & ~((pts[:, None] < n_markers) & (pts[None, :] > n_markers))
-        if max_head_u > 0 and n_head > max_head_u and max_tc >= 16:
+        if max_head_u > 0 and n_head > max_head_u and max_gc >= 16:
             valid = valid & ~((pts[:, None] < n_head) & (pts[None, :] <= n_head) & (U_2d > max_head_u) & (b_idx > a_idx + 1))
-        if n_var_end > n_head and max_tc >= 16:
+        if n_var_end > n_head and max_gc >= 16:
             valid = valid & ~((pts[:, None] < n_var_end) & (pts[None, :] > n_var_end))
 
     C_out = np.full((K_pts, K_pts), INF, dtype=np.float64)
@@ -484,7 +523,7 @@ def _tile_cost_matrix(
     if len(va) == 0:
         return C_out
 
-    Ui = (pts[vb] - pts[va]).astype(np.int64) << tr_sh
+    Ui = (pts[vb] - pts[va]).astype(np.int64) << th_sh
     Uf = Ui.astype(np.float64)
     mbar = mbar_2d[va, vb]
     p_act = np.where(mbar > 40.0, 1.0, -np.expm1(-mbar))
@@ -515,13 +554,9 @@ def _tile_cost_matrix(
     aef_cp = np.where(m_act > 64.0, ncp_m * bw_u, 0.0)
     ab_sef = np.minimum(Z * bw_u, Z * lz + np.where(max_hq_z >= 1.0, ncp_z * pcw_z + Z + max_hq_z, 0.0))
     ab_raw = np.where(Z < 0.5, 0.0, aef_cp + ab_sef)
-    if sef_pct == 100 and absef_pct == 80:
-        c_aef = np.where(ab_raw * float(ABSEF_GUARD_NUM) <= c_bm * float(ABSEF_GUARD_DEN), ab_raw, INF)
-        pos_act = np.where(2.0 * m_act <= Uf, np.minimum(c_bm, c_sef), np.minimum(c_bm, c_aef))
-    else:
-        pos_lo = np.where(c_sef * 100.0 < c_bm * float(sef_pct), c_sef, c_bm)
-        pos_hi = np.where(ab_raw * 100.0 <= c_bm * float(absef_pct), ab_raw, c_bm)
-        pos_act = np.where(2.0 * m_act <= Uf, pos_lo, pos_hi)
+    pos_lo = np.where(c_sef * 100.0 < c_bm * float(sef_pct), c_sef, c_bm)
+    pos_hi = np.where(ab_raw * 100.0 <= c_bm * float(absef_pct), ab_raw, c_bm)
+    pos_act = np.where(2.0 * m_act <= Uf, pos_lo, pos_hi)
     val_act = _active_value_bits(P_oct, va, vb, 1.0 / p_safe, m_act, vmax)
 
     M_ub = np.minimum(Ui, max(1, m_row)).astype(np.float64)
@@ -535,7 +570,7 @@ def _tile_cost_matrix(
         k0 = min(SSCM_MAX_K, _bw(min(vmax, base_cap) - 1))
         val_max = (11.0 if k0 >= 7 else 7.0) + M_ub * float(k0)
     wl = np.minimum(32.0, np.maximum(1.0, np.ceil(np.log2(np.maximum(2.0, pos_max + val_max + 1.0)))))
-    amort = 10.0 if tr_sh > 0 else _TILE_DECODE_AMORT_BITS
+    amort = 10.0 if th_sh > 0 else _TILE_DECODE_AMORT_BITS
     hdr_act = bw_u + 1.0 + wl + amort
 
     C_out[va, vb] = np.where(mbar <= 1e-15, 1.0, 1.0 + p_act * (pos_act + val_act + hdr_act))
@@ -543,141 +578,119 @@ def _tile_cost_matrix(
 
 
 def plan_layout(
-    gene_nnz: np.ndarray,
-    gene_sum: np.ndarray | None = None,
-    n_rows: int = 0,
-    band: int = 256,
-    *,
+    col_nnz: np.ndarray,
     col_sum: np.ndarray | None = None,
+    n_rows: int = 0,
+    *,
     col_sumsq: np.ndarray | None = None,
-    RG: int = 2048,
-    max_tile_cols: int | None = None,
-    D_range: tuple[int, int] | None = None,
-    D_step: int = 128,
-    cuts: str = "dp",
-    dense_p: float = 0.28,
-    n_nonempty_rows: int | None = None,
-    n_nonempty_tile_rows: int | None = None,
-    max_row_nnz: int | None = None,
-    max_tile_row_nnz: int | None = None,
-    max_value: int | None = None,
-    max_cell_excess: int | None = None,
-    max_tile_row_excess: int | None = None,
-    max_tile_span: int | None = None,
-    pos_mode: int = 0,
-    gene_nnz_exact: bool = True,
-    has_row_order: bool = False,
-    tile_rows: int | None = None,
     codec_preset: CodecPreset = "balanced",
+    tile_height: int | None = None,
+    cut_step: int = 256,
+    dense_p: float | None = None,
+    max_grid_cols: int | None = None,
+    cuts: str = "dp",
+    n_nonempty_rows: int | None = None,
+    n_nonempty_grid_rows: int | None = None,
+    max_row_nnz: int | None = None,
+    max_grid_row_nnz: int | None = None,
+    max_value: int | None = None,
+    max_row_excess: int | None = None,
+    max_grid_row_excess: int | None = None,
+    max_tile_width: int | None = None,
+    col_nnz_exact: bool = True,
+    has_row_order: bool = False,
 ) -> Layout:
-    """Plan Tile Rows and adaptive Tile Columns in a single pass via scale-aware backward DP."""
-    _ = D_step
+    """Plan Tile Grid height and adaptive column cuts in a single pass via scale-aware backward DP."""
     sef_pct, absef_pct, preset_dp = resolve_codec_preset(codec_preset)
-    eff_dp = preset_dp if (dense_p is None or dense_p == 0.28) else dense_p
-    if gene_sum is None and col_sum is not None:
-        gene_sum = col_sum
-    gene_nnz_arr = np.asarray(gene_nnz, dtype=np.int64)
-    G = int(len(gene_nnz_arr))
-    if gene_sum is not None and len(gene_sum) != G:
-        raise ValueError(f"gene_sum length {len(gene_sum)} != G={G}")
-    if col_sumsq is not None and len(col_sumsq) != G:
-        raise ValueError(f"col_sumsq length {len(col_sumsq)} != G={G}")
+    eff_dp = preset_dp if dense_p is None else float(dense_p)
+    col_nnz_arr = np.asarray(col_nnz, dtype=np.int64)
+    n_cols = int(len(col_nnz_arr))
+    if col_sum is not None and len(col_sum) != n_cols:
+        raise ValueError(f"col_sum length {len(col_sum)} != n_cols={n_cols}")
+    if col_sumsq is not None and len(col_sumsq) != n_cols:
+        raise ValueError(f"col_sumsq length {len(col_sumsq)} != n_cols={n_cols}")
 
-    RG = max(1, int(RG))
-    band = max(1, int(band))
+    cut_step = max(1, int(cut_step))
     mv_out = max(0, int(max_value)) if max_value is not None else 0
-    total_nnz_in = int(gene_nnz_arr.sum()) if G > 0 else 0
-    eff_tr = resolve_tile_rows(int(n_rows), G, total_nnz_in, tile_rows)
-    eff_b = _tile_row_shift_of(eff_tr)
-    B = eff_tr
+    total_nnz_in = int(col_nnz_arr.sum()) if n_cols > 0 else 0
+    eff_th = resolve_tile_height(int(n_rows), n_cols, total_nnz_in, tile_height)
+    eff_b = _tile_height_shift_of(eff_th)
+    B = eff_th
     vmax = max(1, int(max_value)) if max_value is not None else 256
     eff_max_m = (
-        int(max_tile_row_nnz)
-        if max_tile_row_nnz is not None
+        int(max_grid_row_nnz)
+        if max_grid_row_nnz is not None
         else ((int(max_row_nnz) << eff_b) if max_row_nnz is not None else None)
     )
     eff_max_exc = (
-        int(max_tile_row_excess)
-        if max_tile_row_excess is not None
-        else ((int(max_cell_excess) << eff_b) if max_cell_excess is not None else None)
+        int(max_grid_row_excess)
+        if max_grid_row_excess is not None
+        else ((int(max_row_excess) << eff_b) if max_row_excess is not None else None)
     )
 
-    def _build_layout(t_cuts: np.ndarray, col_order: np.ndarray, nd_val: int) -> Layout:
-        order_s, inv_s = _enforce_intratile_ascending(col_order, t_cuts, G)
+    def _build_layout(c_cuts: np.ndarray, col_order: np.ndarray) -> Layout:
+        order_s, inv_s = _enforce_intratile_ascending(col_order, c_cuts, n_cols)
         wm, wl = compute_widths(
-            t_cuts,
-            nd_val,
-            max_row_nnz=eff_max_m,
+            c_cuts,
+            max_grid_row_nnz=eff_max_m,
             max_value=vmax,
-            max_cell_excess=eff_max_exc,
-            tile_rows=eff_tr,
+            max_grid_row_excess=eff_max_exc,
+            tile_height=eff_th,
             sef_guard_pct=sef_pct,
             absef_guard_pct=absef_pct,
         )
         return Layout(
             n_rows=int(n_rows),
-            G=G,
-            tile_col_cuts=t_cuts,
+            n_cols=n_cols,
+            col_cuts=c_cuts,
             src_of_stored=order_s,
             stored_of_src=inv_s,
-            RG=RG,
-            band=band,
             max_value=mv_out,
-            ndense=nd_val,
             wm=wm,
             wl=wl,
-            pos_mode=pos_mode,
-            gene_nnz_exact=gene_nnz_exact,
+            col_nnz_exact=col_nnz_exact,
             has_row_order=has_row_order,
-            tile_rows=eff_tr,
+            tile_height=eff_th,
             sef_guard_pct=sef_pct,
             absef_guard_pct=absef_pct,
         )
 
-    if G == 0:
+    if n_cols == 0:
         return Layout(
             n_rows=int(n_rows),
-            G=0,
-            tile_col_cuts=np.array([0], dtype=np.int32),
+            n_cols=0,
+            col_cuts=np.array([0], dtype=np.int32),
             src_of_stored=np.zeros(0, dtype=np.int32),
             stored_of_src=np.zeros(0, dtype=np.int32),
-            RG=RG,
-            band=band,
             max_value=0,
-            ndense=0,
             wm=np.zeros(0, dtype=np.uint8),
             wl=np.zeros(0, dtype=np.uint8),
-            pos_mode=pos_mode,
-            gene_nnz_exact=gene_nnz_exact,
+            col_nnz_exact=col_nnz_exact,
             has_row_order=has_row_order,
-            tile_rows=1,
+            tile_height=1,
             sef_guard_pct=sef_pct,
             absef_guard_pct=absef_pct,
         )
 
-    act = np.flatnonzero(gene_nnz_arr > 0).astype(np.int32)
-    dead = np.flatnonzero(gene_nnz_arr == 0).astype(np.int32)
+    act = np.flatnonzero(col_nnz_arr > 0).astype(np.int32)
+    dead = np.flatnonzero(col_nnz_arr == 0).astype(np.int32)
     Gnz = int(len(act))
     if Gnz == 0:
         order = np.concatenate([act, dead]).astype(np.int32)
-        inv = np.empty(G, dtype=np.int32)
-        inv[order] = np.arange(G, dtype=np.int32)
+        inv = np.empty(n_cols, dtype=np.int32)
+        inv[order] = np.arange(n_cols, dtype=np.int32)
         return Layout(
             n_rows=int(n_rows),
-            G=G,
-            tile_col_cuts=np.array([0], dtype=np.int32),
+            n_cols=n_cols,
+            col_cuts=np.array([0], dtype=np.int32),
             src_of_stored=order,
             stored_of_src=inv,
-            RG=RG,
-            band=band,
             max_value=0,
-            ndense=0,
             wm=np.zeros(0, dtype=np.uint8),
             wl=np.zeros(0, dtype=np.uint8),
-            pos_mode=pos_mode,
-            gene_nnz_exact=gene_nnz_exact,
+            col_nnz_exact=col_nnz_exact,
             has_row_order=has_row_order,
-            tile_rows=1,
+            tile_height=1,
             sef_guard_pct=sef_pct,
             absef_guard_pct=absef_pct,
         )
@@ -685,13 +698,13 @@ def plan_layout(
     # 1. Column statistics & closed-form Negative Binomial count-octave moments
     n_ne = max(1, int(n_nonempty_rows if n_nonempty_rows is not None else n_rows))
     if eff_b > 0:
-        n_tr = ((int(n_rows) - 1) >> eff_b) + 1
-        if n_nonempty_tile_rows is not None:
-            n_ne_rec = max(1, min(n_tr, int(n_nonempty_tile_rows)))
+        n_gr = ((int(n_rows) - 1) >> eff_b) + 1
+        if n_nonempty_grid_rows is not None:
+            n_ne_rec = max(1, min(n_gr, int(n_nonempty_grid_rows)))
         else:
             q_ne = min(1.0, max(0.0, float(n_ne) / max(1, int(n_rows))))
-            p_ne_tr = 1.0 - ((1.0 - q_ne) ** B)
-            n_ne_rec = max(1, min(n_tr, int(round(n_tr * max(p_ne_tr, 1e-12)))))
+            p_ne_gr = 1.0 - ((1.0 - q_ne) ** B)
+            n_ne_rec = max(1, min(n_gr, int(round(n_gr * max(p_ne_gr, 1e-12)))))
     else:
         n_ne_rec = n_ne
 
@@ -702,22 +715,22 @@ def plan_layout(
         else min(max(Gnz << eff_b, 1), max(1, int(round(m_rec_est * 4.0))))
     )
 
-    gn_act = gene_nnz_arr[act]
-    gn_f = gn_act.astype(np.float64)
-    p_rec = gn_f / float(n_ne_rec)
-    p_slot = np.clip(gn_f / float(n_ne_rec * B), 1e-12, 1.0)
-    gsum_act = np.asarray(gene_sum, dtype=np.float64)[act] if gene_sum is not None else None
-    gssq_act = np.asarray(col_sumsq, dtype=np.float64)[act] if col_sumsq is not None else None
+    cn_act = col_nnz_arr[act]
+    cn_f = cn_act.astype(np.float64)
+    p_rec = cn_f / float(n_ne_rec)
+    p_slot = np.clip(cn_f / float(n_ne_rec * B), 1e-12, 1.0)
+    csum_act = np.asarray(col_sum, dtype=np.float64)[act] if col_sum is not None else None
+    cssq_act = np.asarray(col_sumsq, dtype=np.float64)[act] if col_sumsq is not None else None
 
     n_oct, p_ones, o_mid, p_mid, o_tail, p_tail_mass, scale_tier = _nb_octave_masses(
-        p_rec, gn_f, gsum_act, gssq_act, vmax
+        p_rec, cn_f, csum_act, cssq_act, vmax
     )
     tot_mass = max(1e-12, float(p_rec.sum()))
     frac_gt4 = float(p_mid[o_mid >= 3].sum() + p_tail_mass[o_tail >= 3].sum()) / tot_mass if n_oct > 3 else 0.0
     frac_gt2 = float(p_mid[o_mid >= 2].sum() + p_tail_mass[o_tail >= 2].sum()) / tot_mass if n_oct > 2 else 0.0
-    max_mu = float((gsum_act / gn_f).max()) if gsum_act is not None else 1.0
+    max_mu = float((csum_act / cn_f).max()) if csum_act is not None else 1.0
 
-    if gsum_act is None or vmax <= 2 or (eff_b >= 4 and frac_gt4 < 0.05) or (frac_gt2 < 0.02 and max_mu <= 3.2):
+    if csum_act is None or vmax <= 2 or (eff_b >= 4 and frac_gt4 < 0.05) or (frac_gt2 < 0.02 and max_mu <= 3.2):
         has_scale = False
     else:
         has_scale = int(scale_tier.max()) > int(scale_tier.min())
@@ -726,9 +739,9 @@ def plan_layout(
     dp_thr = float(np.clip(eff_dp, 1e-6, 0.83))
     is_top_marker = np.zeros(Gnz, dtype=bool)
     is_sparse_var = np.zeros(Gnz, dtype=bool)
-    if has_scale and eff_b == 0 and Gnz >= 16384 and gsum_act is not None:
-        mu_v = np.maximum(1.0, gsum_act / gn_f)
-        var_v = np.maximum(0.0, gssq_act / gn_f - mu_v * mu_v) if gssq_act is not None else np.zeros_like(mu_v)
+    if has_scale and eff_b == 0 and Gnz >= 16384 and csum_act is not None:
+        mu_v = np.maximum(1.0, csum_act / cn_f)
+        var_v = np.maximum(0.0, cssq_act / cn_f - mu_v * mu_v) if cssq_act is not None else np.zeros_like(mu_v)
         inv1p2 = 1.0 / ((1.0 + mu_v) ** 2)
         vlog = p_slot * (1.0 - np.minimum(p_slot, 0.9999)) * (np.log1p(mu_v) ** 2) + p_slot * np.minimum(
             4.0, var_v * inv1p2
@@ -763,73 +776,64 @@ def plan_layout(
     if has_scale:
         _, inv_t = np.unique(occ_tier, return_inverse=True)
         sc_key = np.where((Gnz >= 16384) & (occ_tier >= 9) & ((inv_t & 1) == 1), scale_tier, -scale_tier)
-        gn_max = int(gn_act.max())
-        if gn_max < (1 << 44):
+        cn_max = int(cn_act.max())
+        if cn_max < (1 << 44):
             sc_packed = np.clip(sc_key + 64, 0, 127)
             t_packed = np.clip(inv_t, 0, 255)
-            packed_key = (t_packed << 51) | (sc_packed << 44) | (gn_max - gn_act)
+            packed_key = (t_packed << 51) | (sc_packed << 44) | (cn_max - cn_act)
             perm = np.argsort(packed_key, kind="stable")
         else:
-            perm = np.lexsort((act, -gn_act, sc_key, inv_t))
+            perm = np.lexsort((act, -cn_act, sc_key, inv_t))
         t_ord = inv_t[perm]
         sc_ord = scale_tier[perm]
         chg = (np.flatnonzero((t_ord[1:] != t_ord[:-1]) | (sc_ord[1:] != sc_ord[:-1])) + 1).tolist()
     else:
-        perm = np.argsort(-gn_act, kind="stable")
+        perm = np.argsort(-cn_act, kind="stable")
         chg = []
 
     order = np.concatenate([act[perm], dead]).astype(np.int32)
     ps_ord = p_slot[perm]
 
-    max_tc = min(MAX_TILE_COLS, int(max_tile_cols)) if max_tile_cols is not None else MAX_TILE_COLS
-    if max_tc == 1 or (D_range is not None and Gnz <= int(D_range[0]) and int(D_range[0]) > 0):
-        nd = 1 if (D_range is not None and int(D_range[0]) > 0) else 0
+    max_gc = min(MAX_GRID_COLS, int(max_grid_cols)) if max_grid_cols is not None else MAX_GRID_COLS
+    if max_gc == 1:
         single_cut = np.array([0, Gnz], dtype=np.int32)
-        return _build_layout(single_cut, order, nd)
+        return _build_layout(single_cut, order)
 
     if cuts == "even":
-        d_even = min(Gnz, max(0, int(D_range[0]))) if D_range is not None else 0
         base_4k = 8192 if eff_b > 0 else 4096
-        s_target = min(max_tc, max(2, math.ceil(max(Gnz - d_even, 1) / base_4k) + (1 if d_even else 0)))
-        s_rem = max(1, s_target - (1 if d_even else 0))
-        if d_even >= Gnz:
-            even_cuts = np.array([0, Gnz], dtype=np.int32)
-        else:
-            rest = np.cumsum(gene_nnz_arr[order][d_even:Gnz])
-            lo = [0, d_even] if d_even > 0 else [0]
-            for j in range(1, s_rem):
-                c = d_even + int(np.searchsorted(rest, rest[-1] * j / s_rem))
-                if lo[-1] < c < Gnz:
-                    lo.append(c)
-            lo.append(Gnz)
-            even_cuts = np.array(sorted(set(lo)), dtype=np.int32)
-        return _build_layout(even_cuts, order, 1 if d_even > 0 else 0)
+        s_target = min(max_gc, max(2, math.ceil(max(Gnz, 1) / base_4k)))
+        rest = np.cumsum(col_nnz_arr[order][:Gnz])
+        lo = [0]
+        for j in range(1, s_target):
+            c = int(np.searchsorted(rest, rest[-1] * j / s_target))
+            if lo[-1] < c < Gnz:
+                lo.append(c)
+        lo.append(Gnz)
+        even_cuts = np.array(sorted(set(lo)), dtype=np.int32)
+        return _build_layout(even_cuts, order)
 
     # 3. Candidate cut generation & single-pass backward DP over valid 1D transitions
-    band_log = max(1, band >> eff_b)
+    step_log = max(1, cut_step >> eff_b)
     if eff_b == 0:
-        if max_tile_span is not None:
-            span_cap = max(int(max_tile_span), math.ceil(Gnz / max(1, max_tc)))
-        elif max_tile_cols is not None:
-            span_cap = max(4096, math.ceil(Gnz / max(1, max_tc)) * 2)
-        elif Gnz <= 4096 * max_tc:
+        if max_tile_width is not None:
+            span_cap = max(int(max_tile_width), math.ceil(Gnz / max(1, max_gc)))
+        elif max_grid_cols is not None:
+            span_cap = max(4096, math.ceil(Gnz / max(1, max_gc)) * 2)
+        elif Gnz <= 4096 * max_gc:
             span_cap = 4096
         else:
-            span_cap = max(8192, math.ceil(Gnz / max(1, max_tc)))
+            span_cap = max(8192, math.ceil(Gnz / max(1, max_gc)))
     else:
         max_u_allowed = max(1, (0x7FFFFFFF >> eff_b))
-        if max_tile_span is not None:
-            span_cap = min(max_u_allowed, max(int(max_tile_span), math.ceil(Gnz / max(1, max_tc // 2))))
-        elif m_rec_est > _TR_SPLIT_NNZ_FLOOR:
-            k_span = min(max(1, max_tc // 4), math.ceil(m_rec_est / _TR_SPLIT_NNZ_FLOOR))
+        if max_tile_width is not None:
+            span_cap = min(max_u_allowed, max(int(max_tile_width), math.ceil(Gnz / max(1, max_gc // 2))))
+        elif m_rec_est > _TH_SPLIT_NNZ_FLOOR:
+            k_span = min(max(1, max_gc // 4), math.ceil(m_rec_est / _TH_SPLIT_NNZ_FLOOR))
             span_cap = min(max_u_allowed, min(Gnz, max(32768, math.ceil(Gnz / k_span))))
         else:
             span_cap = min(max_u_allowed, max(Gnz, 1))
 
     cand = {0, Gnz}
-    d_forced = min(Gnz, max(0, int(D_range[0]))) if (D_range is not None and int(D_range[0]) > 0) else 0
-    if d_forced > 0:
-        cand.add(d_forced)
     if len(chg) <= 96:
         cand.update(chg)
     else:
@@ -853,11 +857,11 @@ def plan_layout(
     else:
         n_var_end = 0
     max_head_u = (
-        min(span_cap, max(band_log, -(-n_head // 8)))
-        if ((eff_b == 0 or m_rec_est > _TR_SPLIT_NNZ_FLOOR) and n_head > 0 and Gnz >= 16384 and max_tc >= 16)
+        min(span_cap, max(step_log, -(-n_head // 8)))
+        if ((eff_b == 0 or m_rec_est > _TH_SPLIT_NNZ_FLOOR) and n_head > 0 and Gnz >= 16384 and max_gc >= 16)
         else 0
     )
-    step_h = min(max_head_u if max_head_u > 0 else band_log, max(8, n_head // 8)) if n_head > 0 else band_log
+    step_h = min(max_head_u if max_head_u > 0 else step_log, max(8, n_head // 8)) if n_head > 0 else step_log
     for c_b in range(step_h, n_head + 1, step_h):
         cand.add(c_b)
     p_tail = ps_ord[n_head:] if n_head < Gnz else ps_ord
@@ -866,7 +870,7 @@ def plan_layout(
         tail_off = n_head if n_head < Gnz else 0
         for i in range(1, 33):
             cand.add(tail_off + int(np.searchsorted(-p_mono, -p_mono[0] * (2.0 ** (-i / 2.0)), side="right")))
-    cs_nnz = np.cumsum(gn_act[perm])
+    cs_nnz = np.cumsum(cn_act[perm])
     for qf in np.linspace(0.0, 1.0, 33):
         cand.add(int(np.searchsorted(cs_nnz, qf * cs_nnz[-1])))
     for f in np.linspace(0.0, 1.0, 25):
@@ -888,7 +892,7 @@ def plan_layout(
         iv_id = np.repeat(np.arange(n_iv, dtype=np.int64), np.diff(pts))
         dP = np.zeros((n_oct, n_iv), dtype=np.float64)
         dP[0] = np.bincount(iv_id, weights=p_ones[perm], minlength=n_iv)
-        if vmax > 1 and gsum_act is not None:
+        if vmax > 1 and csum_act is not None:
             dP += np.bincount(o_mid[perm] * n_iv + iv_id, weights=p_mid[perm], minlength=n_oct * n_iv).reshape(
                 n_oct, n_iv
             )
@@ -900,12 +904,12 @@ def plan_layout(
 
     def _solve_dp(C_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         K_p = len(pts)
-        dp_r = np.full((max_tc + 1, K_p), np.inf, dtype=np.float64)
-        nxt_a = np.full((max_tc + 1, K_p), -1, dtype=np.int32)
+        dp_r = np.full((max_gc + 1, K_p), np.inf, dtype=np.float64)
+        nxt_a = np.full((max_gc + 1, K_p), -1, dtype=np.int32)
         dp_r[0, K_p - 1] = 0.0
         sc_m = np.empty((K_p, K_p), dtype=np.float64)
         r_idx = np.arange(K_p)
-        for j in range(1, max_tc + 1):
+        for j in range(1, max_gc + 1):
             np.add(C_mat, dp_r[j - 1, None, :], out=sc_m)
             bb = np.argmin(sc_m, axis=1)
             vb = sc_m[r_idx, bb]
@@ -921,20 +925,20 @@ def plan_layout(
         span_cap,
         m_row,
         vmax,
-        tr_shift=eff_b,
+        th_shift=eff_b,
         n_markers=n_markers,
         n_head=n_head,
         n_var_end=n_var_end,
         max_head_u=max_head_u,
         Gnz=Gnz,
-        max_tc=max_tc,
+        max_gc=max_gc,
         max_mu=max_mu,
         enforce_tile_caps=True,
         sef_pct=sef_pct,
         absef_pct=absef_pct,
     )
     dp_rev, nxt_arg = _solve_dp(C_full)
-    if not np.any(np.isfinite(dp_rev[1 : max_tc + 1, 0])):
+    if not np.any(np.isfinite(dp_rev[1 : max_gc + 1, 0])):
         C_fb = _tile_cost_matrix(
             pts,
             cp_pts,
@@ -942,10 +946,10 @@ def plan_layout(
             max(span_cap, Gnz),
             m_row,
             vmax,
-            tr_shift=eff_b,
+            th_shift=eff_b,
             n_head=n_head,
             Gnz=Gnz,
-            max_tc=max_tc,
+            max_gc=max_gc,
             max_mu=max_mu,
             enforce_tile_caps=False,
             sef_pct=sef_pct,
@@ -953,8 +957,8 @@ def plan_layout(
         )
         dp_rev, nxt_arg = _solve_dp(C_fb)
 
-    if np.any(np.isfinite(dp_rev[1 : max_tc + 1, 0])):
-        jbest = int(np.argmin(dp_rev[1 : max_tc + 1, 0])) + 1
+    if np.any(np.isfinite(dp_rev[1 : max_gc + 1, 0])):
+        jbest = int(np.argmin(dp_rev[1 : max_gc + 1, 0])) + 1
         cuts_out = [0]
         cur_i, cur_j = 0, jbest
         while cur_j > 0:
@@ -962,8 +966,7 @@ def plan_layout(
             cuts_out.append(int(pts[nxt_i]))
             cur_i = nxt_i
             cur_j -= 1
-        tile_col_cuts = np.array(cuts_out, dtype=np.int32)
+        col_cuts_out = np.array(cuts_out, dtype=np.int32)
     else:
-        tile_col_cuts = np.unique(np.linspace(0, Gnz, min(max_tc, Gnz) + 1, dtype=np.int32))
-    nd = int(np.sum(tile_col_cuts[1:] <= d_forced)) if d_forced > 0 else 0
-    return _build_layout(tile_col_cuts, order, nd)
+        col_cuts_out = np.unique(np.linspace(0, Gnz, min(max_gc, Gnz) + 1, dtype=np.int32))
+    return _build_layout(col_cuts_out, order)

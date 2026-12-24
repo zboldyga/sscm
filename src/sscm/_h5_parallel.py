@@ -724,14 +724,3 @@ def read_h5_coalesced_spans(
     except Exception as exc:  # noqa: BLE001
         _warn_fallback(exc)
         return None
-
-
-def read_full(arr: Any) -> np.ndarray:
-    """Read a whole HDF5 dataset in parallel if eligible, else fall back to `np.asarray(arr[...])`."""
-    import h5py
-
-    if isinstance(arr, h5py.Dataset):
-        out = parallel_read_full(arr)
-        if out is not None:
-            return out
-    return np.asarray(arr[...])

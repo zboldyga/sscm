@@ -272,37 +272,53 @@ def test_vstack_shared_core_coalescing_and_interleaved_multi_formula_dispatch():
     np.testing.assert_allclose(hs.toarray(), np.hstack([h1.toarray(), h2.toarray()]), rtol=1e-12, atol=1e-12)
 
 
-def test_domain_neutral_store_properties_and_scan_raw_shared_aliases():
+def test_domain_neutral_store_properties_and_scan_raw():
     csr = _rand_csr(808, (60, 45), density=0.22)
     perm_rows = np.random.default_rng(808).permutation(60)
     X = sscm.SSCMMatrix(csr, row_order=perm_rows)
     st = X.store
     dense = csr.toarray()
 
-    # Primary neutral properties & zero-overhead backward-compatible aliases share the exact same array objects!
-    assert st.cell_nnz is st.row_nnz
-    assert st.cell_total is st.row_sum
-    assert st.gene_nnz is st.col_nnz
-    assert st.cell_nnz_stored is st.row_nnz_stored
-    assert st.cell_total_stored is st.row_sum_stored
-    assert st.gene_nnz_stored is st.col_nnz_stored
-    assert st.gene_nnz_exact == st.col_nnz_exact is True
+    assert st.col_nnz_exact is True
+    assert not hasattr(X, "scan_raw")
+    for removed_attr in (
+        "cell_nnz",
+        "cell_total",
+        "gene_nnz",
+        "cell_nnz_stored",
+        "cell_total_stored",
+        "gene_nnz_stored",
+        "gene_nnz_exact",
+        "tile_rows",
+        "tile_cols",
+        "n_tile_rows",
+        "n_tile_cols",
+        "tile_col_cuts",
+    ):
+        assert not hasattr(st, removed_attr), f"Stale Store property {removed_attr} still present"
 
     np.testing.assert_array_equal(st.row_nnz, (dense > 0).sum(axis=1))
     np.testing.assert_array_equal(st.row_sum, dense.sum(axis=1))
     np.testing.assert_array_equal(st.col_nnz, (dense > 0).sum(axis=0))
+    assert st.tile_grid_shape == (st.grid_rows, st.grid_cols)
+
+    sr_plain = st.scan_raw()
+    assert set(sr_plain.keys()) == {"row_nnz", "row_sum", "col_nnz", "col_sum", "col_sumsq"}
 
     col_mask = np.zeros(45, dtype=bool)
     col_mask[::3] = True
-    sr = X.scan_raw(col_mask=col_mask)
-    assert sr["row_nnz"] is sr["cell_nnz"]
-    assert sr["row_sum"] is sr["cell_total"]
-    assert sr["col_nnz"] is sr["gene_nnz"]
-    assert sr["col_sum"] is sr["gene_sum"]
-    assert sr["col_sumsq"] is sr["gene_sumsq"]
+    sr = st.scan_raw(col_mask=col_mask)
+    assert set(sr.keys()) == {"row_nnz", "row_sum", "col_nnz", "col_sum", "col_sumsq", "row_mask_sum"}
     np.testing.assert_array_equal(sr["row_nnz"], (dense > 0).sum(axis=1))
     np.testing.assert_array_equal(sr["row_sum"], dense.sum(axis=1))
     np.testing.assert_array_equal(sr["col_nnz"], (dense > 0).sum(axis=0))
     np.testing.assert_array_equal(sr["col_sum"], dense.sum(axis=0))
     np.testing.assert_allclose(sr["col_sumsq"], (dense.astype(np.float64) ** 2).sum(axis=0), rtol=1e-13, atol=1e-13)
     np.testing.assert_array_equal(sr["row_mask_sum"], dense[:, col_mask].sum(axis=1))
+
+    red = X.reduce(row_nnz=True, row_sum=True, col_nnz=True, col_sum=True, col_sumsq=True)
+    np.testing.assert_array_equal(red["row_nnz"], sr["row_nnz"])
+    np.testing.assert_array_equal(red["row_sum"], sr["row_sum"])
+    np.testing.assert_array_equal(red["col_nnz"], sr["col_nnz"])
+    np.testing.assert_array_equal(red["col_sum"], sr["col_sum"])
+    np.testing.assert_allclose(red["col_sumsq"], sr["col_sumsq"], rtol=1e-13, atol=1e-13)

@@ -14,8 +14,9 @@ import pytest
 import scipy.sparse as sp
 
 import sscm
+import sscm._io
 from sscm import _h5_parallel as h5p
-from sscm._io import read_elem, read_rows, write_elem
+from sscm.io import read_elem, read_rows, write_elem
 
 
 @pytest.fixture

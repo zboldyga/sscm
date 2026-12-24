@@ -3,7 +3,7 @@
 - Monotone tile-run fast paths (0-sort single run, 2-way linear merge, insertion & uint16/uint32 radix sort)
 - Unified 64-bit `(co << 32) | k` sorting & selective HVG tile value evaluation
 - Per-`CoreStore` C-level refcounted `sscm_col_map` and stored-vector caches (zero global Python caches)
-- Single-pass `_slice_rect`, offset `toarray`, and C `pack_csr_tokens`
+- Single-pass `slice_rect`, offset `toarray`, and C `pack_csr_tokens`
 """
 
 from __future__ import annotations
@@ -18,8 +18,7 @@ import scipy.sparse as sp
 import sscm
 from sscm._lib import M
 from sscm._memory import SSCMMemoryError, decode_limit
-from sscm._transforms import NonzeroOp, OP_FLOOR, OP_GT
-from sscm.torch import SSCMDataLoader, SSCMDataset
+from sscm._transforms import NonzeroOp, OP_FLOOR
 
 
 def _make_random_counts(
@@ -91,10 +90,10 @@ def _two_pass_csr(mat: sscm.SSCMMatrix) -> sp.csr_matrix:
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64", "int32", "int64", "uint32", "uint64", "bool"])
-@pytest.mark.parametrize("tile_rows", [1, 16, 64])
-def test_unified_csr_dtypes_and_tile_rows(dtype: str, tile_rows: int) -> None:
+@pytest.mark.parametrize("tile_height", [1, 16, 64])
+def test_unified_csr_dtypes_and_tile_height(dtype: str, tile_height: int) -> None:
     csr_in = _make_random_counts(300, 420, density=0.11, seed=101)
-    mat = sscm.SSCMMatrix(csr_in, dtype=dtype, tile_rows=tile_rows)
+    mat = sscm.SSCMMatrix(csr_in, dtype=dtype, tile_height=tile_height)
 
     rng = np.random.default_rng(202)
     sorted_cols = np.sort(rng.choice(420, size=150, replace=False))
@@ -107,7 +106,7 @@ def test_unified_csr_dtypes_and_tile_rows(dtype: str, tile_rows: int) -> None:
         mat[row_sub],
         mat[40:190],
         mat[:, sorted_cols],
-        mat._slice_rect(row_sub, sorted_cols),
+        mat.slice_rect(row_sub, sorted_cols),
         mat[row_sub][:, unsorted_cols],
         mat[row_sub][:, dup_cols],
     ):
@@ -120,11 +119,11 @@ def test_unified_csr_dtypes_and_tile_rows(dtype: str, tile_rows: int) -> None:
         np.testing.assert_array_equal(got_csr.data, ref_2p.data)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16, 64])
-def test_eval_modes_zero_ops_and_empty_cells(tile_rows: int) -> None:
+@pytest.mark.parametrize("tile_height", [1, 16, 64])
+def test_eval_modes_zero_ops_and_empty_cells(tile_height: int) -> None:
     N, G = 260, 520
     csr_in = _make_random_counts(N, G, density=0.14, seed=303).tolil()
-    # Explicitly force empty cells (cell_nnz == 0) so row_scale == 0 on empty cells is exercised!
+    # Explicitly force empty rows (row_nnz == 0) so row_scale == 0 on empty rows is exercised!
     csr_in[0, :] = 0
     csr_in[17, :] = 0
     csr_in[259, :] = 0
@@ -132,7 +131,7 @@ def test_eval_modes_zero_ops_and_empty_cells(tile_rows: int) -> None:
 
     rng = np.random.default_rng(404)
     row_order = rng.permutation(N)
-    raw = sscm.SSCMMatrix(csr_in, dtype=np.int32, tile_rows=tile_rows, row_order=row_order)
+    raw = sscm.SSCMMatrix(csr_in, dtype=np.int32, tile_height=tile_height, row_order=row_order)
 
     row_tot = np.asarray(csr_in.sum(axis=1)).ravel().astype(np.float64)
     row_scale = np.where(row_tot > 0, 1e4 / np.maximum(row_tot, 1.0), 0.0)
@@ -163,7 +162,7 @@ def test_eval_modes_zero_ops_and_empty_cells(tile_rows: int) -> None:
 
     for base_m in (m_lut_f32, m_lut_zero_nonempty, m_lut_f64, m_inline, m_gt, m_floor):
         for cols in (None, hvg_sorted, hvg_unsorted, dup_cols):
-            sub = base_m[br] if cols is None else base_m._slice_rect(br, cols)
+            sub = base_m[br] if cols is None else base_m.slice_rect(br, cols)
             csr = sub.tocsr()
             dense = sub.toarray()
             _assert_canonical_csr_matches_dense(csr, dense, rtol=1e-6, atol=1e-6)
@@ -231,7 +230,7 @@ def test_empty_slices_decode_limit_and_immutability_guards() -> None:
     empty_r = mat[np.zeros(0, dtype=np.int64), :50]
     empty_c = mat[:20, np.zeros(0, dtype=np.int64)]
     empty_both = mat[:0, :0]
-    empty_both_fancy = mat._slice_rect(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+    empty_both_fancy = mat.slice_rect(np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
     zero_mat = sscm.SSCMMatrix(sp.csr_matrix((40, 60), dtype=np.int32), dtype=np.float32)
 
     for sub in (empty_r, empty_c, empty_both, empty_both_fancy, zero_mat, zero_mat[:15, 10:40]):
@@ -239,8 +238,8 @@ def test_empty_slices_decode_limit_and_immutability_guards() -> None:
         assert csr.nnz == 0
         _assert_canonical_csr_matches_dense(csr, sub.toarray())
 
-    # Store SscmBytes must remain strictly read-only
-    framed = mat.store.core.framed_data_bytes()
+    # Store framed view must remain strictly read-only
+    framed = mat.store.framed_data_view()
     with pytest.raises((BufferError, TypeError, ValueError)):
         memoryview(framed)[0] = 0
 
@@ -273,10 +272,10 @@ def test_store_c_caches_mutation_safety_and_gc() -> None:
     # Fresh writeable hvg copies hit C CoreStore col_map cache and stay immune to post-slice mutation
     hvg = np.sort(rng.choice(800, size=220, replace=False))
     hvg_mut = hvg.copy()
-    sub1 = norm_mat._slice_rect(np.arange(64), hvg_mut)
+    sub1 = norm_mat.slice_rect(np.arange(64), hvg_mut)
     csr1 = sub1.tocsr()
     hvg_mut[:] = 0  # mutate caller array in place after slicing!
-    sub2 = norm_mat._slice_rect(np.arange(64), hvg.copy())
+    sub2 = norm_mat.slice_rect(np.arange(64), hvg.copy())
     csr2 = sub2.tocsr()
     np.testing.assert_array_equal(csr1.indices, csr2.indices)
     np.testing.assert_array_equal(csr1.data, csr2.data)
@@ -297,6 +296,8 @@ def test_store_c_caches_mutation_safety_and_gc() -> None:
 
 
 def test_dataloader_csr_dense_and_token_pack_parity() -> None:
+    sscm_torch = pytest.importorskip("sscm_torch")
+    SSCMDataLoader, SSCMDataset = sscm_torch.SSCMDataLoader, sscm_torch.SSCMDataset
     rng = np.random.default_rng(909)
     csr_in = _make_random_counts(520, 600, density=0.07, seed=909)
     row_scale = 1e4 / np.maximum(np.asarray(csr_in.sum(axis=1)).ravel(), 1.0)
@@ -304,8 +305,8 @@ def test_dataloader_csr_dense_and_token_pack_parity() -> None:
     hvg = np.sort(rng.choice(600, size=200, replace=False))
     ref_dense = mat[:, hvg].toarray()
 
-    ds_csr = SSCMDataset(mat, cols=hvg, mode="csr", as_torch=False)
-    ds_dense = SSCMDataset(mat, cols=hvg, mode="dense", as_torch=False)
+    ds_csr = SSCMDataset(data=mat, cols=hvg, mode="csr", as_torch=False)
+    ds_dense = SSCMDataset(data=mat, cols=hvg, mode="dense", as_torch=False)
     for _ in range(8):
         rows = rng.choice(520, size=64, replace=False)
         ip, idx, dat = ds_csr.__getitems__(rows)
@@ -318,7 +319,7 @@ def test_dataloader_csr_dense_and_token_pack_parity() -> None:
     # Verify token mode (both unpadded and max_tokens truncated) via C pack_csr_tokens
     for max_tok in (None, 12):
         loader_tok = SSCMDataLoader(
-            mat,
+            dataset=mat,
             batch_size=64,
             shuffle=False,
             cols=hvg,
@@ -330,7 +331,7 @@ def test_dataloader_csr_dense_and_token_pack_parity() -> None:
         row_cursor = 0
         for tok_ids, tok_vals, lengths in loader_tok:
             B, W = tok_ids.shape
-            exp_sub = mat._slice_rect(np.arange(row_cursor, row_cursor + B), hvg).tocsr()
+            exp_sub = mat.slice_rect(np.arange(row_cursor, row_cursor + B), hvg).tocsr()
             for b in range(B):
                 s0, s1 = int(exp_sub.indptr[b]), int(exp_sub.indptr[b + 1])
                 raw_ids = exp_sub.indices[s0:s1]

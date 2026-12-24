@@ -2,39 +2,59 @@
 """GPU kernel memory/race/init/sync sanitizer target (`compute-sanitizer`).
 
 Exercises every CUDA kernel in `sscm/src/sscm/cuda/kernels.cu` across `4w` and `8w` CTAs,
-`f32` and `f64`, `RAW` / `LUT16` / `INLINE` pipelines, full and subset columns, all 4
-position codecs (`CRice-64`, `EF-64`, `Bitmap-64`, `Absent-EF-64`), VRAM-resident
+`f32` and `f64`, `RAW` / `LUT` / `INLINE` pipelines, full and subset columns, all 3
+position codecs (`Bitmap-64`, `Present SEF-64`, `Absent SEF-64`), VRAM-resident
 `DeviceStore`, and `rg_base == nullptr` packed streaming batches (`SSCMDataLoader`),
 plus intentional out-of-bounds row index traps (`err_out`).
 """
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
+import sys
+
 import numpy as np
 import scipy.sparse as sp
 
-import sscm
-from sscm.cuda import DeviceSSCMMatrix, DeviceStore
-from sscm.torch import SSCMDataLoader
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+for _p in (
+    _REPO_ROOT / "src",
+    _REPO_ROOT / "packages" / "sscm-torch" / "src",
+    _REPO_ROOT / "packages" / "sscm-scverse" / "src",
+    _REPO_ROOT / "packages" / "sscm-methods" / "src",
+):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import sscm  # noqa: E402
+from sscm import Store  # noqa: E402
+from sscm.cuda import DeviceSSCMMatrix, DeviceStore  # noqa: E402
+from sscm_torch import SSCMDataLoader  # noqa: E402
 
 
-def build_all_codec_matrix(n_rows: int = 320, seed: int = 7) -> tuple[sp.csr_matrix, sscm.SSCMMatrix]:
+def build_all_codec_matrix(
+    n_rows: int = 320,
+    seed: int = 7,
+    *,
+    tile_height: int = 1,
+) -> tuple[sp.csr_matrix, sscm.SSCMMatrix]:
     rng = np.random.default_rng(seed)
     n_cols = 384
     dense = np.zeros((n_rows, n_cols), dtype=np.uint32)
-    # Tile Column 0: ultra-dense (>92%) -> Absent-EF-64 (exercises shared-memory sv[64] complement)
+    # Tile-grid column 0: ultra-dense (>92%) -> Absent SEF-64
     m0 = rng.random((n_rows, 96)) < 0.95
     dense[:, :96] = np.where(m0, rng.integers(1, 30, size=(n_rows, 96)), 0)
-    # Tile Column 1: medium-dense (~45%) -> Bitmap-64
+    # Tile-grid column 1: medium-dense (~45%) -> Bitmap-64
     m1 = rng.random((n_rows, 96)) < 0.45
     dense[:, 96:192] = np.where(m1, rng.integers(1, 12, size=(n_rows, 96)), 0)
-    # Tile Columns 2..3: sparse (~5%) -> SEF-64 & Bitmap-64 + overflow values
+    # Tile-grid columns 2..3: sparse (~5%) -> Present SEF-64 & Bitmap-64 + overflow values
     m2 = rng.random((n_rows, 192)) < 0.06
     vals2 = rng.integers(1, 500, size=(n_rows, 192))
     dense[:, 192:] = np.where(m2, vals2, 0)
     dense[5, :] = 0  # explicit empty row
     csr = sp.csr_matrix(dense)
-    X = sscm.SSCMMatrix(csr)
+    st = Store.from_csr(csr, tile_height=tile_height)
+    X = sscm.SSCMMatrix(st)
     return csr, X
 
 
@@ -47,13 +67,17 @@ def to_np(x) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="cupy", choices=("cupy", "emu"))
+    ap.add_argument("--tile-height", type=int, default=1)
     args = ap.parse_args()
 
-    _, X_raw = build_all_codec_matrix(n_rows=(320 if args.backend == "cupy" else 32))
+    _, X_raw = build_all_codec_matrix(
+        n_rows=(320 if args.backend == "cupy" else 32),
+        tile_height=args.tile_height,
+    )
     n_rows, n_cols = X_raw.shape
     rng = np.random.default_rng(123)
 
-    # 1. Raw, LUT16 (row scale + log1p + post scales), and INLINE (col scale inside log1p)
+    # 1. Raw, LUT (row scale + log1p + post scales), and INLINE (col scale inside log1p)
     sf = rng.uniform(0.5, 2.0, size=n_rows)
     gw = rng.uniform(0.5, 1.5, size=n_cols)
     X_lut = X_raw.multiply(sf[:, None]).log1p().multiply(gw[None, :])
@@ -93,8 +117,8 @@ def main() -> None:
 
         # Tokens (also test multi-CTA sscm_max_tok with B > 512 on GPU via repeated rows)
         big_rows = np.resize(rows, 600 if args.backend == "cupy" else 32).astype(np.int64)
-        gids, tvals, lens = gmat.read_tokens(big_rows)
-        assert gids.shape[0] == len(big_rows) and tvals.shape == gids.shape and lens.shape == (len(big_rows),)
+        tok_ids, tvals, lens = gmat.read_tokens(big_rows)
+        assert tok_ids.shape[0] == len(big_rows) and tvals.shape == tok_ids.shape and lens.shape == (len(big_rows),)
 
         # SpMM (f32 & f64), rSpMM (f64), and reduce (`sum`, `mean_var`)
         W64 = xp.asarray(rng.standard_normal((n_cols, 8), dtype=np.float64))

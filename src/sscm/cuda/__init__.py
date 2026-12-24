@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from ._backend import CupyBackend, EmuBackend, get_backend
-from ._device_matrix import DeviceSSCMMatrix, DeviceStore, decode_packed_batch
+from ._device_matrix import (
+    DeviceSSCMMatrix,
+    DeviceStore,
+    StreamDecodeMeta,
+    build_stream_decode_meta,
+    decode_packed_batch,
+)
 
 
 def is_available() -> bool:
@@ -18,9 +24,11 @@ def is_available() -> bool:
 
 __all__ = [
     "CupyBackend",
-    "EmuBackend",
-    "DeviceStore",
     "DeviceSSCMMatrix",
+    "DeviceStore",
+    "EmuBackend",
+    "StreamDecodeMeta",
+    "build_stream_decode_meta",
     "decode_packed_batch",
     "get_backend",
     "is_available",

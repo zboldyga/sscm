@@ -1,4 +1,4 @@
-"""Tests for `vmath.h` SIMD vector math, `< 64` bitmask Row LUT, and chunked `EVAL_LUT16` / `EVAL_INLINE` kernels."""
+"""Tests for `vmath.h` SIMD vector math, `< 64` bitmask Row LUT, and chunked `EVAL_LUT` / `EVAL_INLINE` kernels."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def _make_high_and_mixed_csr(n_rows: int = 96, n_cols: int = 260, seed: int = 20
     dense = np.zeros((n_rows, n_cols), dtype=np.uint32)
     for r in range(n_rows):
         if r % 4 == 0:
-            # All-ones row (exercises `H.all_ones` across both LUT16 and EVAL_INLINE!)
+            # All-ones row (exercises `H.all_ones` across both EVAL_LUT and EVAL_INLINE!)
             cols = rng.choice(n_cols, size=75, replace=False)
             dense[r, cols] = 1
         elif r % 4 == 1:
@@ -37,15 +37,15 @@ def _make_high_and_mixed_csr(n_rows: int = 96, n_cols: int = 260, seed: int = 20
     return sp.csr_matrix(dense)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 8])
+@pytest.mark.parametrize("tile_height", [1, 8])
 @pytest.mark.parametrize("out_dtype", [np.float64, np.float32])
-def test_lut16_and_inline_chunk_ops_parity(tile_rows: int, out_dtype: np.dtype) -> None:
-    """Verify LUT16 (`< 64` & `>= 64`) and INLINE (`TF-IDF`, `TPM`, `c_post`) across all C kernels."""
+def test_lut_and_inline_chunk_ops_parity(tile_height: int, out_dtype: np.dtype) -> None:
+    """Verify Row-LUT (`< 64` & `>= 64`) and INLINE (`TF-IDF`, `TPM`, `c_post`) across all C kernels."""
     csr = _make_high_and_mixed_csr()
     N, G = csr.shape
     rng = np.random.default_rng(99)
 
-    st = sscm.encode_csr(csr, band=128, tile_rows=tile_rows, validate=True)
+    st = sscm.Store.from_csr(csr, cut_step=128, tile_height=tile_height, validate=True)
     X_base = sscm.SSCMMatrix(st, dtype=np.float64)
     dense_f64 = csr.toarray().astype(np.float64)
 
@@ -55,7 +55,7 @@ def test_lut16_and_inline_chunk_ops_parity(tile_rows: int, out_dtype: np.dtype) 
     r_post = rng.uniform(0.4, 1.9, size=(N, 1))
 
     pipelines = [
-        # 1. Canonical scale -> log1p (`EVAL_LUT16`, >= 64 SIMD chunk path)
+        # 1. Canonical scale -> log1p (`EVAL_LUT`, >= 64 SIMD chunk path)
         ("cp10k_log1p", np.log1p(X_base * sf).astype(out_dtype), np.log1p(dense_f64 * sf).astype(out_dtype)),
         # 2. log2(TPM + 1) (`EVAL_INLINE`: COLMUL -> ROWMUL -> LOG1P(base=2))
         (
@@ -69,7 +69,7 @@ def test_lut16_and_inline_chunk_ops_parity(tile_rows: int, out_dtype: np.dtype) 
             (np.log1p((X_base * sf) * idf) * r_post * c_post).astype(out_dtype),
             (np.log1p((dense_f64 * sf) * idf) * r_post * c_post).astype(out_dtype),
         ),
-        # 4. arcsinh(X / 5) (`EVAL_LUT16` ASINH) + INLINE arcsinh(X * idf * 0.1)
+        # 4. arcsinh(X / 5) (`EVAL_LUT` ASINH) + INLINE arcsinh(X * idf * 0.1)
         ("asinh_lut", np.arcsinh(X_base * 0.2).astype(out_dtype), np.arcsinh(dense_f64 * 0.2).astype(out_dtype)),
         (
             "asinh_inline",
@@ -99,7 +99,7 @@ def test_lut16_and_inline_chunk_ops_parity(tile_rows: int, out_dtype: np.dtype) 
         if "inline" in name or "tpm" in name or "tfidf" in name:
             assert Y.pipeline.eval_mode == M.EVAL_INLINE
         else:
-            assert Y.pipeline.eval_mode == M.EVAL_LUT16
+            assert Y.pipeline.eval_mode == M.EVAL_LUT
 
         # Materializations: C-dense, F-dense, CSR, CSC, subsetted CSR/dense
         np.testing.assert_allclose(Y.toarray(order="C"), ref, rtol=rtol, atol=atol, err_msg=name)
@@ -159,7 +159,7 @@ def test_vmath_domain_edges_and_rounding_opcodes() -> None:
     fin = np.isfinite(ref_dom)
     np.testing.assert_allclose(got_dom[fin], ref_dom[fin], rtol=1e-15, atol=1e-15)
 
-    # 2. Rounding, clip, abs, sign, gt in both LUT16 and INLINE (`COLMUL`) modes
+    # 2. Rounding, clip, abs, sign, gt in both EVAL_LUT and INLINE (`COLMUL`) modes
     cw = np.array([[0.33, -1.25, 0.75, -0.4, 1.1, 0.02]], dtype=np.float64)
     for fn in [
         lambda m: np.floor(m),
@@ -197,13 +197,13 @@ def test_vmath_domain_edges_and_rounding_opcodes() -> None:
     np.testing.assert_allclose(Y_f32_cpost @ D_f32, ref_f32_cpost @ D_f32, rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 4, 16])
-def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> None:
+@pytest.mark.parametrize("tile_height", [1, 4, 16])
+def test_hybrid_outliers_col_subset_group_reduce_pca_and_topn(tile_height: int) -> None:
     """Adversarial regression test:
     - Chunks with mostly `< 64` entries + 1..5 sparse `>= 64` outliers (`VMATH_HYBRID_MAX_HI` path)
     - High-selectivity column subsetting (`>70` cols so `use_seek` is bypassed, exercising chunk pre-filtering)
-    - Direct Tile-Row SIMD chunk evaluation (`tile_rows in {1, 4, 16}` with unaligned tail rows `N = 131`)
-    - `SpMM`, `rSpMM`, `toarray`, `mean_var`, `wilcoxon`, `pca`, `tocsc`, and `row_topn` across `LUT16`, `INLINE`, and `c_post`.
+    - Direct Grid-Row SIMD chunk evaluation (`tile_height in {1, 4, 16}` with unaligned tail rows `N = 131`)
+    - `SpMM`, `rSpMM`, `toarray`, `mean_var`, `group_reduce`, `pca`, `tocsc`, and `row_topn_sums` across `EVAL_LUT`, `INLINE`, and `c_post`.
     """
     rng = np.random.default_rng(20261125)
     N, G = 131, 320
@@ -217,7 +217,7 @@ def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> Non
         dense[r, cols] = vals
 
     csr = sp.csr_matrix(dense)
-    st = sscm.encode_csr(csr, band=128, tile_rows=tile_rows, validate=True)
+    st = sscm.Store.from_csr(csr, cut_step=128, tile_height=tile_height, validate=True)
     X = sscm.SSCMMatrix(st, dtype=np.float64)
     ref_raw = dense.astype(np.float64)
 
@@ -235,7 +235,7 @@ def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> Non
         (np.log1p(X * sf), np.log1p(ref_raw * sf)),
         (np.log1p((X * sf) * idf) * c_scale, np.log1p((ref_raw * sf) * idf) * c_scale),
     ]:
-        # Full-matrix & subsetted direct Tile-Row SIMD chunk parity (`SpMM`, `rSpMM`, `toarray`, `mean_var`)
+        # Full-matrix & subsetted direct Grid-Row SIMD chunk parity (`SpMM`, `rSpMM`, `toarray`, `mean_var`)
         np.testing.assert_allclose(Y @ W_full, ref @ W_full, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(Y.T @ U_full, ref.T @ U_full, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(Y.astype(np.float32) @ W_full.astype(np.float32),
@@ -260,19 +260,21 @@ def test_hybrid_outliers_col_subset_wilcoxon_pca_and_topn(tile_rows: int) -> Non
         np.testing.assert_allclose(v_got, ref_sub.var(axis=0, ddof=1), rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(Y_sub.sum(axis=1), ref_sub.sum(axis=1), rtol=1e-12, atol=1e-12)
 
-        # row_topn on full & subsetted transformed views
-        topn_got = Y_sub.row_topn([5, 25])
+        # row_topn_sums on full & subsetted transformed views
+        topn_got = Y_sub.row_topn_sums([5, 25])
         part = np.sort(ref_sub, axis=1)[:, ::-1]
         np.testing.assert_allclose(topn_got[:, 0], part[:, :5].sum(axis=1), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(topn_got[:, 1], part[:, :25].sum(axis=1), rtol=1e-12, atol=1e-12)
 
-        # Wilcoxon DE parity against dense SSCM encode of quantized ranks / reference
-        z_full = Y.wilcoxon(groups, 4)
-        z_sub = Y_sub.wilcoxon(groups, 4)
-        np.testing.assert_allclose(z_sub, z_full[:, hvg75], rtol=1e-12, atol=1e-12)
+        # group_reduce parity across full & subsetted transformed views
+        gr_full = Y.group_reduce(groups, 4)
+        gr_sub = Y_sub.group_reduce(groups, 4)
+        np.testing.assert_allclose(gr_sub["sum"], gr_full["sum"][:, hvg75], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(gr_sub["sumsq"], gr_full["sumsq"][:, hvg75], rtol=1e-11, atol=1e-11)
+        np.testing.assert_array_equal(gr_sub["nnz"], gr_full["nnz"][:, hvg75])
 
         # Zero-centered PCA (`shifted_item` panel decode) on subsetted columns
-        pca_res = sscm.pca(Y_sub.astype(np.float32), n_components=8, zero_center=True, svd_solver="covariance_eigh")
+        pca_res = sscm.linalg.pca(Y_sub.astype(np.float32), n_components=8, zero_center=True, svd_solver="covariance_eigh")
         centered = ref_sub - ref_sub.mean(axis=0, keepdims=True)
         _, s_ref, _ = np.linalg.svd(centered, full_matrices=False)
         np.testing.assert_allclose(pca_res.singular_values, s_ref[:8], rtol=2e-4, atol=2e-4)

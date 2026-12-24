@@ -1,23 +1,21 @@
 """Unified `sscm.read` and `O(1 chunk)` streaming `sscm.write` across `.h5ad`, `.zarr`, and `.sscm`.
 
 Implements:
-- `sscm.read(src, *, backed=False)`:
+- `sscm.read(path, *, backed=False, obs_cols=None, elem=None, verify_checksum=True, validate=False)`:
   - `backed=False`: loads `.h5ad` / `.zarr` into `AnnData` (streaming raw CSR/CSC/dense `X` directly into
-    `SSCMMatrix` in `O(1 chunk)` RAM without uncompressed CSR inflation, and preserving shared-`Store`
-    deduplication across `X` & `layers`), or loads `.sscm` / bare `sscm_matrix` groups into `SSCMMatrix`.
-  - `backed=True`: opens `BackedAnnData` or `BackedSSCMMatrix` with `0` matrix payload bytes read on open
-    and pure index-space 2D / chained slicing.
-- `sscm.write(dst, source, *, shuffle=False, seed=0, join="inner", chunk_rows=32768, overwrite=False, ...)`:
-  - Crash-safe atomic sibling temporary write + `os.replace` across `.h5ad`, `.zarr`, and `.sscm`
-    (safe even when `dst` is also one of the input sources and `overwrite=True`).
+    `SSCMMatrix` in `O(1 chunk)` RAM without uncompressed CSR inflation, reading only requested `obs_cols`
+    when specified, and preserving shared-`Store` deduplication across `X` & `layers`), or loads `.sscm` /
+    bare matrix groups / `elem="..."` targets directly into `SSCMMatrix` without requiring `anndata` or `pandas`.
+  - `backed=True`: opens `BackedAnnData` or `BackedSSCMMatrix` with `0` matrix payload bytes read on open.
+- `sscm.write(path, data, *, overwrite=False, convert_layers=True, codec_preset="balanced", tile_height=None, row_order=None, streaming=None, chunk_rows=32768, validate=False, ...)`:
+  - Crash-safe atomic sibling temporary write + `os.replace` across `.h5ad`, `.zarr`, and `.sscm`.
   - True `O(1 chunk)` streaming payload sinks for HDF5, Zarr (`32 MiB` direct chunk files), and `.sscm`
     (`data.bin` with 64B zero tail for zero-copy `mmap` + `aux.bin`).
   - Mixed-source compressed transcoding (`M.scan_store_subset` + `M.transcode_rows` with zero CSR expansion
     on existing SSCM sources) combined seamlessly with CSR/CSC/dense chunk streaming and `inner`/`outer`
     feature (`var`) & cell (`obs`) alignment.
-  - Statistically exact uniform `PCG64` Fisher-Yates write-time row shuffle (`shuffle=True, seed=0`),
-    scaling out-of-core via parallel C `M.shuffle_frame_rows` compressed bucket partitioning when
-    `N_total > chunk_rows`.
+  - Physical `row_order` storage permutation (preserving logical row indexing) and statistically exact
+    uniform `PCG64` Fisher-Yates write-time row shuffle (`shuffle=True, seed=0`).
 """
 
 from __future__ import annotations
@@ -28,7 +26,8 @@ import os
 from pathlib import Path
 import shutil
 import struct
-from typing import Any, BinaryIO, Literal
+import tempfile
+from typing import Any, BinaryIO, Literal, overload
 import uuid
 
 import numpy as np
@@ -40,6 +39,7 @@ from ._backed import (
     _BackedCSRChunkIterable,
     _inspect_sscm_dir_meta,
     _is_sscm_dir,
+    _read_dataframe_subset,
     _read_sscm_dir_elem,
     _read_sscm_dir_rows,
 )
@@ -49,22 +49,30 @@ from ._io import (
     _ZARR_CHUNK_BYTES,
     _choose_h5_stream_chunk_bytes,
     _create_subgroup,
-    _get_store_uid,
+    _deserialize_pipeline_group,
+    _ensure_anndata_support,
     _is_zarr_group,
-    _read_array,
-    _read_single_pipeline,
     _resolve_local_zarr_node_dir,
     _write_array,
     _write_exact_to_handle,
     _write_single_pipeline,
     _zarr_create_u8_1d,
+    _zarr_v3_u8_create_kwargs,
     read_elem,
     read_rows,
     write_elem,
 )
-from ._lib import HEADER_BYTES, M, PAD_BYTES
+from ._lib import HEADER_BYTES, PAD_BYTES, M, NonCountInputError
 from ._matrix import SSCMMatrix, _MultiPipelineState
-from ._plan import CodecPreset, Layout, plan_layout, resolve_codec_preset, resolve_tile_rows
+from ._plan import (
+    CodecPreset,
+    Layout,
+    _tile_height_shift_of,
+    build_provenance_bytes,
+    plan_layout,
+    resolve_codec_preset,
+    resolve_tile_height,
+)
 from ._store import Store
 from ._threads import get_num_threads
 from ._transforms import (
@@ -80,13 +88,21 @@ from ._transforms import (
 )
 from ._writer import (
     _COUNT_ADVICE,
-    NonCountInputError,
     _fsync_dir_best_effort,
+    _grid_row_stats_from_row_arrays,
     _prep_csr_buffers,
     _resolve_in_data,
-    _tile_row_stats_from_row_arrays,
+    _validate_row_order,
     _write_file_fsync,
 )
+
+
+class _DefaultPresetStr(str):
+    """`str` subclass equal to `'balanced'` so `sscm.write` knows whether `codec_preset` was explicitly passed."""
+
+
+_DEFAULT_BALANCED: Any = _DefaultPresetStr("balanced")
+
 
 # ---------------------------------------------------------------------------
 # Container Kind Helpers & Unified `sscm.read`
@@ -115,13 +131,160 @@ def _is_bare_matrix_group(grp: Any) -> bool:
     return False
 
 
-def _read_anndata_from_open_root(root: Any, *, path_for_stream: Path | None, kind: str) -> Any:
-    from .scverse import register_anndata
+def _compact_anndata_sscm_inplace(
+    adata: Any,
+    *,
+    codec_preset: CodecPreset | None = None,
+    tile_height: int | None = None,
+) -> None:
+    """Ensure `adata.X`, `adata.layers`, and `adata.raw.X` hold self-owned `SSCMMatrix` buffers."""
+    try:
+        x = adata.X
+        if isinstance(x, SSCMMatrix) and (
+            codec_preset is not None
+            or (tile_height is not None and x._store.tile_height != int(tile_height))
+            or x.is_view
+            or type(x) is not SSCMMatrix
+        ):
+            adata.X = SSCMMatrix.copy(x, codec_preset=codec_preset, tile_height=tile_height)
+    except Exception:
+        pass
+    try:
+        for k in list(adata.layers.keys()):
+            v = adata.layers[k]
+            if isinstance(v, SSCMMatrix) and (
+                codec_preset is not None
+                or (tile_height is not None and v._store.tile_height != int(tile_height))
+                or v.is_view
+                or type(v) is not SSCMMatrix
+            ):
+                adata.layers[k] = SSCMMatrix.copy(v, codec_preset=codec_preset, tile_height=tile_height)
+    except Exception:
+        pass
+    try:
+        raw = adata.raw
+        if raw is not None and getattr(raw, "_X", None) is not None:
+            rx = raw._X
+            if isinstance(rx, SSCMMatrix) and (
+                codec_preset is not None
+                or (tile_height is not None and rx._store.tile_height != int(tile_height))
+                or rx.is_view
+                or type(rx) is not SSCMMatrix
+            ):
+                raw._X = SSCMMatrix.copy(rx, codec_preset=codec_preset, tile_height=tile_height)
+    except Exception:
+        pass
 
-    register_anndata()
+
+def _read_elem_only(
+    src: Any,
+    elem_clean: str,
+    *,
+    backed: bool,
+    verify_checksum: bool,
+    validate: bool,
+) -> SSCMMatrix | BackedSSCMMatrix:
+    """Open a single matrix element directly without importing `anndata` or `pandas`."""
+    if isinstance(src, BackedAnnData):
+        if elem_clean in ("", "X"):
+            if src.X is None:
+                raise KeyError("Element 'X' is None in BackedAnnData")
+            return src.X if backed else src.X.to_memory()
+        if elem_clean.startswith("layers/"):
+            lk = elem_clean.split("/", 1)[1]
+            bm = src.layers[lk]
+            return bm if backed else bm.to_memory()
+        if elem_clean == "raw/X" and src.raw is not None and src.raw.X is not None:
+            return src.raw.X if backed else src.raw.X.to_memory()
+        raise KeyError(f"Unsupported matrix elem={elem_clean!r} on BackedAnnData")
+
+    if isinstance(src, BackedSSCMMatrix):
+        if elem_clean not in ("", "X"):
+            raise KeyError(f"Element {elem_clean!r} not found on bare BackedSSCMMatrix")
+        return src if backed else src.to_memory()
+
+    if isinstance(src, (str, os.PathLike)):
+        p = Path(src)
+        if not p.exists():
+            raise FileNotFoundError(f"No such file or directory: {p}")
+        if _is_sscm_dir(p):
+            if elem_clean not in ("", "X"):
+                raise KeyError(f"Element {elem_clean!r} not found in standalone '.sscm' directory {p}")
+            if backed:
+                return BackedSSCMMatrix._from_path_or_group(p, verify_checksum=verify_checksum, validate=validate)
+            return _read_sscm_dir_elem(p, verify_checksum=verify_checksum, validate=validate)
+
+        if _is_zarr_path(p):
+            import zarr
+
+            if (p / ".zarray").is_file():
+                if elem_clean:
+                    raise KeyError(f"Element {elem_clean!r} not found in bare Zarr array {p}")
+                arr = zarr.open_array(str(p), mode="r")
+                bv = BackedSSCMMatrix._from_path_or_group(arr, verify_checksum=verify_checksum, validate=validate)
+                return bv if backed else bv.to_memory()
+            root = zarr.open_group(str(p), mode="r")
+            if elem_clean and elem_clean not in root:
+                raise KeyError(f"Element {elem_clean!r} not found in {p}")
+            if backed:
+                return BackedSSCMMatrix._from_path_or_group(
+                    p, elem_path=elem_clean, verify_checksum=verify_checksum, validate=validate
+                )
+            target = root[elem_clean] if elem_clean else root
+            enc = str(target.attrs.get("encoding-type", ""))
+            if enc == ENCODING_TYPE or (not enc and hasattr(target, "keys") and "data" in target and "aux" in target):
+                return read_elem(target, verify_checksum=verify_checksum, validate=validate)
+            return BackedSSCMMatrix._from_path_or_group(
+                p, elem_path=elem_clean, verify_checksum=verify_checksum, validate=validate
+            ).to_memory()
+
+        import h5py
+
+        with h5py.File(p, "r") as f:
+            if elem_clean and elem_clean not in f:
+                raise KeyError(f"Element {elem_clean!r} not found in {p}")
+            if not backed:
+                target = f[elem_clean] if elem_clean else f
+                enc = str(target.attrs.get("encoding-type", ""))
+                if enc == ENCODING_TYPE or (
+                    not enc and hasattr(target, "keys") and "data" in target and "aux" in target
+                ):
+                    return read_elem(target, verify_checksum=verify_checksum, validate=validate)
+        bv = BackedSSCMMatrix._from_path_or_group(
+            p, elem_path=elem_clean, verify_checksum=verify_checksum, validate=validate
+        )
+        return bv if backed else bv.to_memory()
+
+    # Open HDF5 / Zarr group or dataset
+    if elem_clean:
+        if not hasattr(src, "__contains__") or elem_clean not in src:
+            raise KeyError(f"Element {elem_clean!r} not found in open group")
+        target = src[elem_clean]
+    else:
+        target = src
+
+    if backed:
+        return BackedSSCMMatrix._from_path_or_group(target, verify_checksum=verify_checksum, validate=validate)
+    enc = str(getattr(target, "attrs", {}).get("encoding-type", ""))
+    if enc == ENCODING_TYPE or (not enc and hasattr(target, "keys") and "data" in target and "aux" in target):
+        return read_elem(target, verify_checksum=verify_checksum, validate=validate)
+    return BackedSSCMMatrix._from_path_or_group(
+        target, verify_checksum=verify_checksum, validate=validate
+    ).to_memory()
+
+
+def _read_anndata_from_open_root(
+    root: Any,
+    *,
+    path_for_stream: Path | None,
+    kind: str,
+    obs_cols: Sequence[str] | None = None,
+    verify_checksum: bool = True,
+    validate: bool = False,
+) -> Any:
+    _ensure_anndata_support()
     import anndata as ad
 
-    # Fast native path when X (and any layers) are already sscm_matrix (preserves 1x shared-Store RAM dedup!)
     x_needs_stream = False
     if "X" in root:
         x_enc = str(root["X"].attrs.get("encoding-type", ""))
@@ -135,23 +298,35 @@ def _read_anndata_from_open_root(root: Any, *, path_for_stream: Path | None, kin
             if l_enc != ENCODING_TYPE:
                 layers_need_stream.add(str(lk))
 
-    if not x_needs_stream and not layers_need_stream and path_for_stream is not None:
+    if (
+        not x_needs_stream
+        and not layers_need_stream
+        and path_for_stream is not None
+        and obs_cols is None
+        and verify_checksum
+        and not validate
+    ):
         return ad.read_h5ad(path_for_stream) if kind == "h5" else ad.read_zarr(path_for_stream)
 
-    # Stream non-SSCM count X in O(1 chunk) RAM via BackedSSCMMatrix -> from_csr_chunks!
     src_target: Any = path_for_stream if path_for_stream is not None else root
     x_val: Any = None
     if "X" in root:
         if x_needs_stream:
-            x_val = BackedSSCMMatrix._from_path_or_group(src_target, elem_path="X").to_memory()
+            x_val = BackedSSCMMatrix._from_path_or_group(
+                src_target, elem_path="X", verify_checksum=verify_checksum, validate=validate
+            ).to_memory()
         else:
-            x_val = read_elem(root["X"])
+            x_val = read_elem(root["X"], verify_checksum=verify_checksum, validate=validate)
 
     import pandas as pd
 
-    def _safe_read_df(key: str, fallback_len: int) -> Any:
+    def _safe_read_df(key: str, fallback_len: int, subset_cols: Sequence[str] | None = None) -> Any:
         if key not in root:
+            if subset_cols:
+                raise KeyError(f"obs_cols {list(subset_cols)!r} requested, but container has no {key!r} table")
             return pd.DataFrame(index=[str(i) for i in range(fallback_len)])
+        if subset_cols is not None:
+            return _read_dataframe_subset(root[key], subset_cols, fallback_len)
         try:
             return ad.io.read_elem(root[key])
         except Exception:
@@ -164,7 +339,7 @@ def _read_anndata_from_open_root(root: Any, *, path_for_stream: Path | None, kin
 
     n_obs_guess = int(x_val.shape[0]) if x_val is not None else 0
     n_var_guess = int(x_val.shape[1]) if x_val is not None else 0
-    obs = _safe_read_df("obs", n_obs_guess)
+    obs = _safe_read_df("obs", n_obs_guess, subset_cols=obs_cols)
     var = _safe_read_df("var", n_var_guess)
     uns = ad.io.read_elem(root["uns"]) if "uns" in root else {}
     obsm = ad.io.read_elem(root["obsm"]) if "obsm" in root else {}
@@ -178,11 +353,14 @@ def _read_anndata_from_open_root(root: Any, *, path_for_stream: Path | None, kin
         for lk in lgrp.keys():
             lk_s = str(lk)
             if lk_s not in layers_need_stream:
-                layers[lk_s] = read_elem(lgrp[lk_s])
+                layers[lk_s] = read_elem(lgrp[lk_s], verify_checksum=verify_checksum, validate=validate)
             else:
                 try:
                     layers[lk_s] = BackedSSCMMatrix._from_path_or_group(
-                        src_target, elem_path=f"layers/{lk_s}"
+                        src_target,
+                        elem_path=f"layers/{lk_s}",
+                        verify_checksum=verify_checksum,
+                        validate=validate,
                     ).to_memory()
                 except NonCountInputError:
                     layers[lk_s] = ad.io.read_elem(lgrp[lk_s])
@@ -206,63 +384,196 @@ def _read_anndata_from_open_root(root: Any, *, path_for_stream: Path | None, kin
     return adata
 
 
-def read(src: Any, *, backed: bool = False) -> Any:
-    """Read an `.h5ad`, `.zarr`, `.sscm` directory, or open HDF5/Zarr group (`backed=False` or `backed=True`)."""
-    if isinstance(src, (BackedAnnData, BackedSSCMMatrix)):
-        return src if backed else src.to_memory()
+@overload
+def read(
+    path: Any,
+    *,
+    backed: Literal[False] = ...,
+    obs_cols: Sequence[str] | None = ...,
+    elem: str,
+    verify_checksum: bool = ...,
+    validate: bool = ...,
+) -> SSCMMatrix: ...
 
-    if isinstance(src, (str, os.PathLike)):
-        p = Path(src)
+
+@overload
+def read(
+    path: Any,
+    *,
+    backed: Literal[True],
+    obs_cols: Sequence[str] | None = ...,
+    elem: str,
+    verify_checksum: bool = ...,
+    validate: bool = ...,
+) -> BackedSSCMMatrix: ...
+
+
+@overload
+def read(
+    path: Any,
+    *,
+    backed: Literal[False] = ...,
+    obs_cols: Sequence[str] | None = ...,
+    elem: None = ...,
+    verify_checksum: bool = ...,
+    validate: bool = ...,
+) -> Any: ...
+
+
+@overload
+def read(
+    path: Any,
+    *,
+    backed: Literal[True],
+    obs_cols: Sequence[str] | None = ...,
+    elem: None = ...,
+    verify_checksum: bool = ...,
+    validate: bool = ...,
+) -> BackedAnnData | BackedSSCMMatrix: ...
+
+
+def read(
+    path: Any,
+    *,
+    backed: bool = False,
+    obs_cols: Sequence[str] | None = None,
+    elem: str | None = None,
+    verify_checksum: bool = True,
+    validate: bool = False,
+) -> Any:
+    """Read an `.h5ad`, `.zarr`, `.sscm` directory, or open HDF5/Zarr group (`backed=False` or `backed=True`)."""
+    if elem is not None:
+        if obs_cols is not None:
+            raise ValueError("obs_cols cannot be combined with elem=... (matrix elements have no 'obs' table)")
+        elem_clean = str(elem).strip("/")
+        return _read_elem_only(
+            path,
+            elem_clean,
+            backed=backed,
+            verify_checksum=verify_checksum,
+            validate=validate,
+        )
+
+    if isinstance(path, BackedSSCMMatrix):
+        if obs_cols is not None:
+            raise ValueError("obs_cols is not supported on a bare BackedSSCMMatrix")
+        return path if backed else path.to_memory()
+
+    if isinstance(path, BackedAnnData):
+        if backed:
+            if obs_cols is not None:
+                _ = path.obs[list(obs_cols)]
+            return path
+        ad_mem = path.to_memory()
+        if obs_cols is not None:
+            ad_mem.obs = ad_mem.obs.loc[:, list(obs_cols)].copy()
+        return ad_mem
+
+    if isinstance(path, (str, os.PathLike)):
+        p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"No such file or directory: {p}")
 
         if _is_sscm_dir(p):
+            if obs_cols is not None:
+                raise ValueError("obs_cols is not supported for standalone '.sscm' matrix directories")
             if backed:
-                return BackedSSCMMatrix._from_path_or_group(p)
-            return _read_sscm_dir_elem(p)
+                return BackedSSCMMatrix._from_path_or_group(p, verify_checksum=verify_checksum, validate=validate)
+            return _read_sscm_dir_elem(p, verify_checksum=verify_checksum, validate=validate)
 
         if _is_zarr_path(p):
             import zarr
 
             if (p / ".zarray").is_file():
+                if obs_cols is not None:
+                    raise ValueError("obs_cols is not supported for bare Zarr arrays")
                 arr = zarr.open_array(str(p), mode="r")
-                bv = BackedSSCMMatrix._from_path_or_group(arr)
+                bv = BackedSSCMMatrix._from_path_or_group(arr, verify_checksum=verify_checksum, validate=validate)
                 return bv if backed else bv.to_memory()
             root = zarr.open_group(str(p), mode="r")
             if _is_bare_matrix_group(root):
+                if obs_cols is not None:
+                    raise ValueError("obs_cols is not supported for bare matrix Zarr groups")
                 if backed:
-                    return BackedSSCMMatrix._from_path_or_group(p)
+                    return BackedSSCMMatrix._from_path_or_group(p, verify_checksum=verify_checksum, validate=validate)
                 enc = str(root.attrs.get("encoding-type", ENCODING_TYPE))
-                return read_elem(root) if enc == ENCODING_TYPE else BackedSSCMMatrix._from_path_or_group(p).to_memory()
+                return (
+                    read_elem(root, verify_checksum=verify_checksum, validate=validate)
+                    if enc == ENCODING_TYPE
+                    else BackedSSCMMatrix._from_path_or_group(
+                        p, verify_checksum=verify_checksum, validate=validate
+                    ).to_memory()
+                )
             if backed:
-                return BackedAnnData._from_path_or_group(p)
-            return _read_anndata_from_open_root(root, path_for_stream=p, kind="zarr")
+                return BackedAnnData._from_path_or_group(
+                    p, obs_cols=obs_cols, verify_checksum=verify_checksum, validate=validate
+                )
+            return _read_anndata_from_open_root(
+                root,
+                path_for_stream=p,
+                kind="zarr",
+                obs_cols=obs_cols,
+                verify_checksum=verify_checksum,
+                validate=validate,
+            )
 
         import h5py
 
         with h5py.File(p, "r") as f:
             is_bare = _is_bare_matrix_group(f)
+            if is_bare and obs_cols is not None:
+                raise ValueError("obs_cols is not supported for bare matrix HDF5 files")
             if is_bare and not backed:
                 enc = str(f.attrs.get("encoding-type", ENCODING_TYPE))
-                return read_elem(f) if enc == ENCODING_TYPE else BackedSSCMMatrix._from_path_or_group(p).to_memory()
+                return (
+                    read_elem(f, verify_checksum=verify_checksum, validate=validate)
+                    if enc == ENCODING_TYPE
+                    else BackedSSCMMatrix._from_path_or_group(
+                        p, verify_checksum=verify_checksum, validate=validate
+                    ).to_memory()
+                )
             if not is_bare and not backed:
-                return _read_anndata_from_open_root(f, path_for_stream=p, kind="h5")
+                return _read_anndata_from_open_root(
+                    f,
+                    path_for_stream=p,
+                    kind="h5",
+                    obs_cols=obs_cols,
+                    verify_checksum=verify_checksum,
+                    validate=validate,
+                )
 
-        return BackedSSCMMatrix._from_path_or_group(p) if is_bare else BackedAnnData._from_path_or_group(p)
+        if is_bare:
+            return BackedSSCMMatrix._from_path_or_group(p, verify_checksum=verify_checksum, validate=validate)
+        return BackedAnnData._from_path_or_group(
+            p, obs_cols=obs_cols, verify_checksum=verify_checksum, validate=validate
+        )
 
     # Already-open h5py.Group / zarr.Group / Dataset / Array
-    if _is_bare_matrix_group(src):
+    if _is_bare_matrix_group(path):
+        if obs_cols is not None:
+            raise ValueError("obs_cols is not supported for bare matrix groups")
         if backed:
-            return BackedSSCMMatrix._from_path_or_group(src)
-        enc = str(src.attrs.get("encoding-type", ""))
-        if enc == ENCODING_TYPE or (not enc and hasattr(src, "keys") and "data" in src and "aux" in src):
-            return read_elem(src)
-        return BackedSSCMMatrix._from_path_or_group(src).to_memory()
+            return BackedSSCMMatrix._from_path_or_group(path, verify_checksum=verify_checksum, validate=validate)
+        enc = str(path.attrs.get("encoding-type", ""))
+        if enc == ENCODING_TYPE or (not enc and hasattr(path, "keys") and "data" in path and "aux" in path):
+            return read_elem(path, verify_checksum=verify_checksum, validate=validate)
+        return BackedSSCMMatrix._from_path_or_group(
+            path, verify_checksum=verify_checksum, validate=validate
+        ).to_memory()
 
     if backed:
-        return BackedAnnData._from_path_or_group(src)
-    kind = "zarr" if _is_zarr_group(src) else "h5"
-    return _read_anndata_from_open_root(src, path_for_stream=None, kind=kind)
+        return BackedAnnData._from_path_or_group(
+            path, obs_cols=obs_cols, verify_checksum=verify_checksum, validate=validate
+        )
+    kind = "zarr" if _is_zarr_group(path) else "h5"
+    return _read_anndata_from_open_root(
+        path,
+        path_for_stream=None,
+        kind=kind,
+        obs_cols=obs_cols,
+        verify_checksum=verify_checksum,
+        validate=validate,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +605,8 @@ class _H5StreamSink:
     """Streams compressed SSCM payload chunks directly into an HDF5 group in `O(1 chunk)` RAM."""
 
     def __init__(self, parent_or_grp: Any, key: str | None, *, single_chunk_hint: bool = False) -> None:
+        self._parent = parent_or_grp
+        self._key = key
         if key is not None:
             if key in parent_or_grp:
                 del parent_or_grp[key]
@@ -307,6 +620,15 @@ class _H5StreamSink:
         self.stage: np.ndarray | None = None
         self.stage_len = HEADER_BYTES
         self.single_pay: bytes | None = None
+
+    def close_on_error(self) -> None:
+        self.stage = None
+        self.single_pay = None
+        if self._key is not None and self._key in self._parent:
+            try:
+                del self._parent[self._key]
+            except Exception:
+                pass
 
     def write(self, pay: Any, est_payload: int) -> None:
         mv = memoryview(pay).cast("B")
@@ -407,6 +729,8 @@ class _ZarrStreamSink:
     """Streams compressed SSCM payload chunks directly into local `32 MiB` Zarr chunk files with `0 B` buffer accumulation."""
 
     def __init__(self, parent_or_grp: Any, key: str | None) -> None:
+        self._parent = parent_or_grp
+        self._key = key
         if key is not None:
             if key in parent_or_grp:
                 del parent_or_grp[key]
@@ -436,6 +760,11 @@ class _ZarrStreamSink:
             self._fh = None
         if self.tmp_chunks_dir.exists():
             shutil.rmtree(self.tmp_chunks_dir, ignore_errors=True)
+        if self._key is not None and self._key in self._parent:
+            try:
+                del self._parent[self._key]
+            except Exception:
+                pass
 
     def write(self, pay: Any, est_payload: int) -> None:
         del est_payload
@@ -479,7 +808,6 @@ class _ZarrStreamSink:
 
         if self._fh is not None:
             if self.cur_idx > 0 and 0 < self.cur_pos < self.chunk_cap:
-                # Pad final multi-chunk file to regular `chunk_cap` grid (`fill_value=0`)
                 pad_rem = self.chunk_cap - self.cur_pos
                 z_blk = bytes(min(pad_rem, 1 << 20))
                 z_mv = memoryview(z_blk)
@@ -500,7 +828,12 @@ class _ZarrStreamSink:
         z_major = int(str(getattr(zarr, "__version__", "2")).split(".")[0])
         if z_major >= 3:
             self.grp.create_array(
-                "data", shape=(self.total_len,), chunks=(eff_chunk,), dtype="uint8", compressors=(), overwrite=True
+                "data",
+                shape=(self.total_len,),
+                chunks=(eff_chunk,),
+                dtype="uint8",
+                **_zarr_v3_u8_create_kwargs(self.grp),
+                overwrite=True,
             )
         else:
             self.grp.create_dataset(
@@ -569,7 +902,6 @@ class _SscmDirStreamSink:
         hdr_mv = memoryview(hdr_bytes).cast("B")
         aux_mv = memoryview(aux_bytes).cast("B")
 
-        # Write 64-byte zero tail so `BackedSSCMMatrix.mmap_store` pins `data.bin` zero-copy (`c_heap_bytes == 0`)!
         self._fh.write(bytes(PAD_BYTES))
         self._fh.seek(0)
         _write_exact_to_handle(self._fh, hdr_mv)
@@ -701,7 +1033,6 @@ class _NormalizedSource:
 
 
 def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSource:
-    # 1. Path (`str | PathLike`) -> open lazily via `read(..., backed=True)` (`0` payload bytes read!)
     if isinstance(raw, (str, os.PathLike)):
         p = Path(raw)
         if not p.exists():
@@ -711,8 +1042,8 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
         ns.raw_path = p
         return ns
 
-    # 2. `BackedAnnData`
     if isinstance(raw, BackedAnnData):
+        raw._check_open()
         bx = raw.X
         if bx is None:
             return _NormalizedSource(
@@ -735,12 +1066,11 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
         ns.backed_adata = raw
         return ns
 
-    # 3. `BackedSSCMMatrix`
     if isinstance(raw, BackedSSCMMatrix):
+        raw._check_open()
         spec = raw._spec
         R, C = raw.shape
         if spec.encoding == ENCODING_TYPE and not raw._T and not spec.base_transposed:
-            # Check if on-disk sscm_matrix has a pure raw count pipeline (zero CSR expansion!)
             is_pure = False
             if spec.kind == "sscm_dir":
                 assert spec.path is not None
@@ -775,8 +1105,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
                 )
 
         if spec.encoding == ENCODING_TYPE:
-            # Has non-raw TransformPipeline or transpose: in single-source mode we preserve pipeline directly;
-            # in multi-source mode validate integer-ness chunk-by-chunk!
             def _iter_piped_sscm(step: int, bm: BackedSSCMMatrix = raw) -> Iterator[sp.csr_matrix]:
                 for chunk_m in bm.iter_chunks(chunk_rows=step):
                     if not chunk_m.is_nonnegative_integer():
@@ -799,12 +1127,12 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             n_rows=R,
             n_cols=C,
             dtype=raw.dtype,
-            csr_iter_fn=lambda step, bm=raw: _BackedCSRChunkIterable(bm, chunk_rows=step),
+            csr_iter_fn=lambda step, bm=raw: _BackedCSRChunkIterable(bm, chunk_rows=step, reuse_buffers=True),
             backed_mat=raw,
         )
 
-    # 4. In-memory `Store`
     if isinstance(raw, Store):
+        raw._check_open()
         return _NormalizedSource(
             mode="sscm_ram",
             n_rows=raw.n_rows,
@@ -813,8 +1141,8 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             store=raw,
         )
 
-    # 5. In-memory `SSCMMatrix`
     if isinstance(raw, SSCMMatrix):
+        raw._store._check_open()
         if _is_pure_raw_sscm_matrix(raw):
             return _NormalizedSource(
                 mode="sscm_ram",
@@ -848,7 +1176,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             in_mem_sscm=raw,
         )
 
-    # 6. In-memory `anndata.AnnData`
     cls_mod = type(raw).__module__
     if cls_mod.startswith("anndata"):
         if raw.X is None:
@@ -872,12 +1199,10 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
         ns.in_mem_adata = raw
         return ns
 
-    # 7. Open HDF5 / Zarr group or dataset
     if cls_mod.startswith(("h5py", "zarr")):
         bv = read(raw, backed=True)
         return _normalize_single_source(bv, multi_source=multi_source)
 
-    # 8. In-memory `scipy.sparse` matrix/array
     if sp.issparse(raw):
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D sparse matrix, got {raw.ndim}D")
@@ -900,7 +1225,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             csr_iter_fn=_iter_sp,
         )
 
-    # 9. In-memory `np.ndarray`
     if isinstance(raw, np.ndarray):
         if raw.ndim != 2:
             raise ValueError(f"Expected 2D dense array, got {raw.ndim}D with shape {raw.shape}")
@@ -922,7 +1246,6 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
             csr_iter_fn=_iter_dn,
         )
 
-    # 10. Repeatable CSR chunk callable or iterable
     if callable(raw) or isinstance(raw, Iterable):
         if isinstance(raw, Iterator):
             cached_chunks = list(raw)
@@ -948,7 +1271,6 @@ def _normalize_sources_arg(source: Any) -> list[_NormalizedSource]:
         if len(source) == 0:
             raise ValueError("source sequence must be non-empty")
         first = source[0]
-        # Check if `source` is a 2D numeric nested Python list/tuple like `[[1, 0], [0, 2]]`
         if isinstance(first, (list, tuple, np.ndarray)) and not isinstance(first, (str, bytes, os.PathLike)):
             arr_try = np.asarray(source)
             if arr_try.ndim == 2 and arr_try.dtype.kind in ("b", "i", "u", "f"):
@@ -986,8 +1308,6 @@ def _align_var_and_cols(
                     f"Source {idx} has {s.n_cols} columns, expected {g0} (pass AnnData / BackedAnnData with var_names for join={join!r})"
                 )
         return g0, None, [None] * K
-
-    import pandas as pd
 
     named_indices = [i for i, s in enumerate(sources) if s.has_var]
     var_dfs_named = [sources[i].get_var() for i in named_indices]
@@ -1070,7 +1390,6 @@ def _build_concat_obs(
     for s, nr in zip(sources, row_counts, strict=True):
         if s.has_obs:
             df_s = s.get_obs().copy()
-            # Convert categoricals to object/string before cross-study concat if categories may differ
             for col in df_s.columns:
                 if isinstance(df_s[col].dtype, pd.CategoricalDtype):
                     df_s[col] = df_s[col].astype(object)
@@ -1113,8 +1432,8 @@ def _prep_sscm_col_projection(
         keep_col[old_st_for_kept] = 1
 
     want_mask = 0
-    cuts = st_obj.tile_col_cuts
-    for s in range(st_obj.n_tile_cols):
+    cuts = st_obj.col_cuts
+    for s in range(st_obj.grid_cols):
         if np.any(keep_col[cuts[s] : cuts[s + 1]]):
             want_mask |= 1 << s
 
@@ -1218,7 +1537,7 @@ def _read_sscm_disk_window_store(bm: BackedSSCMMatrix, w0: int, w1: int) -> Stor
 
 
 # ---------------------------------------------------------------------------
-# Unified 2-Pass Streaming & Exact Out-of-Core Shuffle Engine
+# Unified 2-Pass Streaming, Physical `row_order`, & Exact Out-of-Core Shuffle
 # ---------------------------------------------------------------------------
 
 
@@ -1231,31 +1550,29 @@ def _stream_encode_to_sink(
     chunk_rows: int,
     shuffle: bool,
     seed: int,
-    RG: int,
-    band: int,
-    dense_p: float,
-    tile_rows: int | None,
-    validate: bool,
+    row_order: np.ndarray | Sequence[int] | None = None,
+    tile_height: int | None = None,
+    validate: bool = False,
     tmp_parent: Path,
     codec_preset: CodecPreset = "balanced",
     final_pipe: TransformPipeline | None = None,
     final_multi: _MultiPipelineState | None = None,
 ) -> tuple[list[int], int, np.dtype, np.ndarray | None]:
-    """Execute Pass 1 (stats + `plan_layout`) and Pass 2 (streaming encode/transcode or exact bucket shuffle).
+    """Execute Pass 1 (stats + `plan_layout`) and Pass 2 (streaming encode/transcode or bucket gather).
 
-    Returns `(per_source_row_counts, G_out, out_dtype, shuffle_order_or_None)`.
+    Returns `(per_source_row_counts, G_out, out_dtype, logical_obs_order_or_None)`.
     """
     nt = get_num_threads()
     step = max(1, int(chunk_rows))
 
-    gnnz_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
-    gsum_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
-    gsumsq_s: np.ndarray | None = np.zeros(G_opt, dtype=np.float64) if G_opt is not None else None
+    cnnz_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
+    csum_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
+    csumsq_s: np.ndarray | None = np.zeros(G_opt, dtype=np.float64) if G_opt is not None else None
 
     src_row_counts: list[int] = []
     per_src_chunk_lens: list[list[int]] = []
     rnnz_parts: list[np.ndarray] = []
-    ctot_parts: list[np.ndarray] = []
+    rtot_parts: list[np.ndarray] = []
     dtypes_seen: list[np.dtype] = []
     max_val = 0
     exact_row_stats = True
@@ -1269,7 +1586,7 @@ def _stream_encode_to_sink(
         c_lens: list[int] = []
 
         if src.mode in ("sscm_ram", "sscm_disk"):
-            assert G_opt is not None and gnnz_s is not None and gsum_s is not None and gsumsq_s is not None
+            assert G_opt is not None and cnnz_s is not None and csum_s is not None and csumsq_s is not None
             nr_src = int(src.n_rows or 0)
             src_row_counts.append(nr_src)
             if nr_src == 0:
@@ -1283,7 +1600,7 @@ def _stream_encode_to_sink(
                 old_st_k, kept_out_c, keep_col, want_m, max_dup, all_kept = _prep_sscm_col_projection(
                     st0, src.col_idx, cmap, G_opt
                 )
-                if not all_kept or st0.tile_rows > 1:
+                if not all_kept or st0.tile_height > 1:
                     exact_row_stats = False
                 for w0 in range(0, nr_src, step):
                     w1 = min(w0 + step, nr_src)
@@ -1295,41 +1612,41 @@ def _stream_encode_to_sink(
                         log_r = np.arange(w0, w1, dtype=np.int64) if src.row_idx is None else src.row_idx[w0:w1]
                         st_rows_w = np.ascontiguousarray(sor0[log_r] if sor0 is not None else log_r, dtype=np.int64)
                     if want_m != 0 and st0.nnz > 0:
-                        gn_st = np.zeros(st0.n_cols, dtype=np.uint64)
-                        gs_st = np.zeros(st0.n_cols, dtype=np.uint64)
-                        gq_st = np.zeros(st0.n_cols, dtype=np.float64)
+                        cn_st = np.zeros(st0.n_cols, dtype=np.uint64)
+                        cs_st = np.zeros(st0.n_cols, dtype=np.uint64)
+                        cq_st = np.zeros(st0.n_cols, dtype=np.float64)
                         mv = int(
-                            M.scan_store_subset(st0.core, st_rows_w, wn, keep_col, want_m, nt, gn_st, gs_st, gq_st)
+                            M.scan_store_subset(st0.core, st_rows_w, wn, keep_col, want_m, nt, cn_st, cs_st, cq_st)
                         )
                         if mv > max_val:
                             max_val = mv
-                        np.add.at(gnnz_s, kept_out_c, gn_st[old_st_k])
-                        np.add.at(gsum_s, kept_out_c, gs_st[old_st_k])
-                        np.add.at(gsumsq_s, kept_out_c, gq_st[old_st_k])
+                        np.add.at(cnnz_s, kept_out_c, cn_st[old_st_k])
+                        np.add.at(csum_s, kept_out_c, cs_st[old_st_k])
+                        np.add.at(csumsq_s, kept_out_c, cq_st[old_st_k])
 
-                    if st0.tile_rows > 1 and "row_nnz_stored" not in st0.__dict__:
-                        tr_sh = (st0.tile_rows - 1).bit_length()
-                        p_idx = slice(None) if st_rows_w is None else (st_rows_w >> tr_sh)
-                        pnnz = st0.tile_row_nnz[p_idx]
-                        ptot = st0.tile_row_total[p_idx]
+                    if not st0._has_cached_row_nnz:
+                        th_sh = st0.tile_height_shift
+                        p_idx = slice(None) if st_rows_w is None else (st_rows_w >> th_sh)
+                        pnnz = st0.grid_row_nnz[p_idx]
+                        ptot = st0.grid_row_sum[p_idx]
                         if st_rows_w is None:
-                            pnnz = np.repeat(pnnz, st0.tile_rows)[:wn]
-                            ptot = np.repeat(ptot, st0.tile_rows)[:wn]
+                            pnnz = np.repeat(pnnz, st0.tile_height)[:wn]
+                            ptot = np.repeat(ptot, st0.tile_height)[:wn]
                         ub_rn = np.minimum(G_opt, pnnz.astype(np.uint64) * max_dup).astype(np.uint32)
-                        ub_ct = ub_rn.astype(np.uint64) + (ptot - pnnz.astype(np.uint64)) * max_dup
+                        ub_rt = ub_rn.astype(np.uint64) + (ptot - pnnz.astype(np.uint64)) * max_dup
                         rnnz_parts.append(ub_rn)
-                        ctot_parts.append(ub_ct)
+                        rtot_parts.append(ub_rt)
                     else:
-                        sc_nnz = st0.cell_nnz_stored if st_rows_w is None else st0.cell_nnz_stored[st_rows_w]
-                        sc_tot = st0.cell_total_stored if st_rows_w is None else st0.cell_total_stored[st_rows_w]
+                        sr_nnz = st0.row_nnz_stored if st_rows_w is None else st0.row_nnz_stored[st_rows_w]
+                        sr_tot = st0.row_sum_stored if st_rows_w is None else st0.row_sum_stored[st_rows_w]
                         if all_kept:
-                            rnnz_parts.append(np.ascontiguousarray(sc_nnz, dtype=np.uint32))
-                            ctot_parts.append(np.ascontiguousarray(sc_tot, dtype=np.uint64))
+                            rnnz_parts.append(np.ascontiguousarray(sr_nnz, dtype=np.uint32))
+                            rtot_parts.append(np.ascontiguousarray(sr_tot, dtype=np.uint64))
                         else:
-                            ub_rn = np.minimum(G_opt, sc_nnz.astype(np.uint64) * max_dup).astype(np.uint32)
-                            ub_ct = ub_rn.astype(np.uint64) + (sc_tot - sc_nnz.astype(np.uint64)) * max_dup
+                            ub_rn = np.minimum(G_opt, sr_nnz.astype(np.uint64) * max_dup).astype(np.uint32)
+                            ub_rt = ub_rn.astype(np.uint64) + (sr_tot - sr_nnz.astype(np.uint64)) * max_dup
                             rnnz_parts.append(ub_rn)
-                            ctot_parts.append(ub_ct)
+                            rtot_parts.append(ub_rt)
             else:
                 bm = src.backed_mat
                 assert bm is not None
@@ -1341,31 +1658,31 @@ def _stream_encode_to_sink(
                     old_st_k, kept_out_c, keep_col, want_m, max_dup, all_kept = _prep_sscm_col_projection(
                         win_st, src.col_idx, cmap, G_opt
                     )
-                    if not all_kept or win_st.tile_rows > 1:
+                    if not all_kept or win_st.tile_height > 1:
                         exact_row_stats = False
                     if want_m != 0 and win_st.nnz > 0:
-                        gn_st = np.zeros(win_st.n_cols, dtype=np.uint64)
-                        gs_st = np.zeros(win_st.n_cols, dtype=np.uint64)
-                        gq_st = np.zeros(win_st.n_cols, dtype=np.float64)
+                        cn_st = np.zeros(win_st.n_cols, dtype=np.uint64)
+                        cs_st = np.zeros(win_st.n_cols, dtype=np.uint64)
+                        cq_st = np.zeros(win_st.n_cols, dtype=np.float64)
                         mv = int(
-                            M.scan_store_subset(win_st.core, None, wn, keep_col, want_m, nt, gn_st, gs_st, gq_st)
+                            M.scan_store_subset(win_st.core, None, wn, keep_col, want_m, nt, cn_st, cs_st, cq_st)
                         )
                         if mv > max_val:
                             max_val = mv
-                        np.add.at(gnnz_s, kept_out_c, gn_st[old_st_k])
-                        np.add.at(gsum_s, kept_out_c, gs_st[old_st_k])
-                        np.add.at(gsumsq_s, kept_out_c, gq_st[old_st_k])
+                        np.add.at(cnnz_s, kept_out_c, cn_st[old_st_k])
+                        np.add.at(csum_s, kept_out_c, cs_st[old_st_k])
+                        np.add.at(csumsq_s, kept_out_c, cq_st[old_st_k])
 
-                    sc_nnz = win_st.row_nnz
-                    sc_tot = win_st.row_sum
+                    sr_nnz = win_st.row_nnz
+                    sr_tot = win_st.row_sum
                     if all_kept:
-                        rnnz_parts.append(np.ascontiguousarray(sc_nnz, dtype=np.uint32))
-                        ctot_parts.append(np.ascontiguousarray(sc_tot, dtype=np.uint64))
+                        rnnz_parts.append(np.ascontiguousarray(sr_nnz, dtype=np.uint32))
+                        rtot_parts.append(np.ascontiguousarray(sr_tot, dtype=np.uint64))
                     else:
-                        ub_rn = np.minimum(G_opt, sc_nnz.astype(np.uint64) * max_dup).astype(np.uint32)
-                        ub_ct = ub_rn.astype(np.uint64) + (sc_tot - sc_nnz.astype(np.uint64)) * max_dup
+                        ub_rn = np.minimum(G_opt, sr_nnz.astype(np.uint64) * max_dup).astype(np.uint32)
+                        ub_rt = ub_rn.astype(np.uint64) + (sr_tot - sr_nnz.astype(np.uint64)) * max_dup
                         rnnz_parts.append(ub_rn)
-                        ctot_parts.append(ub_ct)
+                        rtot_parts.append(ub_rt)
                     del win_st
             per_src_chunk_lens.append(c_lens)
 
@@ -1381,9 +1698,9 @@ def _stream_encode_to_sink(
                     raise ValueError(f"Source {s_idx} chunk must be 2D, got {csr_raw.ndim}D")
                 if G_opt is None:
                     G_opt = int(csr_raw.shape[1]) if cmap is None else int(np.max(cmap) + 1 if len(cmap) else 0)
-                    gnnz_s = np.zeros(G_opt, dtype=np.uint64)
-                    gsum_s = np.zeros(G_opt, dtype=np.uint64)
-                    gsumsq_s = np.zeros(G_opt, dtype=np.float64)
+                    cnnz_s = np.zeros(G_opt, dtype=np.uint64)
+                    csum_s = np.zeros(G_opt, dtype=np.uint64)
+                    csumsq_s = np.zeros(G_opt, dtype=np.float64)
                 csr_c = _reindex_csr_chunk(csr_raw, cmap, G_opt)
                 del csr_raw
                 nr_c, _, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
@@ -1391,13 +1708,13 @@ def _stream_encode_to_sink(
                 c_lens.append(nr_c)
                 seen_r += nr_c
                 if nr_c > 0:
-                    assert gnnz_s is not None and gsum_s is not None and gsumsq_s is not None
+                    assert cnnz_s is not None and csum_s is not None and csumsq_s is not None
                     rn_c = np.zeros(nr_c, dtype=np.uint32)
-                    ct_c = np.zeros(nr_c, dtype=np.uint64)
+                    rt_c = np.zeros(nr_c, dtype=np.uint64)
                     try:
                         mv = int(
                             M.scan_csr_chunk(
-                                nr_c, G_opt, ip, ip_i64, idx, idx_i64, dat, dkind, nt, rn_c, ct_c, gnnz_s, gsum_s, gsumsq_s
+                                nr_c, G_opt, ip, ip_i64, idx, idx_i64, dat, dkind, nt, rn_c, rt_c, cnnz_s, csum_s, csumsq_s
                             )
                         )
                     except ValueError as exc:
@@ -1409,89 +1726,117 @@ def _stream_encode_to_sink(
                     if mv > max_val:
                         max_val = mv
                     rnnz_parts.append(rn_c)
-                    ctot_parts.append(ct_c)
+                    rtot_parts.append(rt_c)
                 ip = idx = dat = None
             src_row_counts.append(seen_r)
             per_src_chunk_lens.append(c_lens)
 
     if G_opt is None:
         raise ValueError("Cannot infer n_cols from empty chunk iterable")
-    if gnnz_s is None:
-        gnnz_s = np.zeros(G_opt, dtype=np.uint64)
-        gsum_s = np.zeros(G_opt, dtype=np.uint64)
-        gsumsq_s = np.zeros(G_opt, dtype=np.float64)
-    assert gsum_s is not None and gsumsq_s is not None
+    if cnnz_s is None:
+        cnnz_s = np.zeros(G_opt, dtype=np.uint64)
+        csum_s = np.zeros(G_opt, dtype=np.uint64)
+        csumsq_s = np.zeros(G_opt, dtype=np.float64)
+    assert csum_s is not None and csumsq_s is not None
 
     G_out = int(G_opt)
     N_tot = sum(src_row_counts)
     raw_dt = np.result_type(*dtypes_seen) if dtypes_seen else np.dtype("float32")
     out_dt = np.dtype("float32") if raw_dt == np.dtype("float16") else np.dtype(raw_dt)
 
+    ro_validated = _validate_row_order(row_order, N_tot)
+    phys_order: np.ndarray | None = None
+    obs_order: np.ndarray | None = None
+    if shuffle:
+        rng = np.random.default_rng(seed)
+        phys_order = rng.permutation(N_tot).astype(np.int64, copy=False)
+        obs_order = phys_order
+    elif ro_validated is not None:
+        phys_order = ro_validated
+        obs_order = None
+
     rnnz_all = (
         np.zeros(0, dtype=np.uint32)
         if not rnnz_parts
         else (rnnz_parts[0] if len(rnnz_parts) == 1 else np.concatenate(rnnz_parts))
     )
-    ctot_all = (
+    rtot_all = (
         np.zeros(0, dtype=np.uint64)
-        if not ctot_parts
-        else (ctot_parts[0] if len(ctot_parts) == 1 else np.concatenate(ctot_parts))
+        if not rtot_parts
+        else (rtot_parts[0] if len(rtot_parts) == 1 else np.concatenate(rtot_parts))
     )
-    del rnnz_parts, ctot_parts
+    del rnnz_parts, rtot_parts
 
-    order: np.ndarray | None = None
-    if shuffle:
-        rng = np.random.default_rng(seed)
-        order = rng.permutation(N_tot).astype(np.int64, copy=False)
-
-    exact_nnz_sum = int(gnnz_s.sum(dtype=np.uint64))
+    exact_nnz_sum = int(cnnz_s.sum(dtype=np.uint64))
     raw_nnz_sum = int(rnnz_all.sum(dtype=np.uint64)) if exact_row_stats else exact_nnz_sum
     n_ne = int(np.count_nonzero(rnnz_all))
     max_row_nnz = int(rnnz_all.max(initial=0))
-    max_cell_exc = int((ctot_all - rnnz_all.astype(np.uint64)).max(initial=0))
+    max_row_exc = int((rtot_all - rnnz_all.astype(np.uint64)).max(initial=0))
     w_rnnz = (
         float(np.dot(rnnz_all.astype(np.float64), rnnz_all.astype(np.float64))) / float(raw_nnz_sum)
-        if (exact_row_stats and raw_nnz_sum > 0 and order is None)
+        if (exact_row_stats and raw_nnz_sum > 0 and phys_order is None)
         else None
     )
-    eff_tr = resolve_tile_rows(N_tot, G_out, exact_nnz_sum, tile_rows, nnz_weighted_row_nnz=w_rnnz)
-    n_ne_tr, max_tr_nnz, max_tr_exc = _tile_row_stats_from_row_arrays(rnnz_all, ctot_all, eff_tr, order)
-    del rnnz_all, ctot_all
+    eff_th = resolve_tile_height(N_tot, G_out, exact_nnz_sum, tile_height, nnz_weighted_row_nnz=w_rnnz)
+    n_ne_gr, max_gr_nnz, max_gr_exc = _grid_row_stats_from_row_arrays(rnnz_all, rtot_all, eff_th, phys_order)
+    del rnnz_all, rtot_all
 
     dst_lay = plan_layout(
-        gnnz_s.astype(np.int64),
-        gsum_s.astype(np.float64),
+        cnnz_s.astype(np.int64),
+        csum_s.astype(np.float64),
         N_tot,
-        band=band,
-        RG=RG,
-        col_sumsq=gsumsq_s,
-        dense_p=dense_p,
+        col_sumsq=csumsq_s,
         codec_preset=codec_preset,
+        tile_height=eff_th,
         n_nonempty_rows=n_ne,
-        n_nonempty_tile_rows=n_ne_tr,
+        n_nonempty_grid_rows=n_ne_gr,
         max_row_nnz=max_row_nnz,
-        max_tile_row_nnz=max_tr_nnz,
+        max_grid_row_nnz=max_gr_nnz,
         max_value=max_val,
-        max_cell_excess=max_cell_exc,
-        max_tile_row_excess=max_tr_exc,
-        pos_mode=0,
-        gene_nnz_exact=True,
-        has_row_order=False,
-        tile_rows=eff_tr,
+        max_row_excess=max_row_exc,
+        max_grid_row_excess=max_gr_exc,
+        col_nnz_exact=True,
+        has_row_order=(ro_validated is not None),
     )
-    del gsum_s, gsumsq_s
+    del csum_s, csumsq_s
 
-    Np = dst_lay.n_tile_rows
+    Np = dst_lay.grid_rows
     rlen_all = np.zeros(Np, dtype=np.uint32)
-    cnnz_all = np.zeros(Np, dtype=np.uint32)
-    ctot_st = np.zeros(Np, dtype=np.uint64)
+    rnnz_out = np.zeros(Np, dtype=np.uint32)
+    rtot_st = np.zeros(Np, dtype=np.uint64)
     fb = M.FrameBuilder(0, True)
+    dst_lt = dst_lay.c_tuple()
 
     if N_tot == 0 or G_out == 0 or exact_nnz_sum == 0:
-        hdr64 = fb.finish(dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_tot, 0)
-        gnnz_st = np.zeros(G_out, dtype=np.uint64)
+        hdr64 = fb.finish(dst_lt, dst_lay.src_of_stored, dst_lay.stored_of_src, N_tot, 0)
+        cnnz_st0 = np.zeros(G_out, dtype=np.uint64)
+        prov0 = build_provenance_bytes(
+            origin="stream_write",
+            planner="nb_dp_v1",
+            preset=codec_preset,
+            lay=dst_lay,
+            tile_height_req=tile_height,
+            enc_stats={
+                "n_bitmap64": 0,
+                "n_sef64": 0,
+                "n_absef64": 0,
+                "n_all_ones": 0,
+                "n_ovf_mode0": 0,
+                "n_ovf_mode1": 0,
+            },
+        )
         aux_b = M.build_aux(
-            dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_tot, 0, rlen_all, cnnz_all, ctot_st, gnnz_st, None
+            dst_lt,
+            dst_lay.src_of_stored,
+            dst_lay.stored_of_src,
+            N_tot,
+            0,
+            rlen_all,
+            rnnz_out,
+            rtot_st,
+            cnnz_st0,
+            ro_validated,
+            prov0,
         )
         eff_dt0 = final_pipe.dtype if final_pipe is not None else out_dt
         eff_p0 = final_pipe._materialize_quantization(max_value=0) if final_pipe is not None else None
@@ -1507,82 +1852,125 @@ def _stream_encode_to_sink(
             else None
         )
         sink.finalize(hdr64, aux_b, shape=(N_tot, G_out), out_dt=eff_dt0, pipe=eff_p0, multi=eff_m0)
-        return src_row_counts, G_out, eff_dt0, order
+        return src_row_counts, G_out, eff_dt0, obs_order
 
     # ------------------------------------------------------------------
-    # PASS 2A (Unshuffled): Direct Compressed Transcode + CSR Streaming
+    # PASS 2A (Sequential): Direct Compressed Transcode + CSR Streaming
     # ------------------------------------------------------------------
-    if not shuffle:
-        B = dst_lay.tile_rows
+    stream_stats_acc: dict[str, int] | None = {
+        "n_bitmap64": 0,
+        "n_sef64": 0,
+        "n_absef64": 0,
+        "n_all_ones": 0,
+        "n_ovf_mode0": 0,
+        "n_ovf_mode1": 0,
+    }
+    if phys_order is None:
+        B = dst_lay.tile_height
         step_b = max(B, (step // B) * B) if B > 1 else step
         cur_phys = 0
         carry_csr: sp.csr_array | None = None
 
-        def _emit_payload(pay_obj: Any, nr_s: int, nr_tr: int, cnnz_sub: np.ndarray, ctot_sub: np.ndarray, rlen_sub: np.ndarray) -> None:
+        def _emit_payload(
+            pay_obj: Any,
+            nr_s: int,
+            nr_gr: int,
+            rnnz_sub: np.ndarray,
+            rtot_sub: np.ndarray,
+            rlen_sub: np.ndarray,
+        ) -> None:
             nonlocal cur_phys
             pay_mv = memoryview(pay_obj).cast("B")
             pay_len = len(pay_mv)
-            sub_nnz = int(cnnz_sub.sum(dtype=np.uint64))
+            sub_nnz = int(rnnz_sub.sum(dtype=np.uint64))
             est_tot = (
                 int(pay_len * (exact_nnz_sum / sub_nnz) * 1.06) + 4096
                 if (exact_nnz_sum > 0 and sub_nnz > 0)
-                else int(pay_len * (max(Np, 1) / max(nr_tr, 1)) * 1.06) + 4096
+                else int(pay_len * (max(Np, 1) / max(nr_gr, 1)) * 1.06) + 4096
             )
             if validate and pay_len > 0 and sub_nnz > 0:
                 val_lay = Layout(
                     n_rows=nr_s,
-                    G=G_out,
-                    tile_col_cuts=dst_lay.tile_col_cuts,
+                    n_cols=G_out,
+                    col_cuts=dst_lay.col_cuts,
                     src_of_stored=dst_lay.src_of_stored,
                     stored_of_src=dst_lay.stored_of_src,
-                    RG=dst_lay.RG,
-                    band=dst_lay.band,
-                    max_value=max(dst_lay.max_value, int(ctot_sub.max(initial=0))),
-                    ndense=dst_lay.ndense,
+                    max_value=min(0xFFFFFFFF, max(dst_lay.max_value, int(rtot_sub.max(initial=0)))),
                     wm=dst_lay.wm,
                     wl=dst_lay.wl,
-                    pos_mode=dst_lay.pos_mode,
-                    gene_nnz_exact=False,
+                    col_nnz_exact=False,
                     has_row_order=False,
-                    tile_rows=B,
+                    tile_height=B,
                 )
-                v_gnnz = np.minimum(gnnz_s[dst_lay.src_of_stored], np.uint64(nr_s))
-                v_fd = M.frame_data_chunks(val_lay, val_lay.src_of_stored, val_lay.stored_of_src, nr_s, sub_nnz, (pay_mv,))
+                val_lt = val_lay.c_tuple()
+                v_cnnz = np.minimum(cnnz_s[dst_lay.src_of_stored], np.uint64(nr_s))
+                v_fd = M.frame_data_chunks(val_lt, val_lay.src_of_stored, val_lay.stored_of_src, nr_s, sub_nnz, (pay_mv,))
                 v_ax = M.build_aux(
-                    val_lay, val_lay.src_of_stored, val_lay.stored_of_src, nr_s, sub_nnz, rlen_sub, cnnz_sub, ctot_sub, v_gnnz, None
+                    val_lt,
+                    val_lay.src_of_stored,
+                    val_lay.stored_of_src,
+                    nr_s,
+                    sub_nnz,
+                    rlen_sub,
+                    rnnz_sub,
+                    rtot_sub,
+                    v_cnnz,
+                    None,
                 )
-                Store(v_fd, v_ax, verify_checksum=True, validate_records=True)
+                Store(v_fd, v_ax, verify_checksum=True, validate=True)
             fb.append(pay_mv)
             sink.write(pay_mv, max(pay_len, est_tot))
-            cur_phys += nr_tr
+            cur_phys += nr_gr
 
         def _encode_csr_sub(sub_csr: sp.spmatrix | sp.sparray) -> None:
             nr_s, _, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s = _prep_csr_buffers(sub_csr)
             del sub_csr
-            nr_tr = ((nr_s - 1) >> dst_lay.tile_row_shift) + 1
-            rlen_sub = rlen_all[cur_phys : cur_phys + nr_tr]
-            cnnz_sub = cnnz_all[cur_phys : cur_phys + nr_tr]
-            ctot_sub = ctot_st[cur_phys : cur_phys + nr_tr]
-            pay = M.encode_csr_payload(
-                dst_lay,
-                dst_lay.src_of_stored,
-                dst_lay.stored_of_src,
-                nr_s,
-                ip_s,
-                ip64_s,
-                idx_s,
-                idx64_s,
-                dat_s,
-                dk_s,
-                None,
-                nt,
-                rlen_sub,
-                cnnz_sub,
-                ctot_sub,
-                False,
-            )
+            nr_gr = ((nr_s - 1) >> dst_lay.tile_height_shift) + 1
+            rlen_sub = rlen_all[cur_phys : cur_phys + nr_gr]
+            rnnz_sub = rnnz_out[cur_phys : cur_phys + nr_gr]
+            rtot_sub = rtot_st[cur_phys : cur_phys + nr_gr]
+            if stream_stats_acc is not None:
+                pay, st_p = M.encode_csr_payload(
+                    dst_lt,
+                    dst_lay.src_of_stored,
+                    dst_lay.stored_of_src,
+                    nr_s,
+                    ip_s,
+                    ip64_s,
+                    idx_s,
+                    idx64_s,
+                    dat_s,
+                    dk_s,
+                    None,
+                    nt,
+                    rlen_sub,
+                    rnnz_sub,
+                    rtot_sub,
+                    True,
+                )
+                for k_st in stream_stats_acc:
+                    stream_stats_acc[k_st] += int(st_p[k_st])
+            else:
+                pay = M.encode_csr_payload(
+                    dst_lt,
+                    dst_lay.src_of_stored,
+                    dst_lay.stored_of_src,
+                    nr_s,
+                    ip_s,
+                    ip64_s,
+                    idx_s,
+                    idx64_s,
+                    dat_s,
+                    dk_s,
+                    None,
+                    nt,
+                    rlen_sub,
+                    rnnz_sub,
+                    rtot_sub,
+                    False,
+                )
             del ip_s, idx_s, dat_s
-            _emit_payload(pay, nr_s, nr_tr, cnnz_sub, ctot_sub, rlen_sub)
+            _emit_payload(pay, nr_s, nr_gr, rnnz_sub, rtot_sub, rlen_sub)
 
         def _push_csr_with_carry(csr_c: sp.csr_array) -> None:
             nonlocal carry_csr
@@ -1601,8 +1989,12 @@ def _stream_encode_to_sink(
                 tail = comb[full_n:]
                 carry_csr = sp.csr_array((tail.data.copy(), tail.indices.copy(), tail.indptr.copy()), shape=tail.shape)
 
-        def _sscm_rows_to_aligned_csr(st_obj: Store, r_sel: np.ndarray | None, col_idx: np.ndarray | None, cmap: np.ndarray | None) -> sp.csr_array:
-            m_tmp = SSCMMatrix._from_parts(st_obj, TransformPipeline(dtype=np.dtype("uint32")), row_idx=r_sel, col_idx=col_idx)
+        def _sscm_rows_to_aligned_csr(
+            st_obj: Store, r_sel: np.ndarray | None, col_idx: np.ndarray | None, cmap: np.ndarray | None
+        ) -> sp.csr_array:
+            m_tmp = SSCMMatrix._from_parts(
+                st_obj, TransformPipeline(dtype=np.dtype("uint32")), row_idx=r_sel, col_idx=col_idx
+            )
             return _reindex_csr_chunk(m_tmp.tocsr(), cmap, G_out)
 
         for s_idx, (src, cmap, exp_chunks) in enumerate(zip(sources, col_maps, per_src_chunk_lens, strict=True)):
@@ -1611,7 +2003,6 @@ def _stream_encode_to_sink(
                 if nr_src == 0:
                     continue
                 pos_r = 0
-                # If B > 1 and carry_csr has < B seam rows from previous source, top up to B first!
                 if carry_csr is not None and int(carry_csr.shape[0]) > 0:
                     need_head = min(B - int(carry_csr.shape[0]), nr_src)
                     if src.mode == "sscm_ram":
@@ -1627,7 +2018,7 @@ def _stream_encode_to_sink(
                     if pos_r >= nr_src:
                         continue
 
-                # Transcode aligned Super-Row windows directly in the compressed SSCM domain!
+                # Transcode aligned grid-row windows directly in the compressed SSCM domain!
                 rem_total = nr_src - pos_r
                 is_last_nonempty_src = all(c == 0 for c in src_row_counts[s_idx + 1 :])
                 transcode_end = nr_src if (B == 1 or is_last_nonempty_src) else (pos_r + (rem_total // B) * B)
@@ -1645,12 +2036,12 @@ def _stream_encode_to_sink(
                     while pos_r < transcode_end:
                         w1 = min(pos_r + step_b, transcode_end)
                         wn = w1 - pos_r
-                        nr_tr = ((wn - 1) >> dst_lay.tile_row_shift) + 1
-                        rlen_sub = rlen_all[cur_phys : cur_phys + nr_tr]
-                        cnnz_sub = cnnz_all[cur_phys : cur_phys + nr_tr]
-                        ctot_sub = ctot_st[cur_phys : cur_phys + nr_tr]
+                        nr_gr = ((wn - 1) >> dst_lay.tile_height_shift) + 1
+                        rlen_sub = rlen_all[cur_phys : cur_phys + nr_gr]
+                        rnnz_sub = rnnz_out[cur_phys : cur_phys + nr_gr]
+                        rtot_sub = rtot_st[cur_phys : cur_phys + nr_gr]
                         if want_m == 0 or st0.nnz == 0:
-                            cur_phys += nr_tr
+                            cur_phys += nr_gr
                         else:
                             if src.row_idx is None and sor0 is None and pos_r == 0 and w1 == st0.n_rows:
                                 st_rows_w = None
@@ -1663,9 +2054,10 @@ def _stream_encode_to_sink(
                                 st_rows_w = np.ascontiguousarray(
                                     sor0[log_r] if sor0 is not None else log_r, dtype=np.int64
                                 )
+                            stream_stats_acc = None
                             fr = M.transcode_rows(
                                 st0.core,
-                                dst_lay,
+                                dst_lt,
                                 dst_lay.src_of_stored,
                                 dst_lay.stored_of_src,
                                 st_rows_w,
@@ -1676,10 +2068,10 @@ def _stream_encode_to_sink(
                                 want_m,
                                 nt,
                                 rlen_sub,
-                                cnnz_sub,
-                                ctot_sub,
+                                rnnz_sub,
+                                rtot_sub,
                             )
-                            _emit_payload(memoryview(fr)[HEADER_BYTES:], wn, nr_tr, cnnz_sub, ctot_sub, rlen_sub)
+                            _emit_payload(memoryview(fr)[HEADER_BYTES:], wn, nr_gr, rnnz_sub, rtot_sub, rlen_sub)
                             del fr
                         pos_r = w1
 
@@ -1692,23 +2084,24 @@ def _stream_encode_to_sink(
                     while pos_r < transcode_end:
                         w1 = min(pos_r + step_b, transcode_end)
                         wn = w1 - pos_r
-                        nr_tr = ((wn - 1) >> dst_lay.tile_row_shift) + 1
-                        rlen_sub = rlen_all[cur_phys : cur_phys + nr_tr]
-                        cnnz_sub = cnnz_all[cur_phys : cur_phys + nr_tr]
-                        ctot_sub = ctot_st[cur_phys : cur_phys + nr_tr]
+                        nr_gr = ((wn - 1) >> dst_lay.tile_height_shift) + 1
+                        rlen_sub = rlen_all[cur_phys : cur_phys + nr_gr]
+                        rnnz_sub = rnnz_out[cur_phys : cur_phys + nr_gr]
+                        rtot_sub = rtot_st[cur_phys : cur_phys + nr_gr]
                         win_st = _read_sscm_disk_window_store(bm, pos_r, w1)
                         old_st_k, kept_out_c, _, want_m, max_dup, _ = _prep_sscm_col_projection(
                             win_st, src.col_idx, cmap, G_out
                         )
                         if want_m == 0 or win_st.nnz == 0:
-                            cur_phys += nr_tr
+                            cur_phys += nr_gr
                         else:
                             new_st_of_old, dup_ptr, dup_new_st = _build_transcode_tables(
                                 win_st.n_cols, old_st_k, kept_out_c, dst_lay.stored_of_src, max_dup
                             )
+                            stream_stats_acc = None
                             fr = M.transcode_rows(
                                 win_st.core,
-                                dst_lay,
+                                dst_lt,
                                 dst_lay.src_of_stored,
                                 dst_lay.stored_of_src,
                                 None,
@@ -1719,10 +2112,10 @@ def _stream_encode_to_sink(
                                 want_m,
                                 nt,
                                 rlen_sub,
-                                cnnz_sub,
-                                ctot_sub,
+                                rnnz_sub,
+                                rtot_sub,
                             )
-                            _emit_payload(memoryview(fr)[HEADER_BYTES:], wn, nr_tr, cnnz_sub, ctot_sub, rlen_sub)
+                            _emit_payload(memoryview(fr)[HEADER_BYTES:], wn, nr_gr, rnnz_sub, rtot_sub, rlen_sub)
                             del fr
                         del win_st
                         pos_r = w1
@@ -1758,35 +2151,29 @@ def _stream_encode_to_sink(
             carry_csr = None
 
     # ------------------------------------------------------------------
-    # PASS 2B (`shuffle=True`): Exact Uniform PCG64 Bucket Shuffle
+    # PASS 2B (`shuffle=True` or `row_order is not None`): Bucket Gather
     # ------------------------------------------------------------------
     else:
-        assert order is not None
+        stream_stats_acc = None
         dst_of_src = np.empty(N_tot, dtype=np.int64)
-        dst_of_src[order] = np.arange(N_tot, dtype=np.int64)
+        dst_of_src[phys_order] = np.arange(N_tot, dtype=np.int64)
 
-        B = dst_lay.tile_rows
+        B = dst_lay.tile_height
         row_lay = Layout(
             n_rows=N_tot,
-            G=G_out,
-            tile_col_cuts=dst_lay.tile_col_cuts,
+            n_cols=G_out,
+            col_cuts=dst_lay.col_cuts,
             src_of_stored=dst_lay.src_of_stored,
             stored_of_src=dst_lay.stored_of_src,
-            RG=dst_lay.RG,
-            band=dst_lay.band,
             max_value=dst_lay.max_value,
-            ndense=dst_lay.ndense,
             wm=dst_lay.wm,
             wl=dst_lay.wl,
-            pos_mode=dst_lay.pos_mode,
-            gene_nnz_exact=False,
+            col_nnz_exact=False,
             has_row_order=False,
-            tile_rows=1,
+            tile_height=1,
         )
+        row_lt = row_lay.c_tuple()
 
-        # Choose `bucket_rows` aligned to `B = dst_lay.tile_rows`:
-        # - `N_tot <= step`: single in-RAM bucket (`n_buckets == 1`, zero temp files!)
-        # - `N_tot > step`: external compressed buckets (`<= 64 MiB` each, `n_buckets >= 2`)
         if N_tot <= step:
             bucket_rows = max(B, ((N_tot + B - 1) // B) * B)
         else:
@@ -1800,7 +2187,7 @@ def _stream_encode_to_sink(
         n_buckets = (N_tot + bucket_rows - 1) // bucket_rows
         in_ram_single_bucket = n_buckets <= 1
 
-        meta_dt = np.dtype([("slot", "<i8"), ("rlen", "<u4"), ("cnnz", "<u4"), ("ctot", "<u8")])
+        meta_dt = np.dtype([("slot", "<i8"), ("rlen", "<u4"), ("rnnz", "<u4"), ("rtot", "<u8")])
         shuf_dir: Path | None = None
         ram_pay_parts: list[bytes] = []
         ram_meta_parts: list[np.ndarray] = []
@@ -1812,7 +2199,9 @@ def _stream_encode_to_sink(
         try:
             src_cursor = 0
 
-            def _scatter_encoded_chunk(pay_mv: memoryview, rlen_c: np.ndarray, cnnz_c: np.ndarray, ctot_c: np.ndarray) -> None:
+            def _scatter_encoded_chunk(
+                pay_mv: memoryview, rlen_c: np.ndarray, rnnz_c: np.ndarray, rtot_c: np.ndarray
+            ) -> None:
                 nonlocal src_cursor
                 nr_c = len(rlen_c)
                 if nr_c == 0:
@@ -1826,8 +2215,8 @@ def _stream_encode_to_sink(
                     meta_c = np.empty(nr_c, dtype=meta_dt)
                     meta_c["slot"] = dst_idx
                     meta_c["rlen"] = rlen_c
-                    meta_c["cnnz"] = cnnz_c
-                    meta_c["ctot"] = ctot_c
+                    meta_c["rnnz"] = rnnz_c
+                    meta_c["rtot"] = rtot_c
                     ram_meta_parts.append(meta_c)
                     return
 
@@ -1846,27 +2235,23 @@ def _stream_encode_to_sink(
                 dst_off_c[0] = 0
                 np.cumsum(rlen_sorted, dtype=np.uint64, out=dst_off_c[1:])
 
-                chunk_nnz = int(cnnz_c.sum(dtype=np.uint64))
+                chunk_nnz = int(rnnz_c.sum(dtype=np.uint64))
                 if chunk_nnz > 0 and int(dst_off_c[-1]) > 0:
                     c_lay = Layout(
                         n_rows=nr_c,
-                        G=G_out,
-                        tile_col_cuts=row_lay.tile_col_cuts,
+                        n_cols=G_out,
+                        col_cuts=row_lay.col_cuts,
                         src_of_stored=row_lay.src_of_stored,
                         stored_of_src=row_lay.stored_of_src,
-                        RG=row_lay.RG,
-                        band=row_lay.band,
                         max_value=row_lay.max_value,
-                        ndense=row_lay.ndense,
                         wm=row_lay.wm,
                         wl=row_lay.wl,
-                        pos_mode=row_lay.pos_mode,
-                        gene_nnz_exact=False,
+                        col_nnz_exact=False,
                         has_row_order=False,
-                        tile_rows=1,
+                        tile_height=1,
                     )
                     gathered_fr = M.shuffle_frame_rows(
-                        c_lay,
+                        c_lay.c_tuple(),
                         c_lay.src_of_stored,
                         c_lay.stored_of_src,
                         chunk_nnz,
@@ -1884,8 +2269,8 @@ def _stream_encode_to_sink(
                 meta_sorted = np.empty(nr_c, dtype=meta_dt)
                 meta_sorted["slot"] = slots[s_ord]
                 meta_sorted["rlen"] = rlen_sorted
-                meta_sorted["cnnz"] = cnnz_c[s_ord]
-                meta_sorted["ctot"] = ctot_c[s_ord]
+                meta_sorted["rnnz"] = rnnz_c[s_ord]
+                meta_sorted["rtot"] = rtot_c[s_ord]
 
                 u_b, b_starts, b_counts = np.unique(b_sorted, return_index=True, return_counts=True)
                 for bi, st_i, cnt_i in zip(u_b, b_starts, b_counts, strict=True):
@@ -1901,7 +2286,6 @@ def _stream_encode_to_sink(
                         _write_exact_to_handle(f_meta, memoryview(meta_sorted[lo_i:hi_i]).cast("B"))
                 del gathered_fr
 
-            # Stream all sources into `row_lay` (`tile_rows=1`) and scatter into buckets
             for s_idx, (src, cmap, exp_chunks) in enumerate(zip(sources, col_maps, per_src_chunk_lens, strict=True)):
                 if src.mode in ("sscm_ram", "sscm_disk"):
                     nr_src = src_row_counts[s_idx]
@@ -1921,10 +2305,10 @@ def _stream_encode_to_sink(
                             w1 = min(w0 + step, nr_src)
                             wn = w1 - w0
                             rlen_c = np.zeros(wn, dtype=np.uint32)
-                            cnnz_c = np.zeros(wn, dtype=np.uint32)
-                            ctot_c = np.zeros(wn, dtype=np.uint64)
+                            rnnz_c = np.zeros(wn, dtype=np.uint32)
+                            rtot_c = np.zeros(wn, dtype=np.uint64)
                             if want_m == 0 or st0.nnz == 0:
-                                _scatter_encoded_chunk(memoryview(b""), rlen_c, cnnz_c, ctot_c)
+                                _scatter_encoded_chunk(memoryview(b""), rlen_c, rnnz_c, rtot_c)
                             else:
                                 log_r = (
                                     np.arange(w0, w1, dtype=np.int64)
@@ -1938,7 +2322,7 @@ def _stream_encode_to_sink(
                                 )
                                 fr = M.transcode_rows(
                                     st0.core,
-                                    row_lay,
+                                    row_lt,
                                     row_lay.src_of_stored,
                                     row_lay.stored_of_src,
                                     st_rows_w,
@@ -1949,10 +2333,10 @@ def _stream_encode_to_sink(
                                     want_m,
                                     nt,
                                     rlen_c,
-                                    cnnz_c,
-                                    ctot_c,
+                                    rnnz_c,
+                                    rtot_c,
                                 )
-                                _scatter_encoded_chunk(memoryview(fr)[HEADER_BYTES:], rlen_c, cnnz_c, ctot_c)
+                                _scatter_encoded_chunk(memoryview(fr)[HEADER_BYTES:], rlen_c, rnnz_c, rtot_c)
                                 del fr
                     else:
                         bm = src.backed_mat
@@ -1961,21 +2345,21 @@ def _stream_encode_to_sink(
                             w1 = min(w0 + step, nr_src)
                             wn = w1 - w0
                             rlen_c = np.zeros(wn, dtype=np.uint32)
-                            cnnz_c = np.zeros(wn, dtype=np.uint32)
-                            ctot_c = np.zeros(wn, dtype=np.uint64)
+                            rnnz_c = np.zeros(wn, dtype=np.uint32)
+                            rtot_c = np.zeros(wn, dtype=np.uint64)
                             win_st = _read_sscm_disk_window_store(bm, w0, w1)
                             old_st_k, kept_out_c, _, want_m, max_dup, _ = _prep_sscm_col_projection(
                                 win_st, src.col_idx, cmap, G_out
                             )
                             if want_m == 0 or win_st.nnz == 0:
-                                _scatter_encoded_chunk(memoryview(b""), rlen_c, cnnz_c, ctot_c)
+                                _scatter_encoded_chunk(memoryview(b""), rlen_c, rnnz_c, rtot_c)
                             else:
                                 new_st_of_old, dup_ptr, dup_new_st = _build_transcode_tables(
                                     win_st.n_cols, old_st_k, kept_out_c, row_lay.stored_of_src, max_dup
                                 )
                                 fr = M.transcode_rows(
                                     win_st.core,
-                                    row_lay,
+                                    row_lt,
                                     row_lay.src_of_stored,
                                     row_lay.stored_of_src,
                                     None,
@@ -1986,10 +2370,10 @@ def _stream_encode_to_sink(
                                     want_m,
                                     nt,
                                     rlen_c,
-                                    cnnz_c,
-                                    ctot_c,
+                                    rnnz_c,
+                                    rtot_c,
                                 )
-                                _scatter_encoded_chunk(memoryview(fr)[HEADER_BYTES:], rlen_c, cnnz_c, ctot_c)
+                                _scatter_encoded_chunk(memoryview(fr)[HEADER_BYTES:], rlen_c, rnnz_c, rtot_c)
                                 del fr
                             del win_st
                 else:
@@ -1997,20 +2381,20 @@ def _stream_encode_to_sink(
                     seen_c = 0
                     for raw_c in src.csr_iter_fn(step):
                         if seen_c >= len(exp_chunks):
-                            raise ValueError("Non-deterministic chunks iterable during shuffle Pass 2")
+                            raise ValueError("Non-deterministic chunks iterable during bucket Pass 2")
                         csr_c = _reindex_csr_chunk(raw_c, cmap, G_out)
                         raw_c = None
                         nr_c, _, ip_s, ip64_s, idx_s, idx64_s, dat_s, dk_s = _prep_csr_buffers(csr_c)
                         del csr_c
                         if nr_c != exp_chunks[seen_c]:
-                            raise ValueError("Non-deterministic chunk row count during shuffle Pass 2")
+                            raise ValueError("Non-deterministic chunk row count during bucket Pass 2")
                         seen_c += 1
                         if nr_c > 0:
                             rlen_c = np.zeros(nr_c, dtype=np.uint32)
-                            cnnz_c = np.zeros(nr_c, dtype=np.uint32)
-                            ctot_c = np.zeros(nr_c, dtype=np.uint64)
+                            rnnz_c = np.zeros(nr_c, dtype=np.uint32)
+                            rtot_c = np.zeros(nr_c, dtype=np.uint64)
                             pay = M.encode_csr_payload(
-                                row_lay,
+                                row_lt,
                                 row_lay.src_of_stored,
                                 row_lay.stored_of_src,
                                 nr_c,
@@ -2023,23 +2407,22 @@ def _stream_encode_to_sink(
                                 None,
                                 nt,
                                 rlen_c,
-                                cnnz_c,
-                                ctot_c,
+                                rnnz_c,
+                                rtot_c,
                                 False,
                             )
-                            _scatter_encoded_chunk(memoryview(pay), rlen_c, cnnz_c, ctot_c)
+                            _scatter_encoded_chunk(memoryview(pay), rlen_c, rnnz_c, rtot_c)
                             del pay
                         del ip_s, idx_s, dat_s
 
-            # Gather each bucket in exact intra-bucket destination order `[0 .. M_b - 1]` and emit to `sink`
             cur_phys = 0
             id_new_st = np.arange(G_out, dtype=np.int32)
-            want_all = (1 << dst_lay.n_tile_cols) - 1 if dst_lay.n_tile_cols < 64 else ((1 << 64) - 1)
+            want_all = (1 << dst_lay.grid_cols) - 1 if dst_lay.grid_cols < 64 else ((1 << 64) - 1)
 
             for b_idx in range(n_buckets):
                 b_lo_row = b_idx * bucket_rows
                 M_b = min(bucket_rows, N_tot - b_lo_row)
-                nr_tr_b = ((M_b - 1) >> dst_lay.tile_row_shift) + 1
+                nr_gr_b = ((M_b - 1) >> dst_lay.tile_height_shift) + 1
 
                 if in_ram_single_bucket:
                     b_meta = ram_meta_parts[0] if len(ram_meta_parts) == 1 else np.concatenate(ram_meta_parts)
@@ -2063,13 +2446,13 @@ def _stream_encode_to_sink(
 
                 rlen_in = b_meta["rlen"]
                 ord_rlen = np.ascontiguousarray(rlen_in[inv_slot], dtype=np.uint32)
-                ord_cnnz = np.ascontiguousarray(b_meta["cnnz"][inv_slot], dtype=np.uint32)
-                ord_ctot = np.ascontiguousarray(b_meta["ctot"][inv_slot], dtype=np.uint64)
-                b_nnz = int(ord_cnnz.sum(dtype=np.uint64))
+                ord_rnnz = np.ascontiguousarray(b_meta["rnnz"][inv_slot], dtype=np.uint32)
+                ord_rtot = np.ascontiguousarray(b_meta["rtot"][inv_slot], dtype=np.uint64)
+                b_nnz = int(ord_rnnz.sum(dtype=np.uint64))
 
                 if b_nnz == 0 or len(b_raw) == 0:
                     del b_raw, b_meta
-                    cur_phys += nr_tr_b
+                    cur_phys += nr_gr_b
                     continue
 
                 src_off_b = np.empty(M_b + 1, dtype=np.uint64)
@@ -2082,23 +2465,20 @@ def _stream_encode_to_sink(
 
                 b_lay = Layout(
                     n_rows=M_b,
-                    G=G_out,
-                    tile_col_cuts=row_lay.tile_col_cuts,
+                    n_cols=G_out,
+                    col_cuts=row_lay.col_cuts,
                     src_of_stored=row_lay.src_of_stored,
                     stored_of_src=row_lay.stored_of_src,
-                    RG=row_lay.RG,
-                    band=row_lay.band,
                     max_value=row_lay.max_value,
-                    ndense=row_lay.ndense,
                     wm=row_lay.wm,
                     wl=row_lay.wl,
-                    pos_mode=row_lay.pos_mode,
-                    gene_nnz_exact=False,
+                    col_nnz_exact=False,
                     has_row_order=False,
-                    tile_rows=1,
+                    tile_height=1,
                 )
+                b_lt = b_lay.c_tuple()
                 framed_b = M.shuffle_frame_rows(
-                    b_lay,
+                    b_lt,
                     b_lay.src_of_stored,
                     b_lay.stored_of_src,
                     b_nnz,
@@ -2110,29 +2490,29 @@ def _stream_encode_to_sink(
                 )
                 del b_raw, b_meta
 
-                rlen_sub = rlen_all[cur_phys : cur_phys + nr_tr_b]
-                cnnz_sub = cnnz_all[cur_phys : cur_phys + nr_tr_b]
-                ctot_sub = ctot_st[cur_phys : cur_phys + nr_tr_b]
+                rlen_sub = rlen_all[cur_phys : cur_phys + nr_gr_b]
+                rnnz_sub = rnnz_out[cur_phys : cur_phys + nr_gr_b]
+                rtot_sub = rtot_st[cur_phys : cur_phys + nr_gr_b]
 
                 if B == 1:
                     rlen_sub[:] = ord_rlen
-                    cnnz_sub[:] = ord_cnnz
-                    ctot_sub[:] = ord_ctot
+                    rnnz_sub[:] = ord_rnnz
+                    rtot_sub[:] = ord_rtot
                     pay_b = memoryview(framed_b)[HEADER_BYTES:]
                     est_tot = int(len(pay_b) * (N_tot / max(M_b, 1)) * 1.06) + 4096
                     fb.append(pay_b)
                     sink.write(pay_b, max(len(pay_b), est_tot))
                     del framed_b
                 else:
-                    b_gnnz = np.minimum(gnnz_s[row_lay.src_of_stored], np.uint64(M_b))
+                    b_cnnz = np.minimum(cnnz_s[row_lay.src_of_stored], np.uint64(M_b))
                     aux_b_tmp = M.build_aux(
-                        b_lay, b_lay.src_of_stored, b_lay.stored_of_src, M_b, b_nnz, ord_rlen, ord_cnnz, ord_ctot, b_gnnz, None
+                        b_lt, b_lay.src_of_stored, b_lay.stored_of_src, M_b, b_nnz, ord_rlen, ord_rnnz, ord_rtot, b_cnnz, None
                     )
                     st_b_tmp = Store(framed_b, aux_b_tmp, verify_checksum=False)
                     del framed_b, aux_b_tmp
                     fr_tr = M.transcode_rows(
                         st_b_tmp.core,
-                        dst_lay,
+                        dst_lt,
                         dst_lay.src_of_stored,
                         dst_lay.stored_of_src,
                         None,
@@ -2143,8 +2523,8 @@ def _stream_encode_to_sink(
                         want_all,
                         nt,
                         rlen_sub,
-                        cnnz_sub,
-                        ctot_sub,
+                        rnnz_sub,
+                        rtot_sub,
                     )
                     del st_b_tmp
                     pay_tr = memoryview(fr_tr)[HEADER_BYTES:]
@@ -2153,24 +2533,41 @@ def _stream_encode_to_sink(
                     sink.write(pay_tr, max(len(pay_tr), est_tot))
                     del fr_tr
 
-                cur_phys += nr_tr_b
+                cur_phys += nr_gr_b
         finally:
             if shuf_dir is not None and shuf_dir.exists():
                 shutil.rmtree(shuf_dir, ignore_errors=True)
 
-    total_nnz = int(cnnz_all.sum(dtype=np.uint64))
+    total_nnz = int(rnnz_out.sum(dtype=np.uint64))
     if total_nnz != exact_nnz_sum:
-        dst_lay.gene_nnz_exact = False
-        dst_lay.max_value = max(dst_lay.max_value, int(ctot_st.max(initial=0)))
+        dst_lay.col_nnz_exact = False
+        dst_lay.max_value = min(0xFFFFFFFF, max(dst_lay.max_value, int(rtot_st.max(initial=0))))
+        dst_lt = dst_lay.c_tuple()
 
-    hdr64 = fb.finish(dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_tot, total_nnz)
-    del fb
-    gnnz_st = np.minimum(gnnz_s[dst_lay.src_of_stored], N_tot).astype(np.uint64) if G_out > 0 else np.zeros(0, dtype=np.uint64)
-    aux_out = M.build_aux(
-        dst_lay, dst_lay.src_of_stored, dst_lay.stored_of_src, N_tot, total_nnz, rlen_all, cnnz_all, ctot_st, gnnz_st, None
+    hdr64 = fb.finish(dst_lt, dst_lay.src_of_stored, dst_lay.stored_of_src, N_tot, total_nnz)
+    fb = None
+    cnnz_st = np.minimum(cnnz_s[dst_lay.src_of_stored], N_tot).astype(np.uint64) if G_out > 0 else np.zeros(0, dtype=np.uint64)
+    prov_out = build_provenance_bytes(
+        origin="stream_write",
+        planner="nb_dp_v1",
+        preset=codec_preset,
+        lay=dst_lay,
+        tile_height_req=tile_height,
+        enc_stats=stream_stats_acc,
     )
-    if validate and total_nnz > 0 and isinstance(sink, _SscmDirStreamSink):
-        pass
+    aux_out = M.build_aux(
+        dst_lt,
+        dst_lay.src_of_stored,
+        dst_lay.stored_of_src,
+        N_tot,
+        total_nnz,
+        rlen_all,
+        rnnz_out,
+        rtot_st,
+        cnnz_st,
+        ro_validated,
+        prov_out,
+    )
     mv_final = int(dst_lay.max_value)
     eff_dt = final_pipe.dtype if final_pipe is not None else out_dt
     eff_p = final_pipe._materialize_quantization(max_value=mv_final) if final_pipe is not None else None
@@ -2186,7 +2583,7 @@ def _stream_encode_to_sink(
         else None
     )
     sink.finalize(hdr64, aux_out, shape=(N_tot, G_out), out_dt=eff_dt, pipe=eff_p, multi=eff_m)
-    return src_row_counts, G_out, eff_dt, order
+    return src_row_counts, G_out, eff_dt, obs_order
 
 
 # ---------------------------------------------------------------------------
@@ -2229,9 +2626,19 @@ def _resolve_dst_kind(dst: Path) -> Literal["h5ad", "zarr", "sscm"]:
     raise ValueError(f"Unsupported destination suffix {dst.suffix!r}; expected '.h5ad', '.zarr', or '.sscm'")
 
 
-def _write_sscm_matrix_to_sscm_dir(mat: SSCMMatrix, target_dir: Path) -> None:
-    if mat.is_view or mat._store.has_row_order:
-        mat = mat.copy()
+def _write_sscm_matrix_to_sscm_dir(
+    mat: SSCMMatrix,
+    target_dir: Path,
+    *,
+    codec_preset: CodecPreset | None = None,
+    tile_height: int | None = None,
+) -> None:
+    if (
+        mat.is_view
+        or codec_preset is not None
+        or (tile_height is not None and mat._store.tile_height != int(tile_height))
+    ):
+        mat = mat.copy(codec_preset=codec_preset, tile_height=tile_height)
     st = mat._store
     sink = _SscmDirStreamSink(target_dir)
     try:
@@ -2250,65 +2657,76 @@ def _write_sscm_matrix_to_sscm_dir(mat: SSCMMatrix, target_dir: Path) -> None:
         raise
 
 
-def _can_preserve_single_piped_source(src: _NormalizedSource) -> bool:
-    """True when single source has non-raw SSCM pipeline, transpose, or shared-Store AnnData layers."""
+def _can_preserve_single_piped_source(src: _NormalizedSource, *, force_eager: bool = False) -> bool:
+    """True when single source should take the pipeline- / shared-Store-preserving in-memory write path."""
+    if force_eager:
+        return True
     if src.in_mem_adata is not None:
-        a = src.in_mem_adata
-        if isinstance(a.X, SSCMMatrix) or any(isinstance(v, SSCMMatrix) for v in a.layers.values()) or len(a.layers) > 0:
-            return True
+        return True
     if src.in_mem_sscm is not None and not _is_pure_raw_sscm_matrix(src.in_mem_sscm):
         return True
     if src.backed_mat is not None and src.backed_mat._spec.encoding == ENCODING_TYPE and src.mode != "sscm_disk":
         return True
-    if src.backed_adata is not None and len(src.backed_adata._meta.layer_specs) > 0:
-        # Preserve layers when subsetting or converting a single AnnData container with layers
-        return True
+    if src.backed_adata is not None:
+        ba = src.backed_adata
+        if ba._meta.x_spec is not None and ba._meta.x_spec.encoding == ENCODING_TYPE and src.mode != "sscm_disk":
+            return True
     return False
 
 
 def write(
-    dst: str | os.PathLike[str],
-    source: Any,
+    path: str | os.PathLike[str],
+    data: Any,
     *,
+    overwrite: bool = False,
+    convert_layers: bool = True,
+    codec_preset: CodecPreset = _DEFAULT_BALANCED,
+    tile_height: int | None = None,
+    row_order: np.ndarray | Sequence[int] | None = None,
+    streaming: bool | None = None,
+    chunk_rows: int = 32768,
+    validate: bool = False,
     shuffle: bool = False,
     seed: int = 0,
     join: Literal["inner", "outer"] = "inner",
-    chunk_rows: int = 32768,
-    overwrite: bool = False,
-    RG: int = 2048,
-    band: int = 256,
-    dense_p: float = 0.28,
-    codec_preset: CodecPreset | None = None,
-    tile_rows: int | None = None,
-    validate: bool = False,
 ) -> None:
     """Write or stream-concatenate one or more count sources to `.h5ad`, `.zarr`, or `.sscm` in `O(1 chunk)` RAM."""
     if join not in ("inner", "outer"):
         raise ValueError(f"join must be 'inner' or 'outer', got {join!r}")
     if int(chunk_rows) < 1:
         raise ValueError(f"chunk_rows must be >= 1, got {chunk_rows}")
-    eff_preset: CodecPreset = "balanced" if codec_preset is None else codec_preset
-    resolve_codec_preset(eff_preset)
+    if shuffle and row_order is not None:
+        raise ValueError("Cannot combine shuffle=True with an explicit row_order permutation")
 
-    dst_path = Path(dst)
+    preset_explicit = codec_preset is not _DEFAULT_BALANCED
+    eff_preset: CodecPreset = "balanced" if not preset_explicit else codec_preset
+    resolve_codec_preset(eff_preset)
+    opt_preset: CodecPreset | None = eff_preset if preset_explicit else None
+    if tile_height is not None:
+        _ = _tile_height_shift_of(tile_height)
+
+    dst_path = Path(path)
     if dst_path.exists() and not overwrite:
         raise FileExistsError(f"Destination {dst_path} already exists (pass overwrite=True to replace)")
     dst_kind = _resolve_dst_kind(dst_path)
 
-    sources = _normalize_sources_arg(source)
+    sources = _normalize_sources_arg(data)
     parent = dst_path.resolve().parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp = parent / f".{dst_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
     try:
+        s0 = sources[0]
+
         # ------------------------------------------------------------------
         # Fast Path 1: Single unsliced `.h5ad` -> `.h5ad` unshuffled conversion
-        # (Direct HDF5 C-level metadata copy + `O(1 chunk)` X stream, matching `convert_h5ad`!)
+        # (Direct HDF5 C-level metadata copy + `O(1 chunk)` X & layers stream!)
         # ------------------------------------------------------------------
-        s0 = sources[0]
         if (
-            len(sources) == 1
+            streaming is not False
+            and len(sources) == 1
             and not shuffle
+            and row_order is None
             and dst_kind == "h5ad"
             and s0.raw_path is not None
             and not _is_sscm_dir(s0.raw_path)
@@ -2322,62 +2740,158 @@ def write(
                 for k, v in fin.attrs.items():
                     fout.attrs[k] = v
                 for key in fin.keys():
-                    if key == "X":
+                    if key in ("X", "layers"):
                         continue
                     fin.copy(key, fout, name=key)
+
                 if "X" in fin:
                     x_obj = fin["X"]
                     if (
                         str(x_obj.attrs.get("encoding-type", "")) == ENCODING_TYPE
-                        and tile_rows is None
-                        and codec_preset is None
+                        and tile_height is None
+                        and not preset_explicit
                     ):
                         fin.copy("X", fout, name="X")
                     else:
                         h5_sink = _H5StreamSink(fout, "X", single_chunk_hint=((s0.n_rows or 0) <= chunk_rows))
-                        _stream_encode_to_sink(
-                            sources,
-                            [None],
-                            s0.n_cols,
-                            h5_sink,
-                            chunk_rows=chunk_rows,
-                            shuffle=False,
-                            seed=seed,
-                            RG=RG,
-                            band=band,
-                            dense_p=dense_p,
-                            codec_preset=eff_preset,
-                            tile_rows=tile_rows,
-                            validate=validate,
-                            tmp_parent=parent,
-                        )
+                        try:
+                            _stream_encode_to_sink(
+                                sources,
+                                [None],
+                                s0.n_cols,
+                                h5_sink,
+                                chunk_rows=chunk_rows,
+                                shuffle=False,
+                                seed=seed,
+                                row_order=None,
+                                codec_preset=eff_preset,
+                                tile_height=tile_height,
+                                validate=validate,
+                                tmp_parent=parent,
+                            )
+                        except BaseException:
+                            h5_sink.close_on_error()
+                            raise
+
+                if "layers" in fin:
+                    if not convert_layers:
+                        fin.copy("layers", fout, name="layers")
+                    else:
+                        lgrp_in = fin["layers"]
+                        lgrp_out = fout.create_group("layers")
+                        for ka, va in lgrp_in.attrs.items():
+                            lgrp_out.attrs[ka] = va
+                        for lk in lgrp_in.keys():
+                            lk_s = str(lk)
+                            l_obj = lgrp_in[lk_s]
+                            if (
+                                str(l_obj.attrs.get("encoding-type", "")) == ENCODING_TYPE
+                                and tile_height is None
+                                and not preset_explicit
+                            ):
+                                lgrp_in.copy(lk_s, lgrp_out, name=lk_s)
+                                continue
+                            try:
+                                b_lay_mat = BackedSSCMMatrix._from_path_or_group(
+                                    s0.raw_path, elem_path=f"layers/{lk_s}"
+                                )
+                                l_src = _normalize_single_source(b_lay_mat, multi_source=False)
+                                l_sink = _H5StreamSink(
+                                    lgrp_out,
+                                    lk_s,
+                                    single_chunk_hint=((l_src.n_rows or 0) <= chunk_rows),
+                                )
+                                try:
+                                    _stream_encode_to_sink(
+                                        [l_src],
+                                        [None],
+                                        l_src.n_cols,
+                                        l_sink,
+                                        chunk_rows=chunk_rows,
+                                        shuffle=False,
+                                        seed=seed,
+                                        row_order=None,
+                                        codec_preset=eff_preset,
+                                        tile_height=tile_height,
+                                        validate=validate,
+                                        tmp_parent=parent,
+                                    )
+                                except BaseException:
+                                    l_sink.close_on_error()
+                                    raise
+                            except (NonCountInputError, ValueError):
+                                if lk_s in lgrp_out:
+                                    del lgrp_out[lk_s]
+                                lgrp_in.copy(lk_s, lgrp_out, name=lk_s)
+
                 fout.flush()
             if validate:
                 with h5py.File(tmp, "r") as fv:
                     if "X" in fv and str(fv["X"].attrs.get("encoding-type", "")) == ENCODING_TYPE:
-                        read_elem(fv["X"], verify_checksum=True).store.validate_records()
+                        read_elem(fv["X"], verify_checksum=True, validate=True)
+                    if "layers" in fv:
+                        for lk in fv["layers"].keys():
+                            if str(fv["layers"][lk].attrs.get("encoding-type", "")) == ENCODING_TYPE:
+                                read_elem(fv["layers"][lk], verify_checksum=True, validate=True)
             _atomic_replace_path(tmp, dst_path)
             return
 
         # ------------------------------------------------------------------
-        # Fast Path 2: Single source with non-raw TransformPipeline / AnnData layers
-        # (Preserves lazy float pipelines, transposed views, layers, and shared-Store deduplication!)
+        # Fast Path 2: Single source in-memory / non-raw TransformPipeline / `streaming=False`
         # ------------------------------------------------------------------
-        if len(sources) == 1 and _can_preserve_single_piped_source(s0):
-            from .scverse import _compact_anndata_sscm_inplace, register_anndata
-
-            register_anndata()
-            import anndata as ad
-
+        if (
+            len(sources) == 1
+            and (streaming is not True or (s0.in_mem_adata is not None) or (s0.in_mem_sscm is not None and not _is_pure_raw_sscm_matrix(s0.in_mem_sscm)))
+            and _can_preserve_single_piped_source(s0, force_eager=(streaming is False))
+        ):
             if s0.in_mem_adata is not None or s0.backed_adata is not None:
-                adata_obj = s0.in_mem_adata if s0.in_mem_adata is not None else s0.backed_adata.to_memory()  # type: ignore[union-attr]
+                _ensure_anndata_support()
+                import anndata as ad
+
+                if s0.in_mem_adata is not None:
+                    adata_obj = s0.in_mem_adata
+                else:
+                    assert s0.backed_adata is not None
+                    ba = s0.backed_adata
+                    if convert_layers:
+                        adata_obj = ba.to_memory()
+                    else:
+                        x_m = ba.X.to_memory() if ba.X is not None else None
+                        raw_layers: dict[str, Any] = {}
+                        for lk in ba._meta.layer_specs:
+                            l_sp = ba._meta.layer_specs[lk]
+                            if l_sp.encoding == ENCODING_TYPE:
+                                raw_layers[lk] = ba.layers[lk].to_memory()
+                            else:
+                                raw_l = ba._meta.read_sub_elem(f"layers/{lk}")
+                                if ba._row_idx is not None:
+                                    raw_l = raw_l[ba._row_idx, :]
+                                if ba._col_idx is not None:
+                                    raw_l = raw_l[:, ba._col_idx]
+                                raw_layers[lk] = raw_l
+                        adata_obj = ad.AnnData(
+                            X=x_m,
+                            obs=ba.obs.copy(),
+                            var=ba.var.copy(),
+                            uns=dict(ba.uns),
+                            obsm={k: (v.copy() if hasattr(v, "copy") else v) for k, v in ba.obsm.items()},
+                            varm={k: (v.copy() if hasattr(v, "copy") else v) for k, v in ba.varm.items()},
+                            obsp={k: (v.copy() if hasattr(v, "copy") else v) for k, v in ba.obsp.items()},
+                            varp={k: (v.copy() if hasattr(v, "copy") else v) for k, v in ba.varp.items()},
+                            layers=raw_layers,
+                        )
+                        if ba.raw is not None:
+                            try:
+                                adata_obj.raw = ba.raw.to_memory()
+                            except Exception:
+                                pass
+
                 if shuffle:
                     perm = np.random.default_rng(seed).permutation(adata_obj.n_obs)
                     adata_obj = adata_obj[perm, :].copy()
                 elif adata_obj.is_view:
                     adata_obj = adata_obj.copy()
                 else:
-                    # Shallow-wrap before compacting/converting X so caller's AnnData isn't mutated unexpectedly
                     adata_obj = ad.AnnData(
                         X=adata_obj.X,
                         obs=adata_obj.obs,
@@ -2390,21 +2904,96 @@ def write(
                         layers=dict(adata_obj.layers),
                         raw=adata_obj.raw,
                     )
-                if adata_obj.X is not None and not isinstance(adata_obj.X, SSCMMatrix):
+
+                orig_x = adata_obj.X
+                x_was_converted = False
+                if orig_x is not None and not isinstance(orig_x, SSCMMatrix):
                     adata_obj.X = SSCMMatrix(
-                        adata_obj.X,
-                        RG=RG,
-                        band=band,
-                        dense_p=dense_p,
+                        orig_x,
                         codec_preset=eff_preset,
-                        tile_rows=tile_rows,
+                        tile_height=tile_height,
+                        row_order=row_order,
                         validate=validate,
                     )
-                elif isinstance(adata_obj.X, SSCMMatrix) and codec_preset is not None:
-                    adata_obj.X = adata_obj.X.copy(codec_preset=codec_preset)
-                _compact_anndata_sscm_inplace(adata_obj)
-                if validate and isinstance(adata_obj.X, SSCMMatrix):
-                    adata_obj.X.store.validate_records()
+                    x_was_converted = True
+                elif isinstance(orig_x, SSCMMatrix) and row_order is not None:
+                    adata_obj.X = SSCMMatrix(
+                        orig_x,
+                        codec_preset=opt_preset,
+                        tile_height=tile_height,
+                        row_order=row_order,
+                        validate=validate,
+                    )
+
+                if convert_layers:
+                    for lk in list(adata_obj.layers.keys()):
+                        lv = adata_obj.layers[lk]
+                        if lv is None or isinstance(lv, SSCMMatrix):
+                            continue
+                        shared_with_x = False
+                        if isinstance(adata_obj.X, SSCMMatrix) and row_order is None:
+                            if lv is orig_x:
+                                shared_with_x = True
+                            elif (
+                                sp.issparse(orig_x)
+                                and sp.issparse(lv)
+                                and orig_x.format == "csr"
+                                and lv.format == "csr"
+                                and orig_x.shape == lv.shape
+                                and orig_x.nnz == lv.nnz
+                                and (orig_x.indptr is lv.indptr or np.array_equal(orig_x.indptr, lv.indptr))
+                                and (orig_x.indices is lv.indices or np.array_equal(orig_x.indices, lv.indices))
+                                and (orig_x.data is lv.data or np.array_equal(orig_x.data, lv.data))
+                            ):
+                                shared_with_x = True
+                            elif (
+                                sp.issparse(lv)
+                                and lv.format == "csr"
+                                and not adata_obj.X.has_index_view
+                                and not adata_obj.X._T
+                                and not adata_obj.X._store.has_row_order
+                                and lv.shape == adata_obj.X._store.shape
+                                and lv.nnz == adata_obj.X._store.nnz
+                            ):
+                                raw_ref = SSCMMatrix(adata_obj.X._store, dtype=lv.dtype)
+                                same_raw = True
+                                for r0_chk, r1_chk in raw_ref.chunk_ranges(axis=0):
+                                    c_ref = raw_ref[r0_chk:r1_chk].tocsr()
+                                    c_lv = lv[r0_chk:r1_chk].tocsr()
+                                    c_lv.sort_indices()
+                                    if (
+                                        c_ref.nnz != c_lv.nnz
+                                        or not np.array_equal(c_ref.indptr, c_lv.indptr)
+                                        or not np.array_equal(c_ref.indices, c_lv.indices)
+                                        or not np.array_equal(c_ref.data, c_lv.data)
+                                    ):
+                                        same_raw = False
+                                        break
+                                shared_with_x = same_raw
+                        if shared_with_x and isinstance(adata_obj.X, SSCMMatrix):
+                            l_dt = np.dtype(lv.dtype)
+                            if l_dt == np.dtype("float16"):
+                                l_dt = np.dtype("float32")
+                            adata_obj.layers[lk] = SSCMMatrix(adata_obj.X._store, dtype=l_dt)
+                        elif x_was_converted or sp.issparse(lv) or isinstance(lv, np.ndarray):
+                            try:
+                                adata_obj.layers[lk] = SSCMMatrix(
+                                    lv,
+                                    codec_preset=eff_preset,
+                                    tile_height=tile_height,
+                                    row_order=row_order,
+                                    validate=validate,
+                                )
+                            except NonCountInputError:
+                                pass
+
+                _compact_anndata_sscm_inplace(adata_obj, codec_preset=opt_preset, tile_height=tile_height)
+                if validate:
+                    if isinstance(adata_obj.X, SSCMMatrix):
+                        adata_obj.X.store.validate()
+                    for lv_chk in adata_obj.layers.values():
+                        if isinstance(lv_chk, SSCMMatrix):
+                            lv_chk.store.validate()
                 if dst_kind == "sscm":
                     if not isinstance(adata_obj.X, SSCMMatrix):
                         raise ValueError("Cannot write AnnData with X=None to a standalone '.sscm' store")
@@ -2416,35 +3005,68 @@ def write(
                 _atomic_replace_path(tmp, dst_path)
                 return
 
-            mat_obj = s0.in_mem_sscm if s0.in_mem_sscm is not None else s0.backed_mat.to_memory()  # type: ignore[union-attr]
+            # Single bare matrix (`SSCMMatrix`, `BackedSSCMMatrix`, `Store`, sparse/dense with `streaming=False`)
+            if s0.in_mem_sscm is not None:
+                mat_obj = s0.in_mem_sscm
+            elif s0.backed_mat is not None:
+                mat_obj = s0.backed_mat.to_memory()
+            elif s0.store is not None:
+                mat_obj = SSCMMatrix(s0.store)
+            else:
+                assert s0.csr_iter_fn is not None
+                mat_obj = SSCMMatrix.from_csr_chunks(
+                    lambda: s0.csr_iter_fn(chunk_rows),  # type: ignore[misc]
+                    n_cols=s0.n_cols,
+                    dtype=s0.dtype,
+                    codec_preset=eff_preset,
+                    tile_height=tile_height,
+                    validate=validate,
+                )
+
             if shuffle:
                 perm = np.random.default_rng(seed).permutation(mat_obj.shape[0])
-                mat_obj = mat_obj[perm, :].copy(codec_preset=codec_preset)
-            elif mat_obj.is_view or mat_obj._store.has_row_order or codec_preset is not None:
-                mat_obj = mat_obj.copy(codec_preset=codec_preset)
+                mat_obj = mat_obj[perm, :].copy(codec_preset=opt_preset, tile_height=tile_height)
+            elif row_order is not None:
+                mat_obj = SSCMMatrix(
+                    mat_obj,
+                    codec_preset=opt_preset,
+                    tile_height=tile_height,
+                    row_order=row_order,
+                    validate=validate,
+                )
+            elif (
+                mat_obj.is_view
+                or opt_preset is not None
+                or (tile_height is not None and mat_obj._store.tile_height != int(tile_height))
+            ):
+                mat_obj = mat_obj.copy(codec_preset=opt_preset, tile_height=tile_height)
             if validate:
-                mat_obj.store.validate_records()
+                mat_obj.store.validate()
 
             if dst_kind == "sscm":
                 _write_sscm_matrix_to_sscm_dir(mat_obj, tmp)
             elif dst_kind == "h5ad":
+                _ensure_anndata_support()
+                import anndata as ad
                 import h5py
                 import pandas as pd
 
                 with h5py.File(tmp, "w") as fout:
                     fout.attrs["encoding-type"] = "anndata"
                     fout.attrs["encoding-version"] = "0.1.0"
-                    write_elem(fout, "X", mat_obj)
+                    write_elem(fout, "X", mat_obj, validate=validate)
                     ad.io.write_elem(fout, "obs", pd.DataFrame(index=[str(i) for i in range(mat_obj.shape[0])]))
                     ad.io.write_elem(fout, "var", pd.DataFrame(index=[str(j) for j in range(mat_obj.shape[1])]))
             else:
+                _ensure_anndata_support()
+                import anndata as ad
                 import pandas as pd
                 import zarr
 
                 zroot = zarr.open_group(str(tmp), mode="w")
                 zroot.attrs["encoding-type"] = "anndata"
                 zroot.attrs["encoding-version"] = "0.1.0"
-                write_elem(zroot, "X", mat_obj)
+                write_elem(zroot, "X", mat_obj, validate=validate)
                 ad.io.write_elem(zroot, "obs", pd.DataFrame(index=[str(i) for i in range(mat_obj.shape[0])]))
                 ad.io.write_elem(zroot, "var", pd.DataFrame(index=[str(j) for j in range(mat_obj.shape[1])]))
             _atomic_replace_path(tmp, dst_path)
@@ -2452,7 +3074,7 @@ def write(
 
         # ------------------------------------------------------------------
         # General Unified Streaming Path (`1..K` sources, `O(1 chunk)` RAM,
-        # `.h5ad` / `.zarr` / `.sscm`, `inner` / `outer`, `shuffle=False|True`)
+        # `.h5ad` / `.zarr` / `.sscm`, `inner` / `outer`, `shuffle` / `row_order`)
         # ------------------------------------------------------------------
         G_opt, out_var, col_maps = _align_var_and_cols(sources, join=join)
 
@@ -2467,11 +3089,9 @@ def write(
                     chunk_rows=chunk_rows,
                     shuffle=shuffle,
                     seed=seed,
-                    RG=RG,
-                    band=band,
-                    dense_p=dense_p,
+                    row_order=row_order,
                     codec_preset=eff_preset,
-                    tile_rows=tile_rows,
+                    tile_height=tile_height,
                     validate=validate,
                     tmp_parent=parent,
                 )
@@ -2479,18 +3099,17 @@ def write(
                 sscm_sink.close_on_error()
                 raise
             if validate:
-                _read_sscm_dir_elem(tmp, verify_checksum=True).store.validate_records()
+                _read_sscm_dir_elem(tmp, verify_checksum=True, validate=True)
             _atomic_replace_path(tmp, dst_path)
             return
 
-        from .scverse import register_anndata
-
-        register_anndata()
+        _ensure_anndata_support()
         import anndata as ad
         import pandas as pd
 
         single_hint = (
             not shuffle
+            and row_order is None
             and len(sources) == 1
             and sources[0].n_rows is not None
             and int(sources[0].n_rows) <= int(chunk_rows)
@@ -2503,27 +3122,43 @@ def write(
                 fout.attrs["encoding-type"] = "anndata"
                 fout.attrs["encoding-version"] = "0.1.0"
                 h5_sink = _H5StreamSink(fout, "X", single_chunk_hint=single_hint)
-                row_counts, G_out, _, order = _stream_encode_to_sink(
-                    sources,
-                    col_maps,
-                    G_opt,
-                    h5_sink,
-                    chunk_rows=chunk_rows,
-                    shuffle=shuffle,
-                    seed=seed,
-                    RG=RG,
-                    band=band,
-                    dense_p=dense_p,
-                    codec_preset=eff_preset,
-                    tile_rows=tile_rows,
-                    validate=validate,
-                    tmp_parent=parent,
-                )
+                try:
+                    row_counts, G_out, _, order = _stream_encode_to_sink(
+                        sources,
+                        col_maps,
+                        G_opt,
+                        h5_sink,
+                        chunk_rows=chunk_rows,
+                        shuffle=shuffle,
+                        seed=seed,
+                        row_order=row_order,
+                        codec_preset=eff_preset,
+                        tile_height=tile_height,
+                        validate=validate,
+                        tmp_parent=parent,
+                    )
+                except BaseException:
+                    h5_sink.close_on_error()
+                    raise
                 out_obs = _build_concat_obs(sources, row_counts, join=join, order=order)
                 eff_var = out_var if out_var is not None else pd.DataFrame(index=[str(j) for j in range(G_out)])
                 ad.io.write_elem(fout, "obs", out_obs)
                 ad.io.write_elem(fout, "var", eff_var)
-                _write_preserved_single_source_annotations(fout, sources, order)
+                _write_preserved_single_source_annotations(
+                    fout,
+                    sources,
+                    order,
+                    dst_kind="h5ad",
+                    convert_layers=convert_layers,
+                    codec_preset=eff_preset,
+                    tile_height=tile_height,
+                    row_order=row_order,
+                    chunk_rows=chunk_rows,
+                    shuffle=shuffle,
+                    seed=seed,
+                    validate=validate,
+                    tmp_parent=parent,
+                )
                 fout.flush()
         else:
             import zarr
@@ -2541,11 +3176,9 @@ def write(
                     chunk_rows=chunk_rows,
                     shuffle=shuffle,
                     seed=seed,
-                    RG=RG,
-                    band=band,
-                    dense_p=dense_p,
+                    row_order=row_order,
                     codec_preset=eff_preset,
-                    tile_rows=tile_rows,
+                    tile_height=tile_height,
                     validate=validate,
                     tmp_parent=parent,
                 )
@@ -2556,7 +3189,21 @@ def write(
             eff_var = out_var if out_var is not None else pd.DataFrame(index=[str(j) for j in range(G_out)])
             ad.io.write_elem(zroot, "obs", out_obs)
             ad.io.write_elem(zroot, "var", eff_var)
-            _write_preserved_single_source_annotations(zroot, sources, order)
+            _write_preserved_single_source_annotations(
+                zroot,
+                sources,
+                order,
+                dst_kind="zarr",
+                convert_layers=convert_layers,
+                codec_preset=eff_preset,
+                tile_height=tile_height,
+                row_order=row_order,
+                chunk_rows=chunk_rows,
+                shuffle=shuffle,
+                seed=seed,
+                validate=validate,
+                tmp_parent=parent,
+            )
 
         _atomic_replace_path(tmp, dst_path)
     except BaseException:
@@ -2575,15 +3222,76 @@ def _write_preserved_single_source_annotations(
     root_out: Any,
     sources: list[_NormalizedSource],
     order: np.ndarray | None,
+    *,
+    dst_kind: Literal["h5ad", "zarr"] = "h5ad",
+    convert_layers: bool = True,
+    codec_preset: CodecPreset = "balanced",
+    tile_height: int | None = None,
+    row_order: np.ndarray | Sequence[int] | None = None,
+    chunk_rows: int = 32768,
+    shuffle: bool = False,
+    seed: int = 0,
+    validate: bool = False,
+    tmp_parent: Path | None = None,
 ) -> None:
-    """Preserve `uns`, `obsm`, `varm` when writing a single `BackedAnnData` or `AnnData` source."""
+    """Preserve `layers`, `uns`, `obsm`, `varm`, `obsp`, `varp`, and `raw` for single-source AnnData writes."""
     if len(sources) != 1:
         return
+    if tmp_parent is None:
+        tmp_parent = Path(tempfile.gettempdir())
     import anndata as ad
 
     s0 = sources[0]
     if s0.backed_adata is not None:
         ba = s0.backed_adata
+        if len(ba._meta.layer_specs) > 0:
+            lgrp_out = _create_subgroup(root_out, "layers")
+            for lk, b_layer in ba.layers.items():
+                want_stream_sscm = convert_layers or (b_layer._spec.encoding == ENCODING_TYPE)
+                if want_stream_sscm:
+                    try:
+                        l_src = _normalize_single_source(b_layer, multi_source=False)
+                        l_sink: _H5StreamSink | _ZarrStreamSink = (
+                            _H5StreamSink(
+                                lgrp_out,
+                                lk,
+                                single_chunk_hint=(
+                                    not shuffle and row_order is None and (l_src.n_rows or 0) <= chunk_rows
+                                ),
+                            )
+                            if dst_kind == "h5ad"
+                            else _ZarrStreamSink(lgrp_out, lk)
+                        )
+                        try:
+                            _stream_encode_to_sink(
+                                [l_src],
+                                [None],
+                                l_src.n_cols,
+                                l_sink,
+                                chunk_rows=chunk_rows,
+                                shuffle=shuffle,
+                                seed=seed,
+                                row_order=row_order,
+                                codec_preset=codec_preset,
+                                tile_height=tile_height,
+                                validate=validate,
+                                tmp_parent=tmp_parent,
+                            )
+                            continue
+                        except BaseException:
+                            l_sink.close_on_error()
+                            raise
+                    except NonCountInputError:
+                        pass
+                raw_lv = ba._meta.read_sub_elem(f"layers/{lk}")
+                if ba._row_idx is not None:
+                    raw_lv = raw_lv[ba._row_idx, :]
+                if ba._col_idx is not None:
+                    raw_lv = raw_lv[:, ba._col_idx]
+                if order is not None:
+                    raw_lv = raw_lv[order, :]
+                ad.io.write_elem(lgrp_out, lk, raw_lv)
+
         if ba._meta.has_uns:
             ad.io.write_elem(root_out, "uns", dict(ba.uns))
         if len(ba.obsm) > 0:
@@ -2596,8 +3304,48 @@ def _write_preserved_single_source_annotations(
             ad.io.write_elem(root_out, "obsm", obsm_d)
         if len(ba.varm) > 0:
             ad.io.write_elem(root_out, "varm", dict(ba.varm))
+        if len(ba._meta.obsp_keys) > 0:
+            obsp_d = {}
+            for k, p_mat in ba.obsp.items():
+                if order is not None:
+                    p_mat = p_mat[order, :][:, order]
+                obsp_d[k] = p_mat
+            ad.io.write_elem(root_out, "obsp", obsp_d)
+        if len(ba._meta.varp_keys) > 0:
+            ad.io.write_elem(root_out, "varp", dict(ba.varp))
+        if ba._meta.has_raw:
+            raw_ad = ba._meta.read_sub_elem("raw")
+            if hasattr(raw_ad, "to_adata"):
+                raw_ad = raw_ad.to_adata()
+            if isinstance(raw_ad, ad.AnnData):
+                if ba._row_idx is not None:
+                    raw_ad = raw_ad[ba._row_idx, :].copy()
+                if order is not None:
+                    raw_ad = raw_ad[order, :].copy()
+                _compact_anndata_sscm_inplace(raw_ad)
+                ad.io.write_elem(root_out, "raw", raw_ad)
     elif s0.in_mem_adata is not None:
         ia = s0.in_mem_adata
+        if len(ia.layers) > 0:
+            lgrp_out = _create_subgroup(root_out, "layers")
+            for lk, lv in ia.layers.items():
+                lv_out = lv[order, :] if order is not None else lv
+                if isinstance(lv_out, SSCMMatrix):
+                    write_elem(lgrp_out, lk, lv_out, tile_height=tile_height, validate=validate)
+                elif convert_layers and (sp.issparse(lv_out) or isinstance(lv_out, np.ndarray)):
+                    try:
+                        m_lv = SSCMMatrix(
+                            lv_out,
+                            codec_preset=codec_preset,
+                            tile_height=tile_height,
+                            row_order=row_order,
+                            validate=validate,
+                        )
+                        write_elem(lgrp_out, lk, m_lv, validate=validate)
+                    except NonCountInputError:
+                        ad.io.write_elem(lgrp_out, lk, lv_out)
+                else:
+                    ad.io.write_elem(lgrp_out, lk, lv_out)
         if len(ia.uns) > 0:
             ad.io.write_elem(root_out, "uns", dict(ia.uns))
         if len(ia.obsm) > 0:
@@ -2608,6 +3356,20 @@ def _write_preserved_single_source_annotations(
             ad.io.write_elem(root_out, "obsm", obsm_d)
         if len(ia.varm) > 0:
             ad.io.write_elem(root_out, "varm", dict(ia.varm))
+        if len(ia.obsp) > 0:
+            obsp_d = {
+                k: (v[order, :][:, order] if order is not None else v)
+                for k, v in ia.obsp.items()
+            }
+            ad.io.write_elem(root_out, "obsp", obsp_d)
+        if len(ia.varp) > 0:
+            ad.io.write_elem(root_out, "varp", dict(ia.varp))
+        if ia.raw is not None:
+            raw_ad = ia.raw.to_adata()
+            if order is not None:
+                raw_ad = raw_ad[order, :].copy()
+            _compact_anndata_sscm_inplace(raw_ad)
+            ad.io.write_elem(root_out, "raw", raw_ad)
 
 
 # ---------------------------------------------------------------------------
@@ -2664,82 +3426,7 @@ def _read_p_grp_pipelines(
     r_norm: np.ndarray | None,
     c_norm: np.ndarray | None,
 ) -> tuple[tuple[TransformPipeline, ...], np.ndarray | None, tuple[np.ndarray, ...] | None]:
-    if p_grp is None:
-        p0 = TransformPipeline(dtype=dt)._materialize_quantization(max_value=mv_st)
-        if c_norm is not None:
-            p0 = p0.slice_pipeline(None, c_norm, trusted=True)
-        return (p0,), None, None
-
-    n_pipes = int(p_grp.attrs.get("n_pipes", 1))
-    if n_pipes == 1:
-        p0 = _read_single_pipeline(p_grp, row_sel=r_norm)._materialize_quantization(max_value=mv_st)
-        if c_norm is not None:
-            p0 = p0.slice_pipeline(None, c_norm, trusted=True)
-        return (p0,), None, None
-
-    if r_norm is None:
-        por = _read_array(p_grp, "pipe_of_row").astype(np.int32, copy=False)
-        por.setflags(write=False)
-        pipes_l: list[TransformPipeline] = []
-        f_rows_l: list[np.ndarray] = []
-        for pid in range(n_pipes):
-            sub_p = p_grp[f"pipe_{pid}"]
-            ps = _read_single_pipeline(sub_p)._materialize_quantization(max_value=mv_st)
-            if c_norm is not None:
-                ps = ps.slice_pipeline(None, c_norm, trusted=True)
-            pipes_l.append(ps)
-            fr = _read_array(sub_p, "formula_rows").astype(np.int64, copy=False)
-            fr.setflags(write=False)
-            f_rows_l.append(fr)
-        return tuple(pipes_l), por, tuple(f_rows_l)
-
-    M_out = len(r_norm)
-    if M_out == 0:
-        p_empty = _read_single_pipeline(p_grp["pipe_0"], row_sel=np.zeros(0, dtype=np.int64))._materialize_quantization(
-            max_value=mv_st
-        )
-        if c_norm is not None:
-            p_empty = p_empty.slice_pipeline(None, c_norm, trusted=True)
-        return (p_empty,), None, None
-
-    por_full = _read_array(p_grp, "pipe_of_row").astype(np.int32, copy=False)
-    offsets = np.empty(n_pipes + 1, dtype=np.int64)
-    grouped_rows = np.empty(M_out, dtype=np.int64)
-    orig_pos = np.empty(M_out, dtype=np.int64)
-    M.bucket_rows_by_pipe(por_full, r_norm, n_pipes, offsets, grouped_rows, orig_pos)
-    active = [p for p in range(n_pipes) if offsets[p + 1] > offsets[p]]
-
-    def _map_local_rows(pid: int, rows_in_full: np.ndarray) -> np.ndarray:
-        fr = _read_array(p_grp[f"pipe_{pid}"], "formula_rows").astype(np.int64, copy=False)
-        return np.searchsorted(fr, rows_in_full).astype(np.int64, copy=False)
-
-    if len(active) == 1:
-        pid0 = active[0]
-        ps0 = _read_single_pipeline(p_grp[f"pipe_{pid0}"], row_sel=_map_local_rows(pid0, r_norm))._materialize_quantization(
-            max_value=mv_st
-        )
-        if c_norm is not None:
-            ps0 = ps0.slice_pipeline(None, c_norm, trusted=True)
-        return (ps0,), None, None
-
-    new_por = np.empty(M_out, dtype=np.int32)
-    new_pipes: list[TransformPipeline] = []
-    new_f_rows: list[np.ndarray] = []
-    for new_pid, old_pid in enumerate(active):
-        lo, hi = int(offsets[old_pid]), int(offsets[old_pid + 1])
-        g_r = grouped_rows[lo:hi]
-        o_p = np.ascontiguousarray(orig_pos[lo:hi], dtype=np.int64)
-        o_p.setflags(write=False)
-        new_por[o_p] = new_pid
-        ps_i = _read_single_pipeline(p_grp[f"pipe_{old_pid}"], row_sel=_map_local_rows(old_pid, g_r))._materialize_quantization(
-            max_value=mv_st
-        )
-        if c_norm is not None:
-            ps_i = ps_i.slice_pipeline(None, c_norm, trusted=True)
-        new_pipes.append(ps_i)
-        new_f_rows.append(o_p)
-    new_por.setflags(write=False)
-    return tuple(new_pipes), new_por, tuple(new_f_rows)
+    return _deserialize_pipeline_group(p_grp, dt=dt, mv_st=mv_st, row_sel=r_norm, c_norm=c_norm)
 
 
 def _extract_backed_pipelines(
@@ -2759,8 +3446,8 @@ def _extract_backed_pipelines(
         if bt:
             return None
         with open(spec.path / "aux.bin", "rb") as fa:
-            hdr80 = fa.read(80)
-        mv_st = int(struct.unpack_from("<I", hdr80, 72)[0]) if len(hdr80) >= 76 else 0
+            hdr72 = fa.read(72)
+        mv_st = int(struct.unpack_from("<I", hdr72, 64)[0]) if len(hdr72) >= 68 else 0
         if not has_pipe:
             return _read_p_grp_pipelines(None, dt=dt, mv_st=mv_st, r_norm=r_norm, c_norm=c_norm)
         import zarr
@@ -2777,8 +3464,8 @@ def _extract_backed_pipelines(
 
             root = zarr.open_group(store=grp.store, mode="r")
             src_grp = root[str(grp.attrs["sscm_store_ref"]).lstrip("/")]
-        hdr80 = bytes(np.asarray(src_grp["aux"][:80], dtype=np.uint8))
-        mv_st = int(struct.unpack_from("<I", hdr80, 72)[0]) if len(hdr80) >= 76 else 0
+        hdr72 = bytes(np.asarray(src_grp["aux"][:72], dtype=np.uint8))
+        mv_st = int(struct.unpack_from("<I", hdr72, 64)[0]) if len(hdr72) >= 68 else 0
         p_grp = grp["pipeline"] if "pipeline" in grp else None
         return _read_p_grp_pipelines(p_grp, dt=dt, mv_st=mv_st, r_norm=r_norm, c_norm=c_norm)
 
@@ -2811,12 +3498,7 @@ def _stream_concat_to_group(
     *,
     chunk_rows: int = 32768,
 ) -> bool:
-    """Stream-concatenate SSCM inputs along `axis=0` (`fill_value=0`) directly into `output_group[output_path]`.
-
-    Streams both in-memory `SSCMMatrix` and on-disk `sscm_matrix` groups / `BackedSSCMMatrix` in `O(1 chunk)`
-    minimal RAM without loading full payloads into memory, while preserving lazy `TransformPipeline` formulas.
-    Returns `True` if streamed, or `False` if the inputs/arguments require fallback handling.
-    """
+    """Stream-concatenate SSCM inputs along `axis=0` (`fill_value=0`) directly into `output_group[output_path]`."""
     if axis != 0 or len(arrays) == 0:
         return False
     if fill_value is not None and fill_value != 0:
@@ -2957,7 +3639,6 @@ def _stream_concat_to_group(
     raw_dt = np.result_type(*src_dtypes) if src_dtypes else np.dtype("float32")
     out_dt = np.dtype("float32") if raw_dt == np.dtype("float16") else np.dtype(raw_dt)
 
-    # Pad/reindex 1D column vectors & offsets for each source pipeline and coalesce across stacked rows
     reindexed_src_pipes: list[tuple[TransformPipeline, ...]] = [
         tuple(_reindex_pipe_cols_zero_fill(p, c_idx, G_out) for p in ps)
         for ps, c_idx in zip(src_pipes_raw, col_indexers, strict=True)
@@ -3038,10 +3719,8 @@ def _stream_concat_to_group(
                 chunk_rows=step,
                 shuffle=False,
                 seed=0,
-                RG=2048,
-                band=256,
-                dense_p=0.28,
-                tile_rows=None,
+                row_order=None,
+                tile_height=None,
                 validate=False,
                 tmp_parent=z_sink.grp_dir,
                 final_pipe=final_pipe,
@@ -3052,21 +3731,23 @@ def _stream_concat_to_group(
             raise
     else:
         h5_sink = _H5StreamSink(output_group, output_path, single_chunk_hint=(N_tot <= step))
-        _stream_encode_to_sink(
-            norm_sources,
-            col_maps,
-            G_out,
-            h5_sink,
-            chunk_rows=step,
-            shuffle=False,
-            seed=0,
-            RG=2048,
-            band=256,
-            dense_p=0.28,
-            tile_rows=None,
-            validate=False,
-            tmp_parent=Path("/tmp"),
-            final_pipe=final_pipe,
-            final_multi=final_multi,
-        )
+        try:
+            _stream_encode_to_sink(
+                norm_sources,
+                col_maps,
+                G_out,
+                h5_sink,
+                chunk_rows=step,
+                shuffle=False,
+                seed=0,
+                row_order=None,
+                tile_height=None,
+                validate=False,
+                tmp_parent=Path(tempfile.gettempdir()),
+                final_pipe=final_pipe,
+                final_multi=final_multi,
+            )
+        except BaseException:
+            h5_sink.close_on_error()
+            raise
     return True

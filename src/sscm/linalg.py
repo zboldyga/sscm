@@ -84,16 +84,21 @@ def _gram_layer1_single(
         return gram, col_sum
 
     nt = get_num_threads()
-    z_pipe = TransformPipeline(
-        sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype
-    )._materialize_quantization().with_dtype(np.dtype("float64"))
-    cv = z_pipe.build_core_view(sub._store.core, nr, G, sub._row_idx, sub._col_idx, force_f64=True)
+    mv_sub = int(sub._store.max_value)
+    z_pipe = (
+        TransformPipeline(sub._pipe.ops, sub._pipe.r_post, sub._pipe.c_post, None, sub._pipe.dtype)
+        ._materialize_quantization(max_value=mv_sub)
+        .with_dtype(np.dtype("float64"), max_value=mv_sub)
+    )
+    cv = z_pipe.build_core_view(
+        sub._store.core, nr, G, sub._row_idx, sub._col_idx, force_f64=True, max_value=mv_sub
+    )
 
-    # Estimate submatrix density from stored `gene_nnz` (`O(G)`) or <= 512 stride-sampled rows
+    # Estimate submatrix density from stored `col_nnz` (`O(G)`) or <= 512 stride-sampled rows
     z_only = SSCMMatrix._from_parts(sub._store, z_pipe, row_idx=sub._row_idx, col_idx=sub._col_idx)
-    if sub._row_idx is None and sub._store.gene_nnz_exact:
-        gn = sub._store.gene_nnz
-        est_nnz = int(gn.sum()) if sub._col_idx is None else int(gn[sub._col_idx].sum())
+    if sub._row_idx is None and sub._store.col_nnz_exact:
+        cn = sub._store.col_nnz
+        est_nnz = int(cn.sum()) if sub._col_idx is None else int(cn[sub._col_idx].sum())
     else:
         stride_d = max(1, nr // 512)
         samp_d = z_only[::stride_d]
@@ -105,21 +110,14 @@ def _gram_layer1_single(
     f64_thr = 0.04 if G <= 4096 else 0.20
 
     if force_f32_syrk or (prefer_f32_syrk and density >= f32_thr):
-        # Shifted float32 panel decode (`M.dense_f32_shifted`) + BLAS `ssyrk` + exact float64 unshifting!
-        if nr <= 1024:
-            M.reduce(cv, nz_only=False, nthreads=nt, col_sum=col_sum)
-            a_f32 = (col_sum / nr).astype(np.float32)
-        else:
-            stride_s = max(1, nr // 1024)
-            samp_z = z_only[::stride_s]
-            samp_cs = np.zeros(G, dtype=np.float64)
-            M.reduce(samp_z._core_view(force_f64=True), nz_only=False, nthreads=nt, col_sum=samp_cs)
-            a_f32 = (samp_cs / max(samp_z.shape[0], 1)).astype(np.float32)
+        # Shifted float32 panel decode (`M.to_dense` + in-place shift) + BLAS `ssyrk` + exact float64 unshifting!
+        accum_cs = np.zeros(G, dtype=np.float64)
+        M.reduce(cv, nz_only=False, nthreads=nt, col_sum=accum_cs)
+        a_f32 = (accum_cs / nr).astype(np.float32)
         shift_f64 = a_f32.astype(np.float64)
 
         step = max(128, min(nr, budget // max(G * 4, 1)))
         c_f32 = np.zeros((G, G), dtype=np.float32, order="F")
-        accum_cs = np.zeros(G, dtype=np.float64)
         panel_buf = np.empty((step, G), dtype=np.float32)
 
         with _blas_thread_cap(nt):
@@ -127,7 +125,9 @@ def _gram_layer1_single(
                 r1 = min(r0 + step, nr)
                 cur_n = r1 - r0
                 p_view = panel_buf if cur_n == step else panel_buf[:cur_n]
-                M.dense_f32_shifted(cv, r0, r1, shift_f64, nt, p_view, accum_cs)
+                sub_cv = z_only[r0:r1]._core_view(force_f64=True)
+                M.to_dense(sub_cv, p_view, M.OK_F32, False, nt)
+                p_view -= a_f32
                 c_f32 = sp_blas.ssyrk(1.0, p_view.T, beta=1.0, c=c_f32, trans=0, lower=0, overwrite_c=1)
 
         gs = c_f32.astype(np.float64)
@@ -449,259 +449,6 @@ def spgemm(
     )
 
 
-def _prepare_spatial_graph(
-    W: sp.spmatrix | sp.sparray,
-    n_obs: int,
-    *,
-    row_normalize: bool = False,
-) -> sp.csr_matrix:
-    if not sp.issparse(W):
-        raise TypeError(f"Expected a scipy.sparse spatial weights matrix W, got {type(W)!r}")
-    if W.shape != (n_obs, n_obs):
-        raise ValueError(f"Spatial weights matrix W shape {W.shape} must match (n_obs, n_obs)=({n_obs}, {n_obs})")
-    w_csr = sp.csr_matrix(W)
-    if not w_csr.has_canonical_format:
-        w_csr = w_csr.copy()
-        w_csr.sum_duplicates()
-    if row_normalize and w_csr.nnz > 0:
-        row_sums = np.asarray(w_csr.sum(axis=1), dtype=np.float64).ravel()
-        inv = np.where(row_sums != 0.0, 1.0 / np.where(row_sums != 0.0, row_sums, 1.0), 0.0)
-        counts = np.diff(w_csr.indptr)
-        w_dat = w_csr.data.astype(np.float64, copy=True) * np.repeat(inv, counts)
-        w_csr = sp.csr_matrix((w_dat, w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
-    return w_csr
-
-
-def spatial_lag(
-    X: SSCMMatrix,
-    W: sp.spmatrix | sp.sparray,
-    *,
-    row_normalize: bool = False,
-    dense: bool = False,
-    dtype: Any = None,
-) -> sp.csr_matrix | np.ndarray:
-    """Compute spatial lag `W @ X` (`[N, G]`) directly on compressed `SSCMMatrix`."""
-    if not isinstance(X, SSCMMatrix):
-        raise TypeError(f"spatial_lag expects X to be an SSCMMatrix, got {type(X)!r}")
-    w_csr = _prepare_spatial_graph(W, X.shape[0], row_normalize=row_normalize)
-    return X.rmatmul_sparse(w_csr, dense=dense, dtype=dtype)
-
-
-def _tile_grouped_col_slabs(
-    X: SSCMMatrix,
-    b_max: int,
-    *,
-    max_slab_nnz: int | None = None,
-    hard_slab_nnz: int | None = None,
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Partition `0..G-1` into slabs `(out_positions, col_selector)` aligned to SSCM Tile Columns.
-
-    Whole Tile Columns are greedily coalesced up to `b_max` columns (and optional `max_slab_nnz`
-    expected nonzeros for L3 residency), so every compressed Tile Column is decoded at most once
-    across the full Moran's I pass while minimizing `O(N + W.nnz)` per-slab graph passes.
-    """
-    G = X.shape[1]
-    if X._T or X._multi is not None or G == 0:
-        return [(np.arange(c0, min(c0 + b_max, G), dtype=np.int64), np.arange(c0, min(c0 + b_max, G), dtype=np.int64)) for c0 in range(0, G, b_max)]
-
-    st = X._store
-    cuts = st.tile_col_cuts
-    col_nnz_st = st.col_nnz_stored if st.gene_nnz_exact else None
-    row_frac = 1.0 if X._row_idx is None else min(1.0, len(X._row_idx) / max(st.n_rows, 1))
-
-    tile_buckets: list[tuple[np.ndarray, int]] = []
-    if X._col_idx is None:
-        sos = st.src_of_stored
-        for s in range(st.n_tile_cols):
-            lo, hi = int(cuts[s]), int(cuts[s + 1])
-            if lo >= hi:
-                continue
-            cols_s = np.ascontiguousarray(sos[lo:hi], dtype=np.int64)
-            est_nnz = (
-                int(col_nnz_st[lo:hi].sum() * row_frac)
-                if col_nnz_st is not None
-                else int(st.nnz * (hi - lo) * row_frac // max(st.n_cols, 1))
-            )
-            tile_buckets.append((cols_s, max(0, est_nnz)))
-    else:
-        cidx = X._col_idx
-        sids = st.stored_of_src[cidx]
-        tile_ids = np.searchsorted(cuts[1:], sids, side="right")
-        order = np.argsort(tile_ids, kind="mergesort")
-        sorted_t = tile_ids[order]
-        splits = np.flatnonzero(sorted_t[1:] != sorted_t[:-1]) + 1
-        for bucket in np.split(order, splits):
-            if len(bucket) == 0:
-                continue
-            pos = np.ascontiguousarray(bucket, dtype=np.int64)
-            est_nnz = (
-                int(col_nnz_st[sids[pos]].sum() * row_frac)
-                if col_nnz_st is not None
-                else int(st.nnz * len(pos) * row_frac // max(st.n_cols, 1))
-            )
-            tile_buckets.append((pos, max(0, est_nnz)))
-
-    slabs: list[tuple[np.ndarray, np.ndarray]] = []
-    cur_parts: list[np.ndarray] = []
-    cur_cols = 0
-    cur_nnz = 0
-
-    def _flush() -> None:
-        nonlocal cur_parts, cur_cols, cur_nnz
-        if not cur_parts:
-            return
-        merged = cur_parts[0] if len(cur_parts) == 1 else np.concatenate(cur_parts)
-        slabs.append((merged, merged))
-        cur_parts = []
-        cur_cols = 0
-        cur_nnz = 0
-
-    for arr, b_nnz in tile_buckets:
-        eff_b = b_max
-        if hard_slab_nnz is not None and b_nnz > hard_slab_nnz and len(arr) > 1:
-            eff_b = max(1, min(b_max, int((len(arr) * hard_slab_nnz) // max(b_nnz, 1))))
-        if len(arr) > eff_b:
-            _flush()
-            for p in range(0, len(arr), eff_b):
-                sub = np.ascontiguousarray(arr[p : p + eff_b], dtype=np.int64)
-                slabs.append((sub, sub))
-            continue
-        if cur_cols > 0 and (
-            cur_cols + len(arr) > b_max
-            or (max_slab_nnz is not None and cur_nnz + b_nnz > max_slab_nnz)
-        ):
-            _flush()
-        cur_parts.append(arr)
-        cur_cols += len(arr)
-        cur_nnz += b_nnz
-    _flush()
-    return slabs
-
-
-def morans_i(
-    X: SSCMMatrix,
-    W: sp.spmatrix | sp.sparray,
-    *,
-    row_normalize: bool = False,
-    slab_cols: int | None = None,
-) -> np.ndarray:
-    """Compute exact per-feature spatial Moran's I (`float64[G]`) in L3-resident Tile-Column slabs.
-
-    Computes
-        I_g = (N / S_0) * (sum_{i,j} W_{ij} (X_{ig} - mean_g)(X_{jg} - mean_g)) / sum_i (X_{ig} - mean_g)^2
-    without ever materializing `X.tocsr()`, dense `[N, G]`, or dense `[N, G]` `W @ X`, while strictly
-    honoring `sscm.decode_limit(...)`. Constant features (`den == 0`) return `np.nan`.
-    """
-    if not isinstance(X, SSCMMatrix):
-        raise TypeError(f"sscm.linalg.morans_i expects an SSCMMatrix, got {type(X)!r}")
-    if slab_cols is not None and slab_cols < 1:
-        raise ValueError(f"slab_cols must be >= 1, got {slab_cols}")
-
-    N, G = X.shape
-    w_csr = _prepare_spatial_graph(W, N, row_normalize=row_normalize)
-    if G == 0:
-        return np.empty(0, dtype=np.float64)
-    if N <= 1 or w_csr.nnz == 0:
-        return np.full(G, np.nan, dtype=np.float64)
-
-    s0 = float(np.sum(w_csr.data, dtype=np.float64))
-    if s0 == 0.0 or not np.isfinite(s0):
-        return np.full(G, np.nan, dtype=np.float64)
-
-    use_f32 = bool(X.dtype == np.dtype("float32") and not X.has_offset)
-    slab_dt = np.dtype("float32") if use_f32 else np.dtype("float64")
-    elem_sz = 4 if use_f32 else 8
-    ok_tag = M.OK_F32 if use_f32 else M.OK_F64
-    nt = get_num_threads()
-    fast_direct = (not X._T) and (not X.has_offset) and (X._multi is None)
-
-    lim = _memory.get_decode_limit()
-    if isinstance(lim, int):
-        _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
-        max_by_lim = max(1, lim // max(N * elem_sz, 1))
-        b_dense_max = max(1, min(int(slab_cols) if slab_cols is not None else 256, int(max_by_lim), G))
-        b_sparse_max = b_dense_max
-        max_slab_nnz: int | None = max(1, lim // 24)
-        hard_slab_nnz: int | None = max_slab_nnz
-    else:
-        _memory.check(N * elem_sz, lambda: f"morans_i single-column slab ({N} x 1)")
-        chunk_b = _memory.chunk_bytes(128 << 20)
-        max_by_lim = max(1, chunk_b // max(N * elem_sz, 1))
-        b_dense_max = max(1, min(int(slab_cols) if slab_cols is not None else 256, int(max_by_lim), G))
-        if fast_direct:
-            req_sp = 32768 if slab_cols is None else min(int(slab_cols), 32768)
-            b_sparse_max = max(1, min(req_sp, max(b_dense_max, chunk_b // max(68 * (nt + 2), 1)), G))
-            max_slab_nnz = max(65536, min(393216, chunk_b // 24)) if slab_cols is None else None
-            hard_slab_nnz = 32_000_000 if slab_cols is None else None
-        else:
-            b_sparse_max = b_dense_max
-            max_slab_nnz = None
-            hard_slab_nnz = None
-
-    ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
-    idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
-    dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
-    w_nnz = int(len(dat))
-
-    buf_cap = max(b_sparse_max, b_dense_max)
-    num_buf = np.empty(buf_cap, dtype=np.float64)
-    den_buf = np.empty(buf_cap, dtype=np.float64)
-    out = np.full(G, np.nan, dtype=np.float64)
-    scale = float(N) / s0
-
-    rc_sum = (
-        np.ascontiguousarray(
-            np.asarray(w_csr.sum(axis=1), dtype=np.float64).ravel()
-            + np.asarray(w_csr.sum(axis=0), dtype=np.float64).ravel(),
-            dtype=np.float64,
-        )
-        if fast_direct
-        else None
-    )
-    flat_buf: np.ndarray | None = None
-    w_checked = False
-    slabs = _tile_grouped_col_slabs(X, b_sparse_max, max_slab_nnz=max_slab_nnz, hard_slab_nnz=hard_slab_nnz)
-
-    for out_pos, sel_cols in slabs:
-        b = len(out_pos)
-        x_sub = X[:, sel_cols]
-        num_s = num_buf[:b]
-        den_s = den_buf[:b]
-
-        done_sparse = False
-        if fast_direct and rc_sum is not None and b <= 32768:
-            sub_cv = x_sub._core_view(force_f64=(not use_f32))
-            done_sparse = bool(
-                M.morans_i_sparse(sub_cv, ip, idx, dat, w_nnz, rc_sum, s0, use_f32, nt, num_s, den_s, w_checked)
-            )
-            if done_sparse:
-                w_checked = True
-        if not done_sparse:
-            if flat_buf is None:
-                flat_buf = np.empty(N * b_dense_max, dtype=slab_dt)
-            for p in range(0, b, b_dense_max):
-                sub_cols = sel_cols[p : p + b_dense_max]
-                bp = len(sub_cols)
-                x_p = X[:, sub_cols]
-                slab_view = flat_buf[: N * bp].reshape(N, bp)
-                if fast_direct:
-                    sub_cv = x_p._core_view(force_f64=(not use_f32))
-                    M.to_dense(sub_cv, slab_view, ok_tag, False, nt)
-                else:
-                    x_p.toarray(out=slab_view)
-                M.csr_morans_slab(N, bp, ip, idx, dat, w_nnz, slab_view, use_f32, nt, num_s[p : p + bp], den_s[p : p + bp])
-
-        valid = den_s > 0.0
-        vals = np.full(b, np.nan, dtype=np.float64)
-        if np.isfinite(scale) and abs(scale) >= 1e-290:
-            vals[valid] = scale * (num_s[valid] / den_s[valid])
-        else:
-            vals[valid] = float(N) * ((num_s[valid] / s0) / den_s[valid])
-        out[out_pos] = vals
-
-    return out
-
-
 __all__ = [
     "PCAResult",
     "GramDtype",
@@ -709,6 +456,4 @@ __all__ = [
     "as_linear_operator",
     "pca",
     "spgemm",
-    "spatial_lag",
-    "morans_i",
 ]

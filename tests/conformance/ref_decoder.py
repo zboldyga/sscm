@@ -1,4 +1,4 @@
-"""Clean-room pure-Python reference decoder & validator for SSCM (`2codec-lean`, `spec/FORMAT.md`).
+"""Clean-room pure-Python reference decoder & validator for SSCM (`spec/FORMAT.md`).
 
 Implemented strictly from `spec/FORMAT.md` using only the Python standard library, NumPy, and SciPy
 (zero imports from `sscm._core` or any C/CUDA extension) to serve as an independent differential
@@ -7,8 +7,10 @@ oracle for conformance and unit testing.
 
 from __future__ import annotations
 
+import json
 import struct
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
@@ -16,7 +18,7 @@ import scipy.sparse as sp
 MAGIC_DATA = b"SSCMDAT\x01"
 MAGIC_AUX = b"SSCMAUX\x01"
 HEADER_BYTES = 64
-AUX_TABLE_BYTES = 480
+AUX_TABLE_BYTES = 472
 
 _P1 = 11400714785074694791
 _P2 = 14029467366897019727
@@ -28,6 +30,10 @@ _M64 = 0xFFFFFFFFFFFFFFFF
 
 class CorruptFormatError(ValueError):
     """Raised by the reference decoder when any `spec/FORMAT.md` invariant is violated."""
+
+
+class UnsupportedVersionError(ValueError):
+    """Raised by the reference decoder when `version_major != 1` or `version_minor > 0`."""
 
 
 def _rotl64(x: int, r: int) -> int:
@@ -142,75 +148,6 @@ def _sef_l(k: int, U: int) -> int:
     return best_l
 
 
-def unpack_u32_ref(buf: bytes | memoryview, n: int) -> np.ndarray:
-    """Reference decoder for `FOR-256`/Rice packed `uint32` arrays (`spec/FORMAT.md` §2)."""
-    mv = memoryview(buf).cast("B")
-    if n < 0:
-        raise CorruptFormatError("negative count")
-    if n == 0:
-        if len(mv) != 0:
-            raise CorruptFormatError("non-empty section for n == 0")
-        return np.zeros(0, dtype=np.uint32)
-
-    br = BitReader(mv)
-    out = np.empty(n, dtype=np.uint32)
-    pos = 0
-    for i0 in range(0, n, 256):
-        cnt = min(256, n - i0)
-        has_mn = br.get(pos, 1)
-        pos += 1
-        if has_mn:
-            bmn = br.get(pos, 5) + 1
-            pos += 5
-            mn = br.get(pos, bmn)
-            pos += bmn
-        else:
-            mn = 0
-        mode = br.get(pos, 6)
-        pos += 6
-        if mode == 0:
-            out[i0 : i0 + cnt] = mn
-        elif 1 <= mode <= 32:
-            b = mode
-            for i in range(cnt):
-                d = br.get(pos, b)
-                pos += b
-                if mn + d >= (1 << 32):
-                    raise CorruptFormatError("FOR-256 uint32 overflow")
-                out[i0 + i] = mn + d
-        elif 33 <= mode <= 55:
-            k = mode - 33
-            rems = [0] * cnt
-            if k > 0:
-                for i in range(cnt):
-                    rems[i] = br.get(pos, k)
-                    pos += k
-            for i in range(cnt):
-                q = 0
-                while True:
-                    bit = br.get(pos, 1)
-                    pos += 1
-                    if bit == 1:
-                        break
-                    q += 1
-                    if q > 65536:
-                        raise CorruptFormatError("Rice quotient exceeds sane bound")
-                v = mn + rems[i] + (q << k)
-                if v >= (1 << 32):
-                    raise CorruptFormatError("Rice-256 uint32 overflow")
-                out[i0 + i] = v
-        else:
-            raise CorruptFormatError(f"Invalid pack_u32 mode {mode}")
-
-    pad = (8 - (pos & 7)) & 7
-    if pad and br.get(pos, pad) != 0:
-        raise CorruptFormatError("Non-zero padding bits in pack_u32")
-    pos += pad
-    if (pos >> 3) != len(mv):
-        raise CorruptFormatError(f"pack_u32 trailing bytes: consumed {pos >> 3} != {len(mv)}")
-    return out
-
-
 def _check_zero_tail_bits(br: BitReader, cur_bit: int, total_byte_len: int, label: str) -> None:
     if (((cur_bit + 63) >> 6) * 8) != total_byte_len:
         raise CorruptFormatError(f"{label}: bit length {cur_bit} does not match 8B-aligned byte length {total_byte_len}")
@@ -220,7 +157,7 @@ def _check_zero_tail_bits(br: BitReader, cur_bit: int, total_byte_len: int, labe
 
 
 def unpack_lfor64_ref(buf: bytes | memoryview, expected_Np: int, expected_total_bytes: int) -> np.ndarray:
-    """Clean-room reference decoder & validator for Section 0 `LFOR-64` (`tile_row_byte_off[0..Np]`)."""
+    """Clean-room reference decoder & validator for Section 0 `LFOR-64` (`grid_row_byte_off[0..Np]`)."""
     mv = memoryview(buf).cast("B")
     if expected_Np < 0 or (len(mv) & 7) != 0:
         raise CorruptFormatError("LFOR-64 section length not 8-byte aligned")
@@ -393,7 +330,7 @@ def unpack_pfor64_ref(
     return out, int(mode), int(n_st)
 
 
-def unpack_sos_ref(buf: bytes | memoryview, G: int, n_tile_cols: int, tile_col_cuts: np.ndarray) -> np.ndarray:
+def unpack_sos_ref(buf: bytes | memoryview, G: int, grid_cols: int, col_cuts: np.ndarray) -> np.ndarray:
     """Clean-room reference decoder & bijection validator for Section 4 (`src_of_stored[G]`)."""
     mv = memoryview(buf).cast("B")
     if G < 0 or (len(mv) & 7) != 0:
@@ -416,8 +353,8 @@ def unpack_sos_ref(buf: bytes | memoryview, G: int, n_tile_cols: int, tile_col_c
             raise CorruptFormatError("Non-zero padding word in SOS RAW_I32")
         out = np.frombuffer(mv[16 : 16 + 4 * G], dtype="<i4").astype(np.int64)
     elif mode in (0, 1):
-        gnz = int(tile_col_cuts[n_tile_cols])
-        exp_runs = (n_tile_cols + (1 if G > gnz else 0)) if mode == 0 else n_tile_cols
+        gnz = int(col_cuts[grid_cols])
+        exp_runs = (grid_cols + (1 if G > gnz else 0)) if mode == 0 else grid_cols
         if mode == 1:
             if G <= gnz:
                 raise CorruptFormatError("SOS DEAD_PACKED invalid when G == cuts[S]")
@@ -439,8 +376,8 @@ def unpack_sos_ref(buf: bytes | memoryview, G: int, n_tile_cols: int, tile_col_c
         br = BitReader(bits_mv)
         out = np.empty(G, dtype=np.int64)
         for r in range(exp_runs):
-            rlo = int(tile_col_cuts[r]) if r < n_tile_cols else gnz
-            rhi = int(tile_col_cuts[r + 1]) if r < n_tile_cols else G
+            rlo = int(col_cuts[r]) if r < grid_cols else gnz
+            rhi = int(col_cuts[r + 1]) if r < grid_cols else G
             if roff[r + 1] < roff[r]:
                 raise CorruptFormatError("SOS SEF64 non-monotonic run_bit_off")
             seq, end_p = _decode_sef64(br, int(roff[r]), rhi - rlo, G)
@@ -464,8 +401,8 @@ def unpack_sos_ref(buf: bytes | memoryview, G: int, n_tile_cols: int, tile_col_c
     seen[out] = 1
     if int(seen.sum()) != G:
         raise CorruptFormatError("src_of_stored is not a bijection")
-    for s in range(n_tile_cols):
-        sub = out[tile_col_cuts[s] : tile_col_cuts[s + 1]]
+    for s in range(grid_cols):
+        sub = out[col_cuts[s] : col_cuts[s + 1]]
         if len(sub) > 1 and np.any(sub[1:] <= sub[:-1]):
             raise CorruptFormatError(f"src_of_stored not strictly ascending inside tile {s}")
     return out
@@ -476,23 +413,25 @@ class DecodedStoreRef:
     n_rows: int
     n_cols: int
     total_nnz: int
-    n_tile_cols: int
-    ndense: int
-    pos_mode: int
-    gene_nnz_exact: bool
-    RG: int
-    band: int
+    grid_cols: int
+    tile_height_shift: int
+    multirow_tiles: bool
+    col_nnz_exact: bool
     max_value: int
-    tile_col_cuts: np.ndarray
+    max_grid_row_nnz: int
+    col_cuts: np.ndarray
     wm: np.ndarray
     wl: np.ndarray
-    tile_row_byte_off: np.ndarray
-    cell_nnz: np.ndarray
-    cell_total: np.ndarray
-    gene_nnz: np.ndarray
+    grid_row_byte_off: np.ndarray
+    grid_row_nnz: np.ndarray
+    grid_row_excess: np.ndarray
+    grid_row_sum: np.ndarray
+    col_nnz_st: np.ndarray
+    col_nnz: np.ndarray
     src_of_stored: np.ndarray
     row_order: np.ndarray | None
     csr: sp.csr_array
+    provenance: dict[str, Any] | None = None
 
 
 def _parse_header(mv: memoryview, expected_magic: bytes, max_flag_mask: int) -> tuple:
@@ -501,26 +440,28 @@ def _parse_header(mv: memoryview, expected_magic: bytes, max_flag_mask: int) -> 
     magic = bytes(mv[:8])
     if magic != expected_magic:
         raise CorruptFormatError(f"Bad magic {magic!r} != {expected_magic!r}")
-    vmaj, vmin, end, n_tile_cols, ndense, flags = struct.unpack_from("<HHBBBB", mv, 8)
-    if vmaj != 1:
-        raise CorruptFormatError(f"Unsupported major version {vmaj}")
-    if end != 1:
-        raise CorruptFormatError(f"Unsupported endianness {end}")
-    if flags & ~max_flag_mask:
-        raise CorruptFormatError(f"Unknown header flags 0x{flags:02x}")
+    vmaj, vmin, end, grid_cols, reserved0, flags = struct.unpack_from("<HHBBBB", mv, 8)
     n_rows, n_cols, total_nnz, payload_bytes, payload_xxh, header_xxh = struct.unpack_from("<6Q", mv, 16)
     if xxh64_ref(mv[:56]) != header_xxh:
         raise CorruptFormatError("Header xxHash64 mismatch")
+    if end != 1:
+        raise CorruptFormatError(f"Unsupported endianness {end}")
+    if vmaj != 1 or vmin > 0:
+        raise UnsupportedVersionError(f"Unsupported SSCM wire format version {vmaj}.{vmin}")
+    if reserved0 != 0:
+        raise CorruptFormatError(f"Non-zero header reserved0 byte 0x{reserved0:02x}")
+    if flags & ~max_flag_mask:
+        raise CorruptFormatError(f"Unknown header flags 0x{flags:02x}")
     if len(mv) < HEADER_BYTES + payload_bytes:
         raise CorruptFormatError("Stream truncated before payload_bytes")
     payload = mv[HEADER_BYTES : HEADER_BYTES + payload_bytes]
     if xxh64_ref(payload) != payload_xxh:
         raise CorruptFormatError("Payload xxHash64 mismatch")
-    if n_tile_cols > 64 or ndense > n_tile_cols:
-        raise CorruptFormatError(f"Invalid n_tile_cols={n_tile_cols}, ndense={ndense}")
+    if grid_cols > 64:
+        raise CorruptFormatError(f"Invalid grid_cols={grid_cols}")
     if n_cols > 0x7FFFFFFF:
         raise CorruptFormatError(f"n_cols={n_cols} exceeds int32 max")
-    return vmaj, vmin, n_tile_cols, ndense, flags, n_rows, n_cols, total_nnz, payload_bytes, payload
+    return vmaj, vmin, grid_cols, flags, n_rows, n_cols, total_nnz, payload_bytes, payload
 
 
 def _decode_sef64(br: BitReader, pos: int, k: int, U: int) -> tuple[list[int], int]:
@@ -582,7 +523,7 @@ def _decode_sef64(br: BitReader, pos: int, k: int, U: int) -> tuple[list[int], i
 
 
 def _decode_positions(
-    br: BitReader, pos: int, tag: int, m: int, U: int, s: int, ndense: int
+    br: BitReader, pos: int, tag: int, m: int, U: int
 ) -> tuple[list[int], int]:
     ncp = (m - 1) >> 6
     if tag == 0:
@@ -602,13 +543,13 @@ def _decode_positions(
         return ids, cur + U
 
     if tag == 1:
-        if s < ndense or 2 * m > U:
-            raise CorruptFormatError("Present SEF-64 disallowed in dense band or when 2*m > U")
+        if 2 * m > U:
+            raise CorruptFormatError("Present SEF-64 disallowed when 2*m > U")
         return _decode_sef64(br, pos, m, U)
 
     if tag == 2:
-        if s < ndense or 2 * m <= U:
-            raise CorruptFormatError("Absent SEF-64 disallowed in dense band or when 2*m <= U")
+        if 2 * m <= U:
+            raise CorruptFormatError("Absent SEF-64 disallowed when 2*m <= U")
         z = U - m
         if z == 0:
             return list(range(U)), pos
@@ -754,133 +695,130 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     dmv = memoryview(data_bytes).cast("B")
     amv = memoryview(aux_bytes).cast("B")
 
-    d_vmaj, d_vmin, d_ntc, d_nd, d_flags, N, G, total_nnz, d_pay_len, d_pay = _parse_header(dmv, MAGIC_DATA, 0x41)
-    a_vmaj, a_vmin, a_ntc, a_nd, a_flags, a_N, a_G, a_nnz, a_pay_len, a_pay = _parse_header(amv, MAGIC_AUX, 0x47)
+    d_vmaj, d_vmin, d_gc, d_flags, N, G, total_nnz, d_pay_len, d_pay = _parse_header(dmv, MAGIC_DATA, 0x40)
+    a_vmaj, a_vmin, a_gc, a_flags, a_N, a_G, a_nnz, a_pay_len, a_pay = _parse_header(amv, MAGIC_AUX, 0x46)
     _ = (d_vmaj, a_vmaj)
 
-    if (d_ntc, d_nd, N, G, total_nnz) != (a_ntc, a_nd, a_N, a_G, a_nnz):
+    if (d_gc, N, G, total_nnz) != (a_gc, a_N, a_G, a_nnz):
         raise CorruptFormatError("Header mismatch between data and aux")
     if d_vmin != a_vmin:
         raise CorruptFormatError("vmin mismatch between data and aux")
-    if (d_flags & 0x41) != (a_flags & 0x41):
-        raise CorruptFormatError("pos_mode or row_tiles flag mismatch between data and aux")
+    if (d_flags & 0x40) != (a_flags & 0x40):
+        raise CorruptFormatError("multirow_tiles flag mismatch between data and aux")
     if a_pay_len < AUX_TABLE_BYTES or (a_pay_len & 7) != 0:
-        raise CorruptFormatError("aux payload shorter than 480B layout table or not 8B-aligned")
+        raise CorruptFormatError("aux payload shorter than 472B layout table or not 8B-aligned")
 
-    n_tile_cols = d_ntc
-    ndense = d_nd
-    pos_mode = d_flags & 1
-    has_row_tiles = bool((d_flags & 0x40) != 0)
-    gene_nnz_exact = bool((a_flags >> 1) & 1)
+    grid_cols = d_gc
+    multirow_tiles = bool((d_flags & 0x40) != 0)
+    col_nnz_exact = bool((a_flags >> 1) & 1)
     has_row_order = bool((a_flags >> 2) & 1)
 
-    if total_nnz == 0 and (n_tile_cols != 0 or ndense != 0 or d_pay_len != 0 or has_row_tiles):
-        raise CorruptFormatError("total_nnz == 0 requires n_tile_cols == 0, ndense == 0, payload_bytes == 0, !has_row_tiles")
-    if total_nnz > 0 and (n_tile_cols == 0 or d_pay_len == 0):
-        raise CorruptFormatError("total_nnz > 0 requires n_tile_cols >= 1 and payload_bytes > 0")
+    if total_nnz == 0 and (grid_cols != 0 or d_pay_len != 0 or multirow_tiles):
+        raise CorruptFormatError("total_nnz == 0 requires grid_cols == 0, payload_bytes == 0, !multirow_tiles")
+    if total_nnz > 0 and (grid_cols == 0 or d_pay_len == 0):
+        raise CorruptFormatError("total_nnz > 0 requires grid_cols >= 1 and payload_bytes > 0")
     if total_nnz > N * G:
         raise CorruptFormatError("total_nnz > N * G")
 
-    RG, band, max_value, rsv0 = struct.unpack_from("<4I", a_pay, 0)
-    if RG < 1 or RG > 0x7FFFFFFF or band < 1 or band > 0x7FFFFFFF:
-        raise CorruptFormatError("Invalid RG/band in aux table")
-    if not has_row_tiles:
+    max_value, rsv0 = struct.unpack_from("<2I", a_pay, 0)
+    if not multirow_tiles:
         if rsv0 != 0:
             raise CorruptFormatError("Non-zero reserved0 in v1.0 aux table")
-        tr_shift = 0
+        tile_height_shift = 0
     else:
         if rsv0 < 1 or rsv0 > 6 or N == 0 or G == 0 or total_nnz == 0 or (G << rsv0) > 0x7FFFFFFF:
-            raise CorruptFormatError("Invalid tile_row_shift in aux table")
-        tr_shift = int(rsv0)
-    B = 1 << tr_shift
-    Np = 0 if N == 0 else (((N - 1) >> tr_shift) + 1)
+            raise CorruptFormatError("Invalid tile_height_shift in aux table")
+        tile_height_shift = int(rsv0)
+    B = 1 << tile_height_shift
+    Np = 0 if N == 0 else (((N - 1) >> tile_height_shift) + 1)
 
     if (total_nnz == 0 and max_value != 0) or (total_nnz > 0 and max_value == 0):
         raise CorruptFormatError("Inconsistent total_nnz vs max_value")
-    tile_col_cuts_all = np.frombuffer(a_pay[16:276], dtype="<i4").copy()
-    wm_all = np.frombuffer(a_pay[276:340], dtype=np.uint8).copy()
-    wl_all = np.frombuffer(a_pay[340:404], dtype=np.uint8).copy()
-    (max_tile_row_nnz,) = struct.unpack_from("<I", a_pay, 404)
-    sec_len = struct.unpack_from("<6Q", a_pay, 408)
-    rsv2 = struct.unpack_from("<3Q", a_pay, 456)
-    if any(x != 0 for x in rsv2):
+    col_cuts_all = np.frombuffer(a_pay[8:268], dtype="<i4").copy()
+    wm_all = np.frombuffer(a_pay[268:332], dtype=np.uint8).copy()
+    wl_all = np.frombuffer(a_pay[332:396], dtype=np.uint8).copy()
+    (max_grid_row_nnz,) = struct.unpack_from("<I", a_pay, 396)
+    sec_and_rsv = struct.unpack_from("<7Q2Q", a_pay, 400)
+    sec_len = sec_and_rsv[:7]
+    rsv2 = sec_and_rsv[7:]
+    if rsv2 != (0, 0):
         raise CorruptFormatError("Non-zero reserved fields in aux layout table")
     if any((ln & 7) != 0 for ln in sec_len):
         raise CorruptFormatError("Unaligned section length in aux layout table")
     if AUX_TABLE_BYTES + sum(sec_len) != a_pay_len:
         raise CorruptFormatError("Section lengths do not sum to aux.payload_bytes")
 
-    tile_col_cuts = tile_col_cuts_all[: n_tile_cols + 1]
-    if tile_col_cuts[0] != 0 or tile_col_cuts[n_tile_cols] > G:
-        raise CorruptFormatError("Invalid tile_col_cuts endpoints")
-    for s in range(n_tile_cols):
-        if tile_col_cuts[s + 1] <= tile_col_cuts[s]:
-            raise CorruptFormatError("Non-monotonic tile_col_cuts")
-        u_s = int(tile_col_cuts[s + 1] - tile_col_cuts[s]) << tr_shift
+    col_cuts = col_cuts_all[: grid_cols + 1]
+    if col_cuts[0] != 0 or col_cuts[grid_cols] > G:
+        raise CorruptFormatError("Invalid col_cuts endpoints")
+    for s in range(grid_cols):
+        if col_cuts[s + 1] <= col_cuts[s]:
+            raise CorruptFormatError("Non-monotonic col_cuts")
+        u_s = int(col_cuts[s + 1] - col_cuts[s]) << tile_height_shift
         if u_s > 0x7FFFFFFF:
             raise CorruptFormatError("Tile universe overflows int32")
         if wm_all[s] > 32 or wl_all[s] < 1 or wl_all[s] > 32:
             raise CorruptFormatError("Invalid wm/wl bit widths")
-        if has_row_tiles:
+        if multirow_tiles:
             max_m = 0xFFFFFFFF if wm_all[s] == 32 else (1 << int(wm_all[s]))
             if u_s > max_m:
-                raise CorruptFormatError("wm[s] too narrow for row-tiled universe")
-    if np.any(tile_col_cuts_all[n_tile_cols + 1 :] != 0) or np.any(wm_all[n_tile_cols:] != 0) or np.any(wl_all[n_tile_cols:] != 0):
-        raise CorruptFormatError("Non-zero trailing entries in tile_col_cuts/wm/wl")
+                raise CorruptFormatError("wm[s] too narrow for multirow-tiled universe")
+    if np.any(col_cuts_all[grid_cols + 1 :] != 0) or np.any(wm_all[grid_cols:] != 0) or np.any(wl_all[grid_cols:] != 0):
+        raise CorruptFormatError("Non-zero trailing entries in col_cuts/wm/wl")
 
-    active_g = int(tile_col_cuts[n_tile_cols])
-    max_possible_tr_nnz = active_g << tr_shift
+    active_g = int(col_cuts[grid_cols])
+    max_possible_gr_nnz = active_g << tile_height_shift
     if total_nnz == 0:
-        if max_tile_row_nnz != 0:
-            raise CorruptFormatError("max_tile_row_nnz != 0 when total_nnz == 0")
+        if max_grid_row_nnz != 0:
+            raise CorruptFormatError("max_grid_row_nnz != 0 when total_nnz == 0")
     else:
         min_max_nnz = (total_nnz - 1) // Np + 1
-        if max_tile_row_nnz < min_max_nnz or max_tile_row_nnz > max_possible_tr_nnz or max_tile_row_nnz > total_nnz:
-            raise CorruptFormatError("Invalid max_tile_row_nnz in aux layout table")
+        if max_grid_row_nnz < min_max_nnz or max_grid_row_nnz > max_possible_gr_nnz or max_grid_row_nnz > total_nnz:
+            raise CorruptFormatError("Invalid max_grid_row_nnz in aux layout table")
 
-    wm = wm_all[:n_tile_cols]
-    wl = wl_all[:n_tile_cols]
+    wm = wm_all[:grid_cols]
+    wl = wl_all[:grid_cols]
 
-    # Unpack the 6 succinct sections
+    # Unpack the 7 sections (0..5 succinct metadata + optional Section 6 UTF-8 JSON provenance)
     off = AUX_TABLE_BYTES
     slices = []
     for ln in sec_len:
         slices.append(a_pay[off : off + ln])
         off += ln
 
-    tile_row_byte_off = unpack_lfor64_ref(slices[0], Np, d_pay_len)
+    grid_row_byte_off = unpack_lfor64_ref(slices[0], Np, d_pay_len)
 
-    cnnz_u64, _, _ = unpack_pfor64_ref(slices[1], Np, min(0xFFFFFFFF, max_possible_tr_nnz))
-    cell_nnz = cnnz_u64.astype(np.uint32)
-    if int(cnnz_u64.sum(dtype=np.uint64)) != total_nnz:
-        raise CorruptFormatError("sum(cell_nnz) != total_nnz")
-    obs_max_cnnz = int(cell_nnz.max()) if Np > 0 else 0
-    if obs_max_cnnz != max_tile_row_nnz:
-        raise CorruptFormatError("max(cell_nnz) != max_tile_row_nnz")
+    gr_nnz_u64, _, _ = unpack_pfor64_ref(slices[1], Np, min(0xFFFFFFFF, max_possible_gr_nnz))
+    grid_row_nnz = gr_nnz_u64.astype(np.uint32)
+    if int(gr_nnz_u64.sum(dtype=np.uint64)) != total_nnz:
+        raise CorruptFormatError("sum(grid_row_nnz) != total_nnz")
+    obs_max_gr_nnz = int(grid_row_nnz.max()) if Np > 0 else 0
+    if obs_max_gr_nnz != max_grid_row_nnz:
+        raise CorruptFormatError("max(grid_row_nnz) != max_grid_row_nnz")
     for ps in range(Np):
-        b_rows = min(B, N - (ps << tr_shift))
-        if int(cell_nnz[ps]) > active_g * b_rows:
-            raise CorruptFormatError("cell_nnz[ps] exceeds active_g * valid_subrows")
+        b_rows = min(B, N - (ps << tile_height_shift))
+        if int(grid_row_nnz[ps]) > active_g * b_rows:
+            raise CorruptFormatError("grid_row_nnz[ps] exceeds active_g * valid_subrows")
 
-    cell_exc, _, _ = unpack_pfor64_ref(slices[2], Np, _M64)
-    if Np > 0 and np.any(cell_exc > (_M64 - cnnz_u64)):
-        raise CorruptFormatError("cell_total uint64 overflow")
-    cell_total = cnnz_u64 + cell_exc
+    grid_row_excess, _, _ = unpack_pfor64_ref(slices[2], Np, _M64)
+    if Np > 0 and np.any(grid_row_excess > (_M64 - gr_nnz_u64)):
+        raise CorruptFormatError("grid_row_sum uint64 overflow")
+    grid_row_sum = gr_nnz_u64 + grid_row_excess
 
-    gene_nnz_st, gnnz_mode, gnnz_nst = unpack_pfor64_ref(slices[3], G, N if gene_nnz_exact else _M64)
-    if gene_nnz_exact:
-        if gnnz_nst > active_g and not (gnnz_mode == 0 and (G == 0 or int(gene_nnz_st[0]) == 0)):
-            raise CorruptFormatError("Non-zero dead column gene_nnz_st")
-        if G > active_g and np.any(gene_nnz_st[active_g:] != 0):
-            raise CorruptFormatError("Non-zero dead column gene_nnz_st")
-        if int(gene_nnz_st.sum(dtype=np.uint64)) != total_nnz:
-            raise CorruptFormatError("sum(gene_nnz_st) != total_nnz")
+    col_nnz_st, cnnz_mode, cnnz_nst = unpack_pfor64_ref(slices[3], G, N if col_nnz_exact else _M64)
+    if col_nnz_exact:
+        if cnnz_nst > active_g and not (cnnz_mode == 0 and (G == 0 or int(col_nnz_st[0]) == 0)):
+            raise CorruptFormatError("Non-zero dead column col_nnz_st")
+        if G > active_g and np.any(col_nnz_st[active_g:] != 0):
+            raise CorruptFormatError("Non-zero dead column col_nnz_st")
+        if int(col_nnz_st.sum(dtype=np.uint64)) != total_nnz:
+            raise CorruptFormatError("sum(col_nnz_st) != total_nnz")
 
-    src_of_stored = unpack_sos_ref(slices[4], G, n_tile_cols, tile_col_cuts)
+    src_of_stored = unpack_sos_ref(slices[4], G, grid_cols, col_cuts)
 
-    gene_nnz = np.zeros(G, dtype=np.uint64)
+    col_nnz = np.zeros(G, dtype=np.uint64)
     if G > 0:
-        gene_nnz[src_of_stored] = gene_nnz_st
+        col_nnz[src_of_stored] = col_nnz_st
 
     row_order: np.ndarray | None = None
     if has_row_order:
@@ -896,52 +834,73 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     elif len(slices[5]) != 0:
         raise CorruptFormatError("Unexpected bytes in row_order section when has_row_order == 0")
 
+    provenance: dict[str, Any] | None = None
+    if sec_len[6] > 0:
+        if (sec_len[6] & 7) != 0:
+            raise CorruptFormatError("Section 6 provenance length not 8-byte aligned")
+        raw_prov = bytes(slices[6])
+        trimmed_prov = raw_prov.rstrip(b"\x00")
+        n_pad_prov = len(raw_prov) - len(trimmed_prov)
+        if len(trimmed_prov) == 0 or n_pad_prov >= 8 or b"\x00" in trimmed_prov:
+            raise CorruptFormatError("Non-canonical NUL padding or embedded NUL in Section 6 provenance")
+        try:
+            prov_text = trimmed_prov.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CorruptFormatError("Invalid UTF-8 in Section 6 provenance") from exc
+
+        def _reject_json_const(tok: str) -> Any:
+            raise CorruptFormatError(f"Non-standard JSON constant {tok!r} in Section 6 provenance")
+
+        try:
+            prov_parsed = json.loads(prov_text, parse_constant=_reject_json_const)
+        except json.JSONDecodeError as exc:
+            raise CorruptFormatError("Invalid JSON in Section 6 provenance") from exc
+        if not isinstance(prov_parsed, dict):
+            raise CorruptFormatError("Section 6 provenance must be a JSON object")
+        provenance = prov_parsed
+
     # Decode all Np stored records into N logical source rows
     rows_cols: list[np.ndarray] = [np.zeros(0, dtype=np.int32) for _ in range(N)]
     rows_vals: list[np.ndarray] = [np.zeros(0, dtype=np.uint32) for _ in range(N)]
     b_mask = B - 1
 
     for ps in range(Np):
-        b0 = int(tile_row_byte_off[ps])
-        b1 = int(tile_row_byte_off[ps + 1])
+        b0 = int(grid_row_byte_off[ps])
+        b1 = int(grid_row_byte_off[ps + 1])
         rec_bytes = b1 - b0
-        if cell_nnz[ps] == 0:
-            if rec_bytes != 0 or cell_total[ps] != 0:
-                raise CorruptFormatError(f"Empty record {ps} has non-zero bytes or cell_total")
+        if grid_row_nnz[ps] == 0:
+            if rec_bytes != 0 or grid_row_sum[ps] != 0:
+                raise CorruptFormatError(f"Empty record {ps} has non-zero bytes or grid_row_sum")
             continue
         if rec_bytes == 0:
             raise CorruptFormatError(f"Non-empty record {ps} has 0 bytes")
         rec_br = BitReader(d_pay[b0:b1], rec_bytes * 8)
-        tile_mask = rec_br.get(0, n_tile_cols)
+        tile_mask = rec_br.get(0, grid_cols)
         if tile_mask == 0:
             raise CorruptFormatError(f"Non-empty record {ps} has tile_mask == 0")
 
-        sp_mask = tile_mask & ~((1 << ndense) - 1)
-        n_sp = sp_mask.bit_count()
-        tag_bits = rec_br.get(n_tile_cols, n_sp) if n_sp > 0 else 0
-        p = n_tile_cols + n_sp
-        sp_idx = 0
+        n_act = tile_mask.bit_count()
+        tag_bits = rec_br.get(grid_cols, n_act) if n_act > 0 else 0
+        p = grid_cols + n_act
+        act_idx = 0
 
         active_segs = []
-        for s in range(n_tile_cols):
+        for s in range(grid_cols):
             if (tile_mask >> s) & 1:
-                U_s = int(tile_col_cuts[s + 1] - tile_col_cuts[s]) << tr_shift
+                U_s = int(col_cuts[s + 1] - col_cuts[s]) << tile_height_shift
                 m_s = (rec_br.get(p, int(wm[s])) + 1) if wm[s] > 0 else 1
                 p += int(wm[s])
                 if m_s < 1 or m_s > U_s:
                     raise CorruptFormatError(f"Record {ps} seg {s}: m_s={m_s} out of [1, {U_s}]")
-                if s >= ndense:
-                    tbit = (tag_bits >> sp_idx) & 1
-                    sp_idx += 1
-                    tag = 0 if tbit == 0 else (1 if 2 * m_s <= U_s else 2)
-                else:
-                    tag = 0
+                tbit = (tag_bits >> act_idx) & 1
+                act_idx += 1
+                tag = 0 if tbit == 0 else (1 if 2 * m_s <= U_s else 2)
                 L_s = rec_br.get(p, int(wl[s]))
                 p += int(wl[s])
                 active_segs.append((s, U_s, m_s, tag, L_s))
 
-        tr_base = ps << tr_shift
-        valid_b = min(B, N - tr_base)
+        gr_base = ps << tile_height_shift
+        valid_b = min(B, N - gr_base)
         sub_cols: list[list[int]] = [[] for _ in range(valid_b)]
         sub_vals: list[list[int]] = [[] for _ in range(valid_b)]
         rec_nnz = 0
@@ -953,16 +912,16 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
             if seg_end > rec_bytes * 8:
                 raise CorruptFormatError(f"Record {ps} seg {s} L_s overflows record")
             seg_br = BitReader(d_pay[b0:b1], seg_end)
-            ids, vpos = _decode_positions(seg_br, seg_start, tag, m_s, U_s, s, ndense)
+            ids, vpos = _decode_positions(seg_br, seg_start, tag, m_s, U_s)
             vals, end_pos = _decode_values(seg_br, vpos, m_s, max_value)
             if end_pos != seg_end:
                 raise CorruptFormatError(f"Record {ps} seg {s}: decoded bit end {end_pos} != {seg_end}")
-            lo = int(tile_col_cuts[s])
+            lo = int(col_cuts[s])
             for loc_id, val in zip(ids, vals):
                 sub_r = loc_id & b_mask
                 if sub_r >= valid_b:
                     raise CorruptFormatError(f"Record {ps} seg {s}: tail sub-row {sub_r} >= {valid_b}")
-                st_c = lo + (loc_id >> tr_shift)
+                st_c = lo + (loc_id >> tile_height_shift)
                 sub_cols[sub_r].append(int(src_of_stored[st_c]))
                 sub_vals[sub_r].append(val)
                 rec_nnz += 1
@@ -974,15 +933,15 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
             raise CorruptFormatError(f"Record {ps}: non-zero record padding bits")
         if ((p + pad) >> 3) != rec_bytes:
             raise CorruptFormatError(f"Record {ps}: record length mismatch {(p + pad) >> 3} != {rec_bytes}")
-        if rec_nnz != int(cell_nnz[ps]):
-            raise CorruptFormatError(f"Record {ps}: decoded nnz {rec_nnz} != cell_nnz {cell_nnz[ps]}")
-        if rec_tot != int(cell_total[ps]):
-            raise CorruptFormatError(f"Record {ps}: decoded sum {rec_tot} != cell_total {cell_total[ps]}")
+        if rec_nnz != int(grid_row_nnz[ps]):
+            raise CorruptFormatError(f"Record {ps}: decoded nnz {rec_nnz} != grid_row_nnz {grid_row_nnz[ps]}")
+        if rec_tot != int(grid_row_sum[ps]):
+            raise CorruptFormatError(f"Record {ps}: decoded sum {rec_tot} != grid_row_sum {grid_row_sum[ps]}")
 
         for lr in range(valid_b):
             if not sub_cols[lr]:
                 continue
-            r = tr_base + lr
+            r = gr_base + lr
             dst_r = int(row_order[r]) if row_order is not None else r
             c_arr = np.asarray(sub_cols[lr], dtype=np.int32)
             v_arr = np.asarray(sub_vals[lr], dtype=np.uint32)
@@ -997,30 +956,35 @@ def decode_store_ref(data_bytes: bytes | memoryview, aux_bytes: bytes | memoryvi
     data = np.concatenate(rows_vals) if total_nnz > 0 else np.zeros(0, dtype=np.uint32)
     csr = sp.csr_array((data, indices, indptr), shape=(N, G))
 
-    if gene_nnz_exact and G > 0:
-        actual_gnnz = np.bincount(indices, minlength=G).astype(np.uint64)
-        if not np.array_equal(actual_gnnz, gene_nnz):
-            raise CorruptFormatError("gene_nnz mismatch when gene_nnz_exact == True")
+    if col_nnz_exact and G > 0:
+        actual_cnnz = np.bincount(indices, minlength=G).astype(np.uint64)
+        if not np.array_equal(actual_cnnz, col_nnz):
+            raise CorruptFormatError("col_nnz mismatch when col_nnz_exact == True")
 
     return DecodedStoreRef(
         n_rows=N,
         n_cols=G,
         total_nnz=total_nnz,
-        n_tile_cols=n_tile_cols,
-        ndense=ndense,
-        pos_mode=pos_mode,
-        gene_nnz_exact=gene_nnz_exact,
-        RG=RG,
-        band=band,
+        grid_cols=grid_cols,
+        tile_height_shift=tile_height_shift,
+        multirow_tiles=multirow_tiles,
+        col_nnz_exact=col_nnz_exact,
         max_value=max_value,
-        tile_col_cuts=tile_col_cuts,
+        max_grid_row_nnz=int(max_grid_row_nnz),
+        col_cuts=col_cuts,
         wm=wm,
         wl=wl,
-        tile_row_byte_off=tile_row_byte_off,
-        cell_nnz=cell_nnz,
-        cell_total=cell_total,
-        gene_nnz=gene_nnz,
+        grid_row_byte_off=grid_row_byte_off,
+        grid_row_nnz=grid_row_nnz,
+        grid_row_excess=grid_row_excess,
+        grid_row_sum=grid_row_sum,
+        col_nnz_st=col_nnz_st,
+        col_nnz=col_nnz,
         src_of_stored=src_of_stored,
         row_order=row_order,
         csr=csr,
+        provenance=provenance,
     )
+
+
+decode_store = decode_store_ref

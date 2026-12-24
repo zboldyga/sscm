@@ -6,7 +6,9 @@
 #include <stdlib.h>
 #include "port.h"
 
+#ifndef SSCM_MAXT
 #define SSCM_MAXT 256
+#endif
 #define SSCM_POLL_MS 20.0
 #define SSCM_ARENA_KEEP ((size_t)64 << 20)
 
@@ -18,7 +20,30 @@ typedef struct sscm_arena {
     atomic_i64 tracked_cap;
     struct sscm_arena *next;
     struct sscm_arena *next_all;
+#ifdef __CPROVER__
+    uint32_t *c_ids;
+    uint32_t *c_vals;
+    uint32_t *c_aux;
+    uint32_t *c_x;
+    uint64_t *c_qbm;
+    uint64_t *c_kr;
+    double *c_extra;
+#endif
 } sscm_arena;
+
+static inline void sscm_arena_free(sscm_arena *a) {
+    free(a->p);
+#ifdef __CPROVER__
+    free(a->c_ids);
+    free(a->c_vals);
+    free(a->c_aux);
+    free(a->c_x);
+    free(a->c_qbm);
+    free(a->c_kr);
+    free(a->c_extra);
+#endif
+    *a = (sscm_arena){0};
+}
 
 struct sscm_job {
     sscm_item_fn fn;
@@ -37,6 +62,148 @@ struct sscm_job {
     double last_poll;
 };
 
+#ifndef SSCM_API
+#define SSCM_API SSCM_UNUSED static
+#endif
+
+static SSCM_TLS int (*sscm_tls_hook)(void *);
+static SSCM_TLS void *sscm_tls_hook_arg;
+
+#ifdef SSCM_VERIFY_SEQ
+
+SSCM_API void sscm_set_interrupt_hook(int (*hook)(void *), void *arg) {
+    sscm_tls_hook = hook;
+    sscm_tls_hook_arg = arg;
+}
+
+SSCM_API void sscm_set_thread_budget(int n) {
+    (void)n;
+}
+
+SSCM_API void sscm_pool_stats(int64_t out[4], int reset) {
+    (void)reset;
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+}
+
+SSCM_API uint64_t sscm_pool_arena_bytes(void) {
+    return 0ULL;
+}
+
+static int sscm_arena_reserve(sscm_arena *a, size_t bytes) {
+    if (a->cap >= bytes) return 0;
+    free(a->p);
+    size_t cap = bytes + bytes / 4;
+    if (cap < bytes) {
+        a->p = NULL;
+        a->cap = 0;
+        atomic_set64(&a->tracked_cap, 0);
+        return -1;
+    }
+    a->p = (char *)malloc(cap);
+    a->cap = a->p ? cap : 0;
+    atomic_set64(&a->tracked_cap, (int64_t)a->cap);
+    return a->p ? 0 : -1;
+}
+
+static int sscm_scratch_carve(sscm_arena *a, const sscm_scratch_spec *spec, sscm_scratch *s);
+
+static inline int sscm_job_stop(sscm_scratch *s) {
+    struct sscm_job *j = s->job;
+    if (!j) return 0;
+    if (j->hook && j->hook(j->hook_arg)) {
+        atomic_claim32(&j->cancel, SSCM_EINTR);
+    }
+    return atomic_get32(&j->cancel) != 0;
+}
+
+static inline int sscm_job_stop_often(sscm_scratch *s) {
+    return (++s->ticks & 15) == 0 && sscm_job_stop(s);
+}
+
+#if defined(SSCM_VERIFY_SEQ) && defined(__CPROVER__)
+#ifndef SSCM_VERIFY_PF_MAX
+#define SSCM_VERIFY_PF_MAX 4
+#endif
+#define sscm_parallel_for(n_, nthreads_, fn_, ctx_, spec_)                                      \
+    ({                                                                                          \
+        int64_t _pf_n = (int64_t)(n_);                                                          \
+        (void)(nthreads_);                                                                      \
+        void *_pf_ctx = (void *)(ctx_);                                                         \
+        const sscm_scratch_spec *_pf_spec = (spec_);                                            \
+        int _pf_rc = SSCM_OK;                                                                   \
+        if (_pf_n > 0) {                                                                        \
+            struct sscm_job _pf_j = {0};                                                        \
+            _pf_j.ctx = _pf_ctx;                                                                \
+            _pf_j.n = _pf_n;                                                                    \
+            _pf_j.spec = _pf_spec;                                                              \
+            _pf_j.cap = 1;                                                                      \
+            _pf_j.limit = 1;                                                                    \
+            _pf_j.hook = sscm_tls_hook;                                                         \
+            _pf_j.hook_arg = sscm_tls_hook_arg;                                                 \
+            sscm_arena _pf_a = {0};                                                             \
+            sscm_scratch _pf_s = {0};                                                           \
+            if (_pf_spec && sscm_scratch_carve(&_pf_a, _pf_spec, &_pf_s) != 0) {                \
+                sscm_arena_free(&_pf_a);                                                        \
+                _pf_rc = SSCM_ENOMEM;                                                           \
+            } else {                                                                            \
+                _pf_s.caller = 0;                                                               \
+                _pf_s.slot = 0;                                                                 \
+                _pf_s.job = &_pf_j;                                                             \
+                __CPROVER_assert(_pf_n <= SSCM_VERIFY_PF_MAX, "cbmc sscm_parallel_for bounded"); \
+                for (int64_t _pf_i = 0; _pf_i < SSCM_VERIFY_PF_MAX; _pf_i++) {                  \
+                    if (_pf_i >= _pf_n || atomic_get32(&_pf_j.cancel)) break;                   \
+                    (fn_)(_pf_ctx, _pf_i, &_pf_s);                                              \
+                    if (_pf_j.hook && _pf_j.hook(_pf_j.hook_arg))                               \
+                        atomic_claim32(&_pf_j.cancel, SSCM_EINTR);                              \
+                }                                                                               \
+                sscm_arena_free(&_pf_a);                                                        \
+                int _pf_c = atomic_get32(&_pf_j.cancel);                                        \
+                _pf_rc = (_pf_c < 0) ? _pf_c : (_pf_c ? SSCM_EINTR : SSCM_OK);                  \
+            }                                                                                   \
+        }                                                                                       \
+        _pf_rc;                                                                                 \
+    })
+#else
+static int sscm_parallel_for(
+    int64_t n, int nthreads, sscm_item_fn fn, void *ctx, const sscm_scratch_spec *spec
+) {
+    (void)nthreads;
+    if (n <= 0) return SSCM_OK;
+    struct sscm_job j = {0};
+    j.fn = fn;
+    j.ctx = ctx;
+    j.n = n;
+    j.spec = spec;
+    j.cap = 1;
+    j.limit = 1;
+    j.hook = sscm_tls_hook;
+    j.hook_arg = sscm_tls_hook_arg;
+
+    sscm_arena a = {0};
+    sscm_scratch s = {0};
+    if (spec && sscm_scratch_carve(&a, spec, &s) != 0) {
+        free(a.p);
+        return SSCM_ENOMEM;
+    }
+    s.caller = 0;
+    s.slot = 0;
+    s.job = &j;
+    for (int64_t i = 0; i < n; i++) {
+        fn(ctx, i, &s);
+        if (j.hook && j.hook(j.hook_arg)) atomic_claim32(&j.cancel, SSCM_EINTR);
+        if (atomic_get32(&j.cancel)) break;
+    }
+    free(a.p);
+    int rc = atomic_get32(&j.cancel);
+    return (rc < 0) ? rc : (rc ? SSCM_EINTR : SSCM_OK);
+}
+#endif
+
+#else /* !SSCM_VERIFY_SEQ */
+
 static struct {
     sscm_mutex mu;
     sscm_cond work;
@@ -52,13 +219,6 @@ static struct {
     int forked;
     atomic_i32 budget;
 } SSCM_POOL = {SSCM_MUTEX_INIT, SSCM_COND_INIT, SSCM_COND_INIT, 0, 0, 0, 0, 0, NULL, NULL, NULL, 0, 0};
-
-#ifndef SSCM_API
-#define SSCM_API static
-#endif
-
-static SSCM_TLS int (*sscm_tls_hook)(void *);
-static SSCM_TLS void *sscm_tls_hook_arg;
 
 SSCM_API void sscm_set_interrupt_hook(int (*hook)(void *), void *arg) {
     sscm_tls_hook = hook;
@@ -310,5 +470,7 @@ static int sscm_parallel_for(
     mutex_unlock(&SSCM_POOL.mu);
     return atomic_get32(&j.cancel);
 }
+
+#endif /* SSCM_VERIFY_SEQ */
 
 #endif /* SSCM_POOL_H */

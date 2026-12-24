@@ -1,0 +1,92 @@
+"""Behavioral and numerical accuracy tests for `sscm.linalg.pca`."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import scipy.linalg
+import scipy.sparse as sp
+
+import sscm
+from sscm._transforms import LowRankOffset
+
+
+def _structured_count_matrix(seed: int = 42, n_rows: int = 240, n_cols: int = 90) -> sp.csr_matrix:
+    """Generate a count matrix with orthogonal gene modules so top PCs have well-separated singular values."""
+    rng = np.random.default_rng(seed)
+    rates = rng.uniform(0.05, 0.25, size=(n_rows, n_cols))
+    # 5 orthogonal cell-state / gene-module blocks with distinct amplitudes so top-4 PCs have clean spectral gaps
+    amps = [48.0, 30.0, 18.0, 10.5, 5.0]
+    r_step = max(n_rows // 5, 1)
+    c_step = max(n_cols // 5, 1)
+    for f, amp in enumerate(amps):
+        r0, r1 = f * r_step, (n_rows if f == 4 else (f + 1) * r_step)
+        c0, c1 = f * c_step, (n_cols if f == 4 else (f + 1) * c_step)
+        u_f = rng.uniform(0.6, 1.4, size=(r1 - r0, 1))
+        v_f = rng.uniform(0.6, 1.4, size=(1, c1 - c0))
+        rates[r0:r1, c0:c1] += amp * (u_f @ v_f)
+    counts = rng.poisson(rates).astype(np.int32)
+    drop = rng.random(counts.shape) < 0.65
+    counts[drop] = 0
+    return sp.csr_matrix(counts)
+
+
+@pytest.mark.parametrize("solver", ["covariance_eigh", "arpack", "randomized"])
+@pytest.mark.parametrize("dt", [np.float32, np.float64])
+@pytest.mark.parametrize("zero_center", [True, False])
+def test_pca_solvers_and_offsets_without_dense_decode(solver: str, dt, zero_center: bool):
+    csr = _structured_count_matrix(seed=17, n_rows=220, n_cols=80)
+    N, G = csr.shape
+    rng = np.random.default_rng(29)
+
+    r_norm = rng.uniform(0.5, 2.0, size=(N, 1)).astype(dt)
+    X_log = np.log1p(sscm.SSCMMatrix(csr, dtype=dt) * r_norm)
+    # Add a GroupOffset (e.g. batch control means) + LowRankOffset so Layer 1 + Layer 2 are both active!
+    gid = rng.integers(-1, 3, size=N, dtype=np.int32)
+    batch_means = rng.normal(0.0, 0.25, size=(3, G))
+    u_lr = rng.normal(0.0, 0.15, size=(N, 2))
+    v_lr = rng.normal(0.0, 0.15, size=(G, 2))
+    X = X_log.add_group_offset(gid, batch_means, subtract=True).add_offset(LowRankOffset(u_lr, v_lr), dtype=dt)
+
+    ref_dense = X.toarray().astype(np.float64)
+    ref_in = ref_dense - ref_dense.mean(axis=0, keepdims=True) if zero_center else ref_dense
+    u_svd, s_svd, vt_svd = scipy.linalg.svd(ref_in, full_matrices=False)
+
+    k = 4
+    # Enforce a tight decode limit smaller than `N * G * itemsize` so `.toarray()` would fail if called!
+    with sscm.decode_limit(48_000):
+        res = sscm.linalg.pca(X, n_components=k, zero_center=zero_center, svd_solver=solver, random_state=0)
+
+    assert res.X_pca.shape == (N, k)
+    assert res.components.shape == (k, G)
+    assert res.X_pca.dtype == np.dtype(dt)
+    assert res.components.dtype == np.dtype(dt)
+
+    rtol = 2e-3 if (solver == "randomized" or dt == np.float32) else 1e-9
+    atol = 2e-3 if (solver == "randomized" or dt == np.float32) else 1e-9
+
+    np.testing.assert_allclose(res.singular_values, s_svd[:k], rtol=rtol, atol=atol)
+
+    # Compare component subspaces & scores up to per-component sign (since randomized vs eigh may use u vs vt flip)
+    for j in range(k):
+        dot_sign = np.sign(np.dot(res.components[j].astype(np.float64), vt_svd[j]))
+        if dot_sign == 0:
+            dot_sign = 1.0
+        np.testing.assert_allclose(res.components[j] * dot_sign, vt_svd[j], rtol=rtol * 5, atol=atol * 5)
+        ref_score_j = u_svd[:, j] * s_svd[j]
+        np.testing.assert_allclose(res.X_pca[:, j] * dot_sign, ref_score_j, rtol=rtol * 5, atol=atol * 5)
+
+
+def test_pca_sparse_gram_csr_path():
+    # Ultra-sparse `< 5%` density matrix forces `M.gram_csr` inside `covariance_eigh`!
+    rng = np.random.default_rng(91)
+    N, G = 300, 120
+    mask = rng.random((N, G)) < 0.04
+    vals = rng.poisson(4.0, size=(N, G)).astype(np.int32)
+    csr = sp.csr_matrix(np.where(mask, vals, 0))
+    X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64))
+
+    res = sscm.linalg.pca(X, n_components=5, svd_solver="covariance_eigh")
+    ref = X.toarray()
+    ref_c = ref - ref.mean(axis=0, keepdims=True)
+    _, s_svd, _ = scipy.linalg.svd(ref_c, full_matrices=False)
+    np.testing.assert_allclose(res.singular_values, s_svd[:5], rtol=1e-10, atol=1e-10)

@@ -15,7 +15,6 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 from scipy.stats import chisquare
-import zarr
 
 import sscm
 import sscm._h5_parallel as _h5p
@@ -71,21 +70,85 @@ def _make_study_adata(
 
 
 def test_public_api_surface_unified_read_write_only() -> None:
-    assert "read" in sscm.__all__
-    assert "write" in sscm.__all__
-    assert "BackedAnnData" in sscm.__all__
-    assert "BackedSSCMMatrix" in sscm.__all__
+    expected_all = {
+        "__version__",
+        "SSCMMatrix",
+        "BackedSSCMMatrix",
+        "BackedAnnData",
+        "Store",
+        "TokenBatch",
+        "CodecPreset",
+        "read",
+        "write",
+        "vstack",
+        "hstack",
+        "io",
+        "linalg",
+        "cuda",
+        "LowRankOffset",
+        "GroupOffset",
+        "CompositeOffset",
+        "PerformanceAdvisory",
+        "PerformanceReport",
+        "SSCMError",
+        "CorruptFormatError",
+        "UnsupportedVersionError",
+        "NonCountInputError",
+        "SSCMMemoryError",
+        "decode_limit",
+        "get_decode_limit",
+        "set_decode_limit",
+        "available_memory",
+        "num_threads",
+        "get_num_threads",
+        "set_num_threads",
+        "usable_cpus",
+        "active_isa",
+        "cpu_features",
+    }
+    assert set(sscm.__all__) == expected_all
+    assert len(sscm.__all__) == len(expected_all)
     assert callable(sscm.read)
     assert callable(sscm.write)
 
-    for legacy_name in ("convert_h5ad", "write_elem", "read_elem", "read_rows", "save_store", "load_store"):
+    for legacy_name in (
+        "convert_h5ad",
+        "write_elem",
+        "read_elem",
+        "read_rows",
+        "Matrix",
+        "pca",
+        "PCAResult",
+        "spgemm",
+        "PAD_BYTES",
+        "ENCODING_TYPE",
+        "ENCODING_VERSION",
+        "clear_read_cache",
+        "CODEC_PRESETS",
+        "TransformPipeline",
+        "chunk_bytes",
+        "pool_arena_bytes",
+        "from_csr_chunks",
+    ):
         assert legacy_name not in sscm.__all__
         assert not hasattr(sscm, legacy_name)
 
-    # Low-level group helpers remain available on internal modules
-    assert callable(_io_mod.write_elem)
-    assert callable(_io_mod.read_elem)
-    assert callable(_io_mod.read_rows)
+    assert not hasattr(sscm, "encode_csr")
+    assert not hasattr(sscm, "encode_csr_chunks")
+    assert not hasattr(sscm, "encode_dense")
+    assert not hasattr(sscm, "encode_any")
+    assert not hasattr(sscm, "slice_store_rows")
+    assert not hasattr(sscm, "compact_store_subset")
+    assert not hasattr(sscm, "concat_stores")
+    assert not hasattr(sscm, "load_store")
+    assert not hasattr(sscm, "save_store")
+
+    # Low-level group helpers are exported on `sscm.io`
+    assert callable(sscm.io.write_elem)
+    assert callable(sscm.io.read_elem)
+    assert callable(sscm.io.read_rows)
+    assert callable(sscm.io.convert_h5ad)
+    assert callable(sscm.io.clear_read_cache)
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +161,6 @@ def test_public_api_surface_unified_read_write_only() -> None:
 def test_read_eager_across_containers_and_input_encodings(
     tmp_path: Path, container_ext: str, in_fmt: str
 ) -> None:
-    sscm.scverse.register_all()
     genes = [f"G{j}" for j in range(48)]
     adata_in = _make_study_adata(101, 96, genes, "S1", fmt=in_fmt)
     ref_dense = adata_in.X.toarray() if hasattr(adata_in.X, "toarray") else np.asarray(adata_in.X)
@@ -119,7 +181,6 @@ def test_read_eager_across_containers_and_input_encodings(
 
 
 def test_read_write_pipelines_layers_shared_store_and_sscm_dir(tmp_path: Path) -> None:
-    sscm.scverse.register_all()
     rng = np.random.default_rng(202)
     N, G = 120, 64
     counts = np.where(rng.random((N, G)) < 0.16, rng.integers(1, 20, size=(N, G), dtype=np.int32), 0)
@@ -171,7 +232,6 @@ def test_read_write_pipelines_layers_shared_store_and_sscm_dir(tmp_path: Path) -
 def test_backed_anndata_zero_payload_io_and_rich_2d_chained_slicing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str, in_fmt: str
 ) -> None:
-    sscm.scverse.register_all()
     genes = [f"GENE_{j:03d}" for j in range(60)]
     adata_ref = _make_study_adata(303, 140, genes, "B", fmt=in_fmt)
     p = tmp_path / f"backed_{in_fmt}.{ext}"
@@ -258,18 +318,17 @@ def test_backed_sscm_dir_zero_copy_mmap_and_chained_slicing(tmp_path: Path) -> N
 
 # ---------------------------------------------------------------------------
 # 4. `sscm.write`: Mixed-Source Concat (`inner` & `outer`), Zero CSR Inflation,
-#    Subset Write, Atomic In-Place `overwrite=True`, & `tile_rows > 1` Seams
+#    Subset Write, Atomic In-Place `overwrite=True`, & `tile_height > 1` Seams
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dst_ext", ["h5ad", "zarr", "sscm"])
 @pytest.mark.parametrize("join", ["inner", "outer"])
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 def test_write_mixed_sources_inner_outer_and_zero_csr_inflation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dst_ext: str, join: str, tile_rows: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dst_ext: str, join: str, tile_height: int
 ) -> None:
-    sscm.scverse.register_all()
-    # Deliberately choose unaligned row counts (53, 47, 61) so `tile_rows=16` seam carry is exercised!
+    # Deliberately choose unaligned row counts (53, 47, 61) so `tile_height=16` seam carry is exercised!
     genes_1 = [f"G{i}" for i in range(0, 40)]          # G0..G39
     genes_2 = [f"G{i}" for i in range(15, 55)]         # G15..G54 (shifted overlap)
     genes_3 = [f"G{i}" for i in range(50, 9, -1)]      # G50..G10 (REVERSED gene order!)
@@ -297,9 +356,9 @@ def test_write_mixed_sources_inner_outer_and_zero_csr_inflation(
     ref_cat = ad.concat([ref1, ref2, ref3], join=join)
     exp_dense = ref_cat.X.toarray()
 
-    dst = tmp_path / f"merged_{join}_tr{tile_rows}.{dst_ext}"
+    dst = tmp_path / f"merged_{join}_th{tile_height}.{dst_ext}"
 
-    # When `tile_rows == 1`, existing SSCM source `p1_zarr` MUST transcode purely in the compressed domain
+    # When `tile_height == 1`, existing SSCM source `p1_zarr` MUST transcode purely in the compressed domain
     # (`0` calls to `SSCMMatrix.tocsr`)!
     tocsr_calls = 0
     orig_tocsr = sscm.SSCMMatrix.tocsr
@@ -316,11 +375,11 @@ def test_write_mixed_sources_inner_outer_and_zero_csr_inflation(
             [p1_zarr, p2_h5, v3_sliced],
             join=join,
             chunk_rows=25,
-            tile_rows=tile_rows,
+            tile_height=tile_height,
             validate=True,
         )
 
-    if tile_rows == 1:
+    if tile_height == 1:
         assert tocsr_calls == 0, f"Expected 0 SSCMMatrix.tocsr() calls during compressed transcoding, got {tocsr_calls}"
 
     got = sscm.read(dst)
@@ -393,9 +452,9 @@ def test_write_subset_and_inplace_self_overwrite_atomic(tmp_path: Path, ext: str
 
 
 @pytest.mark.parametrize("dst_ext", ["h5ad", "zarr", "sscm"])
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 def test_write_out_of_core_bucket_shuffle_exact_bijection_and_chi2_uniformity(
-    tmp_path: Path, dst_ext: str, tile_rows: int
+    tmp_path: Path, dst_ext: str, tile_height: int
 ) -> None:
     """Exercise out-of-core bucket shuffle (`N_total = 2,000, chunk_rows = 128` -> 16 buckets) across 3 studies."""
     genes_a = [f"G{j:03d}" for j in range(0, 56)]
@@ -413,9 +472,9 @@ def test_write_out_of_core_bucket_shuffle_exact_bijection_and_chi2_uniformity(
     s_b.write_h5ad(p_b)
     s_c.write_h5ad(p_c)
 
-    dst_unshuf = tmp_path / f"unshuf_tr{tile_rows}.{dst_ext}"
-    dst_shuf = tmp_path / f"shuf_tr{tile_rows}.{dst_ext}"
-    dst_shuf2 = tmp_path / f"shuf2_tr{tile_rows}.{dst_ext}"
+    dst_unshuf = tmp_path / f"unshuf_th{tile_height}.{dst_ext}"
+    dst_shuf = tmp_path / f"shuf_th{tile_height}.{dst_ext}"
+    dst_shuf2 = tmp_path / f"shuf2_th{tile_height}.{dst_ext}"
 
     inputs = (
         [sscm.read(p_a, backed=True).X, sscm.read(p_b, backed=True).X, sscm.read(p_c, backed=True).X]
@@ -431,12 +490,12 @@ def test_write_out_of_core_bucket_shuffle_exact_bijection_and_chi2_uniformity(
             sscm.read(p_c, backed=True).X[:, :48],
         ]
 
-    sscm.write(dst_unshuf, inputs, join=join_mode, shuffle=False, chunk_rows=128, tile_rows=tile_rows, validate=True)
+    sscm.write(dst_unshuf, inputs, join=join_mode, shuffle=False, chunk_rows=128, tile_height=tile_height, validate=True)
     sscm.write(
-        dst_shuf, inputs, join=join_mode, shuffle=True, seed=42, chunk_rows=128, tile_rows=tile_rows, validate=True
+        dst_shuf, inputs, join=join_mode, shuffle=True, seed=42, chunk_rows=128, tile_height=tile_height, validate=True
     )
     sscm.write(
-        dst_shuf2, inputs, join=join_mode, shuffle=True, seed=42, chunk_rows=128, tile_rows=tile_rows, validate=True
+        dst_shuf2, inputs, join=join_mode, shuffle=True, seed=42, chunk_rows=128, tile_height=tile_height, validate=True
     )
 
     exp_perm = np.random.default_rng(42).permutation(2_000)
@@ -476,7 +535,6 @@ def test_write_out_of_core_bucket_shuffle_exact_bijection_and_chi2_uniformity(
 
 @pytest.mark.parametrize("dst_ext", ["zarr", "h5ad", "sscm"])
 def test_streaming_write_o1_chunk_peak_ram_across_all_formats(tmp_path: Path, dst_ext: str) -> None:
-    sscm.scverse.register_all()
     rng = np.random.default_rng(808)
     N, G, nnz_row = 32_000, 2_048, 240
     indptr = np.arange(0, (N + 1) * nnz_row, nnz_row, dtype=np.int64)
@@ -553,3 +611,151 @@ def test_stream_concat_to_group_mixed_ram_and_backed(tmp_path: Path, fmt: str) -
         got = sscm.read(z["X"])
 
     np.testing.assert_allclose(got.toarray(), ref.toarray(), rtol=1e-6, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 7. Pointwise Fancy Indexing, Context Managers, `elem=`, `.obsp`/`.varp`/`.raw`,
+#    and `sscm.io.convert_h5ad` on `csc_matrix` `.h5ad`
+# ---------------------------------------------------------------------------
+
+
+def test_backed_pointwise_indexing_context_managers_elem_obsp_varp_raw_and_csc_convert_h5ad(
+    tmp_path: Path,
+) -> None:
+    rng = np.random.default_rng(1111)
+    counts = np.where(rng.random((12, 8)) < 0.45, rng.integers(1, 25, size=(12, 8), dtype=np.int32), 0)
+    X = sscm.SSCMMatrix(sp.csr_matrix(counts), dtype=np.int32)
+    alt_counts = sscm.SSCMMatrix(sp.csr_matrix(counts + 2), dtype=np.int32)
+
+    obsp_mat = sp.csr_matrix(rng.random((12, 12)) < 0.3, dtype=np.float64)
+    varp_mat = sp.csr_matrix(np.eye(8, dtype=np.float64) * 3.0)
+    obs_df = pd.DataFrame({"cluster": [f"k{i % 3}" for i in range(12)]}, index=[f"cell_{i}" for i in range(12)])
+    var_df = pd.DataFrame({"biotype": ["protein_coding"] * 8}, index=[f"gene_{j}" for j in range(8)])
+
+    adata = ad.AnnData(
+        X=X,
+        obs=obs_df,
+        var=var_df,
+        layers={"alt": alt_counts},
+        obsp={"connectivities": obsp_mat},
+        varp={"gene_graph": varp_mat},
+    )
+    raw_counts = counts * 5
+    adata.raw = ad.AnnData(
+        X=sp.csr_matrix(raw_counts, dtype=np.int32),
+        obs=obs_df.copy(),
+        var=pd.DataFrame(index=[f"raw_gene_{j}" for j in range(8)]),
+    )
+
+    h5_path = tmp_path / "full_meta.h5ad"
+    zarr_path = tmp_path / "full_meta.zarr"
+    sscm_dir = tmp_path / "bare.sscm"
+    sscm.write(h5_path, adata, validate=True)
+    sscm.write(zarr_path, adata, validate=True)
+    X.store.save(sscm_dir)
+
+    # 1. `sscm.read(path, elem=...)` directly returns the target element (e.g. `"X"` or `"layers/alt"`)
+    for container_p in (h5_path, zarr_path):
+        x_elem = sscm.read(container_p, elem="X")
+        assert isinstance(x_elem, sscm.SSCMMatrix)
+        np.testing.assert_array_equal(x_elem.toarray(), counts)
+
+        alt_elem = sscm.read(container_p, elem="layers/alt")
+        assert isinstance(alt_elem, sscm.SSCMMatrix)
+        np.testing.assert_array_equal(alt_elem.toarray(), counts + 2)
+
+    # 2. Pointwise fancy indexing `b_X[[0, 2], [1, 3]]` (shape `(2,)`) vs `b_X.slice_rect([0, 2], [1, 3])` (`(2, 2)`)
+    #    vs `BackedAnnData[[0, 2], [1, 3]]` (`(2, 2)`), plus `.obsp`, `.varp`, `.raw` on `BackedAnnData`!
+    exp_pw = X[[0, 2], [1, 3]]
+    assert np.asarray(exp_pw).shape == (2,)
+    np.testing.assert_array_equal(exp_pw, counts[[0, 2], [1, 3]])
+    exp_rect = X.slice_rect([0, 2], [1, 3]).toarray()
+    assert exp_rect.shape == (2, 2)
+    np.testing.assert_array_equal(exp_rect, counts[np.ix_([0, 2], [1, 3])])
+
+    with sscm.read(sscm_dir, backed=True) as b_dir_X:
+        assert isinstance(b_dir_X, sscm.BackedSSCMMatrix)
+        pw_dir = np.asarray(b_dir_X[[0, 2], [1, 3]])
+        assert pw_dir.shape == (2,)
+        np.testing.assert_array_equal(pw_dir, exp_pw)
+        rect_dir = b_dir_X.slice_rect([0, 2], [1, 3])
+        assert rect_dir.shape == (2, 2)
+        rect_dir_arr = rect_dir.to_memory().toarray() if hasattr(rect_dir, "to_memory") else rect_dir.toarray()
+        np.testing.assert_array_equal(rect_dir_arr, exp_rect)
+
+    for container_p in (h5_path, zarr_path):
+        with sscm.read(container_p, backed=True) as b_adata:
+            assert isinstance(b_adata, sscm.BackedAnnData)
+            b_X = b_adata.X
+            assert isinstance(b_X, sscm.BackedSSCMMatrix)
+
+            pw_got = np.asarray(b_X[[0, 2], [1, 3]])
+            assert pw_got.shape == (2,)
+            np.testing.assert_array_equal(pw_got, exp_pw)
+
+            rect_got = b_X.slice_rect([0, 2], [1, 3])
+            assert rect_got.shape == (2, 2)
+            rect_arr = rect_got.to_memory().toarray() if hasattr(rect_got, "to_memory") else rect_got.toarray()
+            np.testing.assert_array_equal(rect_arr, exp_rect)
+
+            b_sub22 = b_adata[[0, 2], [1, 3]]
+            assert b_sub22.shape == (2, 2)
+            np.testing.assert_array_equal(b_sub22.to_memory().X.toarray(), exp_rect)
+
+            # `.obsp`, `.varp`, and `.raw` on full and sliced `BackedAnnData`
+            assert "connectivities" in b_adata.obsp
+            np.testing.assert_allclose(sp.csr_matrix(b_adata.obsp["connectivities"]).toarray(), obsp_mat.toarray())
+            assert "gene_graph" in b_adata.varp
+            np.testing.assert_allclose(sp.csr_matrix(b_adata.varp["gene_graph"]).toarray(), varp_mat.toarray())
+            assert b_adata.raw is not None
+            raw_x_full = b_adata.raw.X.to_memory() if hasattr(b_adata.raw.X, "to_memory") else b_adata.raw.X
+            np.testing.assert_array_equal(
+                raw_x_full.toarray() if hasattr(raw_x_full, "toarray") else np.asarray(raw_x_full), raw_counts
+            )
+
+            assert "connectivities" in b_sub22.obsp
+            np.testing.assert_allclose(
+                sp.csr_matrix(b_sub22.obsp["connectivities"]).toarray(),
+                obsp_mat.toarray()[np.ix_([0, 2], [0, 2])],
+            )
+            assert "gene_graph" in b_sub22.varp
+            np.testing.assert_allclose(
+                sp.csr_matrix(b_sub22.varp["gene_graph"]).toarray(),
+                varp_mat.toarray()[np.ix_([1, 3], [1, 3])],
+            )
+            assert b_sub22.raw is not None
+            raw_x_sub = b_sub22.raw.X.to_memory() if hasattr(b_sub22.raw.X, "to_memory") else b_sub22.raw.X
+            np.testing.assert_array_equal(
+                raw_x_sub.toarray() if hasattr(raw_x_sub, "toarray") else np.asarray(raw_x_sub),
+                raw_counts[[0, 2], :],
+            )
+
+    # 3. `with sscm.Store.open(...) as st:` / `st.close()` raising `ValueError` after close without crashing
+    with sscm.Store.open(sscm_dir, mmap=True, validate=True) as st_ctx:
+        np.testing.assert_array_equal(sscm.SSCMMatrix(st_ctx, dtype=np.int32).toarray(), counts)
+    # Double close is safe / idempotent, and any use after close raises `ValueError` cleanly
+    st_ctx.close()
+    with pytest.raises(ValueError):
+        _ = st_ctx.framed_data_view()
+    with pytest.raises(ValueError):
+        st_ctx.validate()
+    with pytest.raises(ValueError):
+        _ = sscm.SSCMMatrix(st_ctx, dtype=np.int32).toarray()
+
+    # 4. `sscm.io.convert_h5ad` converting an `.h5ad` with `csc_matrix` `X` cleanly to `SSCMMatrix`
+    csc_h5_in = tmp_path / "csc_input.h5ad"
+    csc_h5_out = tmp_path / "csc_converted.h5ad"
+    ad.AnnData(
+        X=sp.csc_matrix(counts, dtype=np.int32),
+        obs=obs_df.copy(),
+        var=var_df.copy(),
+    ).write_h5ad(csc_h5_in)
+    with h5py.File(csc_h5_in, "r") as f_chk:
+        assert f_chk["X"].attrs["encoding-type"] == "csc_matrix"
+
+    sscm.io.convert_h5ad(csc_h5_in, csc_h5_out, chunk_rows=5, validate=True)
+    conv_adata = sscm.read(csc_h5_out)
+    assert isinstance(conv_adata.X, sscm.SSCMMatrix)
+    np.testing.assert_array_equal(conv_adata.X.toarray(), counts)
+    pd.testing.assert_index_equal(conv_adata.obs_names, obs_df.index)
+    pd.testing.assert_index_equal(conv_adata.var_names, var_df.index)

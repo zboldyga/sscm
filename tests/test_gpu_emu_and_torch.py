@@ -1,4 +1,4 @@
-"""Pragmatic unit & numerical parity tests for `sscm.cuda` (`EmuBackend` + `kernels.cu`) and `sscm.torch`.
+"""Pragmatic unit & numerical parity tests for `sscm.cuda` (`EmuBackend` + `kernels.cu`) and `sscm_torch`.
 
 Exercises every CUDA kernel (`sscm_dense_{4w,8w}_{f32,f64}`, `sscm_csr`, `sscm_csr_sub_{count,fill}`,
 `sscm_tok`, `sscm_max_tok`, `sscm_spmm`, `sscm_rspmm`, `sscm_reduce`, `sscm_add_group_offset`) via the
@@ -17,11 +17,10 @@ from sscm.cuda._backend import get_backend, raise_if_kernel_error
 
 
 def _build_all_codecs_matrix(seed: int = 123) -> sp.csr_matrix:
-    """Build a compact (18, 384) count matrix exercising all 4 position codecs + multi-subchunk `m > 64` + overflows:
-    - Dense tile (`Bitmap-64` with `m > 64`)
-    - High-occupancy sparse tile (`Absent-EF-64` with `m > 64`, `span <= 1024`)
-    - Medium-sparse clustered tile (`CRice-64` with `m > 64`)
-    - Uniform sparse tile (`EF-64`)
+    """Build a compact (18, 384) count matrix exercising all 3 position codecs + multi-subchunk `m > 64` + overflows:
+    - High-occupancy tile (`Absent-SEF-64` / `Bitmap-64` with `m > 64`)
+    - Medium-density tile (`Bitmap-64` with `m > 64` checkpoints and all-ones value block)
+    - Uniform sparse tile (`Present-SEF-64`)
     - Values spanning 1 (all-ones), 2..15 (`<= 2` planes), 17..5000 (overflow patch binary search `n_ovf > 32`),
       and `2^31 + 77` (`32`-bit overflow patch), plus an empty row (`row 3 == 0`).
     """
@@ -32,15 +31,15 @@ def _build_all_codecs_matrix(seed: int = 123) -> sp.csr_matrix:
     for r in range(N):
         if r == 3:
             continue  # empty row edge case
-        # Cols 0..95: ~92% dense (`Absent-EF-64` / `Bitmap-64` with `m > 64`)
+        # Cols 0..95: ~93% dense (`Absent-SEF-64` / `Bitmap-64` with `m > 64`)
         m_hi = rng.random(96) < 0.93
         arr[r, :96][m_hi] = rng.integers(1, 6, size=int(m_hi.sum()), dtype=np.uint32)
 
-        # Cols 96..255: ~55% (`CRice-64` with `m > 64` checkpoints)
+        # Cols 96..255: ~55% (`Bitmap-64` with `m > 64` checkpoints)
         m_mid = rng.random(160) < 0.55
         arr[r, 96:256][m_mid] = 1  # exercises all-ones value block (`vhdr & 1 == 1`) on pure tiles
 
-        # Cols 256..383: ~12% (`EF-64`)
+        # Cols 256..383: ~12% (`Present-SEF-64`)
         m_lo = rng.random(128) < 0.12
         arr[r, 256:][m_lo] = rng.integers(1, 40, size=int(m_lo.sum()), dtype=np.uint32)
 
@@ -52,12 +51,12 @@ def _build_all_codecs_matrix(seed: int = 123) -> sp.csr_matrix:
 
 def test_gpu_all_codecs_row_order_and_modes() -> None:
     csr = _build_all_codecs_matrix()
-    N, G = csr.shape
+    N, _ = csr.shape
     perm = np.random.default_rng(9).permutation(N)
-    st = sscm.encode_csr(csr, band=96, RG=7, row_order=perm, validate=True)
+    st = sscm.Store.from_csr(csr, cut_step=96, row_order=perm, validate=True)
 
     cpu_f64 = sscm.SSCMMatrix(st, dtype=np.float64)
-    gpu_f64 = cpu_f64.to_device("emu")
+    gpu_f64 = cpu_f64.to("emu")
     assert repr(gpu_f64).startswith("<DeviceSSCMMatrix device=cpu-emu ")
 
     # 1. Full dense f64 & f32 (`T1`)
@@ -92,7 +91,10 @@ def test_gpu_all_codecs_row_order_and_modes() -> None:
 
     # 5. Jagged token output (`T4_tok` — uncapped and capped `max_tokens=20`)
     for cap in (None, 20):
-        t_ids, t_vals, t_len = gpu_f32.read_tokens(rows, max_tokens=cap)
+        tb = gpu_f32.read_tokens(rows, max_tokens=cap)
+        assert isinstance(tb, sscm.TokenBatch)
+        t_ids, t_vals, t_len = tb
+        assert tb.col_ids is t_ids
         assert t_ids.shape == t_vals.shape
         assert len(t_len) == len(rows)
         for b, r in enumerate(rows):
@@ -100,7 +102,7 @@ def test_gpu_all_codecs_row_order_and_modes() -> None:
             row_csr = cpu_f32[int(r) : int(r) + 1].tocsr()
             if cap is None:
                 assert L == row_csr.nnz
-                # Set of `(gene_id, val)` pairs matches exact row nonzeros; tail is `-1` / `0.0`
+                # Set of `(col_id, val)` pairs matches exact row nonzeros; tail is `-1` / `0.0`
                 order = np.argsort(t_ids[b, :L])
                 np.testing.assert_array_equal(t_ids[b, :L][order], row_csr.indices)
                 np.testing.assert_allclose(t_vals[b, :L][order], row_csr.data, rtol=1e-6)
@@ -117,12 +119,12 @@ def test_gpu_all_layer1_opcodes_layer2_offsets_and_multiformula() -> None:
     counts = rng.poisson(2.2, size=(N, G)).astype(np.int32)
     counts[2, :] = 0
     X_cpu = sscm.SSCMMatrix(counts, dtype=np.float64)
-    X_gpu = X_cpu.to_device("emu")
+    X_gpu = X_cpu.to("emu")
 
     r_vec = rng.uniform(0.5, 2.0, size=(N, 1))
     c_vec = rng.uniform(0.4, 1.8, size=(1, G))
 
-    # A. `LUT16` pipeline (`ROWMUL -> LOG1P(base=2) -> SQRT -> ASINH -> c_post`) + `LowRankOffset` + `GroupOffset`
+    # A. Row-LUT pipeline (`ROWMUL -> LOG1P(base=2) -> SQRT -> ASINH -> c_post`) + `LowRankOffset` + `GroupOffset`
     gid = np.array([i % 3 if i != 5 else -1 for i in range(N)], dtype=np.int32)
     grp_tab = rng.normal(0.0, 0.3, size=(3, G))
     u_lr = rng.normal(0.0, 0.2, size=(N, 2))
@@ -145,12 +147,12 @@ def test_gpu_all_layer1_opcodes_layer2_offsets_and_multiformula() -> None:
 
     # B. `INLINE` pipeline (`COLMUL` before `LOG1P` + `EXPM1` + `POW` + `CLIP` + `FLOOR`/`CEIL`/`RINT`/`TRUNC`/`SIGN`/`ABS`)
     c_in = np.abs(np.sign(np.trunc(np.rint(np.ceil(np.floor(np.clip(np.expm1(np.log1p(X_cpu * c_vec)) ** 1.5, 0.0, 9.5)))))))
-    g_in = c_in.to_device("emu")
+    g_in = c_in.to("emu")
     np.testing.assert_allclose(g_in.toarray(), c_in.toarray(), rtol=1e-12, atol=1e-12)
 
     # C. `OP_GT` thresholded CSR & reductions (`nz_only=True` drops zeroed structural entries!)
     c_gt = (X_cpu > 2.0).astype(np.float64)
-    g_gt = c_gt.to_device("emu")
+    g_gt = c_gt.to("emu")
     np.testing.assert_array_equal(g_gt.tocsr().indptr, c_gt.tocsr().indptr)
     np.testing.assert_array_equal(g_gt.tocsr().indices, c_gt.tocsr().indices)
     np.testing.assert_array_equal(g_gt.tocsr().data, c_gt.tocsr().data)
@@ -175,7 +177,7 @@ def test_gpu_all_layer1_opcodes_layer2_offsets_and_multiformula() -> None:
     sec_a = np.log1p(X_cpu[:8] * 1.5)
     sec_b = np.sqrt(X_cpu[8:] * 2.0).add_offset(LowRankOffset(np.ones((8, 1)), rng.normal(0, 0.1, (G, 1))))
     interleaved = sscm.vstack([sec_a, sec_b])[[0, 8, 1, 9, 2, 10, 5, 13]]
-    inter_gpu = interleaved.to_device("emu")
+    inter_gpu = interleaved.to("emu")
     np.testing.assert_allclose(inter_gpu.toarray(), interleaved.toarray(), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(inter_gpu @ rhs, interleaved @ rhs, rtol=1e-11, atol=1e-11)
 
@@ -183,7 +185,7 @@ def test_gpu_all_layer1_opcodes_layer2_offsets_and_multiformula() -> None:
 def test_gpu_kernel_bounds_and_corrupt_guards() -> None:
     counts = np.array([[1, 0, 3, 2], [0, 4, 0, 1]], dtype=np.int32)
     mat = sscm.SSCMMatrix(counts, dtype=np.float32)
-    dev = mat.to_device("emu")
+    dev = mat.to("emu")
     ds = dev.store
     be = get_backend("emu")
 
@@ -203,11 +205,9 @@ def test_gpu_kernel_bounds_and_corrupt_guards() -> None:
             ds.stored_of_row,
             ds.wm_arr,
             ds.wl_arr,
-            ds.tile_col_cuts,
+            ds.col_cuts,
             ds.n_rows,
-            ds.n_tile_cols,
-            ds.ndense,
-            ds.RG,
+            ds.grid_cols,
             bad_rows,
             2,
             ds.src_of_stored,
@@ -228,6 +228,7 @@ def test_gpu_kernel_bounds_and_corrupt_guards() -> None:
 @pytest.mark.parametrize("residence", ["vram", "stream", "cpu"])
 @pytest.mark.parametrize("mode", ["dense", "csr", "tokens"])
 def test_torch_dataset_and_dataloader_all_modes(residence: str, mode: str) -> None:
+    sscm_torch = pytest.importorskip("sscm_torch")
     rng = np.random.default_rng(314)
     N, G = 25, 40
     counts = rng.poisson(1.8, size=(N, G)).astype(np.int32)
@@ -239,8 +240,8 @@ def test_torch_dataset_and_dataloader_all_modes(residence: str, mode: str) -> No
     cols = hvg if mode != "tokens" else None
     max_tok = 12 if mode == "tokens" else None
 
-    loader = sscm.torch.SSCMDataLoader(
-        X,
+    loader = sscm_torch.SSCMDataLoader(
+        dataset=X,
         batch_size=7,
         shuffle=True,
         drop_last=False,
@@ -270,10 +271,11 @@ def test_torch_dataset_and_dataloader_all_modes(residence: str, mode: str) -> No
             rebuilt = sp.csr_matrix((iv, ix, ip), shape=(B, ref_mat.shape[1])).toarray()
             np.testing.assert_allclose(rebuilt, ref_dense[cids], rtol=1e-5, atol=1e-6)
         else:
-            assert isinstance(batch_x, sscm.torch.TokenBatch)
+            assert isinstance(batch_x, sscm_torch.TokenBatch)
+            assert isinstance(batch_x, sscm.TokenBatch)
+            assert not hasattr(batch_x, "gene_ids")
             ids, vals, lens = batch_x
             assert batch_x.col_ids is ids
-            assert batch_x.gene_ids is ids
             assert batch_x.values is vals
             assert batch_x.lengths is lens
             assert ids.shape == (B, 12)
@@ -286,22 +288,22 @@ def test_torch_dataset_and_dataloader_all_modes(residence: str, mode: str) -> No
                     assert np.all(vals[b, L:] == 0.0)
 
     assert sorted(seen_ids) == list(range(N))
-    assert loader.last_epoch_stats.cells == N
+    assert getattr(loader.last_epoch_stats, "rows", getattr(loader.last_epoch_stats, "cells", None)) == N
     assert loader.last_epoch_stats.batches == 4
     if residence == "stream":
         assert loader.last_epoch_stats.h2d_payload_bytes > 0
 
     # Also verify `SSCMDataset` single-item and `__getitems__` batch fetch
-    ds = sscm.torch.SSCMDataset(X, cols=cols, mode=mode, max_tokens=max_tok, obs_tensors={"cell_id": labels}, as_torch=False)  # type: ignore[arg-type]
+    ds = sscm_torch.SSCMDataset(data=X, cols=cols, mode=mode, max_tokens=max_tok, obs_tensors={"cell_id": labels}, as_torch=False)  # type: ignore[arg-type]
     assert len(ds) == N
     b_x, b_obs = ds.__getitems__([0, 4, 12])
     np.testing.assert_array_equal(b_obs["cell_id"], [0, 4, 12])
     if mode == "dense":
         np.testing.assert_allclose(b_x, ref_dense[[0, 4, 12]], rtol=1e-5, atol=1e-6)
     elif mode == "tokens":
-        assert isinstance(b_x, sscm.torch.TokenBatch)
-        assert b_x.gene_ids is b_x.col_ids
+        assert isinstance(b_x, sscm_torch.TokenBatch)
+        assert b_x.col_ids is b_x[0]
         s_x, s_obs = ds[0]
-        assert isinstance(s_x, sscm.torch.TokenBatch)
-        assert s_x.gene_ids is s_x.col_ids
+        assert isinstance(s_x, sscm_torch.TokenBatch)
+        assert s_x.col_ids is s_x[0]
         assert s_obs["cell_id"] == 0

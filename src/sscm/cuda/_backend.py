@@ -31,27 +31,27 @@ from .._lib import CorruptFormatError
 
 HERE = Path(__file__).resolve().parent
 
-_BASE_BATCH_19 = "pQppppppiiiipippppp"
+_BASE_BATCH_17 = "pQppppppiipippppp"
 
 SIG: dict[str, str] = {
-    "sscm_dense_4w_f32": _BASE_BATCH_19 + "pqp",
-    "sscm_dense_8w_f32": _BASE_BATCH_19 + "pqp",
-    "sscm_dense_4w_f64": _BASE_BATCH_19 + "pqp",
-    "sscm_dense_8w_f64": _BASE_BATCH_19 + "pqp",
-    "sscm_csr_4w_f32": "pQppppppiiiipipppppp",
-    "sscm_csr_8w_f32": "pQppppppiiiipipppppp",
-    "sscm_csr_4w_f64": "pQppppppiiiipipppppp",
-    "sscm_csr_8w_f64": "pQppppppiiiipipppppp",
-    "sscm_tok_4w_f32": "pQppppppiiiipippppppp",
-    "sscm_tok_8w_f32": "pQppppppiiiipippppppp",
+    "sscm_dense_4w_f32": _BASE_BATCH_17 + "pqp",
+    "sscm_dense_8w_f32": _BASE_BATCH_17 + "pqp",
+    "sscm_dense_4w_f64": _BASE_BATCH_17 + "pqp",
+    "sscm_dense_8w_f64": _BASE_BATCH_17 + "pqp",
+    "sscm_csr_4w_f32": "pQppppppiipipppppp",
+    "sscm_csr_8w_f32": "pQppppppiipipppppp",
+    "sscm_csr_4w_f64": "pQppppppiipipppppp",
+    "sscm_csr_8w_f64": "pQppppppiipipppppp",
+    "sscm_tok_4w_f32": "pQppppppiipippppppp",
+    "sscm_tok_8w_f32": "pQppppppiipippppppp",
     "sscm_max_tok": "pipiipp",
-    "sscm_csr_sub_count_4w": _BASE_BATCH_19 + "ipp",
-    "sscm_csr_sub_fill_4w_f32": _BASE_BATCH_19 + "ipppp",
-    "sscm_csr_sub_fill_4w_f64": _BASE_BATCH_19 + "ipppp",
-    "sscm_spmm_4w_f32": _BASE_BATCH_19 + "pipp",
-    "sscm_spmm_4w_f64": _BASE_BATCH_19 + "pipp",
-    "sscm_rspmm_4w_f64": _BASE_BATCH_19 + "pipp",
-    "sscm_reduce_4w": _BASE_BATCH_19 + "ippppppp",
+    "sscm_csr_sub_count_4w": _BASE_BATCH_17 + "ipp",
+    "sscm_csr_sub_fill_4w_f32": _BASE_BATCH_17 + "ipppp",
+    "sscm_csr_sub_fill_4w_f64": _BASE_BATCH_17 + "ipppp",
+    "sscm_spmm_4w_f32": _BASE_BATCH_17 + "pipp",
+    "sscm_spmm_4w_f64": _BASE_BATCH_17 + "pipp",
+    "sscm_rspmm_4w_f64": _BASE_BATCH_17 + "pipp",
+    "sscm_reduce_4w": _BASE_BATCH_17 + "ippppppp",
     "sscm_add_group_offset_f32": "piqpipp",
     "sscm_add_group_offset_f64": "piqpipp",
 }
@@ -212,8 +212,13 @@ class CupyBackend:
             else:
                 cc = str(dev.compute_capability)
                 rt_ver = int(cp.cuda.runtime.runtimeGetVersion())
+                try:
+                    nvrtc_mod = getattr(cp.cuda, "nvrtc", None)
+                    nvrtc_ver: Any = nvrtc_mod.getVersion() if nvrtc_mod is not None else rt_ver
+                except Exception:
+                    nvrtc_ver = rt_ver
                 opts = ("-std=c++17", *extra_opts)
-                key_src = f"v1|{cc}|{rt_ver}|{' '.join(opts)}|{src}".encode("utf-8")
+                key_src = f"v2|{cc}|rt={rt_ver}|nvrtc={nvrtc_ver}|{' '.join(opts)}|{src}".encode("utf-8")
                 digest = hashlib.sha256(key_src).hexdigest()[:24]
 
                 cache_dir = _resolve_cache_dir("cubin")
@@ -330,6 +335,25 @@ class CupyBackend:
             self.cp.cuda.Device(self.device_id).synchronize()
 
 
+def _resolve_emu_header(emu_header: str | os.PathLike[str] | None = None) -> Path:
+    candidates: list[Path] = []
+    if emu_header is not None:
+        candidates.append(Path(emu_header))
+    env_emu = os.environ.get("SSCM_EMU_H", "").strip()
+    if env_emu:
+        candidates.append(Path(env_emu))
+    candidates.append(HERE / "emu.h")
+    if len(HERE.parents) >= 3:
+        candidates.append(HERE.parents[2] / "tests" / "emu.h")
+    candidates.append(Path.cwd() / "tests" / "emu.h")
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    raise RuntimeError(
+        "EmuBackend is a development/test warp emulator and requires an in-tree sscm checkout (tests/emu.h) or SSCM_EMU_H pointing to emu.h"
+    )
+
+
 class EmuBackend:
     """CPU C++20 warp/wavefront-synchronous emulator backend (`emu.h` + `kernels.cu`, 32- or 64-lane)."""
 
@@ -337,14 +361,22 @@ class EmuBackend:
     is_gpu = False
     device_id = -1
 
-    def __init__(self, cache_dir: str | os.PathLike[str] | None = None, *, warp_size: int = 32) -> None:
+    def __init__(
+        self,
+        cache_dir: str | os.PathLike[str] | None = None,
+        *,
+        warp_size: int = 32,
+        emu_header: str | os.PathLike[str] | None = None,
+    ) -> None:
         if warp_size not in (32, 64):
             raise ValueError(f"EmuBackend warp_size must be 32 or 64, got {warp_size}")
         self.warp_size = int(warp_size)
         self.is_hip = self.warp_size == 64
         self.xp = np
         src = kernel_source()
-        emu_src = (HERE / "emu.h").read_text(encoding="utf-8")
+        emu_path = _resolve_emu_header(emu_header)
+        emu_src = emu_path.read_text(encoding="utf-8")
+        emu_inc = emu_path.parent
 
         ctype_map = {
             "p": "void *",
@@ -411,6 +443,7 @@ class EmuBackend:
                         "/EHsc",
                         "/LD",
                         f"/I{HERE}",
+                        f"/I{emu_inc}",
                         str(tmp_cpp),
                         f"/Fo:{bdir / 'sscm_emu_wrap.obj'}",
                         f"/Fe:{tmp_lib}",
@@ -422,6 +455,7 @@ class EmuBackend:
                         "-O2",
                         "-shared",
                         f"-I{HERE}",
+                        f"-I{emu_inc}",
                         "-o",
                         str(tmp_lib),
                         str(tmp_cpp),
@@ -435,6 +469,7 @@ class EmuBackend:
                         "-shared",
                         "-fPIC",
                         f"-I{HERE}",
+                        f"-I{emu_inc}",
                         "-o",
                         str(tmp_lib),
                         str(tmp_cpp),
@@ -545,10 +580,17 @@ def get_backend(backend: str | CupyBackend | EmuBackend = "cupy", *, device_id: 
         if 64 not in _EMU_CACHE:
             _EMU_CACHE[64] = EmuBackend(warp_size=64)
         return _EMU_CACHE[64]
-    if b_str in ("cupy", "cuda", "gpu", "hip", "rocm") or b_str.startswith(("cuda:", "hip:")):
+    if b_str in ("cupy", "cuda", "gpu", "hip", "rocm") or b_str.startswith(("cuda:", "hip:", "gpu:")):
         if ":" in b_str:
-            device_id = int(b_str.split(":", 1)[1])
+            idx_part = b_str.split(":", 1)[1]
+            if not (idx_part.isascii() and idx_part.isdigit()):
+                raise ValueError(
+                    f"Unknown SSCM GPU backend {backend!r}; expected 'cupy', 'cuda:<id>', 'hip:<id>', 'emu', or 'emu64'"
+                )
+            device_id = int(idx_part)
         dev = int(device_id)
+        if dev < 0:
+            raise ValueError(f"Invalid negative device_id {dev} for SSCM GPU backend {backend!r}")
         if dev not in _CUPY_CACHE:
             _CUPY_CACHE[dev] = CupyBackend(dev)
         return _CUPY_CACHE[dev]

@@ -12,8 +12,7 @@ import zarr
 
 import sscm
 import sscm._io as _io_mod
-from sscm._io import read_elem, read_rows, write_elem
-from sscm._writer import load_store, save_store
+from sscm.io import read_elem, read_rows, write_elem
 
 
 def _make_csr(seed: int, shape: tuple[int, int], density: float = 0.16) -> sp.csr_matrix:
@@ -23,26 +22,28 @@ def _make_csr(seed: int, shape: tuple[int, int], density: float = 0.16) -> sp.cs
     return sp.csr_matrix(np.where(mask, vals, 0))
 
 
-def test_standalone_save_and_load_store_atomic(tmp_path: Path):
+def test_standalone_store_save_and_open_atomic(tmp_path: Path):
     csr = _make_csr(10, (120, 80))
-    st = sscm.encode_csr(csr, validate=True)
+    st = sscm.Store.from_csr(csr, validate=True)
     dst = tmp_path / "my_store.sscm"
 
-    save_store(st, dst)
+    st.save(dst)
     assert (dst / "data.bin").is_file()
     assert (dst / "aux.bin").is_file()
 
     with pytest.raises(FileExistsError):
-        save_store(st, dst, overwrite=False)
+        st.save(dst, overwrite=False)
 
-    loaded = load_store(dst, verify_checksum=True, validate_records=True)
+    loaded = sscm.Store.open(dst, mmap=False, verify_checksum=True, validate=True)
     np.testing.assert_array_equal(sscm.SSCMMatrix(loaded).toarray(), csr.toarray())
+    with sscm.Store.open(dst, verify_checksum=True, validate=True) as mm_loaded:
+        np.testing.assert_array_equal(sscm.SSCMMatrix(mm_loaded).toarray(), csr.toarray())
 
     # Overwrite atomically with a new store
     csr2 = _make_csr(11, (60, 40))
-    st2 = sscm.encode_csr(csr2)
-    save_store(st2, dst, overwrite=True)
-    loaded2 = load_store(dst, validate_records=True)
+    st2 = sscm.Store.from_csr(csr2)
+    st2.save(dst, overwrite=True)
+    loaded2 = sscm.Store.open(dst, mmap=False, validate=True)
     np.testing.assert_array_equal(sscm.SSCMMatrix(loaded2).toarray(), csr2.toarray())
     # Verify no leftover temp dirs
     assert [p.name for p in tmp_path.iterdir()] == ["my_store.sscm"]
@@ -204,24 +205,24 @@ def test_three_introspection_surfaces_repr_advisories_and_privacy_diagnostics():
     X_secret = X_fast - np.full((1, 1200), secret_val, dtype=np.float64)
     diag = X_secret.diagnostics()
     assert "SSCMDiagnostics" in diag
-    assert "TIER_FAST_LUT16" in diag
+    assert "TIER_FAST_LUT" in diag
     assert "LowRankOffset" in diag
     assert "987654" not in diag
 
 
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
-@pytest.mark.parametrize("tile_rows", [1, 16])
+@pytest.mark.parametrize("tile_height", [1, 16])
 @pytest.mark.parametrize("u_card", [1, 12, 420])  # exercises SVEC_CONST, SVEC_FIXED, SVEC_DAC2, and SVEC_DAC3!
 def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
-    tmp_path: Path, fmt: str, tile_rows: int, u_card: int
+    tmp_path: Path, fmt: str, tile_height: int, u_card: int
 ):
     from sscm._transforms import DictVec
 
-    rng = np.random.default_rng(700 + tile_rows + u_card)
+    rng = np.random.default_rng(700 + tile_height + u_card)
     N, G = 3200, 96
     # Ultra-sparse count matrix (~2 nnz/row) mimicking unbinned spatial / CRISPR gRNA regimes
-    csr = _make_csr(88 + tile_rows, (N, G), density=0.022)
-    X_raw = sscm.SSCMMatrix(csr, tile_rows=tile_rows, dtype=np.int32)
+    csr = _make_csr(88 + tile_height, (N, G), density=0.022)
+    X_raw = sscm.SSCMMatrix(csr, tile_height=tile_height, dtype=np.int32)
 
     # Skewed discrete scale factors (so DAC2/DAC3 as well as CONST/FIXED are exercised!)
     palette = 1e4 / np.arange(1, u_card + 1, dtype=np.float64)
@@ -281,11 +282,11 @@ def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
     np.testing.assert_allclose(X_inline @ W, ref_inline @ W, rtol=1e-4, atol=1e-4)
 
     # 3. GPU EmuBackend verification (`DeviceSSCMMatrix`)
-    dev_mat = X_norm.to_gpu(backend="emu")
+    dev_mat = X_norm.to("emu")
     np.testing.assert_allclose(dev_mat.toarray(), ref_dense, rtol=1e-5, atol=1e-5)
 
     # 4. Unified byte-identical RAM & disk `.h5ad` / `.zarr`, full `read_elem`, and selective `read_rows`
-    dst = tmp_path / f"compact_{u_card}_{tile_rows}.{fmt}"
+    dst = tmp_path / f"compact_{u_card}_{tile_height}.{fmt}"
     if fmt == "h5ad":
         with h5py.File(dst, "w") as f:
             write_elem(f, "X", X_norm)

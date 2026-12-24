@@ -3,20 +3,20 @@
 Covers:
 1. Exhaustive intra-tile strict monotonicity (`0 <= sos[glo] < ... < sos[glo + U - 1] < G`) and global
    `[0 .. G)` bijection of `src_of_stored` across every store-creation and transformation entrypoint
-   (`plan_layout` + `encode_csr`/`csc`/`coo`/`dense`, `encode_csr_chunks`, `convert_h5ad`, `compact_store_subset`,
-   `SSCMMatrix.copy()`, `AnnData._inplace_subset_obs`/`_var`, `concat_stores`) across `G in {1, 64, 65, 5000, 66000}`,
-   `tile_rows in {1, 16, 64}`, and both `Tile-SEF-64` and `MODE_RAW_I32` tiles.
+   (`plan_layout` + `Store.from_csr`/`csc`/`coo`/`dense`, `Store.from_csr_chunks`, `convert_h5ad`,
+   `Store.compact_subset`, `SSCMMatrix.copy()`, `AnnData._inplace_subset_obs`/`_var`, `Store.concat`)
+   across `G in {1, 64, 65, 5000, 66000}`, `tile_height in {1, 16, 64}`, and both `SEF-64` and `MODE_RAW_I32` tiles.
 2. Adversarial `SSCMAUX\\x01` corruption rejection (with valid recomputed `xxHash64` checksums) in BOTH
    `verify_checksum=False` and `verify_checksum=True` modes:
    (a) intra-tile swapped/descending pair (still a global bijection),
    (b) duplicate column across two tiles (each tile individually strictly ascending),
    (c) out-of-range column `>= G` or `< 0` (`RAW_I32`, `SEF64`, `DEAD_PACKED`),
-   (d) `tile_col_cuts` mismatch with `G` / `sos_sec`,
-   (e) `cell_nnz == 0` with `cell_excess > 0`.
+   (d) `col_cuts` mismatch with `G` / `sos_sec`,
+   (e) `row_nnz == 0` with `row_excess > 0`.
 3. Planner geometry invariants (`_plan.py`) for ultra-sparse wide matrices vs denser scRNA/scATAC matrices.
 4. In-place `writeable=True` NumPy array mutation safety across cached column maps and scale vectors.
 5. Exact algorithmic cliff boundaries for `to_csr` (`R ~ 8192`, `G_out ~ 4096`), `pack_csr_tokens`,
-   `rmatmul` (`ncols` up to `512`, 0-ULP panel/thread invariance, `65,537`-row `tr=16` window crossing),
+   `rmatmul` (`ncols` up to `512`, 0-ULP panel/thread invariance, `65,537`-row `th=16` window crossing),
    and `group_reduce` (`G > 50k` L2 slabs + `UINT32_MAX` raw-sum overflow promotion).
 """
 
@@ -31,10 +31,21 @@ import pytest
 import scipy.sparse as sp
 
 import sscm
+try:
+    import sscm_methods
+except ImportError:
+    sscm_methods = None  # type: ignore[assignment]
+try:
+    import sscm_scverse
+except ImportError:
+    sscm_scverse = None  # type: ignore[assignment]
 from sscm import CorruptFormatError
 from sscm._lib import M
-from sscm._plan import choose_tile_rows, plan_layout
-from sscm.torch import _cpu_pack_tokens
+from sscm._plan import choose_tile_height, plan_layout
+try:
+    from sscm_torch._tensor import _cpu_pack_tokens
+except ImportError:
+    _cpu_pack_tokens = None  # type: ignore[assignment]
 from .conformance.ref_decoder import (
     CorruptFormatError as RefCorruptError,
     decode_store_ref,
@@ -59,15 +70,15 @@ def _rehash_stream(raw: bytes | bytearray) -> bytes:
 
 
 def _replace_aux_section(aux_orig: bytes, sec_idx: int, new_sec: bytes) -> bytearray:
-    """Replace section `sec_idx` (`0..5`) in a `SSCMAUX\\x01` stream and update `sec_len` + `payload_bytes`."""
+    """Replace section `sec_idx` (`0..6`) in a `SSCMAUX\\x01` stream and update `sec_len` + `payload_bytes`."""
     assert (len(new_sec) & 7) == 0, "SSCMAUX section length must be a multiple of 8 bytes"
-    sec_len = list(struct.unpack_from("<6Q", aux_orig, 64 + 408))
-    starts = [544]
+    sec_len = list(struct.unpack_from("<7Q", aux_orig, 64 + 400))
+    starts = [536]
     for ln in sec_len:
         starts.append(starts[-1] + int(ln))
     rebuilt = bytearray(aux_orig[: starts[sec_idx]] + new_sec + aux_orig[starts[sec_idx + 1] :])
     sec_len[sec_idx] = len(new_sec)
-    struct.pack_into("<6Q", rebuilt, 64 + 408, *sec_len)
+    struct.pack_into("<7Q", rebuilt, 64 + 400, *sec_len)
     struct.pack_into("<Q", rebuilt, 40, len(rebuilt) - 64)
     return rebuilt
 
@@ -154,8 +165,8 @@ def _build_sos_sef64_section(runs: list[np.ndarray], G: int, *, dead_cols: np.nd
 def assert_store_sos_invariants(store: sscm.Store) -> None:
     """Verify strict intra-tile monotonicity and global `[0..G)` bijection of `src_of_stored`."""
     G = store.n_cols
-    S = store.n_tile_cols
-    cuts = store.tile_col_cuts
+    S = store.grid_cols
+    cuts = store.col_cuts
     assert len(cuts) == S + 1
     assert cuts[0] == 0
     assert 0 <= cuts[S] <= G
@@ -170,11 +181,11 @@ def assert_store_sos_invariants(store: sscm.Store) -> None:
         np.testing.assert_array_equal(sts[sos], np.arange(G, dtype=np.int32))
         np.testing.assert_array_equal(sos[sts], np.arange(G, dtype=np.int32))
 
-    # Critical invariant: within EVERY active Tile Column `s`, `src_of_stored[glo .. glo + U)` is strictly ascending!
+    # Critical invariant: within EVERY active grid column `s`, `src_of_stored[glo .. glo + U)` is strictly ascending!
     tile_u_sum = 0
     for s in range(S):
         glo, ghi = int(cuts[s]), int(cuts[s + 1])
-        assert glo < ghi, f"Empty or inverted tile column {s}: [{glo}, {ghi})"
+        assert glo < ghi, f"Empty or inverted grid column {s}: [{glo}, {ghi})"
         tile_sos = sos[glo:ghi]
         assert int(tile_sos[0]) >= 0 and int(tile_sos[-1]) < G
         if len(tile_sos) > 1:
@@ -184,14 +195,14 @@ def assert_store_sos_invariants(store: sscm.Store) -> None:
 
     assert tile_u_sum == int(cuts[S])
     assert tile_u_sum + (G - int(cuts[S])) == G
-    if store.gene_nnz_exact and G > int(cuts[S]):
+    if store.col_nnz_exact and G > int(cuts[S]):
         dead_cols = sos[int(cuts[S]) : G]
-        np.testing.assert_array_equal(store.gene_nnz[dead_cols], 0)
-    store.validate_records(nthreads=2)
+        np.testing.assert_array_equal(store.col_nnz[dead_cols], 0)
+    store.validate(nthreads=2)
 
 
 class _RepeatableChunkIterable:
-    """Custom repeatable `Iterable` (not a `Sequence`) for testing 2-pass `encode_csr_chunks`."""
+    """Custom repeatable `Iterable` (not a `Sequence`) for testing 2-pass `Store.from_csr_chunks`."""
 
     def __init__(self, csr: sp.csr_matrix, step: int) -> None:
         self._csr = csr
@@ -210,10 +221,10 @@ class _RepeatableChunkIterable:
 
 
 @pytest.mark.parametrize("G", [1, 64, 65, 5_000, 66_000])
-@pytest.mark.parametrize("tile_rows", [1, 16, 64])
-def test_sos_intra_tile_monotonicity_across_widths_and_tile_rows(G: int, tile_rows: int) -> None:
-    """Test `src_of_stored` strict intra-tile monotonicity across `G = 1..66,000` and `tile_rows = 1, 16, 64`."""
-    rng = np.random.default_rng(1000 + G * 7 + tile_rows)
+@pytest.mark.parametrize("tile_height", [1, 16, 64])
+def test_sos_intra_tile_monotonicity_across_widths_and_tile_height(G: int, tile_height: int) -> None:
+    """Test `src_of_stored` strict intra-tile monotonicity across `G = 1..66,000` and `tile_height = 1, 16, 64`."""
+    rng = np.random.default_rng(1000 + G * 7 + tile_height)
     N = 128 if G < 60_000 else 64
     nnz_per_row = min(G, 12 if G >= 65 else max(1, G // 2))
 
@@ -247,7 +258,7 @@ def test_sos_intra_tile_monotonicity_across_widths_and_tile_rows(G: int, tile_ro
     ).tocsr()
     csr.sort_indices()
 
-    st = sscm.encode_csr(csr, tile_rows=tile_rows, validate=True)
+    st = sscm.Store.from_csr(csr, tile_height=tile_height, validate=True)
     assert_store_sos_invariants(st)
     if G <= 64 and G > 0:
         assert st.info["sos_mode"] == 2  # MODE_RAW_I32
@@ -264,7 +275,8 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Test every creation, streaming, conversion, compaction, and AnnData subsetting entrypoint."""
-    sscm.scverse.register_all()
+    if sscm_scverse is not None:
+        sscm_scverse.enable()
     rng = np.random.default_rng(202611)
     N, G = 96, 180
     dense = np.zeros((N, G), dtype=np.int32)
@@ -283,30 +295,29 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     csc = csr.tocsc()
     coo = csr.tocoo()
 
-    # 1. Explicit `plan_layout` + `encode_csr` / `encode_any` (CSC, COO, dense) + forced `MODE_RAW_I32`
+    # 1. Explicit `plan_layout` + `Store.from_csr` / `Store.from_any` (CSC, COO, dense) + forced `MODE_RAW_I32`
     lay = plan_layout(
         np.asarray(csr.getnnz(axis=0), dtype=np.int64),
         np.asarray(csr.sum(axis=0)).ravel(),
         n_rows=N,
-        RG=32,
-        band=32,
-        tile_rows=1,
+        cut_step=32,
+        tile_height=1,
     )
     assert len(lay.src_of_stored) == G
-    for s in range(lay.n_tile_cols):
-        t_sos = lay.src_of_stored[lay.tile_col_cuts[s] : lay.tile_col_cuts[s + 1]]
+    for s in range(lay.grid_cols):
+        t_sos = lay.src_of_stored[lay.col_cuts[s] : lay.col_cuts[s + 1]]
         if len(t_sos) > 1:
             assert np.all(np.diff(t_sos) > 0)
-    st_csr = sscm.encode_csr(csr, RG=32, band=32, tile_rows=1, validate=True)
-    st_csc = sscm.SSCMMatrix(csc, RG=32, band=32, tile_rows=16, validate=True).store
-    st_coo = sscm.SSCMMatrix(coo, RG=32, band=32, tile_rows=1, validate=True).store
-    st_den = sscm.SSCMMatrix(dense, RG=32, band=32, tile_rows=16, validate=True).store
+    st_csr = sscm.Store.from_csr(csr, cut_step=32, tile_height=1, validate=True)
+    st_csc = sscm.Store.from_any(csc, cut_step=32, tile_height=16, validate=True)
+    st_coo = sscm.Store.from_any(coo, cut_step=32, tile_height=1, validate=True)
+    st_den = sscm.SSCMMatrix(dense, tile_height=16, validate=True).store
     for st in (st_csr, st_csc, st_coo, st_den):
         assert_store_sos_invariants(st)
         m_chk = sscm.SSCMMatrix(st, dtype=np.int32)
         np.testing.assert_array_equal(m_chk.toarray(), dense)
-        # Regression check: `axis_nnz(axis=1)` / `getnnz(axis=1)` / `count_nonzero(axis=1)` on `tile_rows > 1` (`N != G`)
-        # must return per-row `[N]`, NEVER falling through into `gene_nnz` `[G]`!
+        # Regression check: `axis_nnz(axis=1)` / `getnnz(axis=1)` / `count_nonzero(axis=1)` on `tile_height > 1` (`N != G`)
+        # must return per-row `[N]`, NEVER falling through into `col_nnz` `[G]`!
         exp_r_nnz = np.count_nonzero(dense, axis=1)
         exp_c_nnz = np.count_nonzero(dense, axis=0)
         np.testing.assert_array_equal(m_chk.axis_nnz(axis=1), exp_r_nnz)
@@ -317,18 +328,20 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
         np.testing.assert_array_equal(m_chk.T.axis_nnz(axis=1), exp_c_nnz)
 
     monkeypatch.setenv("SSCM_AUX_SOS_MODE", "raw")
-    st_raw_forced = sscm.encode_csr(csr, tile_rows=16, validate=True)
+    st_raw_forced = sscm.Store.from_csr(csr, tile_height=16, validate=True)
     assert st_raw_forced.info["sos_mode"] == 2
     assert_store_sos_invariants(st_raw_forced)
     monkeypatch.delenv("SSCM_AUX_SOS_MODE")
 
-    # 2. 2-pass `encode_csr_chunks`: list, tuple, repeatable Iterable class, and zero-arg Callable
+    # 2. 2-pass `Store.from_csr_chunks`: list, tuple, repeatable Iterable class, and zero-arg Callable
     ch_list = [csr[i : i + 25] for i in range(0, N, 25)]
     ch_iter = _RepeatableChunkIterable(csr, 25)
-    st_ch_list = sscm.encode_csr_chunks(ch_list, tile_rows=16, validate=True)
-    st_ch_tuple = sscm.encode_csr_chunks(tuple(ch_list), tile_rows=1, validate=True)
-    st_ch_iter = sscm.encode_csr_chunks(ch_iter, tile_rows=16, validate=True)
-    st_ch_call = sscm.encode_csr_chunks(lambda: (csr[i : i + 25] for i in range(0, N, 25)), tile_rows=1, validate=True)
+    st_ch_list = sscm.Store.from_csr_chunks(ch_list, tile_height=16, validate=True)
+    st_ch_tuple = sscm.Store.from_csr_chunks(tuple(ch_list), tile_height=1, validate=True)
+    st_ch_iter = sscm.Store.from_csr_chunks(ch_iter, tile_height=16, validate=True)
+    st_ch_call = sscm.Store.from_csr_chunks(
+        lambda: (csr[i : i + 25] for i in range(0, N, 25)), tile_height=1, validate=True
+    )
     assert ch_iter.passes == 2
     for st in (st_ch_list, st_ch_tuple, st_ch_iter, st_ch_call):
         assert_store_sos_invariants(st)
@@ -341,14 +354,14 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     h5_den_out = tmp_path / "out_den.h5ad"
     ad.AnnData(X=csr).write_h5ad(h5_csr_in)
     ad.AnnData(X=dense).write_h5ad(h5_den_in)
-    sscm.write(h5_csr_out, h5_csr_in, chunk_rows=30, tile_rows=16, validate=True)
-    sscm.write(h5_den_out, h5_den_in, chunk_rows=30, tile_rows=16, validate=True)
+    sscm.write(h5_csr_out, h5_csr_in, chunk_rows=30, tile_height=16, validate=True)
+    sscm.write(h5_den_out, h5_den_in, chunk_rows=30, tile_height=16, validate=True)
     for out_p in (h5_csr_out, h5_den_out):
         loaded = ad.read_h5ad(out_p)
         assert_store_sos_invariants(loaded.X.store)
         np.testing.assert_array_equal(loaded.X.toarray(), dense)
 
-    # 4. `compact` / `.copy()` / `AnnData._inplace_subset_obs` & `_var` / `concat_stores`
+    # 4. `compact` / `.copy()` / `AnnData._inplace_subset_obs` & `_var` / `Store.concat`
     for base_st in (st_csr, st_csc, st_raw_forced):
         X = sscm.SSCMMatrix(base_st, dtype=np.int32)
         col_cases = [
@@ -374,7 +387,7 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
         assert_store_sos_invariants(adata.X.store)
         np.testing.assert_array_equal(adata.X.toarray(), dense[row_sel][:, col_cases[1]])
 
-    merged = sscm.concat_stores(
+    merged = sscm.Store.concat(
         [st_csr, st_coo],
         shard_cols=[np.arange(G, dtype=np.int64), np.arange(G, dtype=np.int64)],
         n_cols=G,
@@ -396,28 +409,28 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(
     """Verify (a)-(e) `SSCMAUX\\x01` structural corruptions are rejected even when `verify_checksum=False`."""
     rng = np.random.default_rng(4242)
 
-    # Store 1 (`MODE_RAW_I32` with >= 2 tile columns via dense head + ultra-sparse tail, row 3 all-zero!)
+    # Store 1 (`MODE_RAW_I32` with >= 2 grid columns via dense head + ultra-sparse tail, row 3 all-zero!)
     arr_small = np.zeros((64, 128), dtype=np.uint32)
     arr_small[:, :24] = rng.integers(10, 80, size=(64, 24), dtype=np.uint32)  # dense high-count head
     for c_tail in range(24, 128):
         arr_small[rng.choice(64, size=2, replace=False), c_tail] = 1  # ~3% sparse binary tail
-    arr_small[3, :] = 0  # empty row: cell_nnz[3] == 0
+    arr_small[3, :] = 0  # empty row: row_nnz[3] == 0
     monkeypatch.setenv("SSCM_AUX_SOS_MODE", "raw")
-    st_small = sscm.encode_csr(sp.csr_matrix(arr_small), band=24, RG=16, validate=True)
+    st_small = sscm.Store.from_csr(sp.csr_matrix(arr_small), cut_step=24, validate=True)
     monkeypatch.delenv("SSCM_AUX_SOS_MODE")
-    assert st_small.n_tile_cols >= 2 and st_small.info["sos_mode"] == 2
+    assert st_small.grid_cols >= 2 and st_small.info["sos_mode"] == 2
     d_small = bytes(st_small.framed_data_view())
     a_small = bytes(st_small.framed_aux_view())
 
-    # Store 2 (`G = 140 > 64`, `MODE_TILE_SEF64`, >= 2 tile columns, trailing dead columns!)
+    # Store 2 (`G = 140 > 64`, `MODE_TILE_SEF64`, >= 2 grid columns, trailing dead columns!)
     arr_sef = np.zeros((64, 140), dtype=np.uint32)
     arr_sef[:, :24] = rng.integers(10, 80, size=(64, 24), dtype=np.uint32)
     for c_tail in range(24, 130):
         arr_sef[rng.choice(64, size=2, replace=False), c_tail] = 1
     arr_sef[:, 130:] = 0  # 10 dead columns; G=140 is not a power of 2 (`dead_bw = 8`, max 255 >= 140)
     arr_sef[3, :] = 0
-    st_sef = sscm.encode_csr(sp.csr_matrix(arr_sef), band=32, RG=16, validate=True)
-    assert st_sef.n_tile_cols >= 2 and st_sef.info["sos_mode"] == 0
+    st_sef = sscm.Store.from_csr(sp.csr_matrix(arr_sef), cut_step=32, validate=True)
+    assert st_sef.grid_cols >= 2 and st_sef.info["sos_mode"] == 0
     d_sef = bytes(st_sef.framed_data_view())
     a_sef = bytes(st_sef.framed_aux_view())
 
@@ -439,14 +452,14 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(
 
     # (a) Swapped/descending pair INSIDE a single tile (still a global bijection of 0..G-1!)
     sos_swap = st_small.src_of_stored.copy()
-    assert st_small.tile_col_cuts[1] - st_small.tile_col_cuts[0] >= 2
+    assert st_small.col_cuts[1] - st_small.col_cuts[0] >= 2
     sos_swap[0], sos_swap[1] = sos_swap[1], sos_swap[0]
     _assert_rejected(d_small, _replace_aux_section(a_small, 4, _raw_sos_bytes(sos_swap)))
 
     # Also test (a) in `MODE_TILE_SEF64`: swap low bits of first 2 cols in run 0 when they share high quotient!
-    cuts_sef = st_sef.tile_col_cuts
+    cuts_sef = st_sef.col_cuts
     sos_sef = st_sef.src_of_stored.copy()
-    runs_orig = [sos_sef[cuts_sef[s] : cuts_sef[s + 1]] for s in range(st_sef.n_tile_cols)]
+    runs_orig = [sos_sef[cuts_sef[s] : cuts_sef[s + 1]] for s in range(st_sef.grid_cols)]
     if cuts_sef[-1] < st_sef.n_cols:
         runs_orig.append(sos_sef[cuts_sef[-1] :])
     # Craft descending low-bit pair inside run 0 (`k=24, U=140 => l=2`: `seq=[2, 1, ...]` has `z=[2, 0, ...]`
@@ -459,8 +472,8 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(
 
     # (b) Duplicate column ACROSS two tiles (each tile is individually strictly ascending!)
     sos_dup_raw = st_small.src_of_stored.copy()
-    c1 = int(st_small.tile_col_cuts[1])
-    c2 = int(st_small.tile_col_cuts[2])
+    c1 = int(st_small.col_cuts[1])
+    c2 = int(st_small.col_cuts[2])
     tile1_dup = np.arange(int(sos_dup_raw[0]), int(sos_dup_raw[0]) + (c2 - c1), dtype=np.int32)
     sos_dup_raw[c1:c2] = tile1_dup  # strictly ascending in tile 1, but collides with sos_dup_raw[0] in tile 0!
     _assert_rejected(d_small, _replace_aux_section(a_small, 4, _raw_sos_bytes(sos_dup_raw)))
@@ -478,38 +491,38 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(
 
     dead_oor = sos_sef[cuts_sef[-1] :].copy()[::-1]  # unsorted dead cols -> DEAD_PACKED (`dead_bw = 8`)
     dead_oor[0] = 140  # == G (fits in 8 bits, out of range `[0, 140)`)
-    sec4_dead_oor = _build_sos_sef64_section(runs_orig[: st_sef.n_tile_cols], 140, dead_cols=dead_oor)
+    sec4_dead_oor = _build_sos_sef64_section(runs_orig[: st_sef.grid_cols], 140, dead_cols=dead_oor)
     _assert_rejected(d_sef, _replace_aux_section(a_sef, 4, sec4_dead_oor))
 
-    # (d) `tile_col_cuts` mismatch with `G` / `sos_sec`
+    # (d) `col_cuts` mismatch with `G` / `sos_sec`
     a_cut0 = bytearray(a_small)
     struct.pack_into("<i", a_cut0, 64 + 16, 1)  # cuts[0] == 1 != 0
     _assert_rejected(d_small, a_cut0)
 
     a_cut_gt_g = bytearray(a_small)
-    struct.pack_into("<i", a_cut_gt_g, 64 + 16 + 4 * st_small.n_tile_cols, st_small.n_cols + 1)  # cuts[S] > G
+    struct.pack_into("<i", a_cut_gt_g, 64 + 16 + 4 * st_small.grid_cols, st_small.n_cols + 1)  # cuts[S] > G
     _assert_rejected(d_small, a_cut_gt_g)
 
     a_cut_trail = bytearray(a_small)
-    struct.pack_into("<i", a_cut_trail, 64 + 16 + 4 * (st_small.n_tile_cols + 1), st_small.n_cols)  # trailing cut != 0
+    struct.pack_into("<i", a_cut_trail, 64 + 16 + 4 * (st_small.grid_cols + 1), st_small.n_cols)  # trailing cut != 0
     _assert_rejected(d_small, a_cut_trail)
 
     a_cut_sos_mismatch = bytearray(a_sef)
-    struct.pack_into("<i", a_cut_sos_mismatch, 64 + 16 + 4 * st_sef.n_tile_cols, 140)  # disagrees with sos_sec runs
+    struct.pack_into("<i", a_cut_sos_mismatch, 64 + 16 + 4 * st_sef.grid_cols, 140)  # disagrees with sos_sec runs
     _assert_rejected(d_sef, a_cut_sos_mismatch)
 
-    # (e) `cell_nnz == 0` with `cell_excess > 0` (row 3 in `st_small` has `cell_nnz[3] == 0`)
+    # (e) `row_nnz == 0` with `row_excess > 0` (row 3 in `st_small` has `row_nnz[3] == 0`)
     assert int(st_small.row_nnz_stored[3]) == 0
-    # Replace section 2 (`cexc_pfor`) with valid `PFOR_CONST` (`const_val = 5 > 0` across all 16 rows, including row 3!)
-    bad_cexc_const = struct.pack("<3QBBBBBBBB", st_small.n_tile_rows, st_small.n_tile_rows, 5, 0, 0, 0, 0, 0, 0, 0, 0)
+    # Replace section 2 (`rexc_pfor`) with valid `PFOR_CONST` (`const_val = 5 > 0` across all rows, including row 3!)
+    bad_cexc_const = struct.pack("<3QBBBBBBBB", st_small.grid_rows, st_small.grid_rows, 5, 0, 0, 0, 0, 0, 0, 0, 0)
     _assert_rejected(d_small, _replace_aux_section(a_small, 2, bad_cexc_const))
 
-    # Also test non-constant `PFOR_U24` where ONLY empty row 3 has `cell_excess[3] = 1`!
+    # Also test non-constant `PFOR_U24` where ONLY empty row 3 has `row_excess[3] = 1`!
     pfor_u24 = bytearray(32 + 8 + 8)
-    struct.pack_into("<3Q", pfor_u24, 0, st_small.n_tile_rows, st_small.n_tile_rows, 40)
+    struct.pack_into("<3Q", pfor_u24, 0, st_small.grid_rows, st_small.grid_rows, 40)
     pfor_u24[24] = 1  # SSCM_PFOR_U24
     struct.pack_into("<Q", pfor_u24, 32, 1 << 33)  # bit_off=0, b_base=1, has_exc=0, mn=0
-    pfor_u24[40] = 1 << 3  # delta=1 at row 3 (`cell_nnz[3] == 0`), 0 everywhere else!
+    pfor_u24[40] = 1 << 3  # delta=1 at row 3 (`row_nnz[3] == 0`), 0 everywhere else!
     _assert_rejected(d_small, _replace_aux_section(a_small, 2, bytes(pfor_u24)))
 
 
@@ -519,19 +532,22 @@ def test_adversarial_aux_corruptions_rejected_in_both_checksum_modes(
 
 
 def test_planner_ultrasparse_wide_vs_dense_geometry_invariants() -> None:
-    """Verify ultra-sparse wide matrices choose `tile_rows > 1` AND cap `n_tile_cols` above `_TR_SPLIT_NNZ_FLOOR`."""
-    from sscm._plan import _TR_SPLIT_NNZ_FLOOR
+    """Verify ultra-sparse wide matrices choose `tile_height > 1` AND cap `grid_cols` above split floor."""
+    import sscm._plan as _plan_mod
 
+    split_nnz_floor = float(
+        getattr(_plan_mod, "_GRID_ROW_SPLIT_NNZ_FLOOR", getattr(_plan_mod, "_TR_SPLIT_NNZ_FLOOR", 640.0))
+    )
     rng = np.random.default_rng(77)
 
     # 1. Ultra-sparse wide (`N = 32,768, G = 65,536, ~4 nnz/row`): models subcellular spatial / scCUT&Tag
     N_uw, G_uw = 32_768, 65_536
     total_nnz_uw = N_uw * 4
-    tr_uw = choose_tile_rows(N_uw, G_uw, total_nnz_uw)
-    assert tr_uw >= 16, f"Expected tile_rows >= 16 on ultra-sparse wide 32k x 65k, got {tr_uw}"
+    th_uw = choose_tile_height(N_uw, G_uw, total_nnz_uw)
+    assert th_uw >= 16, f"Expected tile_height >= 16 on ultra-sparse wide 32k x 65k, got {th_uw}"
 
     rows_uw = np.repeat(np.arange(N_uw, dtype=np.int32), 4)
-    # Power-law skewed columns so naive splitter would want many tiles without `_TR_SPLIT_NNZ_FLOOR`
+    # Power-law skewed columns so naive splitter would want many tiles without split floor
     probs = (np.arange(1, G_uw + 1, dtype=np.float64) ** -0.85)
     probs /= probs.sum()
     cols_uw = rng.choice(G_uw, size=total_nnz_uw, replace=True, p=probs).astype(np.int32)
@@ -539,30 +555,30 @@ def test_planner_ultrasparse_wide_vs_dense_geometry_invariants() -> None:
     csr_uw = sp.coo_matrix((vals_uw, (rows_uw, cols_uw)), shape=(N_uw, G_uw)).tocsr()
     csr_uw.sum_duplicates()
 
-    st_uw = sscm.encode_csr(csr_uw)
+    st_uw = sscm.Store.from_csr(csr_uw)
     lay_uw = st_uw.layout
-    assert lay_uw.tile_rows >= 16
-    n_tr = (N_uw + lay_uw.tile_rows - 1) // lay_uw.tile_rows
-    avg_tr_nnz = float(csr_uw.nnz) / float(n_tr)
-    assert avg_tr_nnz <= _TR_SPLIT_NNZ_FLOOR
-    # Because `avg_tr_nnz <= _TR_SPLIT_NNZ_FLOOR`, `span_cap` is NOT forced to 4096/32768:
-    # the sparse tail stays in a single wide tile (`> 32,768` cols) and `n_tile_cols <= 4` (not 16+!).
-    assert lay_uw.n_tile_cols <= 4, f"Planner over-split skewed ultra-sparse wide matrix into {lay_uw.n_tile_cols} tiles"
-    assert int(np.diff(lay_uw.tile_col_cuts).max()) > 32_768
+    assert lay_uw.tile_height >= 16
+    n_gr = (N_uw + lay_uw.tile_height - 1) // lay_uw.tile_height
+    avg_gr_nnz = float(csr_uw.nnz) / float(n_gr)
+    assert avg_gr_nnz <= split_nnz_floor
+    # Because `avg_gr_nnz <= split_nnz_floor`, width cap is NOT forced to 4096/32768:
+    # the sparse tail stays in a single wide tile (`> 32,768` cols) and `grid_cols <= 4` (not 16+!).
+    assert lay_uw.grid_cols <= 4, f"Planner over-split skewed ultra-sparse wide matrix into {lay_uw.grid_cols} tiles"
+    assert int(np.diff(lay_uw.col_cuts).max()) > 32_768
 
-    # Uniform ultra-sparse wide (`32,768 x 65,536`, `~4 nnz/row`): collapses to `n_tile_cols == 1`!
+    # Uniform ultra-sparse wide (`32,768 x 65,536`, `~4 nnz/row`): collapses to `grid_cols == 1`!
     cols_unif = rng.integers(0, G_uw, size=total_nnz_uw, dtype=np.int32)
     csr_unif = sp.coo_matrix((vals_uw, (rows_uw, cols_unif)), shape=(N_uw, G_uw)).tocsr()
     csr_unif.sum_duplicates()
-    lay_unif = sscm.encode_csr(csr_unif).layout
-    assert lay_unif.tile_rows >= 16
-    assert lay_unif.n_tile_cols == 1
-    assert int(lay_unif.tile_col_cuts[1]) > 32_768
+    lay_unif = sscm.Store.from_csr(csr_unif).layout
+    assert lay_unif.tile_height >= 16
+    assert lay_unif.grid_cols == 1
+    assert int(lay_unif.col_cuts[1]) > 32_768
 
-    # 2. Denser scRNA / scATAC regime (`N = 4,096, G = 16,384, ~320 nnz/row`) keeps `tile_rows == 1` & fine tiles
+    # 2. Denser scRNA / scATAC regime (`N = 4,096, G = 16,384, ~320 nnz/row`) keeps `tile_height == 1` & fine tiles
     N_d, G_d = 4_096, 16_384
     nnz_d = N_d * 320
-    assert choose_tile_rows(N_d, G_d, nnz_d) == 1
+    assert choose_tile_height(N_d, G_d, nnz_d) == 1
     rows_d = np.repeat(np.arange(N_d, dtype=np.int32), 320)
     p_d = (np.arange(1, G_d + 1, dtype=np.float64) ** -0.95)
     p_d /= p_d.sum()
@@ -570,9 +586,9 @@ def test_planner_ultrasparse_wide_vs_dense_geometry_invariants() -> None:
     vals_d = rng.integers(1, 40, size=nnz_d, dtype=np.int32)
     csr_d = sp.coo_matrix((vals_d, (rows_d, cols_d)), shape=(N_d, G_d)).tocsr()
     csr_d.sum_duplicates()
-    lay_d = sscm.encode_csr(csr_d).layout
-    assert lay_d.tile_rows == 1
-    assert lay_d.n_tile_cols >= 4
+    lay_d = sscm.Store.from_csr(csr_d).layout
+    assert lay_d.tile_height == 1
+    assert lay_d.grid_cols >= 4
 
 
 # ---------------------------------------------------------------------------
@@ -587,7 +603,7 @@ def test_inplace_numpy_array_mutation_safety_on_cached_views_and_colmaps() -> No
     # Ensure col 5 and col 97 differ clearly
     dense[:, 5] = 1
     dense[:, 97] = 11
-    X_raw = sscm.SSCMMatrix(sp.csr_matrix(dense), dtype=np.float64, band=32)
+    X_raw = sscm.SSCMMatrix(sscm.Store.from_csr(sp.csr_matrix(dense), cut_step=32), dtype=np.float64)
 
     # 1. In-place mutation of `writeable=True` `col_idx` (exercises C `CoreStore` `xxh64 + memcmp` col-map cache!)
     col_idx = np.array([5, 10, 25, 60, 100], dtype=np.int64)
@@ -638,10 +654,10 @@ def test_inplace_numpy_array_mutation_safety_on_cached_views_and_colmaps() -> No
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
-    """Exercise `R in {256, 8191, 8192, 8193, 10240}` x `G_out in {2000, 4096, 4097, 10000}` across RAW/LUT16/INLINE."""
-    rng = np.random.default_rng(5150 + tile_rows)
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_to_csr_and_pack_tokens_cliff_boundaries(tile_height: int) -> None:
+    """Exercise `R in {256, 8191, 8192, 8193, 10240}` x `G_out in {2000, 4096, 4097, 10000}` across RAW/LUT/INLINE."""
+    rng = np.random.default_rng(5150 + tile_height)
     N, G = 10_300, 10_100
     nnz_per_row = 6
     rows = np.repeat(np.arange(N, dtype=np.int32), nnz_per_row)
@@ -651,7 +667,7 @@ def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
     csr_raw.sum_duplicates()
     csr_raw.sort_indices()
 
-    st = sscm.encode_csr(csr_raw, tile_rows=tile_rows)
+    st = sscm.Store.from_csr(csr_raw, tile_height=tile_height)
     r_scale = rng.uniform(0.5, 2.0, size=N)
     c_scale = rng.uniform(0.5, 2.0, size=G)
 
@@ -676,7 +692,7 @@ def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
         np.testing.assert_array_equal(got_raw.indices, ref_raw.indices)
         np.testing.assert_array_equal(got_raw.data, ref_raw.data)
 
-    # Also test unsorted cols, duplicate cols, LUT16, and INLINE right on the (8193, 4097) cliff!
+    # Also test unsorted cols, duplicate cols, LUT, and INLINE right on the (8193, 4097) cliff!
     r_cliff = rng.permutation(N)[:8193].astype(np.int64)
     c_unsorted = rng.choice(G, size=4097, replace=False).astype(np.int64)
     c_dup = c_unsorted.copy()
@@ -691,7 +707,7 @@ def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
         np.testing.assert_array_equal(got_u.indices, ref_sub.indices)
         np.testing.assert_array_equal(got_u.data, ref_sub.data.astype(np.float32))
 
-    # LUT16 and INLINE at (8192, 4096) and (8193, 4097)
+    # LUT and INLINE at (8192, 4096) and (8193, 4097)
     for R_t, G_t in ((8192, 4096), (8193, 4097)):
         rs_t = np.arange(R_t, dtype=np.int64)
         cs_t = np.arange(G_t, dtype=np.int64)
@@ -708,10 +724,17 @@ def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
         ).astype(np.float32)
         np.testing.assert_allclose(got_i.data, exp_i, rtol=1e-6, atol=1e-6)
 
+    if _cpu_pack_tokens is None:
+        return
     # `pack_csr_tokens` via `_cpu_pack_tokens` (`max_tokens=None`, `max_tokens=3` truncation, `max_tokens=0`)
     tok_rows = np.arange(256, dtype=np.int64)
     for max_tok in (None, 3, 0):
-        ids, vals_t, lens = _cpu_pack_tokens(X_lut, tok_rows, max_tok)
+        res_tok = _cpu_pack_tokens(X_lut, tok_rows, max_tok)
+        ids, vals_t, lens = (
+            (res_tok.col_ids, res_tok.values, res_tok.lengths)
+            if hasattr(res_tok, "col_ids")
+            else res_tok
+        )
         ref_t = X_lut[tok_rows].tocsr()
         assert ids.shape[0] == 256 and vals_t.shape == ids.shape and len(lens) == 256
         for b in range(256):
@@ -732,9 +755,9 @@ def test_to_csr_and_pack_tokens_cliff_boundaries(tile_rows: int) -> None:
                 np.testing.assert_array_equal(vals_t[b, exp_len:], 0.0)
 
 
-def test_rmatmul_cliff_widths_strided_0ulp_invariance_and_65537_tr16_window() -> None:
+def test_rmatmul_cliff_widths_strided_0ulp_invariance_and_65537_th16_window() -> None:
     """Verify `X.T @ Q` across `ncols in {1,32,64,65,128,129,165,265,512}`, strided `Q`, 0-ULP panel/thread
-    invariance, and `tile_rows=16` `65,537`-row subsets crossing the 16-bit `ro_rel` window boundary.
+    invariance, and `tile_height=16` `65,537`-row subsets crossing the 16-bit `ro_rel` window boundary.
     """
     rng = np.random.default_rng(7070)
     N, G = 160, 192
@@ -746,8 +769,8 @@ def test_rmatmul_cliff_widths_strided_0ulp_invariance_and_65537_tr16_window() ->
     c_sc = rng.uniform(0.7, 1.5, size=G)
     Q_512 = rng.standard_normal((N, 512))
 
-    for tr in (1, 16):
-        st = sscm.encode_csr(csr, tile_rows=tr, band=48, RG=64)
+    for th in (1, 16):
+        st = sscm.Store.from_csr(csr, tile_height=th, cut_step=48)
         X_raw = sscm.SSCMMatrix(st, dtype=np.float64)
         X_lut = np.log1p(X_raw * r_sc[:, None])
         X_inl = np.log1p((X_raw * r_sc[:, None]) * c_sc[None, :])
@@ -788,8 +811,8 @@ def test_rmatmul_cliff_widths_strided_0ulp_invariance_and_65537_tr16_window() ->
             finally:
                 sscm.set_num_threads(prev_t)
 
-        # Row subsets on `tile_rows == 16` (sorted, unsorted, duplicate)
-        if tr == 16:
+        # Row subsets on `tile_height == 16` (sorted, unsorted, duplicate)
+        if th == 16:
             sub_cases = [
                 np.sort(rng.choice(N, size=55, replace=False)).astype(np.int64),
                 rng.permutation(N)[:73].astype(np.int64),
@@ -801,14 +824,14 @@ def test_rmatmul_cliff_widths_strided_0ulp_invariance_and_65537_tr16_window() ->
                 ref_s = X_lut[r_sub].toarray().T @ q_sub
                 np.testing.assert_allclose(got_s, ref_s, rtol=1e-12, atol=1e-11)
 
-    # `65,537` rows on a `70,000`-row `tile_rows=16` store crossing the 16-bit `ro_rel` (`65,536`) boundary!
+    # `65,537` rows on a `70,000`-row `tile_height=16` store crossing the 16-bit `ro_rel` (`65,536`) boundary!
     N_big, G_big = 70_000, 32
     rows_b = np.arange(N_big, dtype=np.int32)
     cols_b = (rows_b * 7) % G_big
     vals_b = (rows_b % 9 + 1).astype(np.int32)
     csr_big = sp.csr_matrix((vals_b, (rows_b, cols_b)), shape=(N_big, G_big))
-    st_big = sscm.encode_csr(csr_big, tile_rows=16)
-    assert st_big.tile_rows == 16
+    st_big = sscm.Store.from_csr(csr_big, tile_height=16)
+    assert st_big.tile_height == 16
 
     X_big = np.log1p(sscm.SSCMMatrix(st_big, dtype=np.float64) * 0.5)
     # Unsorted + duplicate subset of length 65,537 (> 65,536!) so `ro_rel` exceeds uint16_t max
@@ -824,10 +847,10 @@ def test_rmatmul_cliff_widths_strided_0ulp_invariance_and_65537_tr16_window() ->
     np.testing.assert_allclose(got_65k, ref_65k, rtol=1e-12, atol=1e-10)
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_rows: int) -> None:
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_height: int) -> None:
     """Verify `group_reduce` across `G > 50k` L2 slabs and raw `u32` sum overflow boundaries (`> UINT32_MAX`)."""
-    rng = np.random.default_rng(8080 + tile_rows)
+    rng = np.random.default_rng(8080 + tile_height)
 
     # 1. Wide `G = 52,000` crossing L2-slab boundaries
     N_w, G_w, K_w = 96, 52_000, 12
@@ -838,7 +861,7 @@ def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_rows
     csr_w.sum_duplicates()
     labels_w = (np.arange(N_w, dtype=np.int32) * K_w) // N_w
 
-    st_w = sscm.encode_csr(csr_w, tile_rows=tile_rows)
+    st_w = sscm.Store.from_csr(csr_w, tile_height=tile_height)
     X_w = sscm.SSCMMatrix(st_w, dtype=np.int32)
     red_w = X_w.group_reduce(labels_w, K_w, nnz=True, sum=True, sumsq=True)
 
@@ -861,7 +884,7 @@ def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_rows
     dense_ovf[50:60, 1] = 250_000_000  # sum in group 1 = 2_500_000_000 < 2^32 - 1
     labels_ovf = np.array([0] * 50 + [1] * 10, dtype=np.int32)
 
-    X_ovf = sscm.SSCMMatrix(sp.csr_matrix(dense_ovf), tile_rows=tile_rows, dtype=np.uint32, validate=True)
+    X_ovf = sscm.SSCMMatrix(sp.csr_matrix(dense_ovf), tile_height=tile_height, dtype=np.uint32, validate=True)
     for nt in (1, 4):
         prev_nt = sscm.get_num_threads()
         try:
@@ -879,23 +902,25 @@ def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_rows
         d_edge = np.zeros((6, 4), dtype=np.uint32)
         d_edge[:5, 2] = np.uint32(v_exact)
         d_edge[5, 0] = 7
-        X_edge = sscm.SSCMMatrix(sp.csr_matrix(d_edge), tile_rows=tile_rows, dtype=np.uint32)
+        X_edge = sscm.SSCMMatrix(sp.csr_matrix(d_edge), tile_height=tile_height, dtype=np.uint32)
         got_edge = X_edge.group_reduce(np.array([0, 0, 0, 0, 0, 1], dtype=np.int32), 2, nnz=True, sum=True, sumsq=False)
         assert got_edge["sum"][0, 2] == exp_sum
 
     # Duplicate row view pushing group sum > UINT32_MAX from a store with max_value == 2_000_000_000 (< UINT32_MAX)
     d_dup = np.zeros((4, 4), dtype=np.uint32)
     d_dup[0, 1] = 2_000_000_000
-    X_dup = sscm.SSCMMatrix(sp.csr_matrix(d_dup), tile_rows=tile_rows, dtype=np.uint32)
+    X_dup = sscm.SSCMMatrix(sp.csr_matrix(d_dup), tile_height=tile_height, dtype=np.uint32)
     dup_rows = np.array([0, 0, 0, 1], dtype=np.int64)
     got_dup = X_dup[dup_rows].group_reduce(np.array([0, 0, 0, 1], dtype=np.int32), 2, nnz=True, sum=True, sumsq=False)
     assert got_dup["sum"][0, 1] == 6_000_000_000.0
     assert got_dup["nnz"][0, 1] == 3
 
 
-@pytest.mark.parametrize("tile_rows", [1, 16])
-def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows: int) -> None:
-    """Verify wide ultra-sparse `morans_i` coalesces Tile-Column slabs without redundant decodes or arena bloat."""
+@pytest.mark.parametrize("tile_height", [1, 16])
+def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_height: int) -> None:
+    if sscm_methods is None:
+        pytest.skip("sscm_methods not installed")
+    """Verify wide ultra-sparse `morans_i` coalesces grid-column slabs without redundant decodes or arena bloat."""
     rng = np.random.default_rng(9182)
     N, G = 512, 8192
     rows = rng.integers(0, N, size=3200, dtype=np.int32)
@@ -911,20 +936,20 @@ def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows
     W = sp.csr_matrix((w_vals, (w_rows, w_cols)), shape=(N, N), dtype=np.float64)
     W = (W + W.T).tocsr()
 
-    st = sscm.encode_csr(csr, tile_rows=tile_rows, validate=True)
+    st = sscm.Store.from_csr(csr, tile_height=tile_height, validate=True)
     X_f64 = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * 1.35)
     X_f32 = X_f64.astype(np.float32)
 
     # Warm all 4 worker threads' baseline ~21 KB tile buffers, then assert bounded arena delta + exact 0 growth on repeat
     with sscm.num_threads(4):
         arena_b0 = int(M.pool_arena_bytes())
-        mi_s32 = sscm.linalg.morans_i(X_f64, W, slab_cols=32)
+        mi_s32 = sscm_methods.morans_i(X_f64, W, slab_cols=32)
         arena_b1 = int(M.pool_arena_bytes())
         assert (arena_b1 - arena_b0) <= 262144, f"worker pool baseline arena delta exceeded 256 KB: {arena_b1 - arena_b0}"
 
-        mi_auto = sscm.linalg.morans_i(X_f64, W)
-        mi_f32 = sscm.linalg.morans_i(X_f32, W)
-        _ = sscm.linalg.morans_i(X_f64, W, slab_cols=32)
+        mi_auto = sscm_methods.morans_i(X_f64, W)
+        mi_f32 = sscm_methods.morans_i(X_f32, W)
+        _ = sscm_methods.morans_i(X_f64, W, slab_cols=32)
         arena_b2 = int(M.pool_arena_bytes())
         assert arena_b2 == arena_b1, f"repeated morans_i grew worker pool arenas: {arena_b1} -> {arena_b2}"
 
@@ -942,9 +967,9 @@ def test_morans_i_wide_ultrasparse_coalescing_and_zero_arena_retention(tile_rows
     np.testing.assert_allclose(mi_s32[valid], ref[valid], rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(mi_f32[valid], ref[valid], rtol=5e-5, atol=5e-5)
 
-    # Verify tile-grouped slab count on wide `G=8192` coalesces all live columns into 1 slab (<< 32 slabs!)
-    slabs = sscm.linalg._tile_grouped_col_slabs(X_f64, 32768, max_slab_nnz=393216)
-    assert len(slabs) == 1 and len(slabs[0][0]) == int(st.tile_col_cuts[-1])
+    # Verify grid-grouped slab count on wide `G=8192` coalesces all live columns into 1 slab (<< 32 slabs!)
+    slabs = sscm._matrix._grid_grouped_col_slabs(X_f64, 32768, max_slab_nnz=393216)
+    assert len(slabs) == 1 and len(slabs[0][0]) == int(st.col_cuts[-1])
 
 
 def test_spmm_wide_280k_cols_tile_sos_heap_reuse() -> None:
@@ -962,7 +987,7 @@ def test_spmm_wide_280k_cols_tile_sos_heap_reuse() -> None:
     base_rows = (base_cols % N).astype(np.int32)
     base_vals = ((base_cols % 7) + 1).astype(np.int32)
 
-    # Add extra hits on the first 12,000 columns so earlier Tile Columns split with different u_s > 4096
+    # Add extra hits on the first 12,000 columns so earlier grid columns split with different u_s > 4096
     extra_cols = np.repeat(np.arange(12_000, dtype=np.int32), 2)
     extra_rows = ((extra_cols * 3 + np.tile([1, 2], 12_000)) % N).astype(np.int32)
     extra_vals = rng.integers(2, 12, size=len(extra_cols), dtype=np.int32)
@@ -975,8 +1000,8 @@ def test_spmm_wide_280k_cols_tile_sos_heap_reuse() -> None:
     csr.sort_indices()
     assert int(np.count_nonzero(csr.getnnz(axis=0))) == G_nz > 262_144
 
-    st = sscm.encode_csr(csr, tile_rows=1, validate=True)
-    tile_widths = np.diff(st.tile_col_cuts)
+    st = sscm.Store.from_csr(csr, tile_height=1, validate=True)
+    tile_widths = np.diff(st.col_cuts)
     assert int(tile_widths.max()) > 4096, f"Expected max tile width > 4096, got {tile_widths.max()}"
 
     W64 = rng.standard_normal((G, 4), dtype=np.float64)
@@ -997,16 +1022,18 @@ def test_spmm_wide_280k_cols_tile_sos_heap_reuse() -> None:
 
 
 def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
-    """Verify `func='median'` in `sscm.scverse` (`_aggregate_sscm_impl` / `sc.get.aggregate`) with `group_reduce(nnz)`
+    """Verify `func='median'` in `sscm_scverse` (`_aggregate_sscm_impl` / `sc.get.aggregate`) with `group_reduce(nnz)`
     pre-filtering matches `csc_median_axis_0` across odd, even, and empty group sizes, masks, dtypes, and offsets.
     """
     import pandas as pd
     import scanpy as sc
     from scanpy.get._aggregated import _aggregate
     from sklearn.utils.sparsefuncs import csc_median_axis_0
+    _scv_bridge = pytest.importorskip("sscm_scverse._bridge")
 
-    sscm.scverse.register_all()
-    assert _aggregate.dispatch(sscm.SSCMMatrix) is sscm.scverse._aggregate_sscm_impl
+    if sscm_scverse is not None:
+        sscm_scverse.enable()
+    assert _aggregate.dispatch(sscm.SSCMMatrix) is _scv_bridge._aggregate_sscm_impl
     rng = np.random.default_rng(20261129)
 
     # Construct groups with BOTH odd and even sizes (1, 2, 3, 4, 5, 6, 15, 16) plus an empty group (size 0)!
@@ -1060,8 +1087,8 @@ def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
                 np.log1p(sscm.SSCMMatrix(csr_i32, dtype=np.float64) * sf[:, None]).astype(np.float32),
             ),
         ):
-            got = sscm.scverse._aggregate_sscm_impl(sscm_mat, by_cat, ["count_nonzero", "median"], mask=m_use)["median"]
-            got_only = sscm.scverse._aggregate_sscm_impl(sscm_mat, by_cat, "median", mask=m_use)["median"]
+            got = _scv_bridge._aggregate_sscm_impl(sscm_mat, by_cat, ["count_nonzero", "median"], mask=m_use)["median"]
+            got_only = _scv_bridge._aggregate_sscm_impl(sscm_mat, by_cat, "median", mask=m_use)["median"]
             np.testing.assert_array_equal(got, got_only)
 
             for gi in range(n_cats):
@@ -1085,5 +1112,5 @@ def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
 
     shift = np.linspace(-0.5, 0.5, G, dtype=np.float64)
     x_off = ad_sscm.X + shift[None, :]
-    got_off = sscm.scverse._aggregate_sscm_impl(x_off, obs["grp"].values, "median")["median"]
+    got_off = _scv_bridge._aggregate_sscm_impl(x_off, obs["grp"].values, "median")["median"]
     np.testing.assert_allclose(got_off, agg_c.layers["median"] + shift[None, :], rtol=1e-13, atol=1e-13)
