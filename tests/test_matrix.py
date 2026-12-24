@@ -333,3 +333,28 @@ def test_validated_count_input_is_logged_once(caplog):
     messages = [r.message for r in caplog.records if r.name.startswith("sscm")]
     assert len(messages) == 1
     assert "float32" in messages[0] and "uint32" in messages[0]
+
+
+@pytest.mark.parametrize("operation", ["reduce", "clip", "moments"])
+def test_transposed_group_statistics_with_large_counts(operation):
+    counts = np.array([[2**32 - 1, 0, 1, 2**32 - 3], [2, 3, 4, 7]], dtype=np.uint32)
+    x = sscm.SSCMMatrix(counts).T
+    codes = np.array([0, -1, 1, 0], dtype=np.int32)
+    ref = counts.T.astype(np.float64)
+    if operation == "moments":
+        mean, variance, sizes = x.group_mean_var(codes, 3)
+        np.testing.assert_array_equal(sizes, [2, 1, 0])
+        for i in (0, 1):
+            np.testing.assert_array_equal(mean[i], ref[codes == i].mean(axis=0))
+            np.testing.assert_allclose(variance[i], ref[codes == i].var(axis=0))
+        assert np.isnan(mean[2]).all() and np.isnan(variance[2]).all()
+    else:
+        clip = np.array([[5, 2], [8, 3], [9, 9]], dtype=np.float64) if operation == "clip" else None
+        result = x.group_reduce(codes, 3, clip_hi=clip)
+        for i in range(3):
+            group = ref[codes == i]
+            if clip is not None:
+                group = np.minimum(group, clip[i])
+            np.testing.assert_array_equal(result["sum"][i], group.sum(axis=0))
+            np.testing.assert_array_equal(result["sumsq"][i], (group * group).sum(axis=0))
+            np.testing.assert_array_equal(result["nnz"][i], np.count_nonzero(group, axis=0))

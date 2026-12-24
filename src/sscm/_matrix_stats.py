@@ -971,16 +971,6 @@ class SSCMStatsMixin:
         sumsq: bool = True,
     ) -> dict[str, np.ndarray]:
         """Grouped per-column `nnz`, `sum`, and `sumsq` across row group `codes` (`-1` ignored)."""
-        if self._T:
-            return self.copy().group_reduce(
-                codes,
-                n_groups,
-                clip_hi=clip_hi,
-                clip_per_group=clip_per_group,
-                nnz=nnz,
-                sum=sum,
-                sumsq=sumsq,
-            )
         want_nnz = bool(nnz)
         want_sum = bool(sum)
         want_sumsq = bool(sumsq)
@@ -1022,8 +1012,20 @@ class SSCMStatsMixin:
         else:
             clip_per_group = bool(clip_per_group)
 
-        if self.has_offset:
-            off_cur = self._pipe.offset if self._multi is None else None
+        if self._T and clip_arr is None:
+            # Copying a view preserves its orientation. Reduce selected columns
+            # of the underlying store directly, one group at a time.
+            for g in np.unique(c_arr[(c_arr >= 0) & (c_arr < K)]):
+                red = self[c_arr == g, :].reduce(col_sum=want_sum, col_sumsq=want_sumsq, col_nnz=want_nnz)
+                if out_nnz is not None:
+                    out_nnz[g] = red["col_nnz"]
+                if out_sum is not None:
+                    out_sum[g] = red["col_sum"]
+                if out_sumsq is not None:
+                    out_sumsq[g] = red["col_sumsq"]
+        elif self.has_offset or self._T:
+            # Clipped transposes use the same bounded row chunks as offsets.
+            off_cur = self._pipe.offset if self._multi is None and not self._T else None
             c_const = (
                 off_cur.is_constant_across_rows()
                 if (off_cur is not None and hasattr(off_cur, "is_constant_across_rows"))
@@ -1140,19 +1142,14 @@ class SSCMStatsMixin:
             nan_m = np.full((K, C), np.nan, dtype=np.float64)
             return nan_m, nan_m.copy(), counts
 
-        if self._T:
-            return self.copy().group_mean_var(c_arr, K, correction=correction)
+        if self._T or (self.has_offset and self._multi is not None):
+            mean = np.full((K, C), np.nan, dtype=np.float64)
+            var = np.full((K, C), np.nan, dtype=np.float64)
+            for g in np.flatnonzero(counts):
+                mean[g], var[g] = self[c_arr == g, :].mean_var(axis=0, correction=correction)
+            return mean, var, counts
 
         if self.has_offset:
-            if self._multi is not None:
-                mean = np.full((K, C), np.nan, dtype=np.float64)
-                var = np.full((K, C), np.nan, dtype=np.float64)
-                for g in range(K):
-                    if counts[g] > 0:
-                        rows_g = np.flatnonzero(c_arr == g)
-                        mean[g], var[g] = self[rows_g].mean_var(axis=0, correction=correction)
-                return mean, var, counts
-
             off_cur = self._pipe.offset
             assert off_cur is not None
             mv_s = int(self._store.max_value)
