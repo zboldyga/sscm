@@ -276,3 +276,27 @@ def test_division_avoids_overflowing_reciprocal(divisor):
     a = np.array([[1, 2], [0, 4]], dtype=np.uint32)
     x = sscm.SSCMMatrix(a) * divisor
     np.testing.assert_array_equal((x / divisor).toarray(), a)
+
+
+@pytest.mark.parametrize("kind", ["group", "low_rank"])
+@pytest.mark.parametrize("axis", ["scalar", "rows", "cols"])
+@pytest.mark.parametrize("value,alpha", [(2.0**1023, 2.0), (2.0**-1022, 2.0**-60)])
+def test_offset_scaling_avoids_intermediate_range_loss(kind, axis, value, alpha):
+    # The two factors multiply to one. Scaling just the first factor can overflow
+    # or become zero, although every requested output is finite and nonzero.
+    row, col = (value, 1.0 / value) if axis == "rows" else (1.0 / value, value)
+    if kind == "group":
+        off = sscm.GroupOffset(np.zeros(2, dtype=np.int32), np.full((1, 2), col), np.full(2, row))
+    else:
+        off = LowRankOffset(np.full((2, 1), row), np.full((2, 1), col))
+    x = sscm.SSCMMatrix((2, 2)) + off
+    factor = alpha if axis == "scalar" else np.array([alpha, alpha / 2]).reshape((2, 1) if axis == "rows" else (1, 2))
+    with np.errstate(over="raise", under="raise"):
+        np.testing.assert_array_equal((x * factor).toarray(), x.toarray() * factor)
+
+
+def test_offset_rejects_unrepresentable_factor_pair():
+    # Neither factor can absorb an additional large scale.
+    off = LowRankOffset(np.full((2, 1), 2.0**800), np.full((2, 1), 2.0**800))
+    with pytest.raises(OverflowError, match="offset"):
+        off.scale_scalar(2.0**800)

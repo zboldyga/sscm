@@ -8,7 +8,7 @@ New matrices, including streamed and on-disk conversions, return raw counts as `
 
 For example, two `uint8` entries of 200 and 100 at the same coordinate produce 300. To request a different output type, pass `dtype=` or use `.astype(...)`. Explicit casts can narrow counts or round them (`float32` represents every integer only through 16,777,216). Saved SSCM views keep their recorded dtype. Arithmetic has its own promotion rules. For example, `np.log1p(X)` on raw counts returns `float64`, while `np.log1p(X.astype(np.float32))` returns `float32`.
 
-Lazy scales before powers and square roots execute in the order written. A trailing column scale can still use the row lookup table. A column scale followed by a power uses inline evaluation. Repeated scales count toward the 32-operation pipeline limit. Actual floating-point overflow can still produce infinity, and invalid arithmetic can produce NaN.
+Lazy scales before powers and square roots execute in the order written. A trailing column scale can still use the row lookup table. A column scale followed by a power uses inline evaluation. Repeated scales count toward the 32-operation pipeline limit. When scaling a low-rank or grouped offset, SSCM can transfer a power of two between its factors. If that retry also loses range, it raises `OverflowError`. Actual floating-point overflow can still produce infinity, and invalid arithmetic can produce NaN.
 
 ## Core Capabilities
 

@@ -414,26 +414,6 @@ def _slice_row_vec(v: RowVec, row_idx: np.ndarray | slice | None, *, trusted: bo
     return _ro_f64(v[row_idx])
 
 
-def _vec_all_finite(v: RowVec) -> bool:
-    if isinstance(v, DictVec):
-        if len(v) == 0:
-            return True
-        return bool(np.all(np.isfinite(v.dict_vals)))
-    return bool(np.all(np.isfinite(v)))
-
-
-def _safe_mul_vec(a: RowVec, b: RowVec, *, as_row: bool = False) -> RowVec | None:
-    """Return `a * b` iff both inputs and their product are finite everywhere (preserving IEEE-754 edge cases)."""
-    if not (_vec_all_finite(a) and _vec_all_finite(b)):
-        return None
-    aa = a.to_numpy() if isinstance(a, DictVec) else a
-    bb = b.to_numpy() if isinstance(b, DictVec) else b
-    prod = aa * bb
-    if not bool(np.all(np.isfinite(prod))):
-        return None
-    return _make_row_vec(prod) if as_row else _ro_f64(prod)
-
-
 @dataclass(frozen=True)
 class NonzeroOp:
     """Single zero-preserving primitive in `phi_core` (`op(0) == 0`)."""
@@ -579,6 +559,24 @@ def _pipe_guarantees_strictly_nonzero(pipe: TransformPipeline) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _scale_offset_factors(
+    active: np.ndarray, other: RowVec, scale: float | np.ndarray
+) -> tuple[np.ndarray, RowVec]:
+    """Keep a factored offset representable without expanding it to a dense matrix."""
+    with np.errstate(over="raise", under="raise"):
+        try:
+            return np.multiply(active, scale), other
+        except FloatingPointError:
+            # Transfer a power of two to the other factor. Binary scaling is
+            # exact when representable and leaves each requested product intact.
+            largest = float(np.max(np.abs(scale)))
+            shift = math.frexp(largest)[1] - int(largest < 1.0)
+            try:
+                return np.multiply(active, np.ldexp(scale, -shift)), np.ldexp(np.asarray(other), shift)
+            except FloatingPointError as exc:
+                raise OverflowError("Cannot represent the scaled lazy offset factors in float64") from exc
+
+
 @dataclass(frozen=True)
 class LowRankOffset:
     """Rank-`r` structured offset `O = u @ v.T` (`u: float64[N, r]`, `v: float64[G, r]`)."""
@@ -636,15 +634,18 @@ class LowRankOffset:
         return None
 
     def scale_scalar(self, alpha: float) -> LowRankOffset:
-        return LowRankOffset(self.u, self.v * float(alpha))
+        v, u = _scale_offset_factors(self.v, self.u, float(alpha))
+        return LowRankOffset(u, v)
 
     def scale_rows(self, r: np.ndarray) -> LowRankOffset:
         rv = np.asarray(r, dtype=np.float64).reshape(-1, 1)
-        return LowRankOffset(self.u * rv, self.v)
+        u, v = _scale_offset_factors(self.u, self.v, rv)
+        return LowRankOffset(u, v)
 
     def scale_cols(self, c: np.ndarray) -> LowRankOffset:
         cv = np.asarray(c, dtype=np.float64).reshape(-1, 1)
-        return LowRankOffset(self.u, self.v * cv)
+        v, u = _scale_offset_factors(self.v, self.u, cv)
+        return LowRankOffset(u, v)
 
     @property
     def is_view(self) -> bool:
@@ -854,21 +855,24 @@ class GroupOffset:
     def nbytes(self) -> int:
         return int(self.group_id.nbytes + self.table.nbytes + (0 if self.row_scale is None else self.row_scale.nbytes))
 
+    def _scale_table(self, scale: float | np.ndarray) -> GroupOffset:
+        if self.row_scale is None:
+            return GroupOffset(self.group_id, self.table * scale)
+        table, rs = _scale_offset_factors(self.table, self.row_scale, scale)
+        return GroupOffset(self.group_id, table, rs)
+
     def scale_scalar(self, alpha: float) -> GroupOffset:
-        return GroupOffset(self.group_id, self.table * float(alpha), self.row_scale)
+        return self._scale_table(float(alpha))
 
     def scale_rows(self, r: RowVec) -> GroupOffset:
-        rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
         if self.row_scale is None:
-            rs: RowVec = rv
-        else:
-            m = _safe_mul_vec(self.row_scale, rv, as_row=True)
-            rs = m if m is not None else _make_row_vec(np.asarray(self.row_scale, dtype=np.float64) * np.asarray(rv, dtype=np.float64))
-        return GroupOffset(self.group_id, self.table, rs)
+            return GroupOffset(self.group_id, self.table, r)
+        rv = np.asarray(r, dtype=np.float64).reshape(-1)
+        rs, table = _scale_offset_factors(np.asarray(self.row_scale), self.table, rv)
+        return GroupOffset(self.group_id, table, rs)
 
     def scale_cols(self, c: np.ndarray) -> GroupOffset:
-        cv = np.asarray(c, dtype=np.float64).reshape(1, -1)
-        return GroupOffset(self.group_id, self.table * cv, self.row_scale)
+        return self._scale_table(np.asarray(c, dtype=np.float64).reshape(1, -1))
 
     @property
     def is_view(self) -> bool:
