@@ -14,11 +14,17 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
-import scanpy as sc
 import scipy.sparse as sp
 from scipy.stats import mannwhitneyu
 
 import sscm
+try:
+    import scanpy as sc
+except ModuleNotFoundError as exc:
+    if exc.name != "scanpy":
+        raise
+    sc = None
+
 try:
     import sscm_methods
 except ImportError:
@@ -318,10 +324,9 @@ def sp_norm_isf_two_sided(pval: np.ndarray) -> np.ndarray:
 @pytest.mark.parametrize("tile_height", [1, 16])
 @pytest.mark.parametrize("density", [0.04, 0.55])  # covers both sparse-slab and dense-slab (`>=25%`) C11 kernels!
 def test_c2_morans_i_extreme_double_weights_asymmetric_and_scanpy_dispatch(tile_height: int, density: float) -> None:
-    if sscm_methods is None or sscm_scverse is None:
-        pytest.skip("sscm_methods/sscm_scverse not installed")
-    if sscm_scverse is not None:
-        sscm_scverse.enable()
+    if sscm_methods is None or sscm_scverse is None or sc is None:
+        pytest.skip("Scanpy dispatch requires scanpy, sscm_methods and sscm_scverse")
+    sscm_scverse.enable()
     rng = np.random.default_rng(404 + tile_height + int(density * 100))
     N, G = 80, 20
     raw = (rng.random((N, G)) < density).astype(np.int32) * rng.integers(1, 15, size=(N, G), dtype=np.int32)
@@ -388,8 +393,8 @@ def test_c4_grouped_medians_sparse_nan_not_pruned_to_zero(tile_height: int) -> N
     dense_ref = X_nan.toarray()
     exp_med = np.vstack([np.median(dense_ref[np.arange(N) % 3 == g], axis=0) for g in range(3)])
     assert np.isnan(exp_med[0, 2])
-    if sscm_scverse is None:
-        pytest.skip("Scanpy sc.get.aggregate dispatch lives in standalone sscm-scverse")
+    if sscm_scverse is None or sc is None:
+        pytest.skip("Scanpy aggregate dispatch requires scanpy and sscm_scverse")
 
     agg_default = sc.get.aggregate(adata, by="grp", func="median")
     np.testing.assert_allclose(agg_default.layers["median"], exp_med, rtol=1e-12, atol=1e-12, equal_nan=True)
@@ -624,7 +629,7 @@ def test_pass2_core1_to_core4_device_bool_maxops_expm1_and_narrow_unsigned_int(t
     X_nan = np.expm1(X_hi) * 0.0
     np.testing.assert_array_equal((X_nan != 0).toarray(), X_nan.toarray() != 0)
 
-    if sscm_scverse is not None:
+    if sscm_scverse is not None and sc is not None:
         sscm_scverse.enable()
         adata_m = ad.AnnData(X=np.sqrt(X_nan), obs=pd.DataFrame({"g": pd.Categorical(["a", "a", "a"])}))
         med_res = sc.get.aggregate(adata_m, by="g", func="median").layers["median"]

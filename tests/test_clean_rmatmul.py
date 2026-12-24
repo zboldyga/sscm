@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import gc
 import os
-import resource
 
 import numpy as np
 import pytest
@@ -26,6 +25,8 @@ def _current_rss_bytes() -> int:
 
         return int(psutil.Process(os.getpid()).memory_info().rss)
     except Exception:
+        import resource
+
         ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         return int(ru) if os.uname().sysname == "Darwin" else int(ru) * 1024
 
