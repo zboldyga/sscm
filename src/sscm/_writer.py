@@ -15,6 +15,7 @@ Implements:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -60,6 +61,14 @@ _IN_KIND: dict[np.dtype, int] = {
     np.dtype("uint8"): M.IN_U8,
     np.dtype("bool"): M.IN_BOOL,
 }
+
+
+def _log_count_inputs(dtypes: set[np.dtype]) -> None:
+    sources = sorted(str(dt) for dt in dtypes if dt.kind != "u")
+    if sources:
+        logging.getLogger(__name__).info(
+            "Validated %s input as non-negative integer counts in the uint32 range.", ", ".join(sources)
+        )
 
 
 def _resolve_in_data(arr: np.ndarray) -> tuple[np.ndarray, int]:
@@ -388,27 +397,28 @@ def encode_csr(
         enc_stats=enc_stats,
     )
     aux = M.build_aux(lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen, rnnz_st, rtot_st, cnnz_st, ro, prov_bytes)
-    return Store(framed_data, aux, verify_checksum=validate, validate=validate)
+    store = Store(framed_data, aux, verify_checksum=validate, validate=validate)
+    _log_count_inputs({csr.dtype})
+    return store
 
 
-def _stream_csr_chunks_core(
+def encode_csr_chunks(
     chunks: (
         Sequence[sp.spmatrix | sp.sparray]
         | Iterable[sp.spmatrix | sp.sparray]
         | Callable[[], Iterable[sp.spmatrix | sp.sparray]]
     ),
-    *,
     n_cols: int | None = None,
+    *,
     codec_preset: CodecPreset = "balanced",
     tile_height: int | None = None,
     validate: bool = False,
     cut_step: int = 256,
     dense_p: float | None = None,
     max_grid_cols: int | None = None,
-    payload_sink: Callable[[Any, int], None] | None = None,
-    origin: str = "from_csr_chunks",
-) -> tuple[Store | None, Any, Any, np.dtype, tuple[int, int]]:
-    """Unified 2-pass CSR chunk encoder (`1x` in-memory `FrameBuilder` or `O(1-chunk)` disk `payload_sink`)."""
+    _origin: str = "from_csr_chunks",
+) -> Store:
+    """Encode a sequence, repeatable iterable or callable of row chunks in two passes."""
     if sp.issparse(chunks) or (isinstance(chunks, np.ndarray) and chunks.ndim <= 2):
         raise TypeError("chunks must be an iterable or zero-arg callable of 2D CSR chunks, not a single matrix")
     resolve_codec_preset(codec_preset)
@@ -429,10 +439,10 @@ def _stream_csr_chunks_core(
         if G_opt < 0 or G_opt > 0x7FFFFFFF:
             raise ValueError(f"Invalid n_cols={G_opt}")
 
-    if payload_sink is None and chunk_list is not None and len(chunk_list) == 1:
+    if chunk_list is not None and len(chunk_list) == 1:
         c0 = chunk_list[0]
         if sp.issparse(c0) and c0.ndim == 2 and (G_opt is None or int(c0.shape[1]) == G_opt):
-            st0 = encode_csr(
+            return encode_csr(
                 c0,
                 codec_preset=codec_preset,
                 tile_height=tile_height,
@@ -440,9 +450,8 @@ def _stream_csr_chunks_core(
                 cut_step=cut_step,
                 dense_p=dense_p,
                 max_grid_cols=max_grid_cols,
-                _origin=origin,
+                _origin=_origin,
             )
-            return st0, None, None, np.dtype(c0.dtype), st0.shape
 
     get_iter: Callable[[], Iterable[Any]] = (
         (lambda: iter(chunk_list))
@@ -453,7 +462,7 @@ def _stream_csr_chunks_core(
     cnnz_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
     csum_s: np.ndarray | None = np.zeros(G_opt, dtype=np.uint64) if G_opt is not None else None
     csumsq_s: np.ndarray | None = np.zeros(G_opt, dtype=np.float64) if G_opt is not None else None
-    first_dt_s: np.dtype | None = None
+    input_dtypes: set[np.dtype] = set()
     chunk_rows: list[int] = []
     rnnz_parts: list[np.ndarray] = []
     rtot_parts: list[np.ndarray] = []
@@ -462,14 +471,13 @@ def _stream_csr_chunks_core(
     it1 = iter(get_iter())
     idx_chunk = 0
     for c in it1:
-        if first_dt_s is None:
-            first_dt_s = np.dtype(c.dtype) if hasattr(c, "dtype") else np.dtype(np.asarray(c).dtype)
         csr_c = c if (sp.issparse(c) and c.format == "csr") else sp.csr_array(c)
         c = None
         if csr_c.ndim != 2:
             nd = csr_c.ndim
             csr_c = None
             raise ValueError(f"Chunk {idx_chunk} must be 2D, got {nd}D")
+        input_dtypes.add(csr_c.dtype)
         nr, gc, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
         csr_c = None
         if G_opt is None:
@@ -515,7 +523,6 @@ def _stream_csr_chunks_core(
     assert csum_s is not None and csumsq_s is not None
     G = G_opt
     N_tot = sum(chunk_rows)
-    out_first_dt = first_dt_s if first_dt_s is not None else np.dtype("float32")
 
     rnnz_all = (
         np.zeros(0, dtype=np.uint32)
@@ -568,7 +575,7 @@ def _stream_csr_chunks_core(
     rlen_all = np.zeros(Np, dtype=np.uint32)
     rnnz_out = np.zeros(Np, dtype=np.uint32)
     rtot_st = np.zeros(Np, dtype=np.uint64)
-    fb = M.FrameBuilder(0, payload_sink is not None)
+    fb = M.FrameBuilder(0, False)
     cur_phys = 0
     B = lay.tile_height
     carry_s: sp.csr_array | None = None
@@ -612,45 +619,10 @@ def _stream_csr_chunks_core(
         elif Np > 0 and nr_gr > 0:
             est_tot = int(pay_len * (Np / nr_gr) * 1.06) + 4096
 
-        if payload_sink is None:
-            if not reserved and est_tot > pay_len:
-                fb.reserve(est_tot)
-                reserved = True
-            fb.append(pay)
-        else:
-            if validate and pay_len > 0 and sub_nnz > 0:
-                val_lay = Layout(
-                    n_rows=nr_s,
-                    n_cols=G,
-                    col_cuts=lay.col_cuts,
-                    src_of_stored=lay.src_of_stored,
-                    stored_of_src=lay.stored_of_src,
-                    max_value=min(0xFFFFFFFF, max(lay.max_value, int(rtot_sub.max(initial=0)))),
-                    wm=lay.wm,
-                    wl=lay.wl,
-                    col_nnz_exact=False,
-                    has_row_order=False,
-                    tile_height=B,
-                )
-                val_lt = val_lay.c_tuple()
-                v_cnnz = np.minimum(cnnz_s[lay.src_of_stored], np.uint64(nr_s)) if G > 0 else np.zeros(0, dtype=np.uint64)
-                v_fd = M.frame_data_chunks(val_lt, val_lay.src_of_stored, val_lay.stored_of_src, nr_s, sub_nnz, (pay,))
-                v_ax = M.build_aux(
-                    val_lt,
-                    val_lay.src_of_stored,
-                    val_lay.stored_of_src,
-                    nr_s,
-                    sub_nnz,
-                    rlen_sub,
-                    rnnz_sub,
-                    rtot_sub,
-                    v_cnnz,
-                    None,
-                )
-                Store(v_fd, v_ax, verify_checksum=True, validate=True)
-                del v_fd, v_ax, v_cnnz, val_lay
-            fb.append(pay)
-            payload_sink(pay, max(pay_len, est_tot))
+        if not reserved and est_tot > pay_len:
+            fb.reserve(est_tot)
+            reserved = True
+        fb.append(pay)
         del pay
         cur_phys += nr_gr
 
@@ -713,11 +685,11 @@ def _stream_csr_chunks_core(
         lay.max_value = min(0xFFFFFFFF, max(lay.max_value, int(rtot_st.max(initial=0))))
         lay_ct = lay.c_tuple()
 
-    framed_or_hdr = fb.finish(lay_ct, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz)
+    framed_data = fb.finish(lay_ct, lay.src_of_stored, lay.stored_of_src, N_tot, total_nnz)
     fb = None
     cnnz_st = np.minimum(cnnz_s[lay.src_of_stored], N_tot).astype(np.uint64) if G > 0 else np.zeros(0, dtype=np.uint64)
     prov_bytes = build_provenance_bytes(
-        origin=origin,
+        origin=_origin,
         planner="nb_dp_v1",
         preset=codec_preset,
         lay=lay,
@@ -740,73 +712,9 @@ def _stream_csr_chunks_core(
         None,
         prov_bytes,
     )
-    if payload_sink is not None:
-        return None, framed_or_hdr, aux, out_first_dt, (N_tot, G)
-    return Store(framed_or_hdr, aux, verify_checksum=validate, validate=validate), None, None, out_first_dt, (N_tot, G)
-
-
-def _encode_csr_chunks_impl(
-    chunks: (
-        Sequence[sp.spmatrix | sp.sparray]
-        | Iterable[sp.spmatrix | sp.sparray]
-        | Callable[[], Iterable[sp.spmatrix | sp.sparray]]
-    ),
-    n_cols: int | None = None,
-    *,
-    codec_preset: CodecPreset = "balanced",
-    tile_height: int | None = None,
-    validate: bool = False,
-    cut_step: int = 256,
-    dense_p: float | None = None,
-    max_grid_cols: int | None = None,
-    _origin: str = "from_csr_chunks",
-) -> tuple[Store, np.dtype]:
-    """Internal implementation for `encode_csr_chunks` and `SSCMMatrix.from_csr_chunks`, returning `(store, first_dtype)`."""
-    st, _, _, first_dt, _ = _stream_csr_chunks_core(
-        chunks,
-        n_cols=n_cols,
-        codec_preset=codec_preset,
-        tile_height=tile_height,
-        validate=validate,
-        cut_step=cut_step,
-        dense_p=dense_p,
-        max_grid_cols=max_grid_cols,
-        payload_sink=None,
-        origin=_origin,
-    )
-    assert st is not None
-    return st, first_dt
-
-
-def encode_csr_chunks(
-    chunks: (
-        Sequence[sp.spmatrix | sp.sparray]
-        | Iterable[sp.spmatrix | sp.sparray]
-        | Callable[[], Iterable[sp.spmatrix | sp.sparray]]
-    ),
-    n_cols: int | None = None,
-    *,
-    codec_preset: CodecPreset = "balanced",
-    tile_height: int | None = None,
-    validate: bool = False,
-    cut_step: int = 256,
-    dense_p: float | None = None,
-    max_grid_cols: int | None = None,
-    _origin: str = "from_csr_chunks",
-) -> Store:
-    """Encode a sequence, repeatable iterable, or zero-arg callable of CSR row chunks into a `Store`."""
-    st, _ = _encode_csr_chunks_impl(
-        chunks,
-        n_cols=n_cols,
-        codec_preset=codec_preset,
-        tile_height=tile_height,
-        validate=validate,
-        cut_step=cut_step,
-        dense_p=dense_p,
-        max_grid_cols=max_grid_cols,
-        _origin=_origin,
-    )
-    return st
+    store = Store(framed_data, aux, verify_checksum=validate, validate=validate)
+    _log_count_inputs(input_dtypes)
+    return store
 
 
 def encode_dense(
@@ -849,7 +757,7 @@ def encode_dense(
         for r0 in range(0, N, step):
             yield sp.csr_array(a[r0 : min(r0 + step, N)])
 
-    st, _, _, _, _ = _stream_csr_chunks_core(
+    return encode_csr_chunks(
         _gen_dense_chunks,
         n_cols=G,
         codec_preset=codec_preset,
@@ -858,11 +766,8 @@ def encode_dense(
         cut_step=cut_step,
         dense_p=dense_p,
         max_grid_cols=max_grid_cols,
-        payload_sink=None,
-        origin="from_dense",
+        _origin="from_dense",
     )
-    assert st is not None
-    return st
 
 
 def encode_any(

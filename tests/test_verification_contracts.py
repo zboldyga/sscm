@@ -79,7 +79,8 @@ def test_frozen_v1_0_wire_corpus_cpu_ref_warp32_and_wave64() -> None:
         if item["has_provenance"]:
             assert st.provenance == ref.provenance
 
-        X_u32 = sscm.SSCMMatrix(st, dtype=np.uint32)
+        X_u32 = sscm.SSCMMatrix(st)
+        assert X_u32.dtype == np.uint32
         dense_cpu = np.ascontiguousarray(X_u32.toarray(), dtype="<u4")
         assert hashlib.sha256(dense_cpu.tobytes()).hexdigest() == item["dense_u32_sha256"]
         assert _canonical_csr_sha256(X_u32.tocsr()) == item["canonical_csr_sha256"]
@@ -380,3 +381,76 @@ def test_property4_independent_100bit_mpmath_vmath_ulp_and_higham_dot_bounds() -
         scaled_c = (sscm.SSCMMatrix(st_c, dtype=np.float32) * s_c * s_c * s_c).astype(np.float32)
         got_c = (scaled_c @ b_c).ravel().astype(np.float64)
         assert np.all(np.abs(got_c - exact_dot) <= higham_bound)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        np.bool_,
+        np.uint8,
+        np.int8,
+        np.uint16,
+        np.int16,
+        np.int32,
+        np.uint32,
+        np.int64,
+        np.uint64,
+        np.float32,
+        np.float64,
+    ],
+)
+def test_raw_count_dtype_is_independent_of_source(dtype):
+    counts = np.array([[1, 0], [0, 1]], dtype=dtype)
+    expected = counts.astype(np.uint32)
+    for raw in (counts, sp.csr_matrix(counts), sp.csc_array(counts), sp.coo_array(counts)):
+        x = sscm.SSCMMatrix(raw)
+        assert x.dtype == np.uint32
+        for out in (x.toarray(), x.tocsr().toarray(), x.tocsc().toarray()):
+            np.testing.assert_array_equal(out, expected, strict=True)
+    explicit = sscm.SSCMMatrix(counts, dtype=np.float32)
+    assert sscm.SSCMMatrix(explicit).dtype == np.float32
+    assert np.log1p(explicit).dtype == np.float32
+
+
+@pytest.mark.parametrize(
+    "dtype,pair",
+    [
+        (np.uint8, [200, 100]),
+        (np.int8, [127, 1]),
+        (np.bool_, [True, True]),
+        (np.float32, [2**24, 1]),
+        (np.uint64, [2**32 - 2, 1]),
+    ],
+)
+def test_raw_duplicate_sum_is_exact_in_every_default_output(dtype, pair):
+    values = np.array(pair, dtype=dtype)
+    raw = sp.csr_matrix((values, [0, 0], [0, 2]), shape=(1, 1))
+    expected = sum(int(v) for v in pair)
+    for x in (
+        sscm.SSCMMatrix(raw),
+        sscm.SSCMMatrix((values, [0, 0], [0, 2]), shape=(1, 1)),
+        sscm.SSCMMatrix.from_csr_chunks([raw]),
+    ):
+        assert x[0, 0] == expected
+        assert x.dtype == np.uint32
+        for out in (x.toarray(), x.tocsr().data, x.tocsc().data):
+            assert out.dtype == np.uint32 and out.item() == expected
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_default_count_dtype_disk_and_mixed_chunks(tmp_path, streaming):
+    small = sp.csr_matrix([[1]], dtype=np.uint8)
+    big = sp.csr_matrix([[2**32 - 1]], dtype=np.uint64)
+    expected = np.array([[1], [2**32 - 1]], dtype=np.uint32)
+    chunks = [small, big]
+    np.testing.assert_array_equal(sscm.SSCMMatrix.from_csr_chunks(chunks).toarray(), expected, strict=True)
+    for name, data in [("single", small), ("chunks", lambda: iter(chunks))]:
+        path = tmp_path / f"{name}.sscm"
+        sscm.write(path, data, streaming=streaming)
+        with sscm.read(path, backed=True) as backed:
+            assert backed.dtype == np.uint32
+            np.testing.assert_array_equal(backed.to_memory().toarray(), expected[: backed.shape[0]], strict=True)
+    # Existing SSCM views carry their own explicit presentation dtype.
+    path = tmp_path / "explicit.sscm"
+    sscm.write(path, sscm.SSCMMatrix(small, dtype=np.float32), streaming=streaming)
+    assert sscm.read(path).dtype == np.float32

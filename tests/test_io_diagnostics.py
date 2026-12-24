@@ -151,12 +151,16 @@ def test_convert_h5ad_streaming(tmp_path: Path):
         obs = f.create_group("obs")
         obs.create_dataset("_index", data=np.arange(130, dtype=np.int64))
 
+    with sscm.read(src_csr, backed=True) as backed:
+        assert backed.X.dtype == np.uint32
+        assert backed.X.to_memory().dtype == np.uint32
+
     sscm.write(dst_csr, src_csr, chunk_rows=32)
     with h5py.File(dst_csr, "r") as f:
         assert f["X"].attrs["encoding-type"] == "sscm_matrix"
         assert "_index" in f["obs"]
         X_conv = read_elem(f["X"])
-    assert X_conv.dtype == np.dtype("float32")
+    assert X_conv.dtype == np.dtype("uint32")
     np.testing.assert_array_equal(X_conv.toarray(), csr.toarray())
 
 

@@ -34,11 +34,11 @@ def test_strict_non_count_input_rejection():
     with pytest.raises(sscm.NonCountInputError):
         sscm.SSCMMatrix(np.array([["1", "0"], ["0", "2"]], dtype=object))
 
-    # Float32/Float64 integer counts ARE accepted and preserve original dtype!
+    # Integral floats are accepted as raw counts. Only an explicit view requests floating output.
     f32_counts = sp.csr_matrix(np.array([[0.0, 3.0, 1.0], [12.0, 0.0, 2.0]], dtype=np.float32))
     X = sscm.SSCMMatrix(f32_counts)
-    assert X.dtype == np.dtype("float32")
-    assert X.toarray().dtype == np.dtype("float32")
+    assert X.dtype == np.dtype("uint32")
+    assert X.toarray().dtype == np.dtype("uint32")
     np.testing.assert_array_equal(X.toarray(), f32_counts.toarray())
 
 
@@ -322,3 +322,14 @@ def test_domain_neutral_store_properties_and_scan_raw():
     np.testing.assert_array_equal(red["col_nnz"], sr["col_nnz"])
     np.testing.assert_array_equal(red["col_sum"], sr["col_sum"])
     np.testing.assert_allclose(red["col_sumsq"], sr["col_sumsq"], rtol=1e-13, atol=1e-13)
+
+
+def test_validated_count_input_is_logged_once(caplog):
+    with caplog.at_level("INFO", logger="sscm"):
+        sscm.SSCMMatrix.from_csr_chunks([sp.csr_matrix([[1]], dtype=np.float32)] * 3)
+        sscm.SSCMMatrix(np.array([[1]], dtype=np.uint16))
+        with pytest.raises(sscm.NonCountInputError):
+            sscm.SSCMMatrix(np.array([[-1]], dtype=np.int32))
+    messages = [r.message for r in caplog.records if r.name.startswith("sscm")]
+    assert len(messages) == 1
+    assert "float32" in messages[0] and "uint32" in messages[0]

@@ -422,7 +422,7 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
     chunk_list = [sp.csr_matrix(b) for b in dense_blocks]
     st_list = sscm.Store.from_csr_chunks(chunk_list, tile_height=tile_height, validate=True)
     X_list = sscm.SSCMMatrix.from_csr_chunks(chunk_list, tile_height=tile_height, validate=True)
-    assert X_list.dtype == np.dtype("float32")
+    assert X_list.dtype == np.dtype("uint32")
     assert bytes(st_list.framed_data_view()) == ref_data_bytes
     assert _aux_sections_0_to_5(st_list) == ref_aux_s05
     assert {**st_list.provenance, "origin": st_ref.provenance["origin"]} == st_ref.provenance
@@ -445,7 +445,7 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
     assert rep_mat.iter_calls == 2
     assert rep_mat.max_alive_during_yield == 1
     assert rep_mat._count_alive() == 0
-    assert X_rep.dtype == np.dtype("float32")
+    assert X_rep.dtype == np.dtype("uint32")
     assert bytes(X_rep.store.framed_data_view()) == ref_data_bytes
     assert bytes(X_rep.store.framed_aux_view()) == chunks_aux_bytes
     np.testing.assert_array_equal(X_rep.toarray(), full_dense)
@@ -478,7 +478,7 @@ def test_encode_and_from_csr_chunks_all_four_input_modes_and_weakref_bound(tile_
     assert call_count_mat == 2
     assert call_tracker_mat.max_alive_during_yield == 1
     assert call_tracker_mat._count_alive() == 0
-    assert X_call.dtype == np.dtype("int32")
+    assert X_call.dtype == np.dtype("uint32")
     np.testing.assert_array_equal(X_call.toarray(), full_dense.astype(np.int32))
 
     # (d) One-shot generator expression (fallback path)
@@ -503,13 +503,13 @@ def test_streaming_chunks_empty_and_nondeterministic_shape_errors() -> None:
         st0 = sscm.Store.from_csr_chunks(empty_src, n_cols=25, validate=True)
         assert st0.shape == (0, 25) and st0.nnz == 0
         X0 = sscm.SSCMMatrix.from_csr_chunks(empty_src, shape=(0, 25), validate=True)
-        assert X0.shape == (0, 25) and X0.nnz == 0
+        assert X0.shape == (0, 25) and X0.nnz == 0 and X0.dtype == np.uint32
 
     # All-zero-row chunks in streaming mode
     X_zrows = sscm.SSCMMatrix.from_csr_chunks(
         lambda: [sp.csr_matrix((0, 12), dtype=np.int64), sp.csr_matrix((0, 12), dtype=np.int64)]
     )
-    assert X_zrows.shape == (0, 12) and X_zrows.dtype == np.dtype("int64")
+    assert X_zrows.shape == (0, 12) and X_zrows.dtype == np.dtype("uint32")
 
     # Non-deterministic iterable: mismatched row count on Pass 2
     pass_num = 0

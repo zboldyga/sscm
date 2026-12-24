@@ -59,11 +59,11 @@ from ._transforms import (
 )
 from ._types import TokenBatch
 from ._writer import (
-    _encode_csr_chunks_impl,
     _validate_raw_count_values_1d,
     compact_store_subset,
     concat_stores,
     encode_any,
+    encode_csr_chunks,
 )
 
 _OUT_KIND: dict[np.dtype, int] = {
@@ -136,6 +136,13 @@ def _make_canonical_csr(
         m._has_canonical_format = True
         return m
     return sp.csr_matrix((data, indices, indptr), shape=shape)
+
+
+def _count_view_dtype(dtype: Any) -> np.dtype:
+    dt = np.dtype("uint32") if dtype is None else np.dtype(dtype)
+    if dt.kind not in ("b", "i", "u", "f"):
+        raise NonCountInputError(f"Unsupported SSCMMatrix dtype {dt!r}")
+    return np.dtype("float32") if dt == np.dtype("float16") else dt
 
 
 def _is_int_scalar(x: Any) -> bool:
@@ -421,7 +428,12 @@ def _grid_grouped_col_slabs(
 
 
 class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
-    """Succinct Sparse Count Matrix (`SSCM` v1.0) with lazy two-layer transformations."""
+    """Succinct sparse counts with lazy two-layer transformations.
+
+    New count matrices default to uint32, independent of the input array dtype.
+    Pass dtype explicitly to request a cast. Existing SSCMMatrix views keep
+    their transformations and dtype unless overridden.
+    """
 
     __array_priority__ = 1000.0
 
@@ -450,10 +462,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if isinstance(data, tuple):
             if len(data) == 2 and _is_int_scalar(data[0]) and _is_int_scalar(data[1]) and exp_shape is None:
                 r0, c0 = _validate_shape_arg(data)
-                dt0 = np.dtype("uint32") if dtype is None else np.dtype(dtype)
-                if dt0.kind not in ("b", "i", "u", "f"):
-                    raise NonCountInputError(f"Unsupported SSCMMatrix dtype {dt0!r}")
-                data = sp.csr_array((r0, c0), dtype=np.uint32 if dt0 == np.dtype("float16") else dt0)
+                data = sp.csr_array((r0, c0), dtype=np.uint32)
             elif len(data) == 2 and isinstance(data[1], (tuple, list)) and len(data[1]) == 2:
                 vals_arr = np.asarray(data[0])
                 _validate_raw_count_values_1d(vals_arr)
@@ -467,11 +476,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if exp_shape is not None and data.shape != exp_shape:
                 raise ValueError(f"shape={exp_shape} does not match SSCMMatrix shape {data.shape}")
             if row_order is not None:
-                target_dt = data.dtype if dtype is None else np.dtype(dtype)
-                if target_dt.kind not in ("b", "i", "u", "f"):
-                    raise NonCountInputError(f"Unsupported SSCMMatrix dtype {target_dt!r}")
-                if target_dt == np.dtype("float16"):
-                    target_dt = np.dtype("float32")
+                target_dt = data.dtype if dtype is None else _count_view_dtype(dtype)
                 st_ro = encode_any(
                     data,
                     codec_preset=codec_preset,
@@ -494,15 +499,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 self._assign_from(self.astype(dtype))
             return
 
+        target_dt = _count_view_dtype(dtype)
         if isinstance(data, Store):
             data._check_open()
             if exp_shape is not None and data.shape != exp_shape:
                 raise ValueError(f"shape={exp_shape} does not match Store shape {data.shape}")
-            in_dt = np.dtype("uint32") if dtype is None else np.dtype(dtype)
-            if in_dt.kind not in ("b", "i", "u", "f"):
-                raise NonCountInputError(f"Unsupported SSCMMatrix dtype {in_dt!r}")
-            if in_dt == np.dtype("float16"):
-                in_dt = np.dtype("float32")
             if row_order is not None:
                 st = encode_any(
                     data,
@@ -526,25 +527,13 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 if validate:
                     data.validate()
                 st = data
-            self._init_raw(st, in_dt)
+            self._init_raw(st, target_dt)
             return
 
-        if sp.issparse(data):
-            orig_dt = np.dtype(data.dtype)
-            if exp_shape is not None and tuple(int(d) for d in data.shape) != exp_shape:
-                raise ValueError(f"shape={exp_shape} does not match sparse input shape {data.shape}")
-        else:
-            arr_peek = np.asarray(data)
-            orig_dt = np.dtype(arr_peek.dtype)
-            if exp_shape is not None and tuple(int(d) for d in arr_peek.shape) != exp_shape:
-                raise ValueError(f"shape={exp_shape} does not match array input shape {arr_peek.shape}")
-            data = arr_peek
-
-        target_dt = orig_dt if dtype is None else np.dtype(dtype)
-        if target_dt.kind not in ("b", "i", "u", "f"):
-            raise NonCountInputError(f"Unsupported SSCMMatrix dtype {target_dt!r}")
-        if target_dt == np.dtype("float16"):
-            target_dt = np.dtype("float32")
+        if not sp.issparse(data):
+            data = np.asarray(data)
+        if exp_shape is not None and data.shape != exp_shape:
+            raise ValueError(f"shape={exp_shape} does not match input shape {data.shape}")
 
         st = encode_any(
             data,
@@ -578,7 +567,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 raise ValueError(f"n_cols={n_cols} does not match shape[1]={exp_shape[1]}")
             n_cols = exp_shape[1]
 
-        st, inferred_dt = _encode_csr_chunks_impl(
+        st = encode_csr_chunks(
             chunks,
             n_cols=n_cols,
             codec_preset=codec_preset,
@@ -587,12 +576,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         )
         if exp_shape is not None and st.shape != exp_shape:
             raise ValueError(f"Chunks produced shape {st.shape}, expected shape={exp_shape}")
-        out_dt = inferred_dt if dtype is None else np.dtype(dtype)
-        if out_dt.kind not in ("b", "i", "u", "f"):
-            raise NonCountInputError(f"Unsupported SSCMMatrix dtype {out_dt!r}")
-        if out_dt == np.dtype("float16"):
-            out_dt = np.dtype("float32")
-        return cls(st, dtype=out_dt)
+        return cls(st, dtype=dtype)
 
     def _init_raw(self, store: Store, dtype: np.dtype) -> None:
         _maybe_register_anndata()
