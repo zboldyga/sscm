@@ -1814,14 +1814,18 @@ class DeviceSSCMMatrix:
         base = self._cpu._base_matrix()
         tgt_dt = np.dtype(dtype) if dtype is not None else self._cpu._default_sum_dtype()
 
-        if axis is None:
+        ax = axis + 2 if axis is not None and axis < 0 else axis
+        if ax not in (None, 0, 1):
+            raise ValueError(f"axis must be 0, 1, or None, got {axis}")
+        # Device reductions use binary64. For an integer result that might
+        # lose precision, use the checked host reduction and upload only its result.
+        if base.is_raw and tgt_dt.kind in ("i", "u") and self._cpu._raw_sum_bound(ax) > 2**53:
+            return self.backend.asarray(self._cpu.sum(axis=ax, dtype=tgt_dt, keepdims=keepdims))
+        if ax is None:
             r_s = self.sum(axis=1, dtype=np.float64)
             tot = r_s.sum().astype(tgt_dt)
             return tot.reshape((1, 1)) if keepdims else tot
 
-        ax = axis if axis >= 0 else axis + 2
-        if ax not in (0, 1):
-            raise ValueError(f"axis must be 0, 1, or None, got {axis}")
         base_ax = (1 - ax) if self._cpu._T else ax
 
         if base_ax == 1:

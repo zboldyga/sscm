@@ -358,3 +358,52 @@ def test_transposed_group_statistics_with_large_counts(operation):
             np.testing.assert_array_equal(result["sum"][i], group.sum(axis=0))
             np.testing.assert_array_equal(result["sumsq"][i], (group * group).sum(axis=0))
             np.testing.assert_array_equal(result["nnz"][i], np.count_nonzero(group, axis=0))
+
+
+def test_raw_total_at_and_above_uint64_limit():
+    # A repeated-row view reaches the boundary with just two stored rows.
+    maximum = 2**32 - 1
+    data = np.full((2, 65536), maximum, dtype=np.uint32)
+    data[1, 1:] = 0
+    x = sscm.SSCMMatrix(data, tile_height=1)
+    indices = np.zeros(65537, dtype=np.int64)
+    indices[-1] = 1
+    exact = x[indices, :]
+    assert int(exact.sum()) == (2**32 + 1) * maximum == 2**64 - 1
+    indices[-1] = 0
+    over = x[indices, :]
+    expected = 65537 * 65536 * maximum
+    for view in (over, over.T):
+        assert view.sum(dtype=np.float64) == float(expected)
+        assert view.mean() == maximum
+        with pytest.raises(OverflowError, match="uint64"):
+            view.sum()
+
+
+def test_raw_column_sums_across_bounded_passes(monkeypatch):
+    # Use a smaller limit to exercise the multi-pass path without billions of rows.
+    from sscm import _matrix_stats
+
+    monkeypatch.setattr(_matrix_stats, "_UINT64_MAX", 255)
+    data = np.array([[100, 0], [100, 23], [55, 30], [0, 49]], dtype=np.uint32)
+    x = sscm.SSCMMatrix(data, tile_height=4)
+    np.testing.assert_array_equal(x.sum(axis=0), data.sum(axis=0), strict=True)
+    for view, axis in [(x[[0, 0, 0, 1], :], 0), (x[[0, 0, 0, 1], :].T, 1)]:
+        np.testing.assert_array_equal(view.sum(axis=axis, dtype=float), [400, 23])
+        with pytest.raises(OverflowError, match="uint64"):
+            view.sum(axis=axis)
+    with pytest.raises(OverflowError, match="uint64"):
+        x.sum()
+    assert x[:, [1, 1]].sum() == 204
+
+
+@pytest.mark.parametrize("device", ["emu", "emu64"])
+def test_device_integer_sum_above_binary64_precision(device):
+    # Each row total is exact in binary64, but their odd sum is not.
+    x = sscm.SSCMMatrix(np.full((1, 1025), 2**32 - 1, dtype=np.uint32), tile_height=1)
+    view = x[np.zeros(2049, dtype=np.int64), :]
+    expected = 2049 * 1025 * (2**32 - 1)
+    assert int(view.sum()) == expected > 2**53
+    dev = view.to(device)
+    result = dev.backend.to_numpy(dev.sum(keepdims=True))
+    np.testing.assert_array_equal(result, np.array([[expected]], dtype=np.uint64), strict=True)

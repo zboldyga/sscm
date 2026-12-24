@@ -13,6 +13,8 @@ from ._lib import M
 from ._threads import get_num_threads
 from ._transforms import CompositeOffset, GroupOffset, LowRankOffset, OffsetTerm, TransformPipeline
 
+_UINT64_MAX = (1 << 64) - 1
+
 
 def _offset_group_sums(off: OffsetTerm, c_arr: np.ndarray, K: int, C: int) -> np.ndarray:
     """Compute exact `sum_{i: c_arr[i] == g} O[i, :]` (`float64[K, C]`) without `N x C` allocation."""
@@ -352,6 +354,13 @@ class SSCMStatsMixin:
             return np.dtype("float32")
         return np.dtype("float64")
 
+    def _raw_sum_bound(self: Any, axis: int | None) -> int:
+        """Upper bound for a single result, including views with repeated indices."""
+        terms = math.prod(self.shape) if axis is None else self.shape[axis]
+        if self._row_idx is None and self._col_idx is None:
+            terms = min(terms, self._store.nnz)
+        return terms * self._store.max_value
+
     def sum(self: Any, axis: int | None = None, dtype=None, out: np.ndarray | None = None, keepdims: bool = False):
         R, C = self.shape
         if axis is not None:
@@ -377,6 +386,18 @@ class SSCMStatsMixin:
             if dt_o.kind in ("i", "u") and arr.dtype.kind == "f":
                 return np.trunc(arr).astype(np.int64).astype(dt_o)
             return arr.astype(dt_o, copy=False)
+
+        def _count_total(partials: np.ndarray):
+            # Each grid row fits uint64. The sum of multiple rows may not,
+            # even when the requested result is floating point (e.g. mean).
+            if base._raw_sum_bound(None) <= _UINT64_MAX:
+                total = int(partials.sum(dtype=np.uint64))
+            else:
+                total = sum(map(int, partials))
+                if tgt_dt == np.dtype("uint64") and total > _UINT64_MAX:
+                    raise OverflowError("Raw count sum exceeds uint64")
+            value = _cast_scalar_int(total, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(total)
+            return self._wrap_axis_result(value, None, (R, C), keepdims, out)
 
         if (
             tgt_dt.kind in ("i", "u")
@@ -422,19 +443,11 @@ class SSCMStatsMixin:
             and (self.dtype != np.dtype("float32") or base._store.max_value <= 16_777_216)
         ):
             if ax is None and base._row_idx is None:
-                tot = (
-                    int(base._store.grid_row_sum.sum(dtype=np.uint64))
-                    if not base._store._has_cached_row_sum
-                    else int(base._store.row_sum.sum(dtype=np.uint64))
-                )
-                s_val = _cast_scalar_int(tot, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(tot)
-                return self._wrap_axis_result(s_val, None, (R, C), keepdims, out)
+                return _count_total(base._store.row_sum if base._store._has_cached_row_sum else base._store.grid_row_sum)
             if base._store._has_cached_row_sum:
                 rt = base._store.row_sum if base._row_idx is None else base._store.row_sum[base._row_idx]
                 if ax is None:
-                    tot = int(rt.sum(dtype=np.uint64))
-                    s_val = _cast_scalar_int(tot, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(tot)
-                    return self._wrap_axis_result(s_val, None, (R, C), keepdims, out)
+                    return _count_total(rt)
                 base_ax = (1 - ax) if self._T else ax
                 if base_ax == 1:
                     return self._wrap_axis_result(rt.astype(tgt_dt), ax, (R, C), keepdims, out)
@@ -444,15 +457,28 @@ class SSCMStatsMixin:
             if ax is None:
                 rs = np.zeros(bR, dtype=np.uint64)
                 M.reduce_u64(cv, nthreads=nt, row_sum=rs)
-                tot_u = int(rs.sum(dtype=np.uint64))
-                val_s = _cast_scalar_int(tot_u, tgt_dt) if tgt_dt.kind in ("b", "i", "u") else tgt_dt.type(tot_u)
-                return self._wrap_axis_result(val_s, None, (R, C), keepdims, out)
+                return _count_total(rs)
             base_ax = (1 - ax) if self._T else ax
             if base_ax == 1:
                 rs = np.zeros(bR, dtype=np.uint64)
                 M.reduce_u64(cv, nthreads=nt, row_sum=rs)
                 return self._wrap_axis_result(rs.astype(tgt_dt), ax, (R, C), keepdims, out)
             cs = np.zeros(bC, dtype=np.uint64)
+            if base._raw_sum_bound(0) > _UINT64_MAX:
+                # Unlike the column count, the row count can exceed 2**32.
+                # Limit each native pass, then add in unbounded Python integers.
+                step = _UINT64_MAX // base._store.max_value
+                totals = np.zeros(bC, dtype=object)
+                for start in range(0, bR, step):
+                    part = base[start : start + step, :]
+                    cs.fill(0)
+                    M.reduce_u64(part._core_view(), nthreads=nt, col_sum=cs)
+                    totals += cs
+                if tgt_dt == np.dtype("uint64") and np.any(totals > _UINT64_MAX):
+                    raise OverflowError("Raw count column sum exceeds uint64")
+                if tgt_dt.kind in ("i", "u"):
+                    totals = (totals & _UINT64_MAX).astype(np.uint64)
+                return self._wrap_axis_result(totals.astype(tgt_dt), ax, (R, C), keepdims, out)
             M.reduce_u64(cv, nthreads=nt, col_sum=cs)
             return self._wrap_axis_result(cs.astype(tgt_dt), ax, (R, C), keepdims, out)
 

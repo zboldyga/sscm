@@ -228,7 +228,7 @@ def test_property1_canonicalization_token_f32_contract_and_wl_overflow_guard() -
         np.testing.assert_array_equal(g_vals[2], [0.0, 0.0, 0.0, 0.0])
 
     # 3. `wl[s]` overflow rejection contract: if `wl[s]` is artificially too narrow for tile bit length `Ls`,
-    # `encode_csr_payload` deterministically rejects with overflow (`ValueError` / `NonCountInputError`) instead of truncating!
+    # `encode_csr_payload` raises `OverflowError` before truncating the bit length.
     small_csr = sp.csr_matrix(np.arange(1, 33, dtype=np.uint32).reshape(1, 32))
     wm_ok, _ = compute_widths(np.array([0, 32], dtype=np.int32), 32, 32, 32 * 31)
     bad_lay = Layout(
