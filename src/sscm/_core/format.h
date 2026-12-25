@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "port.h"
+#include "bitio.h"
 
 #define SSCM_ABI_VERSION      3
 #define SSCM_VERSION_MAJOR    1
@@ -305,6 +306,11 @@ static inline int64_t sscm_stored_of_row_at(const sscm_store *St, int64_t lr) {
 static inline int64_t sscm_view_stored_row(const sscm_store *St, const sscm_view *V, int64_t ro) {
     if (V->st_rows) return V->st_rows[ro];
     return sscm_stored_of_row_at(St, ro);
+}
+
+/* Single-tile Zone-0 payload bit-length guard (`spec/FORMAT.md` §1.2 & §2.1: `1 <= wl <= 32`, `Ls <= 2^wl - 1`). */
+SSCM_INLINE int sscm_tile_bits_fit_wl(uint64_t ls, unsigned wl) {
+    return wl >= 1u && wl <= 32u && ls <= sscm_lowmask(wl);
 }
 
 #endif /* SSCM_FORMAT_H */

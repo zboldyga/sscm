@@ -75,32 +75,119 @@ static inline uint64_t cbmc_uf_mux_u64(int cond, uint64_t t, uint64_t f) {
 #define CBMC_UF_TAG_ASINH 4u
 #define CBMC_UF_TAG_POW   5u
 
+#ifndef CBMC_UF_MEMO_CAP
+#define CBMC_UF_MEMO_CAP 6u
+#endif
+
+static inline int cbmc_uf_key_eq(
+    uint32_t tag, double a0, double a1,
+    uint32_t kt, double ka0, double ka1
+) {
+    int eq0 = (tag == kt) & cbmc_uf_f64_same_bits(a0, ka0);
+    return (tag == CBMC_UF_TAG_POW) ? (eq0 & cbmc_uf_f64_same_bits(a1, ka1)) : eq0;
+}
+
 static inline double cbmc_uf_memo_f64(uint32_t tag, double a0, double a1) {
-    /* Branchless 2-rule + default (3-distinct-call) bitwise call-memoization table:
-     *   - Seeded once (`!s_init`); subsequent calls execute as a single straight-line basic block
-     *     (zero `goto_symex::\guard` variables and zero SSA phi-merges), so Bitwuzla's DAG
-     *     hash-consing unifies equal calls at the FPA word level in milliseconds.
-     *   - Every `SSCM_VERIFY_ELEM_UF` harness trace makes at most 3 distinct `(tag, a0, a1)` calls
-     *     (`1..2` in `4tier_parity` `PART=2..5`, `2..3` in `col_w1_parity`), so 2 universally-quantified
-     *     rules + default assign completely independent outputs with zero pigeonhole collisions.
-     *   - Compares `(tag, a0, a1)` bitwise at the call boundary (`cbmc_uf_f64_same_bits`) and binds
-     *     equal calls to the exact same completely unconstrained 64-bit IEEE-754 bit pattern
-     *     (`nondet_u64()`, admitting `+-0.0`, subnormals, arbitrary 53-bit rounded significands
-     *     such as `sqrt(2)`, negatives, normal extremes, `+-Inf`, and `NaN`). */
+    /* Loop-free `CBMC_UF_MEMO_CAP` (`6`-distinct-call: 5 universal rules + default) bitwise call-memoization
+     * table with zero-FPA-ite Pigeonhole capacity guard:
+     *   - Return value `out` is a pure straight-line mux over immutable rules seeded once (`!s_init`),
+     *     giving up to `CBMC_UF_MEMO_CAP == 6` distinct `(tag, a0, a1)` tuples completely independent
+     *     64-bit IEEE-754 results (`nondet_u64()`) with zero FPA phi-merges across repeated calls.
+     *   - Mechanical capacity guard seeds 2 extra immutable probe keys (`p_5`, `p_6`) alongside `k_0..k_4`
+     *     (`CBMC_UF_MEMO_CAP + 1 == 7` keys total), checks pairwise distinctness `s_all7_distinct` ONCE at
+     *     `!s_init`, and accumulates a 7-bit integer `seen_mask`. By symmetry/transitivity of `cbmc_uf_key_eq`
+     *     and universal quantification over nondet keys, `s_all7_distinct && seen_mask == 0x7Fu` is reachable
+     *     iff some trace executes `> CBMC_UF_MEMO_CAP` (`>= 7`) distinct `(tag, a0, a1)` equivalence classes. */
+    _Static_assert(CBMC_UF_MEMO_CAP == 6u, "cbmc_uf_memo_f64 rules sized for CBMC_UF_MEMO_CAP == 6");
     static int s_init = 0;
-    static uint32_t k_tag0 = 0u, k_tag1 = 0u;
-    static double k_a0_0 = 0.0, k_a0_1 = 0.0;
-    static double k_a1_0 = 0.0, k_a1_1 = 0.0;
-    static uint64_t k_r0 = 0ULL, k_r1 = 0ULL, k_rdef = 0ULL;
+    static uint32_t k_tag0 = 0u, k_tag1 = 0u, k_tag2 = 0u, k_tag3 = 0u, k_tag4 = 0u;
+    static double k_a0_0 = 0.0, k_a0_1 = 0.0, k_a0_2 = 0.0, k_a0_3 = 0.0, k_a0_4 = 0.0;
+    static double k_a1_0 = 0.0, k_a1_1 = 0.0, k_a1_2 = 0.0, k_a1_3 = 0.0, k_a1_4 = 0.0;
+    static uint64_t k_r0 = 0ULL, k_r1 = 0ULL, k_r2 = 0ULL, k_r3 = 0ULL, k_r4 = 0ULL, k_rdef = 0ULL;
+
+#ifndef SSCM_CBMC_COVER_PASS
+    static uint32_t p_tag5 = 0u, p_tag6 = 0u;
+    static double p_a0_5 = 0.0, p_a0_6 = 0.0;
+    static double p_a1_5 = 0.0, p_a1_6 = 0.0;
+    static int s_all7_distinct = 0;
+    static uint32_t seen_mask = 0u;
+#endif
+
     if (!s_init) {
         k_tag0 = nondet_u32(); k_a0_0 = nondet_uf_f64(); k_a1_0 = nondet_uf_f64(); k_r0 = nondet_u64();
         k_tag1 = nondet_u32(); k_a0_1 = nondet_uf_f64(); k_a1_1 = nondet_uf_f64(); k_r1 = nondet_u64();
+        k_tag2 = nondet_u32(); k_a0_2 = nondet_uf_f64(); k_a1_2 = nondet_uf_f64(); k_r2 = nondet_u64();
+        k_tag3 = nondet_u32(); k_a0_3 = nondet_uf_f64(); k_a1_3 = nondet_uf_f64(); k_r3 = nondet_u64();
+        k_tag4 = nondet_u32(); k_a0_4 = nondet_uf_f64(); k_a1_4 = nondet_uf_f64(); k_r4 = nondet_u64();
         k_rdef = nondet_u64();
+#ifndef SSCM_CBMC_COVER_PASS
+        p_tag5 = nondet_u32(); p_a0_5 = nondet_uf_f64(); p_a1_5 = nondet_uf_f64();
+        p_tag6 = nondet_u32(); p_a0_6 = nondet_uf_f64(); p_a1_6 = nondet_uf_f64();
+        {
+#define CBMC_UF_DUP_PAIR(ti, x0i, x1i, tj, x0j, x1j) \
+            cbmc_uf_key_eq((ti), (x0i), (x1i), (tj), (x0j), (x1j))
+            int any_dup =
+                CBMC_UF_DUP_PAIR(k_tag0, k_a0_0, k_a1_0, k_tag1, k_a0_1, k_a1_1) |
+                CBMC_UF_DUP_PAIR(k_tag0, k_a0_0, k_a1_0, k_tag2, k_a0_2, k_a1_2) |
+                CBMC_UF_DUP_PAIR(k_tag0, k_a0_0, k_a1_0, k_tag3, k_a0_3, k_a1_3) |
+                CBMC_UF_DUP_PAIR(k_tag0, k_a0_0, k_a1_0, k_tag4, k_a0_4, k_a1_4) |
+                CBMC_UF_DUP_PAIR(k_tag0, k_a0_0, k_a1_0, p_tag5, p_a0_5, p_a1_5) |
+                CBMC_UF_DUP_PAIR(k_tag0, k_a0_0, k_a1_0, p_tag6, p_a0_6, p_a1_6) |
+                CBMC_UF_DUP_PAIR(k_tag1, k_a0_1, k_a1_1, k_tag2, k_a0_2, k_a1_2) |
+                CBMC_UF_DUP_PAIR(k_tag1, k_a0_1, k_a1_1, k_tag3, k_a0_3, k_a1_3) |
+                CBMC_UF_DUP_PAIR(k_tag1, k_a0_1, k_a1_1, k_tag4, k_a0_4, k_a1_4) |
+                CBMC_UF_DUP_PAIR(k_tag1, k_a0_1, k_a1_1, p_tag5, p_a0_5, p_a1_5) |
+                CBMC_UF_DUP_PAIR(k_tag1, k_a0_1, k_a1_1, p_tag6, p_a0_6, p_a1_6) |
+                CBMC_UF_DUP_PAIR(k_tag2, k_a0_2, k_a1_2, k_tag3, k_a0_3, k_a1_3) |
+                CBMC_UF_DUP_PAIR(k_tag2, k_a0_2, k_a1_2, k_tag4, k_a0_4, k_a1_4) |
+                CBMC_UF_DUP_PAIR(k_tag2, k_a0_2, k_a1_2, p_tag5, p_a0_5, p_a1_5) |
+                CBMC_UF_DUP_PAIR(k_tag2, k_a0_2, k_a1_2, p_tag6, p_a0_6, p_a1_6) |
+                CBMC_UF_DUP_PAIR(k_tag3, k_a0_3, k_a1_3, k_tag4, k_a0_4, k_a1_4) |
+                CBMC_UF_DUP_PAIR(k_tag3, k_a0_3, k_a1_3, p_tag5, p_a0_5, p_a1_5) |
+                CBMC_UF_DUP_PAIR(k_tag3, k_a0_3, k_a1_3, p_tag6, p_a0_6, p_a1_6) |
+                CBMC_UF_DUP_PAIR(k_tag4, k_a0_4, k_a1_4, p_tag5, p_a0_5, p_a1_5) |
+                CBMC_UF_DUP_PAIR(k_tag4, k_a0_4, k_a1_4, p_tag6, p_a0_6, p_a1_6) |
+                CBMC_UF_DUP_PAIR(p_tag5, p_a0_5, p_a1_5, p_tag6, p_a0_6, p_a1_6);
+#undef CBMC_UF_DUP_PAIR
+            s_all7_distinct = !any_dup;
+        }
+#endif
         s_init = 1;
     }
-    int m0 = (tag == k_tag0) & cbmc_uf_f64_same_bits(a0, k_a0_0) & cbmc_uf_f64_same_bits(a1, k_a1_0);
-    int m1 = (tag == k_tag1) & cbmc_uf_f64_same_bits(a0, k_a0_1) & cbmc_uf_f64_same_bits(a1, k_a1_1);
-    uint64_t out = cbmc_uf_mux_u64(m1, k_r1, k_rdef);
+    if (tag == 0u) {
+#ifndef SSCM_CBMC_COVER_PASS
+        seen_mask = 0u;
+#endif
+        return 0.0;
+    }
+
+    int m0 = cbmc_uf_key_eq(tag, a0, a1, k_tag0, k_a0_0, k_a1_0);
+    int m1 = cbmc_uf_key_eq(tag, a0, a1, k_tag1, k_a0_1, k_a1_1);
+    int m2 = cbmc_uf_key_eq(tag, a0, a1, k_tag2, k_a0_2, k_a1_2);
+    int m3 = cbmc_uf_key_eq(tag, a0, a1, k_tag3, k_a0_3, k_a1_3);
+    int m4 = cbmc_uf_key_eq(tag, a0, a1, k_tag4, k_a0_4, k_a1_4);
+
+#ifndef SSCM_CBMC_COVER_PASS
+    {
+        int m5 = cbmc_uf_key_eq(tag, a0, a1, p_tag5, p_a0_5, p_a1_5);
+        int m6 = cbmc_uf_key_eq(tag, a0, a1, p_tag6, p_a0_6, p_a1_6);
+        seen_mask |= (uint32_t)(m0 != 0)
+                   | ((uint32_t)(m1 != 0) << 1)
+                   | ((uint32_t)(m2 != 0) << 2)
+                   | ((uint32_t)(m3 != 0) << 3)
+                   | ((uint32_t)(m4 != 0) << 4)
+                   | ((uint32_t)(m5 != 0) << 5)
+                   | ((uint32_t)(m6 != 0) << 6);
+        if (s_all7_distinct && seen_mask == 0x7Fu) {
+            __CPROVER_assert(0, "CBMC UF memo table capacity exceeded: distinct UF calls would alias");
+        }
+    }
+#endif
+
+    uint64_t out = cbmc_uf_mux_u64(m4, k_r4, k_rdef);
+    out = cbmc_uf_mux_u64(m3, k_r3, out);
+    out = cbmc_uf_mux_u64(m2, k_r2, out);
+    out = cbmc_uf_mux_u64(m1, k_r1, out);
     out = cbmc_uf_mux_u64(m0, k_r0, out);
     return cbmc_uf_u64_to_f64(out);
 }

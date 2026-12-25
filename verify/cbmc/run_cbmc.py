@@ -94,19 +94,14 @@ def make_small_store_unwindset(
     sb = max_s + 1
     int_mem_b = max_f_mem
     zero_typed_b = max(max_f_mem, 49)
+    fast_tile_b = max(max_k, max_m, sb, 3)
     spmm_inner_bounds = tuple(
         entry
         for pfx in ("f32", "f64")
         for entry in (
-            *(
-                f"sscm_matmul_fast_tile_{pfx}.{i}:{max_k}"
-                for i in (0, 3, 6, 8, 10, 12, 13, 14, 16, 18, 19, 21, 23, 25, 27, 29, 31, 33, 36, 38, 40, 43, 44)
-            ),
-            *(
-                f"sscm_matmul_fast_tile_{pfx}.{i}:{max_m}"
-                for i in (1, 5, 7, 9, 11, 15, 17, 20, 22, 24, 26, 28, 30, 32, 34, 35, 37, 39, 41)
-            ),
-            f"sscm_matmul_fast_tile_{pfx}.45:3",
+            f"sscm_spmm_add_row_{pfx}.0:{max_k}",
+            f"sscm_spmm_madd_row_{pfx}.0:{max_k}",
+            *(f"sscm_matmul_fast_tile_{pfx}.{i}:{fast_tile_b}" for i in range(47)),
             *(f"sscm_rmatmul_fast_row_{pfx}.{i}:{max_k}" for i in (0, 1, 4, 7, 9, 11, 13, 16, 18, 20)),
             *(f"sscm_rmatmul_fast_row_{pfx}.{i}:{max_m}" for i in (2, 6, 8, 10, 12, 14, 15, 17, 19, 21)),
             *(f"sscm_rmm_seg_row_{pfx}.{i}:{max_k}" for i in (0, 3, 6, 8, 9, 11, 13, 15, 17, 19, 22, 24, 26)),
@@ -261,10 +256,6 @@ def make_small_store_unwindset(
         f"sscm_matmul.6:{gb}",
         "sscm_matmul.7:2",
         "sscm_matmul.8:2",
-        "sscm_matmul_fast_tile_f32.2:2",
-        "sscm_matmul_fast_tile_f32.4:65",
-        "sscm_matmul_fast_tile_f32.42:2",
-        f"sscm_matmul_fast_tile_f32.46:{sb}",
         "sscm_matmul_sparse_fast_row_f32.2:2",
         "sscm_matmul_sparse_fast_row_f32.11:2",
         f"sscm_matmul_sparse_fast_row_f32.12:{sb}",
@@ -276,10 +267,6 @@ def make_small_store_unwindset(
         "sscm_rmm_seg_row_f32.4:65",
         "sscm_rmm_seg_row_f32.28:2",
         "sscm_rmm_seg_run_f32.13:2",
-        "sscm_matmul_fast_tile_f64.2:2",
-        "sscm_matmul_fast_tile_f64.4:65",
-        "sscm_matmul_fast_tile_f64.42:2",
-        f"sscm_matmul_fast_tile_f64.46:{sb}",
         "sscm_matmul_sparse_fast_row_f64.2:2",
         "sscm_matmul_sparse_fast_row_f64.11:2",
         f"sscm_matmul_sparse_fast_row_f64.12:{sb}",
@@ -1760,6 +1747,63 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
             ),
             *(
                 HarnessSpec(
+                    "harness_inductive_sef64_checkpoint_boundary",
+                    unwind=9,
+                    fast_pr=True,
+                    extra_defines=("SSCM_IND_SEF_CP_PART=1", f"SSCM_IND_L={lval}"),
+                    unwindset=(
+                        "harness_inductive_sef64_checkpoint_boundary.0:9",
+                        "pdep64.0:65",
+                        "sscm_ef_unpack_low.0:4",
+                        "sscm_ef_unpack_low.1:2",
+                        "sscm_ef_unpack_low.2:2",
+                        "sscm_ef_unpack_low.3:4",
+                        "sscm_sef64_get.0:2",
+                        "sscm_sef64_subchunk.0:4",
+                        "sscm_sef64_subchunk.1:4",
+                        "sscm_sef64_subchunk.2:2",
+                        "sscm_sef64_subchunk.3:4",
+                    ),
+                )
+                for lval in (0, 1)
+            ),
+            HarnessSpec(
+                "harness_inductive_sef64_checkpoint_boundary",
+                unwind=131,
+                fast_pr=True,
+                field_sensitivity=200,
+                extra_defines=("SSCM_IND_SEF_CP_PART=2",),
+                unwindset=(
+                    "pdep64.0:65",
+                    "sscm_sef_l.0:4",
+                    "sscm_put_sef64.1:3",
+                    "sscm_emit_iota_u32.0:1",
+                    "sscm_sef64_decode.0:1",
+                    "sscm_sef64_decode.1:1",
+                    "sscm_sef64_decode.2:1",
+                    "sscm_sef64_decode.3:1",
+                    "sscm_ef_unpack_low.0:1",
+                    "sscm_ef_unpack_low.1:34",
+                    "sscm_ef_unpack_low.2:2",
+                    "sscm_ef_unpack_low.3:4",
+                    "sscm_sef_high_scan.0:65",
+                    "sscm_sef_high_scan.1:65",
+                    "sscm_sef_high_scan.2:6",
+                    "sscm_sef_high_scan.3:6",
+                    "sscm_sef_high_scan.4:1",
+                    "sscm_validate_pos_checkpoints.0:1",
+                    "sscm_validate_pos_checkpoints.1:3",
+                    "sscm_validate_pos_checkpoints.2:1",
+                    "sscm_validate_pos_checkpoints.3:1",
+                    "sscm_sef64_get.0:6",
+                    "sscm_sef64_subchunk.0:1",
+                    "sscm_sef64_subchunk.1:2",
+                    "sscm_sef64_subchunk.2:6",
+                    "sscm_sef64_subchunk.3:1",
+                ),
+            ),
+            *(
+                HarnessSpec(
                     "harness_inductive_sef64_ra_and_term",
                     unwind=131,
                     fast_pr=(p0 == 3),
@@ -2782,7 +2826,7 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
                 fast_pr=True,
                 field_sensitivity=64,
                 unwindset=make_small_store_unwindset(
-                    3, 10, oracle_tile=True, max_n=2, max_g=2, max_s=1, max_f_mem=16, max_k=2,
+                    4, 10, oracle_tile=True, max_n=2, max_g=3, max_s=1, max_f_mem=16, max_k=2,
                 ),
             ),
             *(
@@ -2949,9 +2993,9 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
                         *(
                             (
                                 "harness_spgemm_array_and_hash_spa.2:6",
-                                "harness_spgemm_array_and_hash_spa.3:4",
+                                f"harness_spgemm_array_and_hash_spa.3:{6 if uh else 4}",
                                 f"harness_spgemm_array_and_hash_spa.4:{10 if uh else 3}",
-                                "harness_spgemm_array_and_hash_spa.5:3",
+                                "harness_spgemm_array_and_hash_spa.5:4",
                             )
                             if sd == 0
                             else (
@@ -2981,17 +3025,17 @@ CBMC_MANIFEST: tuple[SuiteSpec, ...] = (
                         "sscm_assemble_spgemm_csr.1:2",
                         "sscm_hash_spa_init.0:6",
                         "sscm_hash_spa_add.0:6",
-                        "sscm_hash_spa_add.1:5",
+                        "sscm_hash_spa_add.1:6",
                         "sscm_hash_spa_grow.0:17",
-                        "sscm_hash_spa_grow.1:4",
-                        "sscm_hash_spa_grow.2:4",
+                        "sscm_hash_spa_grow.1:5",
+                        "sscm_hash_spa_grow.2:5",
                         "sscm_hash_spa_clear.0:6",
                         "sscm_hash_spa_clear.1:6",
                         "sscm_spa_scatter_row.0:4",
                         "sscm_spgemm_flush_row.0:6",
                         "sscm_spgemm_flush_row.1:6",
                         "sscm_spgemm_flush_row.2:6",
-                        "sscm_spgemm_flush_row.3:5",
+                        "sscm_spgemm_flush_row.3:6",
                         "sscm_spgemm_flush_row.4:6",
                         "sscm_sort_spa_cols.0:6",
                         "sscm_sort_spa_cols.1:6",
@@ -3386,19 +3430,91 @@ def _run_timed(cmd: list[str], timeout_sec: int) -> tuple[int, str, float, float
     return retcode, combined, dt, rss_mb, False
 
 
-def _parse_cbmc_cover_detailed(output: str) -> tuple[int, int, tuple[str, ...]] | None:
-    sat_ids = tuple(m.group(1) for m in re.finditer(r"\[([^\]]+\.coverage\.\d+)\].*?:\s*SATISFIED\b", output))
-    fail_ids = tuple(m.group(1) for m in re.finditer(r"\[([^\]]+\.coverage\.\d+)\].*?:\s*FAILED\b", output))
-    m = re.search(r"\*\*\s*(\d+)\s+of\s+(\d+)\s+covered", output)
-    if m:
-        hit_s, tot_s = int(m.group(1)), int(m.group(2))
-        if sat_ids or fail_ids:
-            if len(sat_ids) != hit_s or (len(sat_ids) + len(fail_ids)) != tot_s:
-                return min(hit_s, len(sat_ids)), max(tot_s, len(sat_ids) + len(fail_ids)), sat_ids
-        return hit_s, tot_s, sat_ids
-    if sat_ids or fail_ids:
-        return len(sat_ids), len(sat_ids) + len(fail_ids), sat_ids
-    return None
+_CBMC_CAP_CACHE: dict[str, tuple[list[str], bool]] = {}
+
+
+def _cbmc_capabilities(cbmc_bin: str) -> tuple[list[str], bool]:
+    cached = _CBMC_CAP_CACHE.get(cbmc_bin)
+    if cached is not None:
+        return cached
+    solver_args: list[str] = ["--bitwuzla"]
+    if not shutil.which("bitwuzla"):
+        solver_args = ["--z3"] if shutil.which("z3") else []
+    has_field_sens = True
+    exe = shutil.which(cbmc_bin)
+    if exe:
+        try:
+            p = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=10, check=False)
+            help_txt = (p.stdout or "") + "\n" + (p.stderr or "")
+            has_field_sens = "--max-field-sensitivity-array-size" in help_txt
+            if solver_args == ["--bitwuzla"] and "--bitwuzla" not in help_txt:
+                solver_args = ["--z3"] if ("--z3" in help_txt and shutil.which("z3")) else []
+        except Exception:
+            pass
+    res = (solver_args, has_field_sens)
+    _CBMC_CAP_CACHE[cbmc_bin] = res
+    return res
+
+
+@dataclass(frozen=True)
+class CoverParseReport:
+    unique_fn_sat_ids: tuple[str, ...]
+    unique_all_sat_ids: tuple[str, ...]
+    fail_ids: tuple[str, ...]
+    has_duplicates: bool
+    has_foreign_ids: bool
+    summary_hit: int | None
+    summary_total: int | None
+
+
+def _parse_cbmc_cover_for_function(output: str, fn_name: str | None = None) -> CoverParseReport | None:
+    matches = list(re.finditer(r"\[([^\]]+\.coverage\.\d+)\][^\n]*:\s*(SATISFIED|FAILED)\b", output))
+    m_sum = re.search(r"\*\*\s*(\d+)\s+of\s+(\d+)\s+covered", output)
+    if not matches and m_sum is None:
+        return None
+
+    raw_sat = [m.group(1) for m in matches if m.group(2) == "SATISFIED"]
+    raw_fail = [m.group(1) for m in matches if m.group(2) == "FAILED"]
+    fail_set = set(raw_fail)
+    has_duplicates = (
+        len(set(raw_sat)) != len(raw_sat)
+        or len(fail_set) != len(raw_fail)
+        or bool(set(raw_sat) & fail_set)
+    )
+    unique_all_sat = tuple(dict.fromkeys(pid for pid in raw_sat if pid not in fail_set))
+    unique_fail = tuple(dict.fromkeys(raw_fail))
+
+    if fn_name:
+        pfx = f"{fn_name}.coverage."
+        unique_fn_sat = tuple(pid for pid in unique_all_sat if pid.startswith(pfx))
+        has_foreign = any(not pid.startswith(pfx) for pid in unique_all_sat) or any(
+            not pid.startswith(pfx) for pid in unique_fail
+        )
+    else:
+        unique_fn_sat = unique_all_sat
+        has_foreign = False
+
+    sum_hit = int(m_sum.group(1)) if m_sum is not None else None
+    sum_tot = int(m_sum.group(2)) if m_sum is not None else None
+    return CoverParseReport(
+        unique_fn_sat_ids=unique_fn_sat,
+        unique_all_sat_ids=unique_all_sat,
+        fail_ids=unique_fail,
+        has_duplicates=has_duplicates,
+        has_foreign_ids=has_foreign,
+        summary_hit=sum_hit,
+        summary_total=sum_tot,
+    )
+
+
+def _parse_cbmc_cover_detailed(output: str, fn_name: str | None = None) -> tuple[int, int, tuple[str, ...]] | None:
+    rep = _parse_cbmc_cover_for_function(output, fn_name=fn_name)
+    if rep is None:
+        return None
+    hit = len(rep.unique_fn_sat_ids)
+    line_tot = len(rep.unique_all_sat_ids) + len(rep.fail_ids)
+    tot = max(line_tot, rep.summary_total if rep.summary_total is not None else 0)
+    return hit, tot, rep.unique_fn_sat_ids
 
 
 def _parse_cbmc_cover(output: str) -> tuple[int, int] | None:
@@ -3711,15 +3827,16 @@ def _run_cbmc_harness(
         "--unwindset",
         ",".join(f"{lid}:{bnd}" for lid, bnd in umap.items()),
     ]
+    solver_args, has_field_sens = _cbmc_capabilities(cbmc_bin)
     eff_fs = hspec.field_sensitivity if hspec.field_sensitivity is not None else suite.field_sensitivity
     fs_args = (
         ["--max-field-sensitivity-array-size", str(eff_fs)]
-        if eff_fs is not None
+        if (eff_fs is not None and has_field_sens)
         else []
     )
     pass_a_cmd = [
         cbmc_bin,
-        "--bitwuzla",
+        *solver_args,
         "--object-bits",
         "16",
         *fs_args,
@@ -3795,7 +3912,7 @@ def _run_cbmc_harness(
             peak_rss_mb=rss_a,
             covers_hit=0,
             covers_total=exp_fn_covers,
-            detail=" | ".join(fail_lines[:3]) if fail_lines else f"Pass A exit={rc_a}",
+            detail=" | ".join(fail_lines[:8]) if fail_lines else f"Pass A exit={rc_a}",
             **audit_meta,
         )
 
@@ -3816,7 +3933,7 @@ def _run_cbmc_harness(
     # Pass B: Explicit Branch & Regime Reachability (--cover cover, WITHOUT --unwinding-assertions)
     pass_b_cmd = [
         cbmc_bin,
-        "--bitwuzla",
+        *solver_args,
         "--object-bits",
         "16",
         *fs_args,
@@ -3851,8 +3968,8 @@ def _run_cbmc_harness(
             detail=f"Pass B timed out after {timeout_sec}s",
             **audit_meta,
         )
-    parsed = _parse_cbmc_cover_detailed(out_b)
-    if rc_b != 0 or parsed is None:
+    cov_rep = _parse_cbmc_cover_for_function(out_b, fn_name=hspec.function)
+    if rc_b != 0 or cov_rep is None:
         return RunRecord(
             suite=suite.filename,
             target=target_label,
@@ -3865,8 +3982,36 @@ def _run_cbmc_harness(
             detail=f"Pass B failed to parse coverage (exit={rc_b})",
             **audit_meta,
         )
-    hit_c, tot_c, sat_ids = parsed
-    if (exp_fn_covers > 0 and tot_c == 0) or tot_c != exp_fn_covers or hit_c < tot_c:
+
+    sat_ids = cov_rep.unique_fn_sat_ids
+    hit_c = len(sat_ids)
+    obs_tot = max(
+        len(cov_rep.unique_all_sat_ids) + len(cov_rep.fail_ids),
+        cov_rep.summary_total if cov_rep.summary_total is not None else 0,
+        exp_fn_covers,
+    )
+    exp_id_set = {f"{hspec.function}.coverage.{i}" for i in range(1, exp_fn_covers + 1)}
+    summary_mismatch = (
+        cov_rep.summary_hit is not None
+        and (cov_rep.summary_hit != exp_fn_covers or cov_rep.summary_total != exp_fn_covers)
+    )
+    bad_reasons: list[str] = []
+    if cov_rep.fail_ids:
+        bad_reasons.append(f"{len(cov_rep.fail_ids)} cover goal(s) FAILED")
+    if cov_rep.has_duplicates:
+        bad_reasons.append("duplicate cover property IDs reported")
+    if cov_rep.has_foreign_ids:
+        bad_reasons.append(f"foreign cover property IDs outside {hspec.function}")
+    if set(sat_ids) != exp_id_set or len(cov_rep.unique_all_sat_ids) < exp_fn_covers:
+        bad_reasons.append(
+            f"satisfied {hit_c} unique {hspec.function} cover ID(s), expected {exp_fn_covers}"
+        )
+    if summary_mismatch:
+        bad_reasons.append(
+            f"summary {cov_rep.summary_hit}/{cov_rep.summary_total} != {exp_fn_covers}/{exp_fn_covers}"
+        )
+
+    if bad_reasons:
         return RunRecord(
             suite=suite.filename,
             target=target_label,
@@ -3875,8 +4020,8 @@ def _run_cbmc_harness(
             wall_sec=tot_dt,
             peak_rss_mb=peak_rss,
             covers_hit=hit_c,
-            covers_total=max(tot_c, exp_fn_covers),
-            detail=f"Pass B satisfied {hit_c}/{tot_c} cover goals (expected {exp_fn_covers} preprocessed goals)",
+            covers_total=obs_tot,
+            detail=f"Pass B rejected cover evidence: {'; '.join(bad_reasons)}",
             reached_goals=sat_ids,
             **audit_meta,
         )
@@ -3889,8 +4034,8 @@ def _run_cbmc_harness(
         wall_sec=tot_dt,
         peak_rss_mb=peak_rss,
         covers_hit=hit_c,
-        covers_total=tot_c,
-        detail=f"Pass A OK ({dt_a:.2f}s) + Pass B {hit_c}/{tot_c} (100%, {dt_b:.2f}s)",
+        covers_total=exp_fn_covers,
+        detail=f"Pass A OK ({dt_a:.2f}s) + Pass B {hit_c}/{exp_fn_covers} (100%, {dt_b:.2f}s)",
         reached_goals=sat_ids,
         **audit_meta,
     )

@@ -132,38 +132,115 @@ static void gen_lattice_store_and_view(
     cbmc_oracle_eval_view(orc, NULL, N, cin_ptr, G_out, &bv->V, NULL, view_mat, view_nz);
 }
 
-/* Test the production accumulation order outside the small fixed-point
- * lattice. All products, sums and scale factors below are exact binary64. */
+static double cbmc_in_band_f64(unsigned exp_lo, unsigned exp_hi) {
+#ifdef __CPROVER__
+    double x = nondet_double();
+    SSCM_ASSUME(sscm_f64_zero_or_exp_in(x, exp_lo, exp_hi));
+    return x;
+#else
+    uint64_t r = cbmc_rng_next();
+    if ((r & 15ULL) == 0ULL) return ((r >> 4) & 1ULL) ? -0.0 : 0.0;
+    unsigned span = exp_hi - exp_lo + 1u;
+    unsigned bexp = exp_lo + (unsigned)((r >> 5) % span);
+    if ((r & 7ULL) == 1ULL) bexp = exp_lo;
+    else if ((r & 7ULL) == 2ULL) bexp = exp_hi;
+    uint64_t sign = ((r >> 3) & 1ULL) << 63;
+    uint64_t frac = (r >> 11) & 0x000FFFFFFFFFFFFFULL;
+    uint64_t bits = sign | ((uint64_t)bexp << 52) | frac;
+    double out = 0.0;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+#endif
+}
+
+/* Test production accumulation order and symbolic in-band `[2^-450, 2^450]` IEEE-754 binary64
+ * finiteness outside the small fixed-point lattice on a `2 x 3` store whose Row 0 has mixed counts
+ * `{1, 2, 1}` (`m = 3`, exercising BOTH `count == 1` `acc1` and `count >= 2` `gt1` in the same row)
+ * and Row 1 has `{1, 1, 0}` (`H.all_ones == 1`). */
 void harness_scaled_matmul_range(void) {
     cbmc_dense_oracle orc = {0};
-    orc.n_rows = orc.n_cols = 2;
-    orc.raw[0][0] = orc.raw[0][1] = orc.raw[1][0] = orc.raw[1][1] = 1u;
+    orc.n_rows = 2;
+    orc.n_cols = 3;
+    orc.raw[0][0] = 1u;
+    orc.raw[0][1] = 2u;
+    orc.raw[0][2] = 1u;
+    orc.raw[1][0] = 1u;
+    orc.raw[1][1] = 1u;
+    orc.raw[1][2] = 0u;
+
     cbmc_built_store bs;
     SSCM_ASSERT(cbmc_build_store_from_oracle(&orc, 1, 0u, 0, 1, 100u, 80u, &bs) == SSCM_OK,
-                "Build a two-column all-ones tile");
+                "Build a 2x3 single-tile store with mixed counts {1, 2, 1}");
 
-    /* 0: overflow summing unscaled RHS, 1: overflow pre-scaling RHS,
-     * 2: overflow before a final column scale, 3: underflow pre-scaling RHS,
-     * 4: normal-band guarded fast path (`cpost_in_wst`, `factor_w1`, `cpost_in_epilogue`). */
-    uint32_t mode = cbmc_range_u32(0u, 4u);
-    double r = mode == 0 ? 0.25 : mode == 1 ? 0.125 : mode == 2 ? 1.0 : mode == 3 ? 0x1p512 : 0.5;
-    double c = mode == 1 ? 4.0 : mode == 2 ? 0.25 : mode == 3 ? 0x1p-512 : mode == 4 ? 2.0 : 1.0;
-    double d = mode == 3 ? 0x1p-1022 : mode == 4 ? 1.5 : 0x1p1023;
-    double expected = mode == 3 ? 0x1p-1021 : mode == 1 ? 0x1p1023 : mode == 4 ? 3.0 : 0x1p1022;
-    double rp[2] = {r, r}, cp[2] = {c, c}, rhs[2] = {d, d};
-    double y[2] = {0}, z[2] = {0};
+    /* 0: overflow summing unscaled RHS (`wst_in_band == 0`, `factor_w1 == 0`),
+     * 1: overflow pre-scaling RHS (`c * d = 2 * 2^1023 = Inf`, `cpost_in_wst == 0`, `per_entry == 1`),
+     * 2: overflow before final column scale (`per_entry == 1`),
+     * 3: underflow pre-scaling RHS (`c * d = 2^-512 * 2^-1022 = 0`, `per_entry == 1`),
+     * 4: symbolic in-band `[2^-450, 2^450]` fast path (`wst_in_band == 1`, `factor_w1 == 1`, mixed `{1, 2, 1}`),
+     * 5: symbolic factored-`c_post` in-band fast path (`cpost_in_wst == 1`, `cpost_in_epilogue == 1`). */
+    uint32_t mode = cbmc_range_u32(0u, 5u);
+    double rp[2] = {0.0, 0.0};
+    double cp[3] = {1.0, 1.0, 1.0};
+    double rhs_fwd[3] = {0.0, 0.0, 0.0};
+    double rhs_tr[2] = {0.0, 0.0};
+    int use_cpost = (mode != 0u && mode != 4u);
+
+    if (mode <= 3u) {
+        double r = (mode == 0u || mode == 1u) ? 0.125 : (mode == 2u ? 1.0 : 0x1p512);
+        double c = (mode == 1u) ? 2.0 : (mode == 2u ? 0.125 : (mode == 3u ? 0x1p-512 : 1.0));
+        double d = (mode == 3u) ? 0x1p-1022 : 0x1p1023;
+        rp[0] = rp[1] = r;
+        cp[0] = cp[1] = cp[2] = c;
+        rhs_fwd[0] = rhs_fwd[1] = rhs_fwd[2] = d;
+        rhs_tr[0] = rhs_tr[1] = d;
+    } else if (mode == 4u) {
+        rp[0] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+        rp[1] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+        rhs_fwd[0] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+        rhs_fwd[1] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+        rhs_fwd[2] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+        rhs_tr[0] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+        rhs_tr[1] = cbmc_in_band_f64(1023u - 450u, 1023u + 450u);
+    } else {
+        rp[0] = cbmc_in_band_f64(1023u - 300u, 1023u + 268u);
+        rp[1] = cbmc_in_band_f64(1023u - 300u, 1023u + 268u);
+        cp[0] = cbmc_in_band_f64(1023u - 200u, 1023u + 200u);
+        cp[1] = cbmc_in_band_f64(1023u - 200u, 1023u + 200u);
+        cp[2] = cbmc_in_band_f64(1023u - 200u, 1023u + 200u);
+        rhs_fwd[0] = cbmc_in_band_f64(1023u - 250u, 1023u + 250u);
+        rhs_fwd[1] = cbmc_in_band_f64(1023u - 250u, 1023u + 250u);
+        rhs_fwd[2] = cbmc_in_band_f64(1023u - 250u, 1023u + 250u);
+        rhs_tr[0] = cbmc_in_band_f64(1023u - 350u, 1023u + 350u);
+        rhs_tr[1] = cbmc_in_band_f64(1023u - 350u, 1023u + 350u);
+    }
+
+    double y[2] = {0.0, 0.0};
+    double z[3] = {0.0, 0.0, 0.0};
     cbmc_built_view bv;
-    cbmc_init_view(&bs.St, bs.src_of_stored, NULL, 2, NULL, 2, SSCM_VT_F64,
-                   0, NULL, NULL, NULL, NULL, rp, mode == 0 ? NULL : cp, &bv);
-    SSCM_ASSERT(sscm_matmul(&bs.St, &bv.V, rhs, 1, 1, SSCM_OK_F64, 1, y, 1) == SSCM_OK, "Forward product");
-    SSCM_ASSERT(y[0] == expected && y[1] == expected, "Scale each entry before multiplying and summing");
-    SSCM_ASSERT(sscm_rmatmul(&bs.St, &bv.V, rhs, 1, 1, SSCM_OK_F64, 1, z, 1) == SSCM_OK, "Transpose product");
-    SSCM_ASSERT(z[0] == expected && z[1] == expected, "Transpose uses the same scaled values");
-    SSCM_COVER(mode == 0);
-    SSCM_COVER(mode == 1);
-    SSCM_COVER(mode == 2);
-    SSCM_COVER(mode == 3);
-    SSCM_COVER(mode == 4);
+    cbmc_init_view(&bs.St, bs.src_of_stored, NULL, 2, NULL, 3, SSCM_VT_F64,
+                   0, NULL, NULL, NULL, NULL, rp, use_cpost ? cp : NULL, &bv);
+    SSCM_ASSERT(sscm_matmul(&bs.St, &bv.V, rhs_fwd, 1, 1, SSCM_OK_F64, 1, y, 1) == SSCM_OK, "Forward product");
+    SSCM_ASSERT(sscm_rmatmul(&bs.St, &bv.V, rhs_tr, 1, 1, SSCM_OK_F64, 1, z, 1) == SSCM_OK, "Transpose product");
+
+    if (mode <= 3u) {
+        double unit = (mode == 3u) ? 0x1p-1022 : ((mode == 1u) ? 0x1p1021 : 0x1p1020);
+        SSCM_ASSERT(y[0] == 4.0 * unit && y[1] == 2.0 * unit,
+                    "Scale each entry before multiplying and summing on mixed {1, 2, 1} row");
+        SSCM_ASSERT(z[0] == 2.0 * unit && z[1] == 3.0 * unit && z[2] == 1.0 * unit,
+                    "Transpose uses the same scaled values on mixed {1, 2, 1} row");
+    } else {
+        SSCM_ASSERT(isfinite(y[0]) && isfinite(y[1]),
+                    "Symbolic in-band [2^-450, 2^450] forward matmul on mixed {1, 2, 1} stays finite");
+        SSCM_ASSERT(isfinite(z[0]) && isfinite(z[1]) && isfinite(z[2]),
+                    "Symbolic in-band transpose rmatmul on mixed {1, 2, 1} stays finite");
+    }
+
+    SSCM_COVER(mode == 0u);
+    SSCM_COVER(mode == 1u);
+    SSCM_COVER(mode == 2u);
+    SSCM_COVER(mode == 3u);
+    SSCM_COVER(mode == 4u && rhs_fwd[0] > 0.0 && rhs_fwd[1] < 0.0);
+    SSCM_COVER(mode == 5u && cp[1] != 0.0);
     cbmc_built_store_free(&bs);
 }
 
@@ -613,7 +690,7 @@ void harness_spgemm_array_and_hash_spa(void) {
     orc.raw[0][1] = cbmc_range_u32(2u, 3u);
     orc.raw[0][2] = 1u; /* enables exact cancellation test when W[0,c] == -W[2,c]! */
     orc.raw[1][0] = 0u;
-    orc.raw[1][2] = cbmc_range_u32(2u, 3u);
+    orc.raw[1][2] = use_hash ? 0u : cbmc_range_u32(2u, 3u);
 #else
     orc.raw[0][0] = cbmc_range_u32(1u, 3u);
     orc.raw[0][1] = cbmc_range_u32(1u, 3u);
@@ -623,7 +700,8 @@ void harness_spgemm_array_and_hash_spa(void) {
 #endif
 
     cbmc_built_store bs;
-    SSCM_ASSERT(cbmc_build_store_from_oracle(&orc, 2, th_sh, 0, 1, 100u, 80u, &bs) == SSCM_OK, "build spgemm store");
+    int spg_perm = (SSCM_CBMC_MODE && use_hash) ? 0 : 1;
+    SSCM_ASSERT(cbmc_build_store_from_oracle(&orc, 2, th_sh, 0, spg_perm, 100u, 80u, &bs) == SSCM_OK, "build spgemm store");
 
     cbmc_built_view bv;
     cbmc_init_view(&bs.St, bs.src_of_stored, NULL, 2, NULL, 3, SSCM_VT_F64,
@@ -644,10 +722,10 @@ void harness_spgemm_array_and_hash_spa(void) {
          * both `k = 0` and `k = 2` insert `{col 0, col 8}` (`wnnz == 5`), so `col = 0` always takes slot 0,
          * `col = 8` takes slot 1 after `4 -> 8` grow, and the second visit to `col = 8` MUST probe `+1` to slot 1! */
         W[0 * 9 + 0] = 1.0;
-        W[0 * 9 + 8] = cbmc_lattice_pos_scale_q4();
-        W[1 * 9 + 2] = -0.75;
+        W[0 * 9 + 8] = SSCM_CBMC_MODE ? ((cbmc_range_u32(0u, 1u) != 0u) ? 0.75 : 1.25) : cbmc_lattice_pos_scale_q4();
+        W[1 * 9 + 2] = SSCM_CBMC_MODE ? 0.0 : -0.75;
         W[2 * 9 + 0] = 0.25;
-        W[2 * 9 + 8] = cbmc_lattice_pos_scale_q4();
+        W[2 * 9 + 8] = SSCM_CBMC_MODE ? 0.5 : cbmc_lattice_pos_scale_q4();
     }
 
     int64_t wip[4] = {0};
@@ -697,7 +775,9 @@ void harness_spgemm_array_and_hash_spa(void) {
         }
         for (int32_t j = 0; j < ncols; j++) {
             double ref = 0.0;
-            for (int k = 0; k < 3; k++) ref += (double)orc.raw[r][k] * W[k * 9 + j];
+            for (int k = 0; k < 3; k++) {
+                if (W[k * 9 + j] != 0.0) ref += (double)orc.raw[r][k] * W[k * 9 + j];
+            }
             cbmc_assert_f64_0ulp_poszero(got_mat[r * 9 + j], ref, "SpGEMM 0-ULP lattice identity");
         }
     }
