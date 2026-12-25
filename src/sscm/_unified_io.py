@@ -1230,11 +1230,15 @@ def _normalize_single_source(raw: Any, *, multi_source: bool) -> _NormalizedSour
         R_d, C_d = int(raw.shape[0]), int(raw.shape[1])
 
         def _iter_dn(step: int, a: np.ndarray = raw) -> Iterator[sp.csr_array]:
+            sp_dt = np.dtype("float32") if a.dtype == np.dtype("float16") else a.dtype
             if R_d == 0:
-                yield sp.csr_array((0, C_d), dtype=a.dtype)
+                yield sp.csr_array((0, C_d), dtype=sp_dt)
                 return
             for r0 in range(0, R_d, step):
-                yield sp.csr_array(a[r0 : min(r0 + step, R_d)])
+                blk = a[r0 : min(r0 + step, R_d)]
+                if a.dtype == np.dtype("float16"):
+                    blk = np.ascontiguousarray(blk, dtype=np.float32)
+                yield sp.csr_array(blk)
 
         return _NormalizedSource(
             mode="csr_stream",
@@ -3628,6 +3632,10 @@ def _stream_concat_to_group(
     N_tot = sum(src_row_counts)
     raw_dt = np.result_type(*src_dtypes) if src_dtypes else np.dtype("float32")
     out_dt = np.dtype("float32") if raw_dt == np.dtype("float16") else np.dtype(raw_dt)
+    if out_dt == np.dtype("uint32") and any(not p.is_raw for ps in src_pipes_raw for p in ps):
+        out_dt = np.dtype("float64")
+    if out_dt.kind in ("i", "u") and out_dt != np.dtype("uint32"):
+        out_dt = np.dtype("float64")
 
     reindexed_src_pipes: list[tuple[TransformPipeline, ...]] = [
         tuple(_reindex_pipe_cols_zero_fill(p, c_idx, G_out) for p in ps)

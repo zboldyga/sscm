@@ -30,7 +30,7 @@ from ._advisory import (
     _build_performance_report,
     _fmt_bytes,
 )
-from ._lib import M, NonCountInputError
+from ._lib import M
 from ._matrix_stats import SSCMStatsMixin
 from ._matrix_ufunc import (
     SSCMUfuncMixin,
@@ -54,6 +54,7 @@ from ._transforms import (
     _make_row_vec,
     _ro_f64,
     coalesce_stacked_pipelines,
+    validate_view_dtype,
 )
 from ._types import TokenBatch
 from ._writer import (
@@ -136,10 +137,7 @@ def _make_canonical_csr(
 
 
 def _count_view_dtype(dtype: Any) -> np.dtype:
-    dt = np.dtype("uint32") if dtype is None else np.dtype(dtype)
-    if dt.kind not in ("b", "i", "u", "f"):
-        raise NonCountInputError(f"Unsupported SSCMMatrix dtype {dt!r}")
-    return np.dtype("float32") if dt == np.dtype("float16") else dt
+    return validate_view_dtype(dtype, default=np.dtype("uint32"))
 
 
 def _is_int_scalar(x: Any) -> bool:
@@ -411,9 +409,10 @@ def _grid_grouped_col_slabs(
 class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     """Succinct sparse counts with lazy two-layer transformations.
 
-    New count matrices default to uint32, independent of the input array dtype.
-    Pass dtype explicitly to request a cast. Existing SSCMMatrix views keep
-    their transformations and dtype unless overridden.
+    New count matrices accept any numeric count input (`bool`, `int8..64`, `uint8..64`,
+    `float16..64`) containing exact non-negative integers `<= 2^32 - 1` and always
+    normalize raw counts to `uint32`. Supported view dtypes (`dtype=` and `.astype(...)`)
+    are strictly `{uint32, bool, float32, float64}`.
     """
 
     __array_priority__ = 1000.0
@@ -557,9 +556,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
     def _init_raw(self, store: Store, dtype: np.dtype) -> None:
         _maybe_register_anndata()
+        dt = validate_view_dtype(dtype)
         self._store: Store = store
-        self._pipe: TransformPipeline = TransformPipeline(dtype=np.dtype(dtype))._materialize_quantization(
-            max_value=int(store.max_value)
+        p0 = TransformPipeline(dtype=dt)
+        self._pipe: TransformPipeline = (
+            p0._materialize_quantization(max_value=int(store.max_value)) if dt == np.dtype("bool") else p0
         )
         self._row_idx: np.ndarray | None = None
         self._col_idx: np.ndarray | None = None
@@ -873,15 +874,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if c_const is None or not bool(np.all(np.isfinite(c_const))):
             return None
         mv_w = int(self._store.max_value)
-        z_pipe = TransformPipeline(
-            self._pipe.ops,
-            self._pipe.r_post,
-            self._pipe.c_post,
-            None,
-            self._pipe.dtype,
-        )._materialize_quantization(max_value=mv_w)
-        if force_f64:
-            z_pipe = z_pipe.with_dtype(np.dtype("float64"), max_value=mv_w)
+        z_pipe = self._pipe.layer1_f64_pipeline(max_value=mv_w)
         return z_pipe.build_core_view(
             self._store.core,
             self._base_rows,
@@ -1550,11 +1543,12 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     # ------------------------------------------------------------------
 
     def astype(self, dtype, copy: bool = False) -> SSCMMatrix:
-        target = np.dtype(dtype)
-        if target == np.dtype("float16"):
-            target = np.dtype("float32")
-        if target.kind not in ("b", "i", "u", "f"):
-            raise TypeError(f"Unsupported SSCMMatrix target dtype {target!r}")
+        """Return a typed `SSCMMatrix` view with `dtype` in `{uint32, bool, float32, float64}`.
+
+        `uint32` is valid only on raw count views (`is_raw`); `bool` requires no additive
+        `Offset`; `float32` and `float64` apply in written execution order.
+        """
+        target = validate_view_dtype(dtype)
         if target == self.dtype and not copy:
             return self
         base = self.copy() if copy else self
@@ -1912,11 +1906,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if self._multi is not None:
             for sub, out_r in self._iter_partitions():
                 y_sub = np.zeros((len(out_r), k), dtype=d_dt)
-                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64")))
+                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64") and sub.has_offset))
                 M.matmul(cv, d2, ldd, k, tag, nt, y_sub, k)
                 out[out_r] = y_sub
         else:
-            cv = self._core_view(force_f64=(d_dt == np.dtype("float64")))
+            cv = self._core_view(force_f64=(d_dt == np.dtype("float64") and self.has_offset))
             M.matmul(cv, d2, ldd, k, tag, nt, out, k)
 
         return out[:, 0] if is_1d else out
@@ -1953,11 +1947,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             for sub, out_r in self._iter_partitions():
                 u_sub = np.ascontiguousarray(u2[out_r], dtype=u_dt)
                 z_sub = np.zeros((C, k), dtype=u_dt)
-                cv = sub._core_view(force_f64=(u_dt == np.dtype("float64")))
+                cv = sub._core_view(force_f64=(u_dt == np.dtype("float64") and sub.has_offset))
                 M.rmatmul(cv, u_sub, k, k, tag, nt, z_sub, k)
                 out += z_sub
         else:
-            cv = self._core_view(force_f64=(u_dt == np.dtype("float64")))
+            cv = self._core_view(force_f64=(u_dt == np.dtype("float64") and self.has_offset))
             M.rmatmul(cv, u2, ldu, k, tag, nt, out, k)
 
         return out[:, 0] if is_1d else out
@@ -1995,11 +1989,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if self._multi is not None:
             for sub, out_r in self._iter_partitions():
                 y_sub = np.zeros((len(out_r), k), dtype=d_dt)
-                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64")))
+                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64") and sub.has_offset))
                 M.matmul_sparse(cv, ip, idx, dat, w_nnz, k, tag, nt, y_sub, k)
                 out[out_r] = y_sub
         else:
-            cv = self._core_view(force_f64=(d_dt == np.dtype("float64")))
+            cv = self._core_view(force_f64=(d_dt == np.dtype("float64") and self.has_offset))
             M.matmul_sparse(cv, ip, idx, dat, w_nnz, k, tag, nt, out, k)
         return out
 
@@ -2038,14 +2032,14 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 idx_s = np.ascontiguousarray(w_sub.indices, dtype=np.int32)
                 dat_s = np.ascontiguousarray(w_sub.data, dtype=np.float64)
                 y_sub = np.zeros((m_rows, C), dtype=d_dt)
-                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64")))
+                cv = sub._core_view(force_f64=(d_dt == np.dtype("float64") and sub.has_offset))
                 M.rmatmul_sparse(cv, m_rows, ip_s, idx_s, dat_s, int(len(dat_s)), tag, nt, y_sub, C)
                 out += y_sub
         else:
             ip = np.ascontiguousarray(w_csr.indptr, dtype=np.int64)
             idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
             dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
-            cv = self._core_view(force_f64=(d_dt == np.dtype("float64")))
+            cv = self._core_view(force_f64=(d_dt == np.dtype("float64") and self.has_offset))
             M.rmatmul_sparse(cv, m_rows, ip, idx, dat, int(len(dat)), tag, nt, out, C)
         return out
 
@@ -2096,7 +2090,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             for sub, out_r in self._iter_partitions():
                 nr = len(out_r)
                 out_ip_s = np.zeros(nr + 1, dtype=np.int64)
-                cv = sub._core_view(force_f64=(c_dt == np.dtype("float64")))
+                cv = sub._core_view(force_f64=False)
                 idx_sb, dat_sb, is_i64 = M.matmul_sparse_csr(cv, ip, idx, dat, m_nnz, k, tag, nt, out_ip_s)
                 parts.append(self._assemble_csr_from_c(nr, k, out_ip_s, idx_sb, is_i64, dat_sb, c_dt))
                 row_order_parts.append(out_r)
@@ -2109,7 +2103,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return res
 
         out_ip = np.zeros(R + 1, dtype=np.int64)
-        cv = self._core_view(force_f64=(c_dt == np.dtype("float64")))
+        cv = self._core_view(force_f64=False)
         idx_sb, dat_sb, is_i64 = M.matmul_sparse_csr(cv, ip, idx, dat, m_nnz, k, tag, nt, out_ip)
         return self._assemble_csr_from_c(R, k, out_ip, idx_sb, is_i64, dat_sb, c_dt)
 
@@ -2137,7 +2131,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 idx_s = np.ascontiguousarray(w_sub.indices, dtype=np.int32)
                 dat_s = np.ascontiguousarray(w_sub.data, dtype=np.float64)
                 out_ip_s = np.zeros(m_rows + 1, dtype=np.int64)
-                cv = sub._core_view(force_f64=(c_dt == np.dtype("float64")))
+                cv = sub._core_view(force_f64=False)
                 idx_sb, dat_sb, is_i64 = M.rmatmul_sparse_csr(
                     cv, m_rows, ip_s, idx_s, dat_s, int(len(dat_s)), tag, nt, out_ip_s
                 )
@@ -2152,7 +2146,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         idx = np.ascontiguousarray(w_csr.indices, dtype=np.int32)
         dat = np.ascontiguousarray(w_csr.data, dtype=np.float64)
         out_ip = np.zeros(m_rows + 1, dtype=np.int64)
-        cv = self._core_view(force_f64=(c_dt == np.dtype("float64")))
+        cv = self._core_view(force_f64=False)
         idx_sb, dat_sb, is_i64 = M.rmatmul_sparse_csr(cv, m_rows, ip, idx, dat, int(len(dat)), tag, nt, out_ip)
         return self._assemble_csr_from_c(m_rows, C, out_ip, idx_sb, is_i64, dat_sb, c_dt)
 
@@ -2488,24 +2482,33 @@ def vstack(
                 raise ValueError(f"Column count mismatch in vstack: {G_u} vs {m.shape[1]}")
         compacted_mats = [m.copy() if (m.is_view or m._store.has_row_order) else m for m in mats]
         cat_store = concat_stores([mc._store for mc in compacted_mats])
-        out_dt = np.dtype(dtype) if dtype is not None else np.result_type(*(mc.dtype for mc in compacted_mats))
-        if out_dt == np.dtype("float16"):
-            out_dt = np.dtype("float32")
+        if dtype is not None:
+            out_dt = validate_view_dtype(dtype)
+        else:
+            out_dt = np.result_type(*(mc.dtype for mc in compacted_mats))
+            if out_dt == np.dtype("uint32") and any(not mc.is_raw for mc in compacted_mats):
+                out_dt = np.dtype("float64")
         part_pipes: list[TransformPipeline] = []
+        part_mvs: list[int] = []
         part_rows: list[np.ndarray] = []
         r_off = 0
         for mc in compacted_mats:
             nr = mc.shape[0]
+            mv_mc = int(mc._store.max_value)
             if mc._multi is None:
                 part_pipes.append(mc._pipe)
+                part_mvs.append(mv_mc)
                 part_rows.append(np.arange(r_off, r_off + nr, dtype=np.int64))
             else:
                 for pid in range(mc._multi.n_pipes):
                     part_pipes.append(mc._multi.pipes[pid])
+                    part_mvs.append(mv_mc)
                     part_rows.append(mc._multi.formula_out_rows[pid] + r_off)
             r_off += nr
         p_counts = [len(r) for r in part_rows]
-        u_pipes_v, por_v, f_rows_v = coalesce_stacked_pipelines(part_pipes, p_counts, G_u, out_dt)
+        u_pipes_v, por_v, f_rows_v = coalesce_stacked_pipelines(
+            part_pipes, p_counts, G_u, out_dt, max_values=part_mvs
+        )
         virt_to_real = np.concatenate(part_rows) if part_rows else np.zeros(0, dtype=np.int64)
         real_to_virt = np.empty_like(virt_to_real)
         if len(virt_to_real) > 0:
@@ -2566,11 +2569,16 @@ def vstack(
                 raise ValueError(f"Column count mismatch in vstack: {G_u} vs {m.shape[1]}")
         cat_store = concat_stores(flat_stores)
 
-    out_dt = np.dtype(dtype) if dtype is not None else np.result_type(*(m.dtype for m in mats))
-    if out_dt == np.dtype("float16"):
-        out_dt = np.dtype("float32")
+    if dtype is not None:
+        out_dt = validate_view_dtype(dtype)
+    else:
+        out_dt = np.result_type(*(m.dtype for m in mats))
+        if out_dt == np.dtype("uint32") and any(not p.is_raw for p in flat_pipes):
+            out_dt = np.dtype("float64")
 
-    u_pipes, por, f_rows = coalesce_stacked_pipelines(flat_pipes, flat_counts, G_u, out_dt)
+    u_pipes, por, f_rows = coalesce_stacked_pipelines(
+        flat_pipes, flat_counts, G_u, out_dt, max_values=[int(st.max_value) for st in flat_stores]
+    )
     if por is None:
         return SSCMMatrix._from_parts(cat_store, u_pipes[0])
 
@@ -2625,9 +2633,18 @@ def hstack(
                 "apply shared row/nonlinear transforms after hstack."
             )
 
-    out_dt = np.dtype(dtype) if dtype is not None else np.result_type(*(m.dtype for m in mats))
-    if out_dt == np.dtype("float16"):
-        out_dt = np.dtype("float32")
+    if dtype is not None:
+        out_dt = validate_view_dtype(dtype)
+    else:
+        out_dt = np.result_type(*(m.dtype for m in mats))
+        if out_dt == np.dtype("uint32") and any(not m.is_raw for m in mats):
+            out_dt = np.dtype("float64")
+    if out_dt == np.dtype("uint32") and any(not m.is_raw for m in mats):
+        raise ValueError(
+            "Cannot stack transformed or non-raw SSCMMatrix views with dtype=uint32; use float64 or float32."
+        )
+    if out_dt == np.dtype("bool") and any(m.has_offset for m in mats):
+        raise ValueError("Cannot stack offset-bearing SSCMMatrix views with dtype=bool.")
 
     raw_mats = [
         SSCMMatrix._from_parts(

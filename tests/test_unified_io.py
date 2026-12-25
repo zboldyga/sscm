@@ -43,7 +43,7 @@ def _make_study_adata(
     elif fmt == "dense":
         X = vals.copy()
     elif fmt == "sscm":
-        X = sscm.SSCMMatrix(sp.csr_matrix(vals, dtype=np.int32), dtype=np.int32)
+        X = sscm.SSCMMatrix(sp.csr_matrix(vals, dtype=np.int32))
     else:
         raise ValueError(fmt)
 
@@ -185,7 +185,7 @@ def test_read_write_pipelines_layers_shared_store_and_sscm_dir(tmp_path: Path) -
     rng = np.random.default_rng(202)
     N, G = 120, 64
     counts = np.where(rng.random((N, G)) < 0.16, rng.integers(1, 20, size=(N, G), dtype=np.int32), 0)
-    X_raw = sscm.SSCMMatrix(sp.csr_matrix(counts), dtype=np.int32)
+    X_raw = sscm.SSCMMatrix(sp.csr_matrix(counts))
     sf = (1e4 / np.maximum(counts.sum(axis=1), 1.0))[:, None]
     gid = rng.integers(0, 3, size=N, dtype=np.int32)
     tab = rng.normal(0.0, 0.2, size=(3, G))
@@ -625,8 +625,8 @@ def test_backed_pointwise_indexing_context_managers_elem_obsp_varp_raw_and_csc_c
 ) -> None:
     rng = np.random.default_rng(1111)
     counts = np.where(rng.random((12, 8)) < 0.45, rng.integers(1, 25, size=(12, 8), dtype=np.int32), 0)
-    X = sscm.SSCMMatrix(sp.csr_matrix(counts), dtype=np.int32)
-    alt_counts = sscm.SSCMMatrix(sp.csr_matrix(counts + 2), dtype=np.int32)
+    X = sscm.SSCMMatrix(sp.csr_matrix(counts))
+    alt_counts = sscm.SSCMMatrix(sp.csr_matrix(counts + 2))
 
     obsp_mat = sp.csr_matrix(rng.random((12, 12)) < 0.3, dtype=np.float64)
     varp_mat = sp.csr_matrix(np.eye(8, dtype=np.float64) * 3.0)
@@ -733,7 +733,7 @@ def test_backed_pointwise_indexing_context_managers_elem_obsp_varp_raw_and_csc_c
 
     # 3. `with sscm.Store.open(...) as st:` / `st.close()` raising `ValueError` after close without crashing
     with sscm.Store.open(sscm_dir, mmap=True, validate=True) as st_ctx:
-        np.testing.assert_array_equal(sscm.SSCMMatrix(st_ctx, dtype=np.int32).toarray(), counts)
+        np.testing.assert_array_equal(sscm.SSCMMatrix(st_ctx).toarray(), counts)
     # Double close is safe / idempotent, and any use after close raises `ValueError` cleanly
     st_ctx.close()
     with pytest.raises(ValueError):
@@ -741,7 +741,7 @@ def test_backed_pointwise_indexing_context_managers_elem_obsp_varp_raw_and_csc_c
     with pytest.raises(ValueError):
         st_ctx.validate()
     with pytest.raises(ValueError):
-        _ = sscm.SSCMMatrix(st_ctx, dtype=np.int32).toarray()
+        _ = sscm.SSCMMatrix(st_ctx).toarray()
 
     # 4. `sscm.io.convert_h5ad` converting an `.h5ad` with `csc_matrix` `X` cleanly to `SSCMMatrix`
     csc_h5_in = tmp_path / "csc_input.h5ad"

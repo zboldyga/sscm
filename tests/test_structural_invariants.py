@@ -265,7 +265,7 @@ def test_sos_intra_tile_monotonicity_across_widths_and_tile_height(G: int, tile_
     elif G >= 65 and st.nnz > 0:
         assert st.info["sos_mode"] in (0, 1)  # MODE_TILE_SEF64 / DEAD_PACKED
 
-    X = sscm.SSCMMatrix(st, dtype=np.int32)
+    X = sscm.SSCMMatrix(st)
     got_csr = X.tocsr()
     assert got_csr.has_sorted_indices
     assert (got_csr != csr).nnz == 0
@@ -314,7 +314,7 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     st_den = sscm.SSCMMatrix(dense, tile_height=16, validate=True).store
     for st in (st_csr, st_csc, st_coo, st_den):
         assert_store_sos_invariants(st)
-        m_chk = sscm.SSCMMatrix(st, dtype=np.int32)
+        m_chk = sscm.SSCMMatrix(st)
         np.testing.assert_array_equal(m_chk.toarray(), dense)
         # Regression check: `axis_nnz(axis=1)` / `getnnz(axis=1)` / `count_nonzero(axis=1)` on `tile_height > 1` (`N != G`)
         # must return per-row `[N]`, NEVER falling through into `col_nnz` `[G]`!
@@ -345,7 +345,7 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
     assert ch_iter.passes == 2
     for st in (st_ch_list, st_ch_tuple, st_ch_iter, st_ch_call):
         assert_store_sos_invariants(st)
-        np.testing.assert_array_equal(sscm.SSCMMatrix(st, dtype=np.int32).toarray(), dense)
+        np.testing.assert_array_equal(sscm.SSCMMatrix(st).toarray(), dense)
 
     # 3. `convert_h5ad` on both CSR `.h5ad` and dense `.h5ad`
     h5_csr_in = tmp_path / "in_csr.h5ad"
@@ -363,7 +363,7 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
 
     # 4. `compact` / `.copy()` / `AnnData._inplace_subset_obs` & `_var` / `Store.concat`
     for base_st in (st_csr, st_csc, st_raw_forced):
-        X = sscm.SSCMMatrix(base_st, dtype=np.int32)
+        X = sscm.SSCMMatrix(base_st)
         col_cases = [
             np.arange(0, 90, 2, dtype=np.int64),  # sorted cols
             rng.permutation(G)[:75].astype(np.int64),  # unsorted/permuted cols
@@ -394,7 +394,7 @@ def test_sos_monotonicity_every_entrypoint_and_subset_compaction(
         validate=True,
     )
     assert_store_sos_invariants(merged)
-    np.testing.assert_array_equal(sscm.SSCMMatrix(merged, dtype=np.int32).toarray(), np.vstack([dense, dense]))
+    np.testing.assert_array_equal(sscm.SSCMMatrix(merged).toarray(), np.vstack([dense, dense]))
 
 
 # ---------------------------------------------------------------------------
@@ -862,7 +862,7 @@ def test_group_reduce_wide_l2_slabs_and_u32_raw_sum_overflow_promotion(tile_heig
     labels_w = (np.arange(N_w, dtype=np.int32) * K_w) // N_w
 
     st_w = sscm.Store.from_csr(csr_w, tile_height=tile_height)
-    X_w = sscm.SSCMMatrix(st_w, dtype=np.int32)
+    X_w = sscm.SSCMMatrix(st_w)
     red_w = X_w.group_reduce(labels_w, K_w, nnz=True, sum=True, sumsq=True)
 
     ref_sum_w = np.zeros((K_w, G_w), dtype=np.float64)
@@ -1075,7 +1075,7 @@ def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
     # Ensure non-empty groups stay non-empty under mask except group 0 (1 cell) if masked out
     for m_use in (None, mask):
         for dt_name, csr_ref, sscm_mat in (
-            ("int32", csr_i32, sscm.SSCMMatrix(csr_i32, dtype=np.int32)),
+            ("uint32", csr_i32, sscm.SSCMMatrix(csr_i32)),
             (
                 "float64",
                 csr_f64,

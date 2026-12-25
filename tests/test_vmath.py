@@ -178,21 +178,15 @@ def test_vmath_domain_edges_and_rounding_opcodes() -> None:
         zeros = got_in == 0.0
         assert not np.any(np.signbit(got_in[zeros]))
 
-    # 3. Threshold `>` (`SSCM_OP_GT`) and `SSCM_VT_INT` + `c_post` non-commutativity guard in SpMM
+    # 3. Threshold `>` (`SSCM_OP_GT`) and `SSCM_VT_F32` + `c_post` non-commutativity guard in SpMM (`OK_F32` & `OK_F64`)
     Y_gt = (X * np.array([[1.0, 2.0, 0.5, 1.0, 1.0, 1.0]]) > 50.0).astype(np.float64)
     ref_gt = ((dense * np.array([[1.0, 2.0, 0.5, 1.0, 1.0, 1.0]])) > 50.0).astype(np.float64)
     np.testing.assert_array_equal(Y_gt.toarray(), ref_gt)
 
-    Y_int_cpost = (np.log1p(X * 0.7) * np.array([[2.3, 1.9, 3.1, 0.4, 1.7, 2.2]])).astype(np.int64)
-    ref_int_cpost = np.trunc(np.log1p(dense * 0.7) * np.array([[2.3, 1.9, 3.1, 0.4, 1.7, 2.2]]))
-    np.testing.assert_array_equal(Y_int_cpost.toarray(), ref_int_cpost.astype(np.int64))
-    D_f64 = np.ones((6, 3), dtype=np.float64)
-    out_i = np.zeros((2, 3), dtype=np.float64)
-    M.matmul(Y_int_cpost._core_view(force_f64=False), D_f64, 3, 3, M.OK_F64, 1, out_i, 3)
-    np.testing.assert_allclose(out_i, ref_int_cpost @ D_f64, rtol=1e-14, atol=1e-14)
-
     Y_f32_cpost = (np.log1p(X * 0.7) * np.array([[2.3, 1.9, 3.1, 0.4, 1.7, 2.2]])).astype(np.float32)
     ref_f32_cpost = (np.log1p(dense * 0.7) * np.array([[2.3, 1.9, 3.1, 0.4, 1.7, 2.2]])).astype(np.float32)
+    D_f64 = np.ones((6, 3), dtype=np.float64)
+    np.testing.assert_allclose(Y_f32_cpost @ D_f64, ref_f32_cpost.astype(np.float64) @ D_f64, rtol=1e-14, atol=1e-14)
     D_f32 = np.ones((6, 3), dtype=np.float32)
     np.testing.assert_allclose(Y_f32_cpost @ D_f32, ref_f32_cpost @ D_f32, rtol=1e-6, atol=1e-6)
 

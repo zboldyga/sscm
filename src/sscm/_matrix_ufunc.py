@@ -31,6 +31,7 @@ from ._transforms import (
     NonzeroOp,
     OffsetTerm,
     TransformPipeline,
+    validate_view_dtype,
 )
 
 
@@ -127,24 +128,27 @@ class SSCMUfuncMixin:
     ) -> Any:
         dt = _float_out_dtype(self.dtype) if out_dtype is None else np.dtype(out_dtype)
         base = self._base_matrix()
+        mv = int(base._store.max_value)
         op = NonzeroOp(code, float(arg), float(arg2), None)
-        res = base._map_pipes(lambda p, _: p.append_nonzero_op(op, dt))
+        res = base._map_pipes(lambda p, _: p.append_nonzero_op(op, dt, max_value=mv))
         return res.T if self._T else res
 
     def _scale_scalar(self: Any, alpha: float, out_dtype: np.dtype) -> Any:
         base = self._base_matrix()
-        res = base._map_pipes(lambda p, _: p.scale_scalar(float(alpha), out_dtype))
+        mv = int(base._store.max_value)
+        res = base._map_pipes(lambda p, _: p.scale_scalar(float(alpha), out_dtype, max_value=mv))
         return res.T if self._T else res
 
     def _scale_axis_vec(self: Any, vec: Any, axis_of_vec: int, out_dtype: np.dtype) -> Any:
         """Multiply along `axis_of_vec` (`0` = per-row `[R]`, `1` = per-col `[C]` in `self.shape`)."""
         base_ax = (1 - axis_of_vec) if self._T else axis_of_vec
         base = self._base_matrix()
+        mv = int(base._store.max_value)
         if isinstance(vec, DictVec):
             if base_ax == 0:
                 if len(vec) != base._base_rows:
                     raise ValueError(f"Row scale vector length {len(vec)} != {base._base_rows}")
-                res = base._map_pipes(lambda p, sub_v: p.scale_rows(sub_v, out_dtype), row_vec=vec)
+                res = base._map_pipes(lambda p, sub_v: p.scale_rows(sub_v, out_dtype, max_value=mv), row_vec=vec)
                 return res.T if self._T else res
             v = vec.to_numpy()
         else:
@@ -152,16 +156,20 @@ class SSCMUfuncMixin:
         if base_ax == 0:
             if len(v) != base._base_rows:
                 raise ValueError(f"Row scale vector length {len(v)} != {base._base_rows}")
-            res = base._map_pipes(lambda p, sub_v: p.scale_rows(sub_v, out_dtype), row_vec=v)
+            res = base._map_pipes(lambda p, sub_v: p.scale_rows(sub_v, out_dtype, max_value=mv), row_vec=v)
         else:
             if len(v) != base._base_cols:
                 raise ValueError(f"Column scale vector length {len(v)} != {base._base_cols}")
-            res = base._map_pipes(lambda p, _: p.scale_cols(v, out_dtype))
+            res = base._map_pipes(lambda p, _: p.scale_cols(v, out_dtype, max_value=mv))
         return res.T if self._T else res
 
     def add_offset(self: Any, term: OffsetTerm, *, dtype: Any = None) -> Any:
         """Lazily add a structured `LowRankOffset` or `GroupOffset` without densifying `N x G`."""
-        dt = _float_out_dtype(self.dtype) if dtype is None else np.dtype(dtype)
+        dt = _float_out_dtype(self.dtype) if dtype is None else validate_view_dtype(dtype)
+        if dt in (np.dtype("uint32"), np.dtype("bool")):
+            raise ValueError(
+                f"Cannot construct an offset-bearing SSCMMatrix view with dtype={dt}; use float64 or float32."
+            )
         if self._T:
             if isinstance(term, LowRankOffset):
                 base_term: OffsetTerm = LowRankOffset(term.v, term.u)
@@ -172,12 +180,14 @@ class SSCMUfuncMixin:
         if term.shape != self.shape:
             raise ValueError(f"Offset shape {term.shape} does not match matrix shape {self.shape}")
         base = self._base_matrix()
+        mv = int(base._store.max_value)
         if base._multi is None:
-            new_p = base._pipe.add_offset_term(term, dt)
+            new_p = base._pipe.add_offset_term(term, dt, max_value=mv)
             return self._from_parts(base._store, new_p, row_idx=base._row_idx, col_idx=base._col_idx)
         m = base._multi
         new_pipes = tuple(
-            m.pipes[pid].add_offset_term(term.slice(m.formula_out_rows[pid], None), dt) for pid in range(m.n_pipes)
+            m.pipes[pid].add_offset_term(term.slice(m.formula_out_rows[pid], None), dt, max_value=mv)
+            for pid in range(m.n_pipes)
         )
         new_multi = _MultiPipelineState(
             new_pipes, m.pipe_of_row, m.local_row, m.formula_store_rows, m.formula_out_rows
@@ -225,19 +235,19 @@ class SSCMUfuncMixin:
 
     def floor(self: Any) -> Any:
         """Element-wise floor `floor(X)`."""
-        return self._apply_nonzero_op(OP_FLOOR, out_dtype=self.dtype)
+        return self._apply_nonzero_op(OP_FLOOR, out_dtype=_float_out_dtype(self.dtype))
 
     def ceil(self: Any) -> Any:
         """Element-wise ceiling `ceil(X)`."""
-        return self._apply_nonzero_op(OP_CEIL, out_dtype=self.dtype)
+        return self._apply_nonzero_op(OP_CEIL, out_dtype=_float_out_dtype(self.dtype))
 
     def rint(self: Any) -> Any:
         """Element-wise round-to-nearest-even `rint(X)`."""
-        return self._apply_nonzero_op(OP_RINT, out_dtype=self.dtype)
+        return self._apply_nonzero_op(OP_RINT, out_dtype=_float_out_dtype(self.dtype))
 
     def trunc(self: Any) -> Any:
         """Element-wise truncation toward zero `trunc(X)`."""
-        return self._apply_nonzero_op(OP_TRUNC, out_dtype=self.dtype)
+        return self._apply_nonzero_op(OP_TRUNC, out_dtype=_float_out_dtype(self.dtype))
 
     def _mul_other(self: Any, other) -> Any:
         if sp.issparse(other):
@@ -442,8 +452,9 @@ class SSCMUfuncMixin:
             vec = np.asarray(arr[:, 0], dtype=np.float64)
             if np.all(vec >= 0.0):
                 base = self._base_matrix()
+                mv = int(base._store.max_value)
                 return base._map_pipes(
-                    lambda p, sub_v: p.append_nonzero_op(NonzeroOp(OP_GT, vec=sub_v), np.dtype("bool")),
+                    lambda p, sub_v: p.append_nonzero_op(NonzeroOp(OP_GT, vec=sub_v), np.dtype("bool"), max_value=mv),
                     row_vec=vec,
                 )
         raise ValueError(

@@ -822,10 +822,10 @@ def test_sef64_and_absef64_seek_many_and_wide_guards():
     seg_widths = np.diff(st_w.col_cuts)
     assert np.all(seg_widths >= 64)
 
-    X_wi64 = sscm.SSCMMatrix(st_w, dtype=np.int64)
-    np.testing.assert_array_equal(X_wi64.sum(axis=0), np.asarray(w_csr.sum(axis=0)).ravel())
-    np.testing.assert_array_equal(X_wi64.max(axis=0), np.asarray(w_csr.max(axis=0).toarray()).ravel())
-    np.testing.assert_array_equal(X_wi64.min(axis=0), np.asarray(w_csr.min(axis=0).toarray()).ravel())
+    X_wu32 = sscm.SSCMMatrix(st_w)
+    np.testing.assert_array_equal(X_wu32.sum(axis=0, dtype=np.int64), np.asarray(w_csr.sum(axis=0)).ravel())
+    np.testing.assert_array_equal(X_wu32.max(axis=0), np.asarray(w_csr.max(axis=0).toarray()).ravel())
+    np.testing.assert_array_equal(X_wu32.min(axis=0), np.asarray(w_csr.min(axis=0).toarray()).ravel())
 
     X_wf64 = np.log1p(sscm.SSCMMatrix(st_w, dtype=np.float64) * 1.25)
     w_csr_f = w_csr.astype(np.float64).copy()

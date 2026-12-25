@@ -67,27 +67,24 @@ OP_NAMES: dict[int, str] = {
 }
 NAME_TO_OP: dict[str, int] = {v: k for k, v in OP_NAMES.items()}
 
-_INT_CAST_CODE: dict[np.dtype, float] = {
-    np.dtype("int8"): 1.0,
-    np.dtype("uint8"): 2.0,
-    np.dtype("int16"): 3.0,
-    np.dtype("uint16"): 4.0,
-    np.dtype("int32"): 5.0,
-    np.dtype("uint32"): 6.0,
-    np.dtype("int64"): 7.0,
-    np.dtype("uint64"): 8.0,
-}
+ALLOWED_VIEW_DTYPES: frozenset[np.dtype] = frozenset(
+    (np.dtype("uint32"), np.dtype("bool"), np.dtype("float32"), np.dtype("float64"))
+)
 
-_INT_RAW_MAX: dict[np.dtype, int] = {
-    np.dtype("int8"): 127,
-    np.dtype("uint8"): 255,
-    np.dtype("int16"): 32767,
-    np.dtype("uint16"): 65535,
-    np.dtype("int32"): 2147483647,
-    np.dtype("uint32"): 4294967295,
-    np.dtype("int64"): 9223372036854775807,
-    np.dtype("uint64"): 18446744073709551615,
-}
+
+def validate_view_dtype(dtype: Any, *, default: np.dtype = np.dtype("uint32")) -> np.dtype:
+    """Validate an `SSCMMatrix` view dtype (`{uint32, bool, float32, float64}`)."""
+    if dtype is None:
+        return default
+    dt = np.dtype(dtype)
+    if dt not in ALLOWED_VIEW_DTYPES:
+        raise TypeError(
+            f"Unsupported SSCMMatrix view dtype {dt!r}; supported view dtypes are "
+            f"uint32 (raw counts), bool, float32, and float64. Materialize a slice "
+            f"(.toarray() or .tocsr()) to cast to other NumPy dtypes."
+        )
+    return dt
+
 
 EVAL_MODE_NAMES: dict[int, str] = {
     M.EVAL_RAW: "TIER_RAW",
@@ -102,7 +99,7 @@ def vt_for_dtype(dt: np.dtype) -> int:
         return M.VT_BOOL
     if dt == np.dtype("float32"):
         return M.VT_F32
-    if dt.kind in ("i", "u"):
+    if dt == np.dtype("uint32"):
         return M.VT_INT
     return M.VT_F64
 
@@ -536,6 +533,9 @@ def _pipe_guarantees_strictly_nonzero(pipe: TransformPipeline) -> bool:
                 return False
             min_val = 1.0
             strictly_pos = False
+        elif c == OP_INT_CAST and op.arg == 9.0:
+            if min_val < 1e-37:
+                return False
         else:
             return False
         if not math.isfinite(min_val) or min_val < min_floor:
@@ -753,10 +753,35 @@ class LowRankOffset:
         return self.v @ (self.u.T @ u_in)
 
     def row_sums(self) -> np.ndarray:
-        return self.u @ self.v.sum(axis=0)
+        if self.rank == 0 or self.shape[1] == 0:
+            return np.zeros(self.shape[0], dtype=np.float64)
+        if self.rank <= 16 and bool(np.all(np.isfinite(self.v))):
+            vs = np.array([math.fsum(self.v[:, k]) for k in range(self.rank)], dtype=np.float64)
+        else:
+            vs = self.v.sum(axis=0)
+        return self.u @ vs
 
     def col_sums(self) -> np.ndarray:
-        return self.v @ self.u.sum(axis=0)
+        if self.rank == 0 or self.shape[0] == 0:
+            return np.zeros(self.shape[1], dtype=np.float64)
+        if self.rank <= 16 and bool(np.all(np.isfinite(self.u))):
+            us = np.array([math.fsum(self.u[:, k]) for k in range(self.rank)], dtype=np.float64)
+        else:
+            us = self.u.sum(axis=0)
+        return self.v @ us
+
+    def row_l1_bounds(self) -> np.ndarray:
+        if self.rank == 0 or self.shape[1] == 0:
+            return np.zeros(self.shape[0], dtype=np.float64)
+        return np.abs(self.u) @ np.abs(self.v).sum(axis=0)
+
+    def col_l1_bounds(self) -> np.ndarray:
+        if self.rank == 0 or self.shape[0] == 0:
+            return np.zeros(self.shape[1], dtype=np.float64)
+        return np.abs(self.v) @ np.abs(self.u).sum(axis=0)
+
+    def iter_terms(self) -> tuple[LowRankOffset, ...]:
+        return (self,)
 
     def shifted_col_means(self, c_ref: np.ndarray) -> np.ndarray:
         """Return `mean_rows(O - c_ref)` without `+1e9` cancellation when `O` shares a global column shift `c_ref`."""
@@ -1088,7 +1113,10 @@ class GroupOffset:
         N = self.shape[0]
         if N == 0 or self.n_groups == 0:
             return np.zeros(N, dtype=np.float64)
-        ts = self.table.sum(axis=1)
+        if self.n_groups <= 32 and bool(np.all(np.isfinite(self.table))):
+            ts = np.array([math.fsum(self.table[g]) for g in range(self.n_groups)], dtype=np.float64)
+        else:
+            ts = self.table.sum(axis=1)
         valid = self.group_id >= 0
         out = np.where(valid, ts[np.maximum(self.group_id, 0)], 0.0)
         if self.row_scale is not None:
@@ -1101,6 +1129,28 @@ class GroupOffset:
             return np.zeros(G, dtype=np.float64)
         wb = self._bucket_weights(self.row_scale)
         return wb @ self.table
+
+    def row_l1_bounds(self) -> np.ndarray:
+        N = self.shape[0]
+        if N == 0 or self.n_groups == 0:
+            return np.zeros(N, dtype=np.float64)
+        ts_abs = np.abs(self.table).sum(axis=1)
+        valid = self.group_id >= 0
+        out = np.where(valid, ts_abs[np.maximum(self.group_id, 0)], 0.0)
+        if self.row_scale is not None:
+            out = out * np.abs(np.asarray(self.row_scale, dtype=np.float64))
+        return out
+
+    def col_l1_bounds(self) -> np.ndarray:
+        G = self.shape[1]
+        if G == 0 or self.n_groups == 0 or self.shape[0] == 0:
+            return np.zeros(G, dtype=np.float64)
+        w_abs = None if self.row_scale is None else np.abs(np.asarray(self.row_scale, dtype=np.float64))
+        wb = self._bucket_weights(w_abs)
+        return wb @ np.abs(self.table)
+
+    def iter_terms(self) -> tuple[GroupOffset, ...]:
+        return (self,)
 
     def shifted_col_means(self, c_ref: np.ndarray) -> np.ndarray:
         """Return `mean_rows(O - c_ref)` subtracting `c_ref` from `table` before row weighting."""
@@ -1338,6 +1388,21 @@ class CompositeOffset:
         for t in self.terms[1:]:
             res = res + t.col_sums()
         return res
+
+    def row_l1_bounds(self) -> np.ndarray:
+        res = self.terms[0].row_l1_bounds()
+        for t in self.terms[1:]:
+            res = res + t.row_l1_bounds()
+        return res
+
+    def col_l1_bounds(self) -> np.ndarray:
+        res = self.terms[0].col_l1_bounds()
+        for t in self.terms[1:]:
+            res = res + t.col_l1_bounds()
+        return res
+
+    def iter_terms(self) -> tuple[LowRankOffset | GroupOffset, ...]:
+        return self.terms
 
     def shifted_col_means(self, c_ref: np.ndarray) -> np.ndarray:
         N, G = self.shape
@@ -1679,15 +1744,8 @@ def _canonicalize_ops(
                 if lo <= 0.0 <= hi:
                     folded[-1] = NonzeroOp(OP_CLIP, lo, hi)
                     continue
-            elif prev.code == OP_INT_CAST and op.code == OP_INT_CAST:
-                if int(prev.arg) == 9 and int(op.arg) == 9:
-                    continue
-                if int(prev.arg) <= 8 and int(op.arg) <= 8:
-                    b_prev = (int(prev.arg) + 1) // 2
-                    b_cur = (int(op.arg) + 1) // 2
-                    if b_cur <= b_prev:
-                        folded[-1] = op
-                        continue
+            elif prev.code == OP_INT_CAST and op.code == OP_INT_CAST and int(prev.arg) == 9 and int(op.arg) == 9:
+                continue
         folded.append(op)
 
     # The kernel applies row then column scaling. Only peel off that exact suffix.
@@ -1712,7 +1770,8 @@ class TransformPipeline:
     dtype: np.dtype = np.dtype("uint32")
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "dtype", np.dtype(self.dtype))
+        dt = validate_view_dtype(self.dtype)
+        object.__setattr__(self, "dtype", dt)
         if self.r_post is not None:
             object.__setattr__(self, "r_post", _make_row_vec(self.r_post))
         if self.c_post is not None:
@@ -1928,7 +1987,7 @@ class TransformPipeline:
         return TransformPipeline(ops_c, rp_c, cp_c, off_c, self.dtype)
 
     def _materialize_quantization(self, *, max_value: int | None = None) -> TransformPipeline:
-        """Bake `bool` (`!= 0`) or target-width integer modular quantization into `ops`."""
+        """Bake `bool` (`!= 0`) or `float32` binary32 rounding into `ops` when subsequent ops follow."""
         if self.offset is not None:
             return self
         if self.dtype == np.dtype("bool"):
@@ -1943,14 +2002,13 @@ class TransformPipeline:
             raw = not self.ops and self.r_post is None and self.c_post is None
             op_b = NonzeroOp(OP_GT, 0.0) if raw else NonzeroOp(OP_BOOL)
             return self._append_nonzero_op_raw(op_b, self.dtype)
-        if self.dtype.kind in ("i", "u"):
-            code_f = _INT_CAST_CODE.get(self.dtype, 7.0 if self.dtype.kind == "i" else 8.0)
-            raw_max = _INT_RAW_MAX.get(self.dtype, 0xFFFFFFFF)
+        if self.dtype == np.dtype("float32"):
             if (
                 len(self.ops) == 0
                 and self.r_post is None
                 and self.c_post is None
-                and (max_value is None or int(max_value) <= raw_max)
+                and max_value is not None
+                and int(max_value) <= 16_777_216
             ):
                 return self
             if (
@@ -1958,33 +2016,49 @@ class TransformPipeline:
                 and self.r_post is None
                 and self.c_post is None
                 and (
-                    (self.ops[-1].code == OP_INT_CAST and self.ops[-1].arg == code_f)
-                    or self.ops[-1].code in (OP_GT, OP_BOOL)
-                    or (self.ops[-1].code == OP_SIGN and self.dtype.kind == "i")
+                    (self.ops[-1].code == OP_INT_CAST and self.ops[-1].arg == 9.0)
+                    or self.ops[-1].code in (OP_GT, OP_BOOL, OP_SIGN)
                 )
             ):
                 return self
-            return self._append_nonzero_op_raw(NonzeroOp(OP_INT_CAST, code_f), self.dtype)
+            return self._append_nonzero_op_raw(NonzeroOp(OP_INT_CAST, 9.0), self.dtype)
         return self
 
+    def layer1_f64_pipeline(self, *, max_value: int | None = None) -> TransformPipeline:
+        """Return the `float64` Layer-1 pipeline (`offset=None`), preserving any Layer-1 `float32`/`bool` quantization."""
+        if self.offset is not None:
+            return TransformPipeline(self.ops, self.r_post, self.c_post, None, np.dtype("float64"))
+        return self._materialize_quantization(max_value=max_value).with_dtype(
+            np.dtype("float64"), max_value=max_value
+        )
+
     def with_dtype(self, dtype, *, max_value: int | None = None) -> TransformPipeline:
-        target = np.dtype(dtype)
-        if self.offset is not None and (target == np.dtype("bool") or target.kind in ("i", "u")):
+        target = validate_view_dtype(dtype)
+        if target == self.dtype:
+            return self
+        if target == np.dtype("uint32"):
+            if self.is_raw:
+                return self
+            raise ValueError(
+                "Cannot lazily cast a transformed or non-raw SSCMMatrix view to uint32; raw uint32 views represent "
+                "untransformed stored counts. Materialize a slice (.toarray() or .tocsr()) to cast values to integers."
+            )
+        if self.offset is not None and target == np.dtype("bool"):
             raise ValueError(
                 f"Cannot lazily cast an SSCMMatrix with a non-zero additive offset to {target} because background "
                 f"zeros are non-zero; decode a slice or cast before adding an offset."
             )
-        if target == np.dtype("bool") and self.offset is None and _pipe_guarantees_strictly_nonzero(self):
-            return TransformPipeline((NonzeroOp(OP_GT, 0.0),), None, None, None, np.dtype("bool"))
+        if target == np.dtype("bool") and self.offset is None:
+            base_b = self._materialize_quantization(max_value=max_value)
+            if _pipe_guarantees_strictly_nonzero(base_b):
+                return TransformPipeline((NonzeroOp(OP_GT, 0.0),), None, None, None, np.dtype("bool"))
+            res_b = TransformPipeline(base_b.ops, base_b.r_post, base_b.c_post, None, np.dtype("bool"))
+            return res_b._materialize_quantization(max_value=max_value)
+        if target == np.dtype("float32"):
+            base_f32 = self._materialize_quantization(max_value=max_value) if self.dtype == np.dtype("bool") else self
+            return TransformPipeline(base_f32.ops, base_f32.r_post, base_f32.c_post, base_f32.offset, target)
         base = self._materialize_quantization(max_value=max_value)
-        if (
-            base.dtype == np.dtype("float32")
-            and (target == np.dtype("bool") or target.kind in ("i", "u"))
-            and (len(base.ops) > 0 or base.r_post is not None or base.c_post is not None)
-        ):
-            base = base._append_nonzero_op_raw(NonzeroOp(OP_INT_CAST, 9.0), np.dtype("float32"))
-        res = TransformPipeline(base.ops, base.r_post, base.c_post, base.offset, target)
-        return res._materialize_quantization(max_value=max_value)
+        return TransformPipeline(base.ops, base.r_post, base.c_post, base.offset, target)
 
     def slice_pipeline(
         self, row_idx: np.ndarray | slice | None, col_idx: np.ndarray | slice | None, *, trusted: bool = False
@@ -2019,19 +2093,19 @@ class TransformPipeline:
         ops, rp, cp = _canonicalize_ops(seq)
         return TransformPipeline(ops, rp, cp, offset, out_dtype)
 
-    def scale_scalar(self, alpha: float, out_dtype: np.dtype) -> TransformPipeline:
-        base = self._materialize_quantization()
+    def scale_scalar(self, alpha: float, out_dtype: np.dtype, *, max_value: int | None = None) -> TransformPipeline:
+        base = self._materialize_quantization(max_value=max_value)
         off = None if base.offset is None else base.offset.scale_scalar(alpha)
         return base._append_ordered(NonzeroOp(OP_MUL, float(alpha)), out_dtype, off)
 
-    def scale_rows(self, r: RowVec, out_dtype: np.dtype) -> TransformPipeline:
-        base = self._materialize_quantization()
+    def scale_rows(self, r: RowVec, out_dtype: np.dtype, *, max_value: int | None = None) -> TransformPipeline:
+        base = self._materialize_quantization(max_value=max_value)
         rv = r if isinstance(r, DictVec) else _make_row_vec(np.asarray(r, dtype=np.float64).reshape(-1))
         off = None if base.offset is None else base.offset.scale_rows(rv)
         return base._append_ordered(NonzeroOp(OP_ROWMUL, vec=rv), out_dtype, off)
 
-    def scale_cols(self, c: np.ndarray, out_dtype: np.dtype) -> TransformPipeline:
-        base = self._materialize_quantization()
+    def scale_cols(self, c: np.ndarray, out_dtype: np.dtype, *, max_value: int | None = None) -> TransformPipeline:
+        base = self._materialize_quantization(max_value=max_value)
         cv = _ro_f64(np.asarray(c, dtype=np.float64).reshape(-1))
         off = None if base.offset is None else base.offset.scale_cols(cv)
         return base._append_ordered(NonzeroOp(OP_COLMUL, vec=cv), out_dtype, off)
@@ -2046,13 +2120,18 @@ class TransformPipeline:
 
         return self._append_ordered(op, out_dtype)
 
-    def append_nonzero_op(self, op: NonzeroOp, out_dtype: np.dtype) -> TransformPipeline:
+    def append_nonzero_op(
+        self, op: NonzeroOp, out_dtype: np.dtype, *, max_value: int | None = None
+    ) -> TransformPipeline:
         """Append a zero-preserving operation after all existing scales."""
-        base = self._materialize_quantization()
-        return base._append_nonzero_op_raw(op, out_dtype)._materialize_quantization()
+        base = self._materialize_quantization(max_value=max_value)
+        res = base._append_nonzero_op_raw(op, out_dtype)
+        return res._materialize_quantization(max_value=max_value) if res.dtype == np.dtype("bool") else res
 
-    def add_offset_term(self, term: OffsetTerm, out_dtype: np.dtype) -> TransformPipeline:
-        base = self._materialize_quantization()
+    def add_offset_term(
+        self, term: OffsetTerm, out_dtype: np.dtype, *, max_value: int | None = None
+    ) -> TransformPipeline:
+        base = self._materialize_quantization(max_value=max_value)
         return TransformPipeline(base.ops, base.r_post, base.c_post, add_offsets(base.offset, term), out_dtype)
 
     def build_core_view(
@@ -2301,6 +2380,8 @@ def coalesce_stacked_pipelines(
     row_counts: Sequence[int],
     n_cols: int,
     out_dtype: np.dtype,
+    *,
+    max_values: Sequence[int] | None = None,
 ) -> tuple[tuple[TransformPipeline, ...], np.ndarray | None, tuple[np.ndarray, ...] | None]:
     """Coalesce `K` stacked section pipelines into `P <= K` unique `phi_core` pipelines.
 
@@ -2314,7 +2395,20 @@ def coalesce_stacked_pipelines(
     formula_rows : tuple[int64[n_p], ...] | None
         Cached sorted row index arrays per unique formula when `P > 1`, else `None`.
     """
-    pipelines = [p._materialize_quantization() for p in pipelines]
+    out_dt = validate_view_dtype(out_dtype)
+    if out_dt == np.dtype("uint32") and any(not p.is_raw for p in pipelines):
+        raise ValueError(
+            "Cannot stack transformed or non-raw SSCMMatrix views with dtype=uint32; use float64 or float32."
+        )
+    if out_dt == np.dtype("uint32"):
+        pipelines = list(pipelines)
+    else:
+        pipelines = [
+            p
+            if (p.dtype == out_dt and out_dt == np.dtype("float32"))
+            else p._materialize_quantization(max_value=(None if max_values is None else int(max_values[i])))
+            for i, p in enumerate(pipelines)
+        ]
     keys = [_core_coalesce_key(p) for p in pipelines]
     unique_keys: dict[tuple, int] = {}
     sec_pipe_id: list[int] = []
@@ -2355,7 +2449,8 @@ def coalesce_stacked_pipelines(
             rp_merged = None
 
         off_merged = _merge_section_offsets([sp.offset for sp in sub_pipes], sub_counts, n_cols)
-        return TransformPipeline(tuple(merged_ops), rp_merged, p0.c_post, off_merged, out_dtype)._materialize_quantization()
+        res_p = TransformPipeline(tuple(merged_ops), rp_merged, p0.c_post, off_merged, out_dt)
+        return res_p._materialize_quantization() if out_dt == np.dtype("bool") else res_p
 
     if P == 1:
         unified = _build_group_pipeline(list(range(len(pipelines))))

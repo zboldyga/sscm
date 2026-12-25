@@ -105,11 +105,11 @@ def test_c1_empty_and_all_zero_row_slices_and_concat(tmp_path: Path, tile_height
     # 1d. `Store.concat` on zero-nnz stores
     st_cat = sscm.Store.concat([st_empty, st_zeros, st_zeros])
     assert st_cat.n_rows == 16 and st_cat.n_cols == 24 and st_cat.nnz == 0
-    np.testing.assert_array_equal(sscm.SSCMMatrix(st_cat).toarray(), np.zeros((16, 24), dtype=np.int32))
+    np.testing.assert_array_equal(sscm.SSCMMatrix(st_cat).toarray(), np.zeros((16, 24), dtype=np.uint32))
 
 
 # ---------------------------------------------------------------------------
-# 2. [C5.1 & M5.1] Lazy `(X != 0)` / `.astype(bool)` & `.astype(int*)` Preservation
+# 2. [C5.1 & M5.1] Lazy `(X != 0)` / `.astype(bool)` & Written-Order `.astype(float32)` Preservation
 # ---------------------------------------------------------------------------
 
 
@@ -118,7 +118,7 @@ def test_c5_lazy_bool_not_equal_and_int_truncation_never_erased(tile_height: int
     rng = np.random.default_rng(202 + tile_height)
     raw = rng.poisson(2.2, size=(36, 20)).astype(np.int32)
     st = sscm.Store.from_csr(sp.csr_matrix(raw), tile_height=tile_height)
-    X = sscm.SSCMMatrix(st, dtype=np.int32)
+    X = sscm.SSCMMatrix(st)
 
     W = rng.standard_normal((20, 5))
     WL = rng.standard_normal((4, 36))
@@ -166,30 +166,37 @@ def test_c5_lazy_bool_not_equal_and_int_truncation_never_erased(tile_height: int
         np.testing.assert_allclose(B_off.toarray(), ref_f64 - mu_col[None, :], rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(B_off @ W, (ref_f64 - mu_col[None, :]) @ W, rtol=1e-12, atol=1e-12)
 
-    # 2b. `.astype(np.int32)` truncation on scaled pipelines (with both `r_post` and `c_post`)
-    X_trunc = ((X.astype(np.float64) * 0.5) * c_mult[None, :]).astype(np.int32)
-    ref_trunc = ((raw.astype(np.float64) * 0.5) * c_mult[None, :]).astype(np.int32)
-    ref_t64 = ref_trunc.astype(np.float64)
+    # 2b. Written-order `.astype(np.float32)` quantization on scaled pipelines (with both `r_post` and `c_post`)
+    # and strict rejection of narrow/signed integer view casts
+    X_f32_q = ((X.astype(np.float64) * 0.3) * c_mult[None, :]).astype(np.float32)
+    ref_f32_q = ((raw.astype(np.float64) * 0.3) * c_mult[None, :]).astype(np.float32)
+    ref_q64 = ref_f32_q.astype(np.float64)
 
-    assert X_trunc.dtype == np.dtype(np.int32)
-    np.testing.assert_array_equal(X_trunc.toarray(), ref_trunc)
-    np.testing.assert_array_equal(X_trunc.tocsr().toarray(), ref_trunc)
-    assert float(X_trunc.sum()) == pytest.approx(float(ref_t64.sum()))
-    mt0, vt0 = X_trunc.mean_var(axis=0)
-    np.testing.assert_allclose(mt0, ref_t64.mean(axis=0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(vt0, ref_t64.var(axis=0, ddof=0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(X_trunc @ W, ref_t64 @ W, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(X_trunc.astype(np.float64) @ W, ref_t64 @ W, rtol=1e-12, atol=1e-12)
+    assert X_f32_q.dtype == np.dtype(np.float32)
+    np.testing.assert_array_equal(X_f32_q.toarray(), ref_f32_q)
+    np.testing.assert_array_equal(X_f32_q.tocsr().toarray(), ref_f32_q)
+    assert float(X_f32_q.sum(dtype=np.float64)) == pytest.approx(float(ref_q64.sum()), rel=1e-12, abs=1e-12)
+    mt0, vt0 = X_f32_q.mean_var(axis=0)
+    np.testing.assert_allclose(mt0, ref_q64.mean(axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(vt0, ref_q64.var(axis=0, ddof=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(X_f32_q.astype(np.float64) @ W, ref_q64 @ W, rtol=1e-12, atol=1e-12)
+
+    with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
+        _ = ((X.astype(np.float64) * 0.5) * c_mult[None, :]).astype(np.int32)
+    with pytest.raises(ValueError, match="uint32"):
+        _ = (X.astype(np.float64) * 0.5).astype(np.uint32)
 
     # `vstack` of quantized pipelines
     vs_b = sscm.vstack([X != 0, X_scaled != 0])
     np.testing.assert_array_equal(vs_b.toarray(), np.vstack([raw != 0, ref_scaled != 0.0]))
 
-    # Casting an offset-shifted matrix to `bool` or `int32` must raise `ValueError` cleanly
+    # Casting an offset-shifted matrix to `bool` or `uint32` raises `ValueError`; `int32` raises `TypeError`
     X_centered = X.astype(np.float64) - np.ones(20, dtype=np.float64)
     with pytest.raises(ValueError, match="additive offset"):
         _ = X_centered.astype(bool)
-    with pytest.raises(ValueError, match="additive offset"):
+    with pytest.raises(ValueError, match="uint32"):
+        _ = X_centered.astype(np.uint32)
+    with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
         _ = X_centered.astype(np.int32)
 
 
@@ -481,7 +488,7 @@ def test_m1_c7_store_col_nnz_exact_pack_tokens_and_column_slabs(tmp_path: Path, 
     assert sub_st.col_nnz is sub_st.col_nnz  # cached on first access!
 
     h5_p = tmp_path / f"m1_th{tile_height}.h5ad"
-    ad.AnnData(X=sscm.SSCMMatrix(st, dtype=np.int32)).write_h5ad(h5_p)
+    ad.AnnData(X=sscm.SSCMMatrix(st)).write_h5ad(h5_p)
     m_rr = sscm.read(h5_p, backed=True).X[keep_rows].to_memory()
     np.testing.assert_array_equal(m_rr.store.col_nnz, exp_cnnz)
     np.testing.assert_array_equal(m_rr.axis_nnz(axis=0), exp_cnnz)
@@ -598,24 +605,33 @@ def test_pass2_core1_to_core4_device_bool_maxops_expm1_and_narrow_unsigned_int(t
     assert dev_csr_b.nnz == 2
     assert bool(np.all(dev_csr_b.data))
 
-    Xi_z = (X * 0.25).astype(np.int32)
-    dev_csr_i = DeviceSSCMMatrix(Xi_z, backend="emu").tocsr()
-    assert dev_csr_i.nnz == Xi_z.tocsr().nnz == 3
-    assert bool(np.all(dev_csr_i.data != 0))
-    tb_dev_i = DeviceSSCMMatrix(Xi_z, backend="emu").read_tokens()
-    assert isinstance(tb_dev_i, sscm.TokenBatch)
-    t_ids, t_vals, t_lens = tb_dev_i.col_ids, tb_dev_i.values, tb_dev_i.lengths
-    np.testing.assert_array_equal(t_lens, [1, 1, 1])
+    Xf_z = (X * np.array([1.0, 0.0, 1.0], dtype=np.float32)[:, None]).astype(np.float32)
+    dev_csr_f = DeviceSSCMMatrix(Xf_z, backend="emu").tocsr()
+    assert dev_csr_f.nnz == Xf_z.tocsr().nnz == 2
+    assert bool(np.all(dev_csr_f.data != 0))
+    tb_dev_f = DeviceSSCMMatrix(Xf_z, backend="emu").read_tokens()
+    assert isinstance(tb_dev_f, sscm.TokenBatch)
+    t_ids, t_vals, t_lens = tb_dev_f.col_ids, tb_dev_f.values, tb_dev_f.lengths
+    np.testing.assert_array_equal(t_lens, [1, 0, 1])
     assert bool(np.all(t_vals[t_ids >= 0] != 0.0))
 
-    # Core-2: `MAX_OPS` (`32`) boundary raises `ValueError` instead of silently dropping `bool` / `int` quantization
+    # Core-2: `MAX_OPS` (`32`) boundary raises `ValueError` instead of silently dropping `bool` / `float32` quantization
     X2 = sscm.SSCMMatrix(sp.csr_matrix([[0, 5], [2, 0]], dtype=np.int32))
-    Y32 = X2.astype(np.float64)
-    for _ in range(16):
+    Y32 = np.log1p(X2.astype(np.float32))
+    for _ in range(7):
         Y32 = np.sqrt(np.log1p(Y32))
+    Y32 = np.sqrt(Y32).astype(np.float64)
+    assert len(Y32._pipe.ops) == 32
     np.testing.assert_array_equal((Y32 != 0).toarray(), np.array([[False, True], [True, False]]))
     with pytest.raises(ValueError, match="maximum depth"):
-        _ = Y32.astype(np.int32)
+        _ = Y32 > 0.5
+    Y32_f = np.log1p(X2.astype(np.float64))
+    for _ in range(15):
+        Y32_f = np.sqrt(np.log1p(Y32_f))
+    Y32_f = np.floor(Y32_f).astype(np.float32)
+    assert len(Y32_f._pipe.ops) == 32
+    with pytest.raises(ValueError, match="maximum depth"):
+        _ = Y32_f.astype(np.float64)
     Y32_z = X2 * 0.5
     for _ in range(15):
         Y32_z = np.sqrt(np.log1p(Y32_z))
@@ -645,26 +661,26 @@ def test_pass2_core1_to_core4_device_bool_maxops_expm1_and_narrow_unsigned_int(t
             sc.metrics.morans_i(W_inf, X_inf.tocsr().T)
         assert [str(w.message) for w in w_sscm] == [str(w.message) for w in w_csr]
 
-    # Core-4: Narrow integer (`uint16`/`int8`) & negative-to-unsigned (`uint32`/`uint64`) `.astype(...)` consistency + round-trip
-    for dt_t in (np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32):
-        X_big = sscm.SSCMMatrix(sp.csr_matrix([[70000, 200], [0, 3]], dtype=np.int32)).astype(dt_t)
-        ref_big = np.array([[70000, 200], [0, 3]], dtype=np.int64).astype(dt_t)
-        np.testing.assert_array_equal(X_big.toarray(), ref_big)
-        np.testing.assert_array_equal(X_big.tocsr().toarray(), ref_big)
-        assert int(X_big.sum()) == int(ref_big.sum())
-        np.testing.assert_allclose(X_big @ np.ones(2), ref_big.astype(np.float64) @ np.ones(2))
-        np.testing.assert_allclose(X_big.astype(np.float64).toarray(), ref_big.astype(np.float64))
+    # Core-4: View dtypes strictly enforce `{uint32, bool, float32, float64}`, while `.astype(np.float32)` obeys written order
+    X_raw_v = sscm.SSCMMatrix(sp.csr_matrix([[70000, 200], [0, 3]], dtype=np.int32))
+    for bad_dt in (np.int8, np.uint8, np.int16, np.uint16, np.int32, np.int64, np.uint64, np.float16):
+        with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
+            _ = X_raw_v.astype(bad_dt)
+        with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
+            _ = sscm.SSCMMatrix(X_raw_v.store, dtype=bad_dt)
+    with pytest.raises(ValueError, match="uint32"):
+        _ = (X_raw_v * -2.5).astype(np.uint32)
 
-        X_neg = (sscm.SSCMMatrix(sp.csr_matrix([[2, 0], [0, 3]], dtype=np.int32)) * -2.5).astype(dt_t)
-        ref_neg = np.trunc(np.array([[-5.0, 0.0], [0.0, -7.5]])).astype(np.int64).astype(dt_t)
-        np.testing.assert_array_equal(X_neg.toarray(), ref_neg)
-        assert int(X_neg.sum()) == int(ref_neg.sum())
-        np.testing.assert_allclose(X_neg @ np.ones(2), ref_neg.astype(np.float64) @ np.ones(2))
-
-        h5_p = tmp_path / f"int_cast_{np.dtype(dt_t).name}.h5ad"
-        ad.AnnData(X=X_neg).write_h5ad(h5_p)
-        X_rt = ad.read_h5ad(h5_p).X
-        np.testing.assert_array_equal(X_rt.toarray(), ref_neg)
+    X_f32_hi = sscm.SSCMMatrix(np.array([[2**24], [2**24 + 1]], dtype=np.uint32)).astype(np.float32)
+    np.testing.assert_array_equal(X_f32_hi.toarray(), np.array([[2**24], [2**24]], dtype=np.float32))
+    np.testing.assert_array_equal((X_f32_hi > 2**24).toarray(), np.array([[False], [False]]))
+    assert X_f32_hi.var() == 0.0
+    h5_p = tmp_path / "f32_hi_view.h5ad"
+    ad.AnnData(X=X_f32_hi).write_h5ad(h5_p)
+    X_rt = ad.read_h5ad(h5_p).X
+    assert X_rt.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(X_rt.toarray(), X_f32_hi.toarray())
+    assert X_rt.var() == 0.0
 
 
 def test_pass2_core5_to_core7_wilcoxon_nonfinite_offset_subnormal_morans_and_shift_var() -> None:
@@ -736,36 +752,31 @@ def test_pass3_uint64_sum_wrap_io_underflow_composite_and_radix_spgemm(tmp_path:
     if sscm_scverse is not None:
         sscm_scverse.enable()
 
-    # P3-Core-1: `(X * -2.5).astype(np.uint64)` carries `[2^63, 2^64)` losslessly across CPU & DeviceSSCMMatrix
-    X_u = (sscm.SSCMMatrix(sp.csr_matrix([[2, 0], [0, 3]], dtype=np.int32)) * -2.5).astype(np.uint64)
-    ref_u = np.trunc(np.array([[-5.0, 0.0], [0.0, -7.5]])).astype(np.int64).astype(np.uint64)
-    np.testing.assert_array_equal(X_u.toarray(), ref_u)
-    np.testing.assert_array_equal(X_u.tocsr().toarray(), ref_u)
-    assert X_u.sum() == ref_u.sum(dtype=np.uint64)
-    dev_u = DeviceSSCMMatrix(X_u, backend="emu")
-    np.testing.assert_array_equal(dev_u.read_dense(), ref_u)
-    np.testing.assert_array_equal(dev_u.tocsr().toarray(), ref_u)
-
-    # P3-Core-2: Narrow signed/unsigned `sum(dtype=...)` wraps two's-complement instead of raising OverflowError or saturating
+    # P3-Core-1 & P3-Core-2: Disallow integer view `.astype(uint64)` and enforce checked `OverflowError` on out-of-range integer `sum(dtype=...)`
     X_s = sscm.SSCMMatrix(sp.csr_matrix([[100, 50], [40, 30]], dtype=np.int32))
-    assert int((X_s * 1.5).sum(dtype=np.int8)) == int(np.trunc(X_s.toarray() * 1.5).astype(np.int64).sum().astype(np.int8))
-    np.testing.assert_array_equal(
-        (X_s * 1.5).sum(axis=0, dtype=np.int8),
-        np.trunc(X_s.toarray() * 1.5).astype(np.int64).sum(axis=0).astype(np.int8),
-    )
-    assert int((X_s * -1.5).sum(dtype=np.uint32)) == int(
-        np.trunc(X_s.toarray() * -1.5).astype(np.int64).sum().astype(np.uint32)
-    )
-    np.testing.assert_array_equal(
-        (X_s * -1.5).sum(axis=1, dtype=np.uint32),
-        np.trunc(X_s.toarray() * -1.5).astype(np.int64).sum(axis=1).astype(np.uint32),
-    )
+    with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
+        _ = (X_s * -2.5).astype(np.uint64)
+    assert int(X_s.sum(dtype=np.int16)) == 220
+    assert int((X_s * 1.5).sum(dtype=np.int16)) == 330
+    for dev_chk in (X_s, DeviceSSCMMatrix(X_s, backend="emu")):
+        with pytest.raises(OverflowError):
+            _ = dev_chk.sum(dtype=np.int8)
+        with pytest.raises(OverflowError):
+            _ = dev_chk.sum(axis=0, dtype=np.int8)
+    with pytest.raises(OverflowError):
+        _ = (X_s * 1.5).sum(dtype=np.int8)
+    with pytest.raises(OverflowError):
+        _ = (X_s * 1.5).sum(axis=0, dtype=np.int8)
+    with pytest.raises(OverflowError):
+        _ = (X_s * -1.5).sum(dtype=np.uint32)
+    with pytest.raises(OverflowError):
+        _ = (X_s * -1.5).sum(axis=1, dtype=np.uint32)
 
-    # P3-Core-3: `read_elem` & `read_rows` materialize quantization on pipeline-less `dtype=bool` / narrow int groups
+    # P3-Core-3: `read_elem` & `read_rows` preserve `dtype` across `{uint32, bool, float32, float64}` pipeline-less groups
     st_io = sscm.SSCMMatrix(sp.csr_matrix([[0, 200], [5, 0]], dtype=np.int32)).store
-    for dt_io in (bool, np.int8):
+    for dt_io in (np.uint32, bool, np.float32, np.float64):
         m_io = sscm.SSCMMatrix(st_io, dtype=dt_io)
-        ref_io = np.array([[0, 200], [5, 0]], dtype=np.int64).astype(dt_io)
+        ref_io = np.array([[0, 200], [5, 0]], dtype=np.uint32).astype(dt_io)
         h5_io = tmp_path / f"p3_io_{np.dtype(dt_io).name}.h5ad"
         ad.AnnData(X=m_io).write_h5ad(h5_io)
         np.testing.assert_array_equal(ad.read_h5ad(h5_io).X.toarray(), ref_io)

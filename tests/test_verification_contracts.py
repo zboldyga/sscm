@@ -786,3 +786,129 @@ def test_runner_evidence_classification_rejects_timeouts_and_incomplete_covers()
     assert rec_skip.status == "PASS_NO_COVER"
     assert rec_skip.covers_hit == 0
     assert rec_skip.covers_total >= 2
+
+
+def test_view_dtype_contract_and_written_order_float32_consistency(tmp_path: Path) -> None:
+    """Enforce `{uint32, bool, float32, float64}` view contract, dense `float16` ingest, and written-order `float32`."""
+    # Dense float16 ingestion normalizes cleanly to uint32 across SSCMMatrix, Store.from_dense, and sscm.write
+    f16_arr = np.array([[0, 1, 2], [3, 0, 2048]], dtype=np.float16)
+    x_f16 = sscm.SSCMMatrix(f16_arr)
+    assert x_f16.dtype == np.dtype("uint32")
+    np.testing.assert_array_equal(x_f16.toarray(), f16_arr.astype(np.uint32), strict=True)
+    p_f16 = tmp_path / "dense_f16.sscm"
+    sscm.write(p_f16, f16_arr, streaming=True, validate=True)
+    np.testing.assert_array_equal(sscm.read(p_f16).toarray(), f16_arr.astype(np.uint32), strict=True)
+
+    # Unsupported view dtypes raise TypeError on both constructor and .astype(...)
+    for bad_dt in (np.int8, np.uint8, np.int16, np.uint16, np.int32, np.int64, np.uint64, np.float16):
+        with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
+            _ = sscm.SSCMMatrix(f16_arr, dtype=bad_dt)
+        with pytest.raises(TypeError, match="Unsupported SSCMMatrix view dtype"):
+            _ = x_f16.astype(bad_dt)
+
+    # Lazy casts from transformed/non-raw views back to uint32 raise ValueError
+    for non_raw in (x_f16.astype(bool), x_f16.astype(np.float32), x_f16.astype(np.float64), x_f16 * 0.5, x_f16 - 1.0):
+        with pytest.raises(ValueError, match="uint32"):
+            _ = non_raw.astype(np.uint32)
+
+    # Written-order float32 quantization above 2^24 stays consistent across toarray, tocsr, >, sum, mean, var, @, & GPU
+    raw_hi = np.array([[2**24], [2**24 + 1]], dtype=np.uint32)
+    for v_hi in (
+        sscm.SSCMMatrix(raw_hi, dtype=np.float32),
+        sscm.SSCMMatrix(raw_hi).astype(np.float32),
+    ):
+        exp32 = np.array([[2**24], [2**24]], dtype=np.float32)
+        np.testing.assert_array_equal(v_hi.toarray(), exp32, strict=True)
+        np.testing.assert_array_equal(v_hi.tocsr().toarray(), exp32, strict=True)
+        np.testing.assert_array_equal((v_hi > 2**24).toarray(), np.array([[False], [False]]), strict=True)
+        assert float(v_hi.sum()) == float(2 * (2**24))
+        assert float(v_hi.mean()) == float(2**24)
+        assert float(v_hi.var()) == 0.0
+        np.testing.assert_array_equal(v_hi @ np.ones((1, 1), dtype=np.float64), exp32.astype(np.float64))
+        for dev in ("emu", "emu64"):
+            dv = v_hi.to(dev)
+            np.testing.assert_array_equal(dv.backend.to_numpy(dv.toarray()), exp32, strict=True)
+            assert float(dv.backend.to_numpy(dv.var()).item()) == 0.0
+
+
+def test_checked_integer_sum_and_cancelling_offset_moments_cpu_and_gpu() -> None:
+    """Enforce signed/unsigned integer `.sum(dtype=...)` range checks and 106-bit `two_sum` cancelling-offset moments."""
+    # 1. Signed int64 sum boundary (32768 vs 32769 repeated max-uint32 rows) across CPU & GPU
+    row = np.full((1, 65536), 2**32 - 1, dtype=np.uint32)
+    x = sscm.SSCMMatrix(row, tile_height=1)
+    v = x[np.zeros(32769, dtype=np.int64), :]
+    expected = 32769 * 65536 * (2**32 - 1)
+    assert int(v.sum()) == expected
+    assert int(v[:-1].sum(dtype=np.int64)) == 32768 * 65536 * (2**32 - 1)
+    for target_v in (v, v.to("emu"), v.to("emu64")):
+        with pytest.raises(OverflowError):
+            _ = target_v.sum(dtype=np.int64)
+
+    # 2. Odd-width cancelling additive shift `(a + 10^9) - 1e9` across CPU, transpose, & GPU
+    a = np.zeros((2, 3), dtype=np.uint32)
+    a[1, 2] = 1
+    x_sh = sscm.SSCMMatrix(a + 10**9)
+    y_sh = x_sh - 1e9
+    np.testing.assert_array_equal(y_sh.toarray(), a)
+    for m_chk in (x_sh, y_sh, y_sh.T):
+        np.testing.assert_allclose(float(m_chk.var()), 5.0 / 36.0, rtol=1e-10, atol=0.0)
+    for dev in ("emu", "emu64"):
+        dy = y_sh.to(dev)
+        np.testing.assert_allclose(float(dy.backend.to_numpy(dy.var()).item()), 5.0 / 36.0, rtol=1e-10, atol=0.0)
+
+    # 3. Cancelling column scales `x * c - c` with `c = [[2^52, 2^52, 1.0]]` across sum, mean, var (CPU & GPU)
+    x_cs = sscm.SSCMMatrix(np.array([[1, 1, 1], [1, 1, 2]], dtype=np.uint32))
+    c_cs = np.array([[2.0**52, 2.0**52, 1.0]])
+    y_cs = x_cs * c_cs - c_cs
+    np.testing.assert_array_equal(y_cs.toarray(), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    np.testing.assert_allclose(float(y_cs.sum()), 1.0, rtol=1e-10, atol=0.0)
+    np.testing.assert_allclose(float(y_cs.mean()), 1.0 / 6.0, rtol=1e-10, atol=0.0)
+    np.testing.assert_allclose(float(y_cs.var()), 5.0 / 36.0, rtol=1e-10, atol=0.0)
+    np.testing.assert_allclose(y_cs.T.sum(axis=0), [0.0, 1.0], rtol=1e-10, atol=0.0)
+    for dev in ("emu", "emu64"):
+        d_cs = y_cs.to(dev)
+        np.testing.assert_allclose(float(d_cs.backend.to_numpy(d_cs.sum()).item()), 1.0, rtol=1e-10, atol=0.0)
+        np.testing.assert_allclose(float(d_cs.backend.to_numpy(d_cs.mean()).item()), 1.0 / 6.0, rtol=1e-10, atol=0.0)
+        np.testing.assert_allclose(float(d_cs.backend.to_numpy(d_cs.var()).item()), 5.0 / 36.0, rtol=1e-10, atol=0.0)
+
+
+def test_out_of_band_spmm_and_pow_domain_ulp_contract() -> None:
+    """Enforce out-of-band single-accumulator SpMM (no `count == 1` regrouping overflow) and `pow` domain ULP bounds."""
+    # 1. Out-of-band dense & sparse RHS SpMM across float64 & float32 (CPU & GPU)
+    x_raw = sscm.SSCMMatrix(np.array([[1, 2, 1]], dtype=np.uint32))
+    b64 = np.array([[1e308], [-9e307], [1e308]], dtype=np.float64)
+    exp64 = np.array([[2e307]], dtype=np.float64)
+    for lhs64 in (x_raw, x_raw.astype(np.float64), x_raw * np.array([[1e300]], dtype=np.float64)):
+        rhs64 = b64 if lhs64.is_raw else b64 * 1e-300
+        np.testing.assert_allclose(lhs64 @ rhs64, exp64, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(lhs64 @ sp.csr_matrix(rhs64), exp64, rtol=1e-12, atol=0.0)
+    for dev in ("emu", "emu64"):
+        d_raw = x_raw.to(dev)
+        got_gpu = d_raw.backend.to_numpy(d_raw @ d_raw.backend.asarray(b64))
+        np.testing.assert_allclose(got_gpu, exp64, rtol=1e-12, atol=0.0)
+
+    b32 = np.array([[2e38], [-1.5e38], [2e38]], dtype=np.float32)
+    exp32 = np.array([[1e38]], dtype=np.float32)
+    np.testing.assert_allclose(x_raw.astype(np.float32) @ b32, exp32, rtol=1e-6, atol=0.0)
+    np.testing.assert_allclose(x_raw.astype(np.float32) @ sp.csr_matrix(b32), exp32, rtol=1e-6, atol=0.0)
+
+    # 2. `pow_moderate` (`|p * log2(x)| <= 64`) vs `pow_full` (`|p * log2(x)| > 64`) 100-bit mpmath ULP verification
+    contract = json.loads((ROOT / "verify" / "numerical_contract.json").read_text(encoding="utf-8"))
+    mod_limit = float(contract["float64"]["pow_moderate"]["max_frac_ulp"])
+    mod_int_limit = int(contract["float64"]["pow_moderate"]["max_int_ulp"])
+    assert mod_limit <= 1.50 and mod_int_limit == 1
+    x_pow = sscm.SSCMMatrix(np.array([[1]], dtype=np.uint32)) * 44.707993146116443
+    got_pow = float((x_pow**8.0).toarray()[0, 0])
+    with mp.workdps(50):
+        exact = mp.mpf(x_pow.toarray()[0, 0]) ** 8
+        rn = float(exact)
+        ulp_rn = math.ulp(rn)
+        frac_ulp = float(abs(mp.mpf(got_pow) - exact) / mp.mpf(ulp_rn))
+    int_ulp = abs(
+        int.from_bytes(struct.pack("<d", got_pow), "little") - int.from_bytes(struct.pack("<d", rn), "little")
+    )
+    assert abs(8.0 * math.log2(44.707993146116443)) <= 64.0
+    assert frac_ulp <= mod_limit
+    assert int_ulp <= mod_int_limit
+
+

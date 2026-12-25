@@ -93,10 +93,22 @@ def _resolve_in_data(arr: np.ndarray) -> tuple[np.ndarray, int]:
     return arr, kind
 
 
+def _dense_for_scipy_csr(x: Any) -> tuple[np.ndarray, np.dtype]:
+    a = np.asarray(x)
+    if a.ndim != 2:
+        raise ValueError(f"SSCMMatrix requires a 2D matrix, got {a.ndim}D array with shape {a.shape}")
+    orig_dt = np.dtype(a.dtype)
+    _, _ = _resolve_in_data(a[:0, :0] if a.size else a)
+    if orig_dt == np.dtype("float16"):
+        return np.ascontiguousarray(a, dtype=np.float32), orig_dt
+    return a, orig_dt
+
+
 def _as_count_csr(x: Any) -> sp.csr_array | sp.csr_matrix:
     """Group entries by row without doing arithmetic in the input dtype."""
     if not sp.issparse(x):
-        return sp.csr_array(x)
+        a_sp, _ = _dense_for_scipy_csr(x)
+        return sp.csr_array(a_sp)
     if x.ndim != 2:
         raise ValueError(f"SSCMMatrix requires a 2D matrix, got {x.ndim}D sparse array")
     if x.format == "csr":
@@ -237,9 +249,15 @@ def encode_csr(
     dense_p: float | None = None,
     max_grid_cols: int | None = None,
     _origin: str = "from_csr",
+    _input_dtype_override: np.dtype | None = None,
 ) -> Store:
     """Encode a SciPy CSR count matrix (`csr_matrix` or `csr_array`) into an in-memory `Store`."""
     resolve_codec_preset(codec_preset)
+    in_dt = (
+        np.dtype(_input_dtype_override)
+        if _input_dtype_override is not None
+        else (np.dtype(csr.dtype) if sp.issparse(csr) else np.dtype(np.asarray(csr).dtype))
+    )
     csr = _as_count_csr(csr)
 
     N, G, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr)
@@ -387,7 +405,7 @@ def encode_csr(
     )
     aux = M.build_aux(lt, lay.src_of_stored, lay.stored_of_src, N, total_nnz, rlen, rnnz_st, rtot_st, cnnz_st, ro, prov_bytes)
     store = Store(framed_data, aux, verify_checksum=validate, validate=validate)
-    _log_count_inputs({csr.dtype})
+    _log_count_inputs({in_dt})
     return store
 
 
@@ -406,6 +424,7 @@ def encode_csr_chunks(
     dense_p: float | None = None,
     max_grid_cols: int | None = None,
     _origin: str = "from_csr_chunks",
+    _input_dtype_override: np.dtype | None = None,
 ) -> Store:
     """Encode a sequence, repeatable iterable or callable of row chunks in two passes."""
     if sp.issparse(chunks) or (isinstance(chunks, np.ndarray) and chunks.ndim <= 2):
@@ -440,6 +459,7 @@ def encode_csr_chunks(
                 dense_p=dense_p,
                 max_grid_cols=max_grid_cols,
                 _origin=_origin,
+                _input_dtype_override=_input_dtype_override,
             )
 
     get_iter: Callable[[], Iterable[Any]] = (
@@ -460,13 +480,18 @@ def encode_csr_chunks(
     it1 = iter(get_iter())
     idx_chunk = 0
     for c in it1:
+        raw_c_dt = (
+            np.dtype(_input_dtype_override)
+            if _input_dtype_override is not None
+            else (np.dtype(c.dtype) if sp.issparse(c) else np.dtype(np.asarray(c).dtype))
+        )
         csr_c = _as_count_csr(c)
         c = None
         if csr_c.ndim != 2:
             nd = csr_c.ndim
             csr_c = None
             raise ValueError(f"Chunk {idx_chunk} must be 2D, got {nd}D")
-        input_dtypes.add(csr_c.dtype)
+        input_dtypes.add(raw_c_dt)
         nr, gc, ip, ip_i64, idx, idx_i64, dat, dkind = _prep_csr_buffers(csr_c)
         csr_c = None
         if G_opt is None:
@@ -719,10 +744,7 @@ def encode_dense(
 ) -> Store:
     """Encode a 2D dense NumPy array into a `Store` using bounded 64-row-aligned CSR chunks."""
     resolve_codec_preset(codec_preset)
-    a = np.asarray(arr)
-    if a.ndim != 2:
-        raise ValueError(f"SSCMMatrix requires a 2D matrix, got {a.ndim}D array with shape {a.shape}")
-    _, _ = _resolve_in_data(a[:0, :0] if a.size else a)
+    a, orig_dt = _dense_for_scipy_csr(arr)
     N, G = int(a.shape[0]), int(a.shape[1])
     if N == 0 or G == 0 or row_order is not None or a.nbytes <= (32 << 20):
         return encode_csr(
@@ -735,6 +757,7 @@ def encode_dense(
             dense_p=dense_p,
             max_grid_cols=max_grid_cols,
             _origin="from_dense",
+            _input_dtype_override=orig_dt,
         )
 
     # Stream bounded row panels (aligned to 64 rows for any tile_height <= 64)
@@ -756,6 +779,7 @@ def encode_dense(
         dense_p=dense_p,
         max_grid_cols=max_grid_cols,
         _origin="from_dense",
+        _input_dtype_override=orig_dt,
     )
 
 

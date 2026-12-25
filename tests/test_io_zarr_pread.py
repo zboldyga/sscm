@@ -48,7 +48,7 @@ def test_zarr_single_chunk_under_32mib_and_multi_chunk_over_32mib(tmp_path: Path
 
     # 1. `< 32 MiB` store -> stored as 1 single contiguous chunk file on disk (no `/ 16` subdivision!)
     csr_small = _make_csr(101, (600, 400), density=0.12)
-    X_small = sscm.SSCMMatrix(csr_small, dtype=np.int32)
+    X_small = sscm.SSCMMatrix(csr_small)
     assert 0 < X_small.store.data_bytes < (32 << 20)
 
     z_small = tmp_path / "small.zarr"
@@ -171,7 +171,7 @@ def test_zarr_v2_and_v3_local_pread_and_chunk_key_encodings(tmp_path: Path, zarr
 
 def test_zarr_safety_fallbacks_missing_chunk_truncated_compressed_and_memory_store(tmp_path: Path) -> None:
     csr = _make_csr(404, (240, 120), density=0.15)
-    X = sscm.SSCMMatrix(csr, dtype=np.int32)
+    X = sscm.SSCMMatrix(csr)
 
     # 1. `zarr.storage.MemoryStore` fallback
     mem_store = zarr.storage.MemoryStore()
@@ -238,7 +238,7 @@ def test_zarr_svec_dictvec_and_large_selective_read_rows_roundtrip(tmp_path: Pat
     csr.sum_duplicates()
     csr.sort_indices()
 
-    X_raw = sscm.SSCMMatrix(csr, tile_height=tile_height, dtype=np.int32)
+    X_raw = sscm.SSCMMatrix(csr, tile_height=tile_height)
     palette = 1e4 / np.arange(1, 350, dtype=np.float64)
     u_draw = rng.random(N)
     sf_idx = np.where(

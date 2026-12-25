@@ -89,7 +89,7 @@ def _two_pass_csr(mat: sscm.SSCMMatrix) -> sp.csr_matrix:
     return sp.csr_matrix((data, indices, indptr.astype(np.int32)), shape=(R, C))
 
 
-@pytest.mark.parametrize("dtype", ["float32", "float64", "int32", "int64", "uint32", "uint64", "bool"])
+@pytest.mark.parametrize("dtype", ["float32", "float64", "uint32", "bool"])
 @pytest.mark.parametrize("tile_height", [1, 16, 64])
 def test_unified_csr_dtypes_and_tile_height(dtype: str, tile_height: int) -> None:
     csr_in = _make_random_counts(300, 420, density=0.11, seed=101)
@@ -131,7 +131,7 @@ def test_eval_modes_zero_ops_and_empty_cells(tile_height: int) -> None:
 
     rng = np.random.default_rng(404)
     row_order = rng.permutation(N)
-    raw = sscm.SSCMMatrix(csr_in, dtype=np.int32, tile_height=tile_height, row_order=row_order)
+    raw = sscm.SSCMMatrix(csr_in, tile_height=tile_height, row_order=row_order)
 
     row_tot = np.asarray(csr_in.sum(axis=1)).ravel().astype(np.float64)
     row_scale = np.where(row_tot > 0, 1e4 / np.maximum(row_tot, 1.0), 0.0)
@@ -254,7 +254,7 @@ def test_empty_slices_decode_limit_and_immutability_guards() -> None:
 def test_store_c_caches_mutation_safety_and_gc() -> None:
     rng = np.random.default_rng(707)
     csr_in = _make_random_counts(512, 800, density=0.06, seed=707)
-    raw = sscm.SSCMMatrix(csr_in, dtype=np.int32)
+    raw = sscm.SSCMMatrix(csr_in)
     row_scale = rng.uniform(0.5, 2.0, size=512)
     col_scale = rng.uniform(0.3, 1.8, size=800)
 

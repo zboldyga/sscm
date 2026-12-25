@@ -107,7 +107,7 @@ def test_packed64_csr_radix_passes_and_all_ones_dtypes(g_cols: int) -> None:
     csr = sp.csr_matrix((data, indices, indptr), shape=(n_rows, g_cols))
     X = sscm.SSCMMatrix(csr)
 
-    for dt in [np.float32, np.float64, np.int32, np.uint32, np.int64, np.uint64, np.bool_]:
+    for dt in [np.float32, np.float64, np.uint32, np.bool_]:
         got = X.astype(dt).tocsr()
         expected = csr.astype(dt)
         np.testing.assert_array_equal(got.indptr, expected.indptr)
@@ -203,7 +203,7 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
             g.attrs["encoding-type"] = "sscm_matrix"
             g.attrs["encoding-version"] = "1.0.0"
             g.attrs["shape"] = [N, G]
-            g.attrs["dtype"] = "int32"
+            g.attrs["dtype"] = "uint32"
             g.attrs["transposed"] = False
             g.create_dataset("data", data=np.frombuffer(st_ro.framed_data_view(), dtype=np.uint8))
             g.create_dataset("aux", data=np.frombuffer(st_ro.framed_aux_view(), dtype=np.uint8))
@@ -213,7 +213,7 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
         g.attrs["encoding-type"] = "sscm_matrix"
         g.attrs["encoding-version"] = "1.0.0"
         g.attrs["shape"] = [N, G]
-        g.attrs["dtype"] = "int32"
+        g.attrs["dtype"] = "uint32"
         g.attrs["transposed"] = False
         _io_mod._zarr_create_u8_1d(g, "data", st_ro.framed_data_view(), chunk_len=512)
         _io_mod._zarr_create_u8_1d(g, "aux", st_ro.framed_aux_view(), chunk_len=512)
@@ -233,7 +233,7 @@ def test_anndata_copy_shared_store_memoization_and_1x_disk(
     csr = sp.csr_matrix(
         np.where(rng.random((N, G)) < 0.20, rng.geometric(p=0.35, size=(N, G)).astype(np.int32), 0)
     )
-    X_raw = sscm.SSCMMatrix(csr, dtype=np.int32)
+    X_raw = sscm.SSCMMatrix(csr)
     sf = (1e4 / np.maximum(np.asarray(csr.sum(axis=1)).ravel(), 1.0))[:, None]
     X_norm = np.log1p(X_raw.astype(np.float32) * sf).astype(np.float32)
     assert X_norm.store is X_raw.store

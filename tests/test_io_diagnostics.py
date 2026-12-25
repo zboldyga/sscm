@@ -226,7 +226,7 @@ def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
     N, G = 3200, 96
     # Ultra-sparse count matrix (~2 nnz/row) mimicking unbinned spatial / CRISPR gRNA regimes
     csr = _make_csr(88 + tile_height, (N, G), density=0.022)
-    X_raw = sscm.SSCMMatrix(csr, tile_height=tile_height, dtype=np.int32)
+    X_raw = sscm.SSCMMatrix(csr, tile_height=tile_height)
 
     # Skewed discrete scale factors (so DAC2/DAC3 as well as CONST/FIXED are exercised!)
     palette = 1e4 / np.arange(1, u_card + 1, dtype=np.float64)

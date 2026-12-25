@@ -1301,10 +1301,23 @@ def _write_single_pipeline(grp: Any, pipe: TransformPipeline) -> None:
         _write_offset(off_grp, pipe.offset)
 
 
+def _parse_stored_view_dtype(raw_dt: Any) -> np.dtype:
+    try:
+        dt = np.dtype(str(raw_dt))
+        TransformPipeline(dtype=dt)
+        return dt
+    except (TypeError, ValueError) as exc:
+        raise CorruptFormatError(f"Unsupported or corrupt serialized SSCM view dtype {raw_dt!r}") from exc
+
+
+def _finalize_read_pipe(p: TransformPipeline, mv_st: int) -> TransformPipeline:
+    return p._materialize_quantization(max_value=mv_st) if p.dtype == np.dtype("bool") else p
+
+
 def _read_single_pipeline(
     grp: Any, *, row_sel: np.ndarray | slice | None = None, max_gap_bytes: int = 65536
 ) -> TransformPipeline:
-    dt = np.dtype(str(grp.attrs["dtype"]))
+    dt = _parse_stored_view_dtype(grp.attrs["dtype"])
     n_ops = int(grp.attrs.get("n_ops", 0))
     ops: list[NonzeroOp] = []
     if n_ops > 0:
@@ -1353,15 +1366,16 @@ def _deserialize_pipeline_group(
 ) -> tuple[tuple[TransformPipeline, ...], np.ndarray | None, tuple[np.ndarray, ...] | None]:
     """Deserialize single- or multi-formula HDF5/Zarr `pipeline` group with optional `(row_sel, c_norm)` slicing."""
     if p_grp is None:
-        p0 = TransformPipeline(dtype=dt)._materialize_quantization(max_value=mv_st)
+        p0 = _finalize_read_pipe(TransformPipeline(dtype=_parse_stored_view_dtype(dt)), mv_st)
         if c_norm is not None:
             p0 = p0.slice_pipeline(None, c_norm, trusted=True)
         return (p0,), None, None
 
     n_pipes = int(p_grp.attrs.get("n_pipes", 1))
     if n_pipes == 1:
-        p0 = _read_single_pipeline(p_grp, row_sel=row_sel, max_gap_bytes=max_gap_bytes)._materialize_quantization(
-            max_value=mv_st
+        p0 = _finalize_read_pipe(
+            _read_single_pipeline(p_grp, row_sel=row_sel, max_gap_bytes=max_gap_bytes),
+            mv_st,
         )
         if c_norm is not None:
             p0 = p0.slice_pipeline(None, c_norm, trusted=True)
@@ -1374,7 +1388,7 @@ def _deserialize_pipeline_group(
         f_rows_l: list[np.ndarray] = []
         for pid in range(n_pipes):
             sub_p = p_grp[f"pipe_{pid}"]
-            ps = _read_single_pipeline(sub_p, max_gap_bytes=max_gap_bytes)._materialize_quantization(max_value=mv_st)
+            ps = _finalize_read_pipe(_read_single_pipeline(sub_p, max_gap_bytes=max_gap_bytes), mv_st)
             if c_norm is not None:
                 ps = ps.slice_pipeline(None, c_norm, trusted=True)
             pipes_l.append(ps)
@@ -1392,9 +1406,12 @@ def _deserialize_pipeline_group(
 
     M_out = len(r_norm)
     if M_out == 0:
-        p_empty = _read_single_pipeline(
-            p_grp["pipe_0"], row_sel=np.zeros(0, dtype=np.int64), max_gap_bytes=max_gap_bytes
-        )._materialize_quantization(max_value=mv_st)
+        p_empty = _finalize_read_pipe(
+            _read_single_pipeline(
+                p_grp["pipe_0"], row_sel=np.zeros(0, dtype=np.int64), max_gap_bytes=max_gap_bytes
+            ),
+            mv_st,
+        )
         if c_norm is not None:
             p_empty = p_empty.slice_pipeline(None, c_norm, trusted=True)
         return (p_empty,), None, None
@@ -1411,9 +1428,12 @@ def _deserialize_pipeline_group(
 
     if len(active) == 1:
         pid0 = active[0]
-        ps0 = _read_single_pipeline(
-            p_grp[f"pipe_{pid0}"], row_sel=_map_local_rows(pid0, r_norm), max_gap_bytes=max_gap_bytes
-        )._materialize_quantization(max_value=mv_st)
+        ps0 = _finalize_read_pipe(
+            _read_single_pipeline(
+                p_grp[f"pipe_{pid0}"], row_sel=_map_local_rows(pid0, r_norm), max_gap_bytes=max_gap_bytes
+            ),
+            mv_st,
+        )
         if c_norm is not None:
             ps0 = ps0.slice_pipeline(None, c_norm, trusted=True)
         return (ps0,), None, None
@@ -1427,9 +1447,12 @@ def _deserialize_pipeline_group(
         o_p = np.ascontiguousarray(orig_pos[lo:hi], dtype=np.int64)
         o_p.setflags(write=False)
         new_por[o_p] = new_pid
-        ps_i = _read_single_pipeline(
-            p_grp[f"pipe_{old_pid}"], row_sel=_map_local_rows(old_pid, g_r), max_gap_bytes=max_gap_bytes
-        )._materialize_quantization(max_value=mv_st)
+        ps_i = _finalize_read_pipe(
+            _read_single_pipeline(
+                p_grp[f"pipe_{old_pid}"], row_sel=_map_local_rows(old_pid, g_r), max_gap_bytes=max_gap_bytes
+            ),
+            mv_st,
+        )
         if c_norm is not None:
             ps_i = ps_i.slice_pipeline(None, c_norm, trusted=True)
         new_pipes.append(ps_i)
@@ -1636,7 +1659,7 @@ def read_elem(
     )
 
     transposed = bool(grp.attrs.get("transposed", False))
-    dt = np.dtype(str(grp.attrs.get("dtype", "uint32")))
+    dt = _parse_stored_view_dtype(grp.attrs.get("dtype", "uint32"))
     p_grp = grp["pipeline"] if "pipeline" in grp else None
     return _matrix_from_pipeline_group(st, p_grp, dt=dt, transposed=transposed)
 
@@ -2250,7 +2273,7 @@ def read_rows(
             return list(raw_bufs)
         return [np.asarray(ds_data[slo:shi], dtype=np.uint8) for slo, shi in byte_spans]
 
-    dt = np.dtype(str(grp.attrs.get("dtype", "uint32")))
+    dt = _parse_stored_view_dtype(grp.attrs.get("dtype", "uint32"))
     return _read_rows_from_backend(
         rows,
         ck_aux=ck_aux,

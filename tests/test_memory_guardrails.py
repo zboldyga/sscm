@@ -112,7 +112,7 @@ def test_disk_equals_ram_zero_c_heap_inflation_across_geometries(tmp_path: Path)
     h5_p = tmp_path / "wide52k.h5ad"
     zarr_p = tmp_path / "wide52k.zarr"
     with h5py.File(h5_p, "w") as f:
-        write_elem(f, "X", sscm.SSCMMatrix(st_th16, dtype=np.int32))
+        write_elem(f, "X", sscm.SSCMMatrix(st_th16))
     with h5py.File(h5_p, "r") as f:
         disk_bytes_h5 = int(f["X"]["data"].nbytes + f["X"]["aux"].nbytes)
         st_h5 = read_elem(f["X"]).store
@@ -121,7 +121,7 @@ def test_disk_equals_ram_zero_c_heap_inflation_across_geometries(tmp_path: Path)
     assert mb_h5["total_bytes"] == disk_bytes_h5
 
     zg = zarr.open_group(str(zarr_p), mode="w")
-    write_elem(zg, "X", sscm.SSCMMatrix(st_th1, dtype=np.int32))
+    write_elem(zg, "X", sscm.SSCMMatrix(st_th1))
     st_z = read_elem(zarr.open_group(str(zarr_p), mode="r")["X"]).store
     mb_z = st_z.memory_breakdown()
     assert mb_z["c_heap_bytes"] == 0
