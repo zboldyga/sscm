@@ -875,11 +875,18 @@ def test_checked_integer_sum_and_cancelling_offset_moments_cpu_and_gpu() -> None
 def test_out_of_band_spmm_and_pow_domain_ulp_contract() -> None:
     """Enforce out-of-band single-accumulator SpMM (no `count == 1` regrouping overflow) and `pow` domain ULP bounds."""
     # 1. Out-of-band dense & sparse RHS SpMM across float64 & float32 (CPU & GPU)
+    # Note: 1e308 + 2 * (-8.5e307) + 1e308 = -7e307 + 1e308 = 3e307 sequentially, whereas regrouping ones
+    # first (1e308 + 1e308 = +inf) would spuriously overflow to +inf.
     x_raw = sscm.SSCMMatrix(np.array([[1, 2, 1]], dtype=np.uint32))
-    b64 = np.array([[1e308], [-9e307], [1e308]], dtype=np.float64)
-    exp64 = np.array([[2e307]], dtype=np.float64)
-    for lhs64 in (x_raw, x_raw.astype(np.float64), x_raw * np.array([[1e300]], dtype=np.float64)):
-        rhs64 = b64 if lhs64.is_raw else b64 * 1e-300
+    b64 = np.array([[1e308], [-8.5e307], [1e308]], dtype=np.float64)
+    b64_scaled = np.array([[1e8], [-8.5e7], [1e8]], dtype=np.float64)
+    exp64 = np.array([[3e307]], dtype=np.float64)
+    for lhs64, rhs64 in (
+        (x_raw, b64),
+        (x_raw.astype(np.float64), b64),
+        (x_raw * np.array([[1e300]], dtype=np.float64), b64_scaled),
+        (x_raw * np.array([1e300, 1e300, 1e300], dtype=np.float64), b64_scaled),
+    ):
         np.testing.assert_allclose(lhs64 @ rhs64, exp64, rtol=1e-12, atol=0.0)
         np.testing.assert_allclose(lhs64 @ sp.csr_matrix(rhs64), exp64, rtol=1e-12, atol=0.0)
     for dev in ("emu", "emu64"):
@@ -894,8 +901,8 @@ def test_out_of_band_spmm_and_pow_domain_ulp_contract() -> None:
 
     # 2. `pow_moderate` (`|p * log2(x)| <= 64`) vs `pow_full` (`|p * log2(x)| > 64`) 100-bit mpmath ULP verification
     contract = json.loads((ROOT / "verify" / "numerical_contract.json").read_text(encoding="utf-8"))
-    mod_limit = float(contract["float64"]["pow_moderate"]["max_frac_ulp"])
-    mod_int_limit = int(contract["float64"]["pow_moderate"]["max_int_ulp"])
+    mod_limit = float(contract["float64_elementary"]["pow_moderate"]["max_frac_ulp"])
+    mod_int_limit = int(contract["float64_elementary"]["pow_moderate"]["max_int_ulp"])
     assert mod_limit <= 1.50 and mod_int_limit == 1
     x_pow = sscm.SSCMMatrix(np.array([[1]], dtype=np.uint32)) * 44.707993146116443
     got_pow = float((x_pow**8.0).toarray()[0, 0])
