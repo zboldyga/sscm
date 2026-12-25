@@ -25,6 +25,8 @@
 #define TV_NOINLINE
 #endif
 
+#ifndef SSCM_TV_DECODE_PROD
+
 /* -------------------------------------------------------------------------
  * 1. port.h Bit-Manipulation Primitives (pdep64 & popcount64)
  * ------------------------------------------------------------------------- */
@@ -618,3 +620,190 @@ DEF_TV_VCHUNK_GT1_SMALL_K_LANE(4, 64, 3)
 DEF_TV_VCHUNK_GT1_SMALL_K_LANE(4, 64, 21)
 DEF_TV_VCHUNK_GT1_SMALL_K_LANE(4, 64, 38)
 DEF_TV_VCHUNK_GT1_SMALL_K_LANE(4, 64, 59)
+
+#else /* SSCM_TV_DECODE_PROD */
+
+/* -------------------------------------------------------------------------
+ * Production Bit-Plane Unpack & Overflow Scatter Suite (`decode_prod`)
+ * Compiled WITHOUT `-DSSCM_VERIFY_DIRECT_PLANES=1` on BOTH `src` and `tgt`
+ * across `avx2`, `avx512`, and `neon`, translation-validating unmodified
+ * production `sscm_planes_to_u32`, `sscm_vchunk_gt1_small_k`,
+ * `sscm_values_from_vh`, and `sscm_vchunk_gt1` (`ctz64` / `ctz32` tails
+ * vs 16-wide AVX-512 / AVX2 / ARM64 NEON SIMD bit-plane transpose).
+ * ------------------------------------------------------------------------- */
+
+#ifdef SSCM_VERIFY_DIRECT_PLANES
+#error "decode_prod must be compiled WITHOUT SSCM_VERIFY_DIRECT_PLANES"
+#endif
+
+#define TV_PROD_CASE1(ARR, ELEN, I)                                                        \
+    case (uint32_t)(I): return ((I) < (ELEN)) ? (ARR)[((I) < (ELEN)) ? (I) : 0] : 0u;
+#define TV_PROD_CASE4(ARR, ELEN, B)                                                        \
+    TV_PROD_CASE1(ARR, ELEN, (B) + 0) TV_PROD_CASE1(ARR, ELEN, (B) + 1)                    \
+    TV_PROD_CASE1(ARR, ELEN, (B) + 2) TV_PROD_CASE1(ARR, ELEN, (B) + 3)
+#define TV_PROD_CASE16(ARR, ELEN, B)                                                       \
+    TV_PROD_CASE4(ARR, ELEN, (B) + 0) TV_PROD_CASE4(ARR, ELEN, (B) + 4)                    \
+    TV_PROD_CASE4(ARR, ELEN, (B) + 8) TV_PROD_CASE4(ARR, ELEN, (B) + 12)
+#define TV_PROD_RETURN_U32_64(ARR, ELEN, LANE)                                             \
+    switch (LANE) {                                                                        \
+        TV_PROD_CASE16(ARR, ELEN, 0)                                                       \
+        TV_PROD_CASE16(ARR, ELEN, 16)                                                      \
+        TV_PROD_CASE16(ARR, ELEN, 32)                                                      \
+        TV_PROD_CASE16(ARR, ELEN, 48)                                                      \
+        default: return 0u;                                                                \
+    }
+
+#define DEF_TV_PROD_PLANES_TO_U32(KPLANES, ELEN)                                           \
+TV_NOINLINE uint32_t tv_prod_planes_to_u32_k##KPLANES##_e##ELEN(                           \
+    uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3, uint64_t r4,                       \
+    uint64_t E1,                                                                           \
+    uint64_t E2,                                                                           \
+    uint32_t base_init,                                                                    \
+    uint32_t lane                                                                          \
+) {                                                                                        \
+    if (lane >= (uint32_t)(ELEN)) return 0u;                                               \
+    const uint64_t emask = sscm_lowmask((unsigned)(ELEN));                                 \
+    const uint64_t Rm[5] = {                                                               \
+        r0 & emask, r1 & emask, r2 & emask, r3 & emask, r4 & emask                         \
+    };                                                                                     \
+    const uint64_t e1m = E1 & emask;                                                       \
+    const uint64_t e2m = E2 & e1m;                                                         \
+    uint32_t local_v[(ELEN)];                                                              \
+    sscm_planes_to_u32(Rm, (KPLANES), e1m, e2m, (unsigned)(ELEN), base_init, local_v);     \
+    TV_PROD_RETURN_U32_64(local_v, (ELEN), lane)                                           \
+}
+
+/* `< 16`-lane scalar `ctz64` fallback (AVX2/NEON) & 16-wide masked tail (AVX-512), including `r_or == 0` */
+DEF_TV_PROD_PLANES_TO_U32(0, 7)
+DEF_TV_PROD_PLANES_TO_U32(1, 7)
+
+/* `k == 0, e >= 16` (`AVX-512` 16-wide + 1-lane masked tail vs `AVX2`/`NEON`/`scalar` `ctz64`) */
+DEF_TV_PROD_PLANES_TO_U32(0, 17)
+
+/* Exact 16-wide SIMD bit-plane transpose (`h = 0..15`, zero-chunk fast store + nonzero SIMD unpack) */
+DEF_TV_PROD_PLANES_TO_U32(1, 16)
+
+/* 16-wide SIMD transpose (`h = 0..15`) + `< 16` production `ctz32` bit-scatter tail (`h = 16..e-1`) */
+DEF_TV_PROD_PLANES_TO_U32(1, 19)
+DEF_TV_PROD_PLANES_TO_U32(2, 19)
+DEF_TV_PROD_PLANES_TO_U32(5, 17)
+
+/* Multi-chunk 16-wide SIMD loop (`h = 0` and `h = 16`) + 1-lane production `ctz32` tail (`h = 32`) */
+DEF_TV_PROD_PLANES_TO_U32(2, 33)
+
+#define DEF_TV_PROD_VCHUNK_GT1_SMALL_K(KVAL, ELEN)                                         \
+TV_NOINLINE uint32_t tv_prod_vchunk_gt1_small_k##KVAL##_e##ELEN(                           \
+    uint64_t r0, uint64_t r1, uint64_t r2,                                                 \
+    uint64_t E1,                                                                           \
+    uint64_t E2,                                                                           \
+    uint32_t lane                                                                          \
+) {                                                                                        \
+    if (lane >= (uint32_t)(ELEN)) return 0u;                                               \
+    const uint64_t emask = sscm_lowmask((unsigned)(ELEN));                                 \
+    const uint64_t Rb[3] = {r0 & emask, r1 & emask, r2 & emask};                           \
+    const uint64_t e1m = E1 & emask;                                                       \
+    const uint64_t e2m = E2 & e1m;                                                         \
+    uint64_t gt1 = e1m;                                                                    \
+    for (int b = 0; b < (KVAL); b++) gt1 |= Rb[b];                                         \
+    if (!gt1 || !((gt1 >> lane) & 1ULL)) return 0u;                                        \
+    uint32_t local_vv[64];                                                                 \
+    sscm_vchunk_gt1_small_k(Rb, (KVAL), gt1, e1m, e2m, (unsigned)(ELEN), local_vv);        \
+    TV_PROD_RETURN_U32_64(local_vv, (ELEN), lane)                                          \
+}
+
+DEF_TV_PROD_VCHUNK_GT1_SMALL_K(0, 17)
+DEF_TV_PROD_VCHUNK_GT1_SMALL_K(2, 16)
+DEF_TV_PROD_VCHUNK_GT1_SMALL_K(3, 19)
+
+/* End-to-end production `sscm_values_from_vh` & `sscm_vchunk_gt1` (`k = 5 >= 5` calling production
+ * `sscm_planes_to_u32` + `ovf_mode == 1` production `ctz64` overflow scatter across `m = 17` entries). */
+TV_NOINLINE uint32_t tv_prod_values_from_vh_k5_ovf1(
+    uint64_t w0, uint64_t w1, uint64_t w2,
+    uint32_t lane
+) {
+    enum { M = 17 };
+    if (lane >= (uint32_t)M) return 0u;
+    uint8_t local_buf[24u + SSCM_PAD];
+    memset(local_buf, 0, sizeof(local_buf));
+    store_u64_le(local_buf + 0u,  w0);
+    store_u64_le(local_buf + 8u,  w1);
+    store_u64_le(local_buf + 16u, w2);
+
+    sscm_vh H;
+    memset(&H, 0, sizeof(H));
+    H.all_ones = 0u;
+    H.k = 5u;
+    H.np_u = 1u;
+    H.ovf_mode = 1u;
+    H.val_w = 6u;
+    H.n_ovf = 2u;
+    H.vmax_base = (uint32_t)(2u << 5);
+    H.rpos = 0u;
+    H.q1pos = 85u;     /* 5 * 17 */
+    H.pbase = 102u;    /* 85 + 17 */
+    H.ovf_vals = 119u; /* 102 + 17 (+ 2 * 6 = 131 bits <= 192 bits) */
+
+    uint32_t vals[M];
+    sscm_values_from_vh(local_buf, &H, (uint32_t)M, vals);
+    TV_PROD_RETURN_U32_64(vals, M, lane)
+}
+
+TV_NOINLINE uint64_t tv_prod_vchunk_gt1_k5_ovf1(
+    uint64_t w0, uint64_t w1, uint64_t w2,
+    uint32_t lane
+) {
+    enum { M = 17 };
+    if (lane >= (uint32_t)M) return 0ULL;
+    uint8_t local_buf[24u + SSCM_PAD];
+    memset(local_buf, 0, sizeof(local_buf));
+    store_u64_le(local_buf + 0u,  w0);
+    store_u64_le(local_buf + 8u,  w1);
+    store_u64_le(local_buf + 16u, w2);
+
+    sscm_vh H;
+    memset(&H, 0, sizeof(H));
+    H.all_ones = 0u;
+    H.k = 5u;
+    H.np_u = 1u;
+    H.ovf_mode = 1u;
+    H.val_w = 6u;
+    H.n_ovf = 2u;
+    H.vmax_base = (uint32_t)(2u << 5);
+    H.rpos = 0u;
+    H.q1pos = 85u;
+    H.pbase = 102u;
+    H.ovf_vals = 119u;
+
+    uint32_t rk = 0u, ov_cur = 0u, next_ov_idx = ~0u, next_ov_val = 0u;
+    uint32_t vv[64];
+    memset(vv, 0, sizeof(vv));
+    uint64_t gt1 = sscm_vchunk_gt1(
+        local_buf, &H, (uint32_t)M, 0u, (unsigned)M, &rk, &ov_cur, &next_ov_idx, &next_ov_val, vv
+    );
+    uint32_t elem = 0u;
+    if ((gt1 >> lane) & 1ULL) {
+        switch (lane) {
+            case 0u:  elem = vv[0];  break;
+            case 1u:  elem = vv[1];  break;
+            case 2u:  elem = vv[2];  break;
+            case 3u:  elem = vv[3];  break;
+            case 4u:  elem = vv[4];  break;
+            case 5u:  elem = vv[5];  break;
+            case 6u:  elem = vv[6];  break;
+            case 7u:  elem = vv[7];  break;
+            case 8u:  elem = vv[8];  break;
+            case 9u:  elem = vv[9];  break;
+            case 10u: elem = vv[10]; break;
+            case 11u: elem = vv[11]; break;
+            case 12u: elem = vv[12]; break;
+            case 13u: elem = vv[13]; break;
+            case 14u: elem = vv[14]; break;
+            case 15u: elem = vv[15]; break;
+            case 16u: elem = vv[16]; break;
+            default:  elem = 0u;     break;
+        }
+    }
+    return ((gt1 & 0x1FFFFULL) << 32) | (uint64_t)elem;
+}
+
+#endif /* SSCM_TV_DECODE_PROD */

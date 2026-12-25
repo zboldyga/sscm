@@ -76,16 +76,32 @@ template <class T> static inline T atomicAdd(T *p, T v) { T old = *p; *p = old +
 template <class T> static inline T atomicExch(T *p, T v) { T old = *p; *p = v; return old; }
 static inline int atomicMax(int *p, int v) { int old = *p; if (v > old) *p = v; return old; }
 
-/* Bind elementary math symbols used in kernels.cu to vmath_scalar_*_f64 via macros
- * (avoiding Clang builtin `pow` -> `@llvm.pow.f64` lowering) so gpu_eval_entry
- * has zero uninterpreted external libm or transcendental intrinsic calls in LLVM IR. */
+/* Math lowering & CUDA `libdevice` boundary verification for `src/sscm/cuda/kernels.cu`:
+ *   1. Unmodified native IEEE-754 operations (NOT stubbed): `sqrt`, `fabs`, `floor`, `ceil`,
+ *      `rint`, `trunc`, `fmod`, `isnan`, `isinf`, and `isfinite` in `kernels.cu` compile directly
+ *      to native LLVM IEEE-754 instructions/intrinsics (`@llvm.sqrt.f64`, `@llvm.fabs.f64`,
+ *      `@llvm.floor.f64`, `@llvm.ceil.f64`, `@llvm.rint.f64`, `@llvm.trunc.f64`, `frem double`,
+ *      `fcmp uno` / `@llvm.is.fpclass`) and are verified 0-ULP against CPU `val_eval.h`.
+ *   2. External CUDA/HIP `libdevice` transcendentals (`log1p`, `expm1`, `asinh`, `pow` at
+ *      `kernels.cu:519,526,532,535`): `kernels.cu` defines NO custom polynomials for these 4 calls
+ *      (delegating on hardware to `__nv_{log1p,expm1,asinh,pow}`, whose <= 1.5 ULP accuracy vs
+ *      CPU/MPFR is tested in `gpu_emu_vtbl.cpp` & `fuzz_roundtrip_and_isa.cpp`). Binding those 4
+ *      external `libdevice` symbols to `vmath_scalar_*_f64` eliminates opaque external `libm`
+ *      declarations (`run_alive2.py` Audit 2, avoiding `@llvm.pow.f64`) while proving 0-ULP
+ *      congruence of `kernels.cu`'s surrounding base-2/base-10 pre/post scaling, 64-entry `sh_lut`
+ *      hit/miss dispatch, `SSCMSV01` row-vector lookups, `r_post`/`c_post`, and `gpu_finish_vt`. */
 #define log1p vmath_scalar_log1p_f64
 #define expm1 vmath_scalar_expm1_f64
 #define asinh vmath_scalar_asinh_f64
 #define pow   vmath_scalar_pow_f64
+/* In single-lane sequential translation validation (`blockDim.x == 1`), warp-shared staging pointers
+ * (`volatile u32* sv` in `sscm_decode_subchunk`) have no concurrent writers; eliding `volatile`
+ * allows LLVM `sroa` to promote `sv[64]` and keeps IR free of `volatile` loads/stores unsupported by `llvm2alive`. */
+#define volatile
 
 #include "src/sscm/cuda/kernels.cu"
 
+#undef volatile
 #undef log1p
 #undef expm1
 #undef asinh
@@ -611,5 +627,374 @@ DEF_TV_GPU_EVAL_POW_EXP(ahalf, 0.5)
 DEF_TV_GPU_EVAL_POW_EXP(a2,    2.0)
 DEF_TV_GPU_EVAL_POW_EXP(a1p5,  1.5)
 DEF_TV_GPU_EVAL_POW_EXP(aneg1, -1.0)
+
+} /* extern "C" */
+
+/* 8. `gpu_op_rvec_at` & `gpu_rpost_at` with `SSCMSV01` compressed dictionary vectors (`kernels.cu:482-498`)
+ *    across both contiguous slice offsets (`row_off`, `row_idx == 0`) and indirect `row_idx` device pointers. */
+static inline double tv_gpu_eval_svec_helper(
+    bool use_indirect_idx,
+    bool test_rpost_svec,
+    double d0, double d1, double d2, double d3,
+    uint64_t l0_w0,
+    int64_t base_or_mapped_ro,
+    int64_t slot_idx,
+    uint32_t x
+) {
+    if (slot_idx < 0 || slot_idx >= 4 || base_or_mapped_ro < 0 || base_or_mapped_ro >= 60) {
+        return 0.0;
+    }
+    const uint64_t n_rows = 64ULL;
+    const uint32_t n_dict = 4u;
+    sscm_svec_layout lay;
+    if (sscm_svec_compute_layout(n_rows, n_dict, 1u, 2u, 0u, 0u, 0ULL, 0ULL, &lay) != SSCM_OK ||
+        lay.total_bytes > 128u) {
+        return 0.0;
+    }
+    uint8_t blob[128];
+    memset(blob, 0, sizeof(blob));
+    memcpy(blob, "SSCMSV01", 8u);
+    store_u64_le(blob + 8u, n_rows);
+    store_u32_le(blob + 16u, n_dict);
+    blob[20] = 1u;
+    blob[21] = 2u;
+    store_u64_le(blob + 40u, lay.l0_off);
+    store_u64_le(blob + 48u, lay.rk0_off);
+    store_u64_le(blob + 56u, lay.l1_off);
+    store_u64_le(blob + lay.l0_off, l0_w0);
+
+    sscm_svec sv;
+    if (sscm_svec_init(&sv, blob, (size_t)lay.total_bytes, 0) != SSCM_OK) {
+        return 0.0;
+    }
+
+    const double dict[4] = {d0, d1, d2, d3};
+    const int64_t row_idx_arr[4] = {
+        base_or_mapped_ro, base_or_mapped_ro + 1, base_or_mapped_ro + 2, base_or_mapped_ro + 3
+    };
+    const int64_t eff_ro = use_indirect_idx ? row_idx_arr[slot_idx] : (slot_idx + base_or_mapped_ro);
+
+#ifdef SSCM_TV_GPU_TGT
+    SSCMGpuPipe P;
+    memset(&P, 0, sizeof(P));
+    P.eval_mode = SSCM_EVAL_INLINE;
+    P.vt = SSCM_VT_F64;
+    if (!test_rpost_svec) {
+        P.nops = 1;
+        P.op_codes[0] = SSCM_OP_ROWMUL;
+        P.op_vecs[0] = reinterpret_cast<u64>(dict);
+        P.op_vec_kinds[0] = 1u;
+        P.op_vec_codes[0] = reinterpret_cast<u64>(blob);
+        if (use_indirect_idx) {
+            P.op_vec_row_idxs[0] = reinterpret_cast<u64>(row_idx_arr);
+        } else {
+            P.op_vec_row_offs[0] = (i64)base_or_mapped_ro;
+        }
+    } else {
+        P.nops = 0;
+        P.r_post = reinterpret_cast<u64>(dict);
+        P.r_post_kind = 1u;
+        P.r_post_codes = reinterpret_cast<u64>(blob);
+        if (use_indirect_idx) {
+            P.r_post_row_idx = reinterpret_cast<u64>(row_idx_arr);
+        } else {
+            P.r_post_row_off = (i64)base_or_mapped_ro;
+        }
+    }
+    return gpu_eval_entry(&P, nullptr, (i64)slot_idx, 0, 0, false, (u32)x);
+#else
+    int32_t op_code = SSCM_OP_ROWMUL;
+    double op_arg = 0.0, op_arg2 = 0.0;
+    const double *op_vecs_cpu[1] = {dict};
+    uint8_t op_kinds_cpu[1] = {SSCM_VEC_SVEC};
+    const void *op_codes_cpu[1] = {&sv};
+
+    sscm_view V;
+    memset(&V, 0, sizeof(V));
+    V.n_out_rows = 64;
+    V.n_out_cols = 1;
+    V.eval_mode = SSCM_EVAL_INLINE;
+    V.vt = SSCM_VT_F64;
+    if (!test_rpost_svec) {
+        V.nops = 1;
+        V.op_codes = &op_code;
+        V.op_args = &op_arg;
+        V.op_args2 = &op_arg2;
+        V.op_vecs = op_vecs_cpu;
+        V.op_vec_kinds = op_kinds_cpu;
+        V.op_vec_codes = op_codes_cpu;
+    } else {
+        V.nops = 0;
+        V.r_post = dict;
+        V.r_post_kind = SSCM_VEC_SVEC;
+        V.r_post_codes = &sv;
+    }
+    return sscm_eval_entry(&V, nullptr, eff_ro, 0, 0, x);
+#endif
+}
+
+static inline int cpu_tok_better_ref(float aval, int32_t acol, float bval, int32_t bcol, bool use_rank_top) {
+    if (!use_rank_top) return acol < bcol;
+    int na = isnan(aval), nb = isnan(bval);
+    if (na != nb) return nb;
+    if (aval > bval) return 1;
+    if (aval < bval) return 0;
+    return acol < bcol;
+}
+
+static inline uint32_t tv_f32_to_u32(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+extern "C" {
+
+TV_NOINLINE double tv_gpu_eval_svec_rowmul_off(
+    double d0, double d1, double d2, double d3, uint64_t l0_w0, int64_t row_off, int64_t slot_idx, uint32_t x
+) {
+    return tv_gpu_eval_svec_helper(false, false, d0, d1, d2, d3, l0_w0, row_off, slot_idx, x);
+}
+
+TV_NOINLINE double tv_gpu_eval_svec_rowmul_idx(
+    double d0, double d1, double d2, double d3, uint64_t l0_w0, int64_t base_ro, int64_t slot_idx, uint32_t x
+) {
+    return tv_gpu_eval_svec_helper(true, false, d0, d1, d2, d3, l0_w0, base_ro, slot_idx, x);
+}
+
+TV_NOINLINE double tv_gpu_eval_svec_rpost_idx(
+    double d0, double d1, double d2, double d3, uint64_t l0_w0, int64_t base_ro, int64_t slot_idx, uint32_t x
+) {
+    return tv_gpu_eval_svec_helper(true, true, d0, d1, d2, d3, l0_w0, base_ro, slot_idx, x);
+}
+
+/* 9. `sscm_row_bounds` (`kernels.cu:586-620`): OOB row rejection, `stored_of_row` mapping & corrupt check,
+ *    2048-row `SSCM_GPU_RG` boundary crossing (`st_row = 2047 -> st_row + 1 = 2048`), direct `u64` offsets
+ *    (`rg_base == nullptr`), and `b1 < b0 || b1 > nwords * 8` corrupt payload bounds detection. */
+TV_NOINLINE uint64_t tv_gpu_row_bounds_rg_compact(
+    int32_t row,
+    int32_t st_map0,
+    int32_t st_map1,
+    uint64_t rg0,
+    uint64_t rg1,
+    uint32_t rel0,
+    uint32_t rel1,
+    uint64_t nwords
+) {
+    if (rg0 > (1ULL << 48) || rg1 > (1ULL << 48) || nwords > (1ULL << 45)) return 0ULL;
+    const i32 stored_map[2] = {(i32)st_map0, (i32)st_map1};
+    /* Allow `st_row` in `{0, 1}` (within group 0) or invalid `< 0` / `>= 2` to test corrupt rejection,
+     * while testing cross-group `(st_row >> 11)` via `n_store_rows = 2049` when `st_map == 2047`! */
+    u64 rg_base[2] = {(u64)rg0, (u64)rg1};
+    u32 rel[3] = {(u32)rel0, (u32)rel1, 0u};
+    i32 err = 0;
+    u64 b0 = 0ull, b1 = 0ull;
+#ifdef SSCM_TV_GPU_TGT
+    bool ok = sscm_row_bounds(rg_base, rel, stored_map, 2, (i32)row, (u64)nwords, b0, b1, &err);
+#else
+    bool ok = true;
+    if (row < 0 || row >= 2) {
+        err = SSCM_GPU_ERR_ROW_OOB;
+        ok = false;
+    } else {
+        int32_t st = stored_map[row];
+        if (st < 0 || st >= 2) {
+            err = SSCM_GPU_ERR_CORRUPT;
+            ok = false;
+        } else {
+            uint64_t cb0 = rg0 + (uint64_t)rel[st];
+            uint64_t cb1 = rg0 + (uint64_t)rel[st + 1];
+            if (cb1 < cb0 || cb1 > nwords * 8ULL) {
+                err = SSCM_GPU_ERR_CORRUPT;
+                ok = false;
+            } else {
+                b0 = (u64)cb0;
+                b1 = (u64)cb1;
+            }
+        }
+    }
+#endif
+    return ((uint64_t)(ok ? 1u : 0u) << 62) | ((uint64_t)(uint32_t)err << 58) |
+           (((uint64_t)b0 & 0x1FFFFFFFULL) << 29) | ((uint64_t)b1 & 0x1FFFFFFFULL);
+}
+
+TV_NOINLINE uint64_t tv_gpu_row_bounds_direct_u64(
+    int32_t row,
+    uint64_t rbo0,
+    uint64_t rbo1,
+    uint64_t rbo2,
+    uint64_t nwords
+) {
+    if (nwords > (1ULL << 50)) return 0ULL;
+    const u64 rbo[3] = {(u64)rbo0, (u64)rbo1, (u64)rbo2};
+    i32 err = 0;
+    u64 b0 = 0ull, b1 = 0ull;
+#ifdef SSCM_TV_GPU_TGT
+    bool ok = sscm_row_bounds(nullptr, rbo, nullptr, 2, (i32)row, (u64)nwords, b0, b1, &err);
+#else
+    bool ok = true;
+    if (row < 0 || row >= 2) {
+        err = SSCM_GPU_ERR_ROW_OOB;
+        ok = false;
+    } else {
+        uint64_t cb0 = (uint64_t)rbo[row];
+        uint64_t cb1 = (uint64_t)rbo[row + 1];
+        if (cb1 < cb0 || cb1 > nwords * 8ULL) {
+            err = SSCM_GPU_ERR_CORRUPT;
+            ok = false;
+        } else {
+            b0 = (u64)cb0;
+            b1 = (u64)cb1;
+        }
+    }
+#endif
+    return ((uint64_t)(ok ? 1u : 0u) << 62) | ((uint64_t)(uint32_t)err << 58) |
+           (((uint64_t)(b0 ^ (b0 >> 29)) & 0x1FFFFFFFULL) << 29) |
+           ((uint64_t)(b1 ^ (b1 >> 29)) & 0x1FFFFFFFULL);
+}
+
+/* 10. `gpu_tok_precedes` & `gpu_oddeven_sort_pairs` (`kernels.cu:1580-1635`) vs CPU token ordering
+ *     across all IEEE-754 binary32 values (including `NaN`, `-0.0` vs `+0.0` tie-breaks, and `+-Inf`). */
+TV_NOINLINE int tv_gpu_tok_precedes_rank_top(float aval, int32_t acol, float bval, int32_t bcol) {
+#ifdef SSCM_TV_GPU_TGT
+    return gpu_tok_precedes(aval, (i32)acol, bval, (i32)bcol, true) ? 1 : 0;
+#else
+    return cpu_tok_better_ref(aval, acol, bval, bcol, true);
+#endif
+}
+
+TV_NOINLINE int tv_gpu_tok_precedes_col_ord(float aval, int32_t acol, float bval, int32_t bcol) {
+#ifdef SSCM_TV_GPU_TGT
+    return gpu_tok_precedes(aval, (i32)acol, bval, (i32)bcol, false) ? 1 : 0;
+#else
+    return cpu_tok_better_ref(aval, acol, bval, bcol, false);
+#endif
+}
+
+static inline uint64_t tv_gpu_oddeven_sort4_helper(
+    int32_t c0, int32_t c1, int32_t c2, int32_t c3,
+    float v0, float v1, float v2, float v3,
+    bool use_rank_top,
+    uint32_t lane
+) {
+    if (lane >= 4u) return 0ULL;
+    /* Sparse CSR row column IDs are distinct (`c_i != c_j` for `i != j`), making `gpu_tok_precedes`
+     * a strict total order even when two float values are equal (e.g. `-0.0f` and `+0.0f`) or both `NaN`! */
+    if (c0 == c1 || c0 == c2 || c0 == c3 || c1 == c2 || c1 == c3 || c2 == c3) {
+        return 0ULL;
+    }
+    i32 cols[4] = {(i32)c0, (i32)c1, (i32)c2, (i32)c3};
+    float vals[4] = {v0, v1, v2, v3};
+#ifdef SSCM_TV_GPU_TGT
+    gpu_oddeven_sort_pairs(cols, vals, 4u, use_rank_top, 0u, 1u);
+#else
+    for (int i = 1; i < 4; i++) {
+        i32 tc = cols[i];
+        float tv = vals[i];
+        int j = i;
+        while (j > 0 && cpu_tok_better_ref(tv, (int32_t)tc, vals[j - 1], (int32_t)cols[j - 1], use_rank_top)) {
+            cols[j] = cols[j - 1];
+            vals[j] = vals[j - 1];
+            j--;
+        }
+        cols[j] = tc;
+        vals[j] = tv;
+    }
+#endif
+    int32_t oc = 0;
+    float ov = 0.0f;
+    switch (lane) {
+        case 0u: oc = (int32_t)cols[0]; ov = vals[0]; break;
+        case 1u: oc = (int32_t)cols[1]; ov = vals[1]; break;
+        case 2u: oc = (int32_t)cols[2]; ov = vals[2]; break;
+        default: oc = (int32_t)cols[3]; ov = vals[3]; break;
+    }
+    return ((uint64_t)(uint32_t)oc << 32) | (uint64_t)tv_f32_to_u32(ov);
+}
+
+TV_NOINLINE uint64_t tv_gpu_oddeven_sort4_rank_top(
+    int32_t c0, int32_t c1, int32_t c2, int32_t c3,
+    float v0, float v1, float v2, float v3,
+    uint32_t lane
+) {
+    return tv_gpu_oddeven_sort4_helper(c0, c1, c2, c3, v0, v1, v2, v3, true, lane);
+}
+
+TV_NOINLINE uint64_t tv_gpu_oddeven_sort4_col_ord(
+    int32_t c0, int32_t c1, int32_t c2, int32_t c3,
+    float v0, float v1, float v2, float v3,
+    uint32_t lane
+) {
+    return tv_gpu_oddeven_sort4_helper(c0, c1, c2, c3, v0, v1, v2, v3, false, lane);
+}
+
+/* 11. Single-lane (`lane = 0`) `sscm_decode_subchunk` (`kernels.cu:816-1075`) vs CPU `decode.h`
+ *     across `Absent-SEF-64` binary search (`dtag == 2`), `Present-SEF-64` (`dtag == 1`, `max_hq == 0`),
+ *     and multimodal value block (`k = 1`, `np_u in {1, 2}`, `ovf_mode == 1` checkpointed overflow). */
+TV_NOINLINE uint64_t tv_gpu_decode_subchunk_absef_bsearch(uint32_t a0, uint32_t a1, uint32_t a2) {
+    /* U = 8, m = 5 => z = 3 absent IDs (0 <= a0 < a1 < a2 < 8).
+     * For z = 3, U = 8: Z_a = m = 5, sef_l(3, 8) = 1, max_hq_a = 2, hlen_a = 5.
+     * Pack SEF-64(abs_ids, z=3, U=8) followed by `vhdr = 1` (`all_ones = 1`). */
+    if (!(a0 < a1 && a1 < a2 && a2 < 8u)) return 0ULL;
+    const uint32_t y0 = a0, y1 = a1 - 1u, y2 = a2 - 2u;
+    const uint64_t lo_bits = (uint64_t)(y0 & 1u) | ((uint64_t)(y1 & 1u) << 1) | ((uint64_t)(y2 & 1u) << 2);
+    const uint64_t hi_bits = (1ULL << (y0 >> 1)) | (1ULL << ((y1 >> 1) + 1u)) | (1ULL << ((y2 >> 1) + 2u));
+    /* `ef_pos = 0`, `lo` = 3 bits (0..2), `hi` = 5 bits (3..7), `vpos = 8` (`vhdr = 1` at bit 8) */
+    const u64 w0 = (u64)(lo_bits | (hi_bits << 3) | (1ULL << 8));
+    u64 W[2] = {w0, 0ull};
+#ifdef SSCM_TV_GPU_TGT
+    u32 sv[64] = {0};
+    i32 err = 0;
+    u32 id0 = 0u, id1 = 0u, v0 = 0u, v1 = 0u, e_out = 0u;
+    sscm_decode_subchunk(W, 2ULL, 0ULL, 8u, 5u, 2u, 0u, 0, sv, &err, id0, id1, v0, v1, e_out);
+    return ((uint64_t)e_out << 48) | ((uint64_t)v0 << 32) | (uint64_t)id0;
+#else
+    uint32_t abs_dec[3] = {0};
+    uint8_t cor = 0u;
+    sscm_sef64_decode(reinterpret_cast<const uint8_t *>(W), 0u, 128u, 3u, 8u, abs_dec, &cor);
+    uint32_t first_present = 0u;
+    for (uint32_t j = 0u; j < 3u; j++) {
+        if (abs_dec[j] == first_present) first_present++;
+    }
+    sscm_vh H;
+    sscm_vhdr(reinterpret_cast<const uint8_t *>(W), 8u, 128u, 5u, &H);
+    uint32_t val0 = sscm_value_at_vh(reinterpret_cast<const uint8_t *>(W), &H, 5u, 0u);
+    return (5ULL << 48) | ((uint64_t)val0 << 32) | (uint64_t)first_present;
+#endif
+}
+
+TV_NOINLINE uint64_t tv_gpu_decode_subchunk_ovf_mode1(uint64_t payload_bits) {
+    /* dtag == 2, U = 4, m = 4 (z = 0 => vpos = 0, id0 = 0).
+     * Value header: all_ones=0 (bit0=0), k_hdr=1 (bits1..3=1), np_u=1 (bits4..5=1), has_ovf=1 (bit6=1) => vhdr = 0x52.
+     * Followed by k*m = 4 rem bits, m = 4 q1 bits, ovf_mode = 1 (1 bit), n_ovf_m1 in 0..3 (idx_w=2 bits),
+     * vw_code = 6 (5 bits), M_ov (4 bits), and up to 4 * 6 = 24 ovf_vals bits (total 51 bits <= 64). */
+    const uint32_t rem4 = (uint32_t)(payload_bits & 0xFULL);
+    const uint32_t q1_4 = (uint32_t)((payload_bits >> 4) & 0xFULL);
+    const uint32_t mov4 = (uint32_t)((payload_bits >> 8) & 0xFULL);
+    if (mov4 == 0u) return 0ULL;
+    const uint32_t n_ovf = (uint32_t)popcount32(mov4); /* 1..4 => n_ovf - 1 fits in idx_w = 2 bits */
+    const uint64_t ov_vals24 = (payload_bits >> 12) & 0xFFFFFFULL;
+    const uint64_t vhdr7 = 0x52ULL;
+    const uint64_t ov_hdr8 = 1ULL | ((uint64_t)(n_ovf - 1u) << 1) | (6ULL << 3);
+    const uint64_t stream = vhdr7 |
+                            ((uint64_t)rem4 << 7) |
+                            ((uint64_t)q1_4 << 11) |
+                            (ov_hdr8 << 15) |
+                            ((uint64_t)mov4 << 23) |
+                            (ov_vals24 << 27);
+    u64 W[2] = {(u64)stream, 0ull};
+#ifdef SSCM_TV_GPU_TGT
+    u32 sv[64] = {0};
+    i32 err = 0;
+    u32 id0 = 0u, id1 = 0u, v0 = 0u, v1 = 0u, e_out = 0u;
+    sscm_decode_subchunk(W, 2ULL, 0ULL, 4u, 4u, 2u, 0u, 0, sv, &err, id0, id1, v0, v1, e_out);
+    return ((uint64_t)e_out << 48) | ((uint64_t)id0 << 32) | (uint64_t)v0;
+#else
+    sscm_vh H;
+    sscm_vhdr(reinterpret_cast<const uint8_t *>(W), 0u, 128u, 4u, &H);
+    uint32_t val0 = sscm_value_at_vh(reinterpret_cast<const uint8_t *>(W), &H, 4u, 0u);
+    return (4ULL << 48) | (0ULL << 32) | (uint64_t)val0;
+#endif
+}
 
 } /* extern "C" */

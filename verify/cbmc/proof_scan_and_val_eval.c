@@ -360,17 +360,401 @@ void harness_scan_csr_rollback(void) {
 #endif
 }
 
-static double ref_point_eval_f64(const sscm_view *V, int64_t ro, int32_t co, int32_t sid, uint32_t x) {
+/* Independent standalone op-by-op Layer-1 reference interpreter: evaluates the raw caller pipeline
+ * specification `(nops, op_codes, op_args, op_args2, op_vecs, r_post, c_post, vt)` directly without
+ * touching `sscm_view` (`sscm_init_view_eval`), `sscm_eval_core_only`, `sscm_int_cast_f64`, or `sscm_finish_vt`. */
+static uint64_t standalone_ref_f64_mod_u64(double v) {
+    uint64_t bits = cbmc_f64_bits(v);
+    unsigned bexp = (unsigned)((bits >> 52) & 0x7FFULL);
+    if (bexp < 1023u || bexp == 2047u) return 0ULL;
+    unsigned e = bexp - 1023u;
+    if (e >= 116u) return 0ULL;
+    uint64_t sig = (1ULL << 52) | (bits & 0x000FFFFFFFFFFFFFULL);
+    uint64_t mag = (e <= 52u) ? (sig >> (52u - e)) : (sig << (e - 52u));
+    return (bits >> 63) ? (0ULL - mag) : mag;
+}
+
+static double standalone_ref_int_cast_f64(double v, int mode, int keep_tc64) {
+    if (mode == 9) return (double)(float)v;
+    uint64_t u = standalone_ref_f64_mod_u64(v);
+    switch (mode) {
+    case 1: return (double)(int8_t)(uint8_t)u;
+    case 2: return (double)(uint8_t)u;
+    case 3: return (double)(int16_t)(uint16_t)u;
+    case 4: return (double)(uint16_t)u;
+    case 5: return (double)(int32_t)(uint32_t)u;
+    case 6: return (double)(uint32_t)u;
+    case 7: return (double)(int64_t)u;
+    default:
+        return (keep_tc64 && u >= 9223372036854775808ULL) ? (double)(int64_t)u : (double)u;
+    }
+}
+
+static double standalone_ref_apply_op(
+    int32_t code,
+    double a,
+    double a2,
+    const double *vec,
+    int is_last_op,
+    int has_dup_cols,
+    int use_rpost,
+    int use_cpost,
+    uint8_t vt,
+    int64_t ro,
+    int32_t co,
+    int32_t sid,
+    double v
+) {
+    switch (code) {
+    case SSCM_OP_ROWMUL:
+        return v * vec[ro];
+    case SSCM_OP_COLMUL:
+        return v * (has_dup_cols ? vec[co] : vec[sid]);
+    case SSCM_OP_MUL:
+        return v * a;
+    case SSCM_OP_LOG1P: {
+        double y = vmath_scalar_log1p_f64(v);
+        if (a == 2.0) y *= 1.442695040888963407359924681001892137;
+        else if (a == 10.0) y *= 0.434294481903251827651128918916605082;
+        return y;
+    }
+    case SSCM_OP_EXPM1: {
+        double x_in = v;
+        if (a == 2.0) x_in *= 0.693147180559945309417232121458176568;
+        else if (a == 10.0) x_in *= 2.302585092994045684017991454684364208;
+        return vmath_scalar_expm1_f64(x_in);
+    }
+    case SSCM_OP_SQRT:
+        return sqrt(v);
+    case SSCM_OP_ASINH:
+        return vmath_scalar_asinh_f64(v);
+    case SSCM_OP_POW:
+        return vmath_scalar_pow_f64(v, a);
+    case SSCM_OP_CLIP: {
+        double y = (v < a) ? a : v;
+        return (y > a2) ? a2 : y;
+    }
+    case SSCM_OP_GT: {
+        double thr = (vec != NULL) ? vec[ro] : a;
+        return (v > thr) ? 1.0 : 0.0;
+    }
+    case SSCM_OP_ABS:
+        return fabs(v);
+    case SSCM_OP_SIGN:
+        return (v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : 0.0);
+    case SSCM_OP_FLOOR:
+        return floor(v);
+    case SSCM_OP_CEIL:
+        return ceil(v);
+    case SSCM_OP_RINT:
+        return rint(v);
+    case SSCM_OP_TRUNC:
+        return trunc(v);
+    case SSCM_OP_BOOL:
+        return (v != 0.0) ? 1.0 : 0.0;
+    case SSCM_OP_INT_CAST: {
+        int tc64 = (is_last_op && !use_rpost && !use_cpost && vt == SSCM_VT_INT);
+        return standalone_ref_int_cast_f64(v, (int)a, tc64);
+    }
+    default:
+        return v;
+    }
+}
+
+static double standalone_ref_raw_eval_f64(
+    int32_t nops,
+    const int32_t *op_codes,
+    const double *op_args,
+    const double *op_args2,
+    const double *const *op_vecs,
+    int has_dup_cols,
+    int use_rpost,
+    const double *r_post_arr,
+    int use_cpost,
+    const double *c_post_arr,
+    uint8_t vt,
+    int64_t ro,
+    int32_t co,
+    int32_t sid,
+    uint32_t x
+) {
+    double v = (double)x;
+    if (nops > 0) {
+        v = standalone_ref_apply_op(
+            op_codes[0], op_args[0], op_args2[0], op_vecs[0], (nops == 1),
+            has_dup_cols, use_rpost, use_cpost, vt, ro, co, sid, v
+        );
+    }
+    if (nops > 1) {
+        v = standalone_ref_apply_op(
+            op_codes[1], op_args[1], op_args2[1], op_vecs[1], (nops == 2),
+            has_dup_cols, use_rpost, use_cpost, vt, ro, co, sid, v
+        );
+    }
+    if (nops > 2) {
+        v = standalone_ref_apply_op(
+            op_codes[2], op_args[2], op_args2[2], op_vecs[2], (nops == 3),
+            has_dup_cols, use_rpost, use_cpost, vt, ro, co, sid, v
+        );
+    }
+    if (use_rpost) {
+        v *= r_post_arr[ro];
+    }
+    if (use_cpost) {
+        v *= has_dup_cols ? c_post_arr[co] : c_post_arr[sid];
+    }
+    if (vt == SSCM_VT_F32) v = (double)(float)v;
+    else if (vt == SSCM_VT_BOOL) v = (v != 0.0) ? 1.0 : 0.0;
+    else if (vt == SSCM_VT_INT) v = trunc(v);
+    return (v == 0.0) ? 0.0 : v;
+}
+
+static double orig_ref_point_eval_f64(const sscm_view *V, int64_t ro, int32_t co, int32_t sid, uint32_t x) {
     double v = sscm_eval_core_only(V, ro, co, sid, x);
     if (V->r_post) v *= sscm_rpost_at(V, ro);
     if (V->c_post) v *= V->has_dup_cols ? V->c_post[co] : V->c_post_st[sid];
     return sscm_finish_vt(V, v);
 }
 
+static void check_val_eval_4tier_cfg(
+    unsigned e,
+    const uint32_t ids[3],
+    const int32_t sids[3],
+    const uint8_t lrs[3],
+    const uint32_t vals[3],
+    uint64_t hi_mask,
+    const double r_post_arr[2],
+    const double c_post_arr[6],
+    uint8_t vt,
+    int use_rpost,
+    int use_cpost,
+    unsigned tier_sel,
+    int32_t nops,
+    const int32_t op_codes[3],
+    const double op_args[3],
+    const double op_args2[3],
+    const double *const op_vecs[3],
+    uint8_t *out_eval_mode,
+    uint8_t *out_is_scale_log1p,
+    int *hit_zero_canon_rneg
+) {
+    (void)hi_mask;
+    sscm_view V = {0};
+    V.n_out_rows = 2;
+    V.n_out_cols = 6;
+    V.is_full_rows = 1u;
+    V.is_full_cols = 1u;
+    V.is_monotone_cols = 1u;
+    V.vt = vt;
+    V.nops = nops;
+    V.op_codes = (nops > 0) ? op_codes : NULL;
+    V.op_args = (nops > 0) ? op_args : NULL;
+    V.op_args2 = (nops > 0) ? op_args2 : NULL;
+    V.op_vecs = (nops > 0) ? op_vecs : NULL;
+    V.r_post = use_rpost ? r_post_arr : NULL;
+    V.c_post = use_cpost ? c_post_arr : NULL;
+    V.c_post_st = use_cpost ? c_post_arr : NULL;
+    sscm_init_view_eval(&V);
+
+    if (tier_sel == 0u) SSCM_ASSERT(V.eval_mode == SSCM_EVAL_RAW, "RAW tier");
+    else if (tier_sel <= 2u) SSCM_ASSERT(V.eval_mode == SSCM_EVAL_LUT, "LUT tier");
+    else SSCM_ASSERT(V.eval_mode == SSCM_EVAL_INLINE, "INLINE tier");
+    if (tier_sel == 1u) SSCM_ASSERT(V.is_scale_log1p == 1u, "is_scale_log1p detected");
+
+    sscm_row_lut lut = {0};
+    if (V.eval_mode == SSCM_EVAL_LUT) {
+#if defined(SSCM_VAL_EVAL_DIRECT_VEC) && defined(SSCM_VAL_EVAL_DCALL) && (SSCM_VAL_EVAL_DCALL == 2 || SSCM_VAL_EVAL_DCALL == 3)
+        sscm_lut_setup_params(&lut, &V, 0);
+#elif defined(SSCM_VAL_EVAL_DIRECT_VEC) && defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 4
+        (void)lut;
+#else
+        sscm_lut_init(&lut, &V, 0);
+#endif
+    }
+
+    double out_seg[6] = {0.0}, out_sids[6] = {0.0}, out_tr_inl[6] = {0.0}, out_warm[6] = {0.0};
+    float out_seg_f32[6] = {0.0f};
+    int zero_canon_hit = 0;
+
+    /* Cross-check `sscm_eval_core_only` (`orig_ref_point_eval_f64`) against standalone op-by-op spec! */
+#define STANDALONE_REF_EVAL(RO, CO, SID, X) \
+    standalone_ref_raw_eval_f64(            \
+        nops, op_codes, op_args, op_args2, op_vecs, 0, \
+        use_rpost, r_post_arr, use_cpost, c_post_arr, vt, (RO), (CO), (SID), (X))
+
+    cbmc_assert_f64_0ulp_poszero(
+        orig_ref_point_eval_f64(&V, 0, 0, 0, vals[0]),
+        STANDALONE_REF_EVAL(0, 0, 0, vals[0]),
+        "sscm_eval_core_only + sscm_finish_vt == standalone op-by-op spec"
+    );
+
+#ifdef SSCM_VAL_EVAL_DIRECT_VEC
+    /* Compositional Opcode Equivalence Theorem (`PART=2, 3, 4` across all 16 opcodes):
+     * Directly proves `sscm_lut_init` (`w1` at `x=1`), `sscm_lut_compute_miss`, `sscm_eval_lut_vec_u32_f64`,
+     * `sscm_eval_lut_vec_u32_f32`, and `sscm_eval_tile_inline_chunk_f64` are 0-ULP bit-identical (+0.0-canonicalized)
+     * to `STANDALONE_REF_EVAL` without redundant 14-fold `ctz64` bitmask-array duplication (covered in `PART=6`). */
+    {
+#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 1
+        double w1_fin = lut.w1;
+        if (use_cpost) {
+            double p = w1_fin * c_post_arr[0];
+            w1_fin = sscm_finish_vt(&V, p);
+        }
+        cbmc_assert_f64_0ulp_poszero(w1_fin, STANDALONE_REF_EVAL(0, 0, 0, 1u), "lut_init w1 0-ULP");
+        for (unsigned j = 0u; j < e; j++) {
+            double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+            double v_miss = sscm_lut_compute_miss(&lut, &V, vals[j]);
+            if (use_cpost) {
+                double p = v_miss * c_post_arr[j];
+                v_miss = sscm_finish_vt(&V, p);
+            }
+            cbmc_assert_f64_0ulp_poszero(v_miss, ref, "lut_compute_miss 0-ULP & +0.0 canonicalization");
+            if (j == 0u) zero_canon_hit = (v_miss == 0.0);
+        }
+#endif
+#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 2
+        sscm_eval_lut_vec_u32_f64(&lut, &V, vals, out_seg, e);
+        for (unsigned j = 0u; j < e; j++) {
+            double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+            double v_vec = out_seg[j];
+            if (use_cpost) {
+                double p = v_vec * c_post_arr[j];
+                v_vec = sscm_finish_vt(&V, p);
+            }
+            out_seg[j] = v_vec;
+            cbmc_assert_f64_0ulp_poszero(v_vec, ref, "eval_lut_vec_u32_f64 0-ULP & +0.0 canonicalization");
+        }
+        zero_canon_hit = (out_seg[0] == 0.0);
+#endif
+#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 3
+#if defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 3
+        SSCM_ASSUME(!use_cpost);
+#endif
+        if (!use_cpost) {
+            sscm_eval_lut_vec_u32_f32(&lut, &V, vals, out_seg_f32, e);
+            for (unsigned j = 0u; j < e; j++) {
+                double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+                cbmc_assert_f32_0ulp_allow_negzero(out_seg_f32[j], (float)ref, "eval_lut_vec_u32_f32 0-ULP parity");
+            }
+#if defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 3
+            zero_canon_hit = (out_seg_f32[0] == 0.0f);
+#endif
+        }
+#endif
+#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 4
+        sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vals, e, 1, out_tr_inl);
+        for (unsigned j = 0u; j < e; j++) {
+            double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+            cbmc_assert_f64_0ulp_poszero(out_tr_inl[j], ref, "eval_tile_inline_chunk_f64 0-ULP & +0.0 canonicalization");
+        }
+#if defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 4
+        zero_canon_hit = (out_tr_inl[0] == 0.0);
+#endif
+#endif
+    }
+#else
+#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 1
+    sscm_eval_seg_chunk_f64(&V, &lut, 0, 0u, ids, vals, e, 1, out_seg);
+    /* Warm re-evaluation on already-populated 64-entry LUT to verify warm == cold 0-ULP parity */
+    if (V.eval_mode == SSCM_EVAL_LUT) {
+        if (hi_mask == 0ULL || popcount64(hi_mask) < (int)e) {
+            uint64_t need_lo = 0ULL;
+            for (unsigned j = 0u; j < e; j++) {
+                if (vals[j] < 64u) need_lo |= (1ULL << vals[j]);
+            }
+            SSCM_ASSERT((need_lo & ~lut.valid_mask) == 0ULL, "warm 64-entry LUT has 0 cold misses");
+        }
+        sscm_eval_seg_chunk_f64(&V, &lut, 0, 0u, ids, vals, e, 1, out_warm);
+    }
+    for (unsigned j = 0u; j < e; j++) {
+        double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+        cbmc_assert_f64_0ulp_poszero(out_seg[j], ref, "eval_seg_chunk_f64 0-ULP & +0.0 canonicalization");
+        if (V.eval_mode == SSCM_EVAL_LUT) {
+            cbmc_assert_f64_0ulp_poszero(out_warm[j], ref, "warm 64-entry LUT 0-ULP parity");
+        }
+    }
+    zero_canon_hit = (out_seg[0] == 0.0);
+#endif
+
+#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 2
+    sscm_eval_sids_chunk_f64(&V, &lut, 0, sids, vals, e, 1, out_sids);
+#if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART != 5
+    sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vals, e, 1, out_tr_inl);
+#endif
+    for (unsigned j = 0u; j < e; j++) {
+        double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+        cbmc_assert_f64_0ulp_poszero(out_sids[j], ref, "eval_sids_chunk_f64 0-ULP & +0.0 canonicalization");
+#if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART != 5
+        cbmc_assert_f64_0ulp_poszero(out_tr_inl[j], ref, "eval_tile_inline_chunk_f64 0-ULP & +0.0 canonicalization");
+#endif
+    }
+#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 2
+    zero_canon_hit = (out_sids[0] == 0.0);
+#endif
+#endif
+
+#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 5
+    sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vals, e, 1, out_tr_inl);
+    for (unsigned j = 0u; j < e; j++) {
+        double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+        cbmc_assert_f64_0ulp_poszero(out_tr_inl[j], ref, "eval_tile_inline_chunk_f64 0-ULP & +0.0 canonicalization");
+    }
+    zero_canon_hit = (out_tr_inl[0] == 0.0);
+#endif
+
+#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 3
+    sscm_eval_seg_chunk_f32(&V, &lut, 0, 0u, ids, vals, e, 1, out_seg_f32);
+    for (unsigned j = 0u; j < e; j++) {
+        double ref = STANDALONE_REF_EVAL(0, (int32_t)j, (int32_t)j, vals[j]);
+        cbmc_assert_f32_0ulp_allow_negzero(out_seg_f32[j], (float)ref, "eval_seg_chunk_f32 0-ULP parity");
+    }
+#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 3
+    zero_canon_hit = (out_seg_f32[0] == 0.0f);
+#endif
+#endif
+
+#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 4
+    /* Also verify `sscm_eval_gt1_f64` on `!V.c_post` views */
+    if (!use_cpost && V.eval_mode != SSCM_EVAL_INLINE) {
+        uint32_t vv64[64] = {0};
+        uint64_t gt1 = 0ULL;
+        for (unsigned j = 0u; j < e; j++) {
+            vv64[j] = vals[j];
+            if (vals[j] >= 2u) gt1 |= (1ULL << j);
+        }
+        uint8_t pos_out[64] = {0};
+        double wv_out[64] = {0.0};
+        unsigned ng = sscm_eval_gt1_f64(&lut, &V, gt1, e, vv64, pos_out, wv_out);
+        SSCM_ASSERT(ng == (unsigned)popcount64(gt1), "sscm_eval_gt1_f64 count");
+        for (unsigned k = 0u; k < ng; k++) {
+            unsigned u = pos_out[k];
+            double ref = STANDALONE_REF_EVAL(0, (int32_t)u, (int32_t)u, vals[u]);
+            cbmc_assert_f64_0ulp_poszero(wv_out[k], ref, "sscm_eval_gt1_f64 0-ULP parity");
+        }
+#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 4
+        zero_canon_hit = (ng > 0u && wv_out[0] == 0.0);
+#endif
+    }
+#endif
+#endif /* SSCM_VAL_EVAL_DIRECT_VEC */
+#undef STANDALONE_REF_EVAL
+
+    *out_eval_mode = V.eval_mode;
+    *out_is_scale_log1p = V.is_scale_log1p;
+    if (zero_canon_hit && use_rpost && r_post_arr[0] <= 0.0) {
+        *hit_zero_canon_rneg = 1;
+    }
+}
+
 void harness_val_eval_4tier_parity(void) {
-    /* Evaluate `e in 1..2` (or `1..3` concretely) entries mixing `< 64` LUT counts (`1..63`) and `>= 64` outlier counts (`64..50000`) */
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ELEM_UF)
+    cbmc_uf_seed();
+#endif
+    /* Evaluate `e in 1..3` entries mixing `1` (`L->lut[1]`), `< 64` LUT counts (`2..63`), and `>= 64` outlier counts (`64..50000`) */
 #if defined(__CPROVER__) && (defined(SSCM_VAL_EVAL_DIRECT_VEC) || (defined(SSCM_VAL_EVAL_PART) && SSCM_VAL_EVAL_PART == 5))
     const unsigned e = 1u;
+#elif defined(__CPROVER__) && defined(SSCM_VAL_EVAL_PART) && SSCM_VAL_EVAL_PART == 6 && defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 1
+    const unsigned e = cbmc_range_u32(2u, 3u);
 #elif defined(__CPROVER__)
     const unsigned e = cbmc_range_u32(1u, 2u);
 #else
@@ -379,24 +763,42 @@ void harness_val_eval_4tier_parity(void) {
     uint32_t ids[3] = {0}, vals[3] = {0};
     int32_t sids[3] = {0};
     uint8_t lrs[3] = {0};
-    for (unsigned j = 0u; j < e; j++) {
-        ids[j] = j;
-        sids[j] = (int32_t)j;
-#if defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 0
-        vals[j] = cbmc_range_u32(1u, 63u);
-#elif defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 1
-        if (j == 0u && cbmc_range_u32(0u, 1u) == 0u) vals[j] = cbmc_range_u32(2u, 63u);
-        else vals[j] = cbmc_range_u32(64u, 50000u);
-#else
-        if (cbmc_range_u32(0u, 1u) == 0u) {
-            vals[j] = cbmc_range_u32(1u, 63u);
-        } else {
-            vals[j] = cbmc_range_u32(64u, 50000u);
-        }
-#endif
-    }
 #if defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 1
-    SSCM_ASSUME(e == 2u);
+    if (e == 3u) {
+        /* 3-entry mixed-regime chunk: `vals = {1, 2..63, 64..50000}` simultaneously exercises
+         * pre-seeded `L->lut[1]`, cold `< 64` `sscm_lut_fill_mask`, and `>= 64` `sscm_eval_lut_chunk_hi_*`! */
+        ids[0] = 0u; sids[0] = 0; vals[0] = 1u;
+        ids[1] = 1u; sids[1] = 1; vals[1] = cbmc_range_u32(2u, 63u);
+        ids[2] = 2u; sids[2] = 2; vals[2] = cbmc_range_u32(64u, 50000u);
+    } else {
+        for (unsigned j = 0u; j < e; j++) {
+            ids[j] = j;
+            sids[j] = (int32_t)j;
+            if (j == 0u && cbmc_range_u32(0u, 1u) == 0u) vals[j] = cbmc_range_u32(2u, 63u);
+            else vals[j] = cbmc_range_u32(64u, 50000u);
+        }
+    }
+#else
+    int force_mix3 = (!SSCM_CBMC_MODE && e == 3u && cbmc_range_u32(0u, 1u) == 0u);
+    if (force_mix3) {
+        ids[0] = 0u; sids[0] = 0; vals[0] = 1u;
+        ids[1] = 1u; sids[1] = 1; vals[1] = cbmc_range_u32(2u, 63u);
+        ids[2] = 2u; sids[2] = 2; vals[2] = cbmc_range_u32(64u, 50000u);
+    } else {
+        for (unsigned j = 0u; j < e; j++) {
+            ids[j] = j;
+            sids[j] = (int32_t)j;
+#if defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 0
+            vals[j] = cbmc_range_u32(1u, 63u);
+#else
+            if (cbmc_range_u32(0u, 1u) == 0u) {
+                vals[j] = cbmc_range_u32(1u, 63u);
+            } else {
+                vals[j] = cbmc_range_u32(64u, 50000u);
+            }
+#endif
+        }
+    }
 #endif
 
     static const uint8_t vts[4] = {SSCM_VT_F64, SSCM_VT_F32, SSCM_VT_INT, SSCM_VT_BOOL};
@@ -417,14 +819,30 @@ void harness_val_eval_4tier_parity(void) {
 #endif
 
     /* Include negative/zero scales (`-0.0` canonicalization test!) as well as positive scales */
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ELEM_UF) && defined(SSCM_VAL_EVAL_PART) && SSCM_VAL_EVAL_PART == 2
+    int32_t rp_i = cbmc_range_i32(-4, 4);
+    SSCM_ASSUME(rp_i != 2); /* identity r_post == 1.0 is covered by use_rpost == 0 */
+    double r_post_arr[2] = {(double)rp_i * 0.5, 1.25};
+    double rvec0[2] = {0.75, 0.5}; /* non-power-of-2 row_scale; row_scale == 1.0 tested explicitly below */
+#else
     double r_post_arr[2] = {(double)cbmc_range_i32(-4, 4) * 0.5, 1.25};
-    double c_post_arr[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
     double rvec0[2] = {(double)cbmc_range_u32(1u, 8u) * 0.25, 0.5};
+#endif
+    double c_post_arr[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
     double cvec0[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
 #ifdef __CPROVER__
-    for (unsigned c = 0u; c < e; c++) {
-        c_post_arr[c] = (double)cbmc_range_i32(-4, 4) * 0.5;
-        cvec0[c] = (double)cbmc_range_u32(1u, 8u) * 0.25;
+    /* Loop-free per-column init so `--unwind 3 --unwinding-assertions` (`PART=1, 3, 4`) adds 0 loop back-edges. */
+    if (e >= 1u) {
+        c_post_arr[0] = (double)cbmc_range_i32(-4, 4) * 0.5;
+        cvec0[0] = (double)cbmc_range_u32(1u, 8u) * 0.25;
+    }
+    if (e >= 2u) {
+        c_post_arr[1] = (double)cbmc_range_i32(-4, 4) * 0.5;
+        cvec0[1] = (double)cbmc_range_u32(1u, 8u) * 0.25;
+    }
+    if (e >= 3u) {
+        c_post_arr[2] = (double)cbmc_range_i32(-4, 4) * 0.5;
+        cvec0[2] = (double)cbmc_range_u32(1u, 8u) * 0.25;
     }
 #else
     for (int c = 0; c < 6; c++) {
@@ -498,11 +916,13 @@ void harness_val_eval_4tier_parity(void) {
 #elif defined(SSCM_VAL_EVAL_PART) && SSCM_VAL_EVAL_PART == 4
         int32_t gop = (cbmc_range_u32(0u, 1u) == 0u) ? SSCM_OP_ASINH : SSCM_OP_POW;
 #else
-        static const int32_t gen_ops[8] = {
+        static const int32_t gen_ops[14] = {
             SSCM_OP_EXPM1, SSCM_OP_SQRT, SSCM_OP_ASINH, SSCM_OP_POW,
-            SSCM_OP_CLIP, SSCM_OP_GT, SSCM_OP_RINT, SSCM_OP_INT_CAST
+            SSCM_OP_CLIP, SSCM_OP_GT, SSCM_OP_ABS, SSCM_OP_SIGN,
+            SSCM_OP_FLOOR, SSCM_OP_CEIL, SSCM_OP_RINT, SSCM_OP_TRUNC,
+            SSCM_OP_BOOL, SSCM_OP_INT_CAST
         };
-        int32_t gop = gen_ops[cbmc_range_u32(0u, 7u)];
+        int32_t gop = gen_ops[cbmc_range_u32(0u, 13u)];
 #endif
         nops = 2;
         op_codes[0] = SSCM_OP_MUL;
@@ -527,193 +947,66 @@ void harness_val_eval_4tier_parity(void) {
 #endif
     }
 
-    sscm_view V = {0};
-    V.n_out_rows = 2;
-    V.n_out_cols = 6;
-    V.is_full_rows = 1u;
-    V.is_full_cols = 1u;
-    V.is_monotone_cols = 1u;
-    V.vt = vt;
-    V.nops = nops;
-    V.op_codes = (nops > 0) ? op_codes : NULL;
-    V.op_args = (nops > 0) ? op_args : NULL;
-    V.op_args2 = (nops > 0) ? op_args2 : NULL;
-    V.op_vecs = (nops > 0) ? op_vecs : NULL;
-    V.r_post = use_rpost ? r_post_arr : NULL;
-    V.c_post = use_cpost ? c_post_arr : NULL;
-    V.c_post_st = use_cpost ? c_post_arr : NULL;
-    sscm_init_view_eval(&V);
-
-    if (tier_sel == 0u) SSCM_ASSERT(V.eval_mode == SSCM_EVAL_RAW, "RAW tier");
-    else if (tier_sel <= 2u) SSCM_ASSERT(V.eval_mode == SSCM_EVAL_LUT, "LUT tier");
-    else SSCM_ASSERT(V.eval_mode == SSCM_EVAL_INLINE, "INLINE tier");
-    if (tier_sel == 1u) SSCM_ASSERT(V.is_scale_log1p == 1u, "is_scale_log1p detected");
-
-    sscm_row_lut lut = {0};
-    if (V.eval_mode == SSCM_EVAL_LUT) {
-        sscm_lut_init(&lut, &V, 0);
-    }
-
-    double out_seg[6] = {0.0}, out_sids[6] = {0.0}, out_tr_inl[6] = {0.0}, out_warm[6] = {0.0};
-    float out_seg_f32[6] = {0.0f};
     uint64_t hi_mask = vmath_ge64_mask_u32(vals, e);
-    int zero_canon_hit = 0;
-
-#ifdef SSCM_VAL_EVAL_DIRECT_VEC
-    /* Compositional Opcode Equivalence Theorem (`PART=2, 3, 4` across all 16 opcodes):
-     * Directly proves `sscm_lut_init` (`w1` at `x=1`), `sscm_lut_compute_miss`, `sscm_eval_lut_vec_u32_f64`,
-     * `sscm_eval_lut_vec_u32_f32`, and `sscm_eval_tile_inline_chunk_f64` are 0-ULP bit-identical (+0.0-canonicalized)
-     * to `ref_point_eval_f64` without redundant 14-fold `ctz64` bitmask-array duplication (covered in `PART=6`). */
-    {
-#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 1
-        double w1_fin = lut.w1;
-        if (V.c_post) w1_fin = sscm_finish_vt(&V, w1_fin * V.c_post_st[0]);
-        cbmc_assert_f64_0ulp_poszero(w1_fin, ref_point_eval_f64(&V, 0, 0, 0, 1u), "lut_init w1 0-ULP");
-        for (unsigned j = 0u; j < e; j++) {
-            double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-            double v_miss = sscm_lut_compute_miss(&lut, &V, vals[j]);
-            if (V.c_post) v_miss = sscm_finish_vt(&V, v_miss * V.c_post_st[j]);
-            cbmc_assert_f64_0ulp_poszero(v_miss, ref, "lut_compute_miss 0-ULP & +0.0 canonicalization");
-            if (j == 0u) zero_canon_hit = (v_miss == 0.0);
-        }
-#endif
-#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 2
-        sscm_eval_lut_vec_u32_f64(&lut, &V, vals, out_seg, e);
-        for (unsigned j = 0u; j < e; j++) {
-            double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-            double v_vec = out_seg[j];
-            if (V.c_post) v_vec = sscm_finish_vt(&V, v_vec * V.c_post_st[j]);
-            out_seg[j] = v_vec;
-            cbmc_assert_f64_0ulp_poszero(v_vec, ref, "eval_lut_vec_u32_f64 0-ULP & +0.0 canonicalization");
-        }
-        zero_canon_hit = (out_seg[0] == 0.0);
-#endif
-#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 3
-#if defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 3
-        SSCM_ASSUME(!V.c_post);
-#endif
-        if (!V.c_post) {
-            sscm_eval_lut_vec_u32_f32(&lut, &V, vals, out_seg_f32, e);
-            for (unsigned j = 0u; j < e; j++) {
-                double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-                cbmc_assert_f32_0ulp_allow_negzero(out_seg_f32[j], (float)ref, "eval_lut_vec_u32_f32 0-ULP parity");
-            }
-#if defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 3
-            zero_canon_hit = (out_seg_f32[0] == 0.0f);
-#endif
-        }
-#endif
-#if !defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL == 4
-        sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vals, e, 1, out_tr_inl);
-        for (unsigned j = 0u; j < e; j++) {
-            double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-            cbmc_assert_f64_0ulp_poszero(out_tr_inl[j], ref, "eval_tile_inline_chunk_f64 0-ULP & +0.0 canonicalization");
-        }
-#if defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 4
-        zero_canon_hit = (out_tr_inl[0] == 0.0);
-#endif
-#endif
-    }
+    uint8_t eval_mode_obs = 0u, is_scale_log1p_obs = 0u;
+    int hit_zero_canon_rneg = 0;
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ELEM_UF)
+    (void)vts;
+    (void)vt;
+    (void)use_rpost;
+    (void)use_cpost;
+#if (defined(SSCM_VAL_EVAL_DIRECT_VEC) && defined(SSCM_VAL_EVAL_DCALL) && SSCM_VAL_EVAL_DCALL == 3) || \
+    (defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 4)
+#define RUN_4T_VT(VT) \
+    check_val_eval_4tier_cfg(e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr, (VT), 0, 0, tier_sel, nops, op_codes, op_args, op_args2, op_vecs, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg); \
+    check_val_eval_4tier_cfg(e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr, (VT), 1, 0, tier_sel, nops, op_codes, op_args, op_args2, op_vecs, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg);
 #else
-#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 1
-    sscm_eval_seg_chunk_f64(&V, &lut, 0, 0u, ids, vals, e, 1, out_seg);
-    /* Warm re-evaluation on already-populated 64-entry LUT to verify warm == cold 0-ULP parity */
-    if (V.eval_mode == SSCM_EVAL_LUT) {
-        if (hi_mask == 0ULL || popcount64(hi_mask) < (int)e) {
-            uint64_t need_lo = 0ULL;
-            for (unsigned j = 0u; j < e; j++) {
-                if (vals[j] < 64u) need_lo |= (1ULL << vals[j]);
-            }
-            SSCM_ASSERT((need_lo & ~lut.valid_mask) == 0ULL, "warm 64-entry LUT has 0 cold misses");
-        }
-        sscm_eval_seg_chunk_f64(&V, &lut, 0, 0u, ids, vals, e, 1, out_warm);
-    }
-    for (unsigned j = 0u; j < e; j++) {
-        double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-        cbmc_assert_f64_0ulp_poszero(out_seg[j], ref, "eval_seg_chunk_f64 0-ULP & +0.0 canonicalization");
-        if (V.eval_mode == SSCM_EVAL_LUT) {
-            cbmc_assert_f64_0ulp_poszero(out_warm[j], ref, "warm 64-entry LUT 0-ULP parity");
-        }
-    }
-    zero_canon_hit = (out_seg[0] == 0.0);
+#define RUN_4T_VT(VT) \
+    check_val_eval_4tier_cfg(e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr, (VT), 0, 0, tier_sel, nops, op_codes, op_args, op_args2, op_vecs, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg); \
+    check_val_eval_4tier_cfg(e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr, (VT), 1, 0, tier_sel, nops, op_codes, op_args, op_args2, op_vecs, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg); \
+    check_val_eval_4tier_cfg(e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr, (VT), 0, 1, tier_sel, nops, op_codes, op_args, op_args2, op_vecs, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg); \
+    check_val_eval_4tier_cfg(e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr, (VT), 1, 1, tier_sel, nops, op_codes, op_args, op_args2, op_vecs, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg);
 #endif
-
-#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 2
-    sscm_eval_sids_chunk_f64(&V, &lut, 0, sids, vals, e, 1, out_sids);
-#if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART != 5
-    sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vals, e, 1, out_tr_inl);
-#endif
-    for (unsigned j = 0u; j < e; j++) {
-        double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-        cbmc_assert_f64_0ulp_poszero(out_sids[j], ref, "eval_sids_chunk_f64 0-ULP & +0.0 canonicalization");
-#if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART != 5
-        cbmc_assert_f64_0ulp_poszero(out_tr_inl[j], ref, "eval_tile_inline_chunk_f64 0-ULP & +0.0 canonicalization");
-#endif
-    }
-#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 2
-    zero_canon_hit = (out_sids[0] == 0.0);
-#endif
-#endif
-
-#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 5
-    sscm_eval_tile_inline_chunk_f64(&V, 0, lrs, sids, vals, e, 1, out_tr_inl);
-    for (unsigned j = 0u; j < e; j++) {
-        double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-        cbmc_assert_f64_0ulp_poszero(out_tr_inl[j], ref, "eval_tile_inline_chunk_f64 0-ULP & +0.0 canonicalization");
-    }
-    zero_canon_hit = (out_tr_inl[0] == 0.0);
-#endif
-
-#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 3
-    sscm_eval_seg_chunk_f32(&V, &lut, 0, 0u, ids, vals, e, 1, out_seg_f32);
-    for (unsigned j = 0u; j < e; j++) {
-        double ref = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, vals[j]);
-        cbmc_assert_f32_0ulp_allow_negzero(out_seg_f32[j], (float)ref, "eval_seg_chunk_f32 0-ULP parity");
-    }
-#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 3
-    zero_canon_hit = (out_seg_f32[0] == 0.0f);
-#endif
-#endif
-
-#if !defined(SSCM_VAL_EVAL_CALL) || SSCM_VAL_EVAL_CALL == 4
-    /* Also verify `sscm_eval_gt1_f64` on `!V.c_post` views */
-    if (!V.c_post && V.eval_mode != SSCM_EVAL_INLINE) {
-        uint32_t vv64[64] = {0};
-        uint64_t gt1 = 0ULL;
-        for (unsigned j = 0u; j < e; j++) {
-            vv64[j] = vals[j];
-            if (vals[j] >= 2u) gt1 |= (1ULL << j);
-        }
-        uint8_t pos_out[64] = {0};
-        double wv_out[64] = {0.0};
-        unsigned ng = sscm_eval_gt1_f64(&lut, &V, gt1, e, vv64, pos_out, wv_out);
-        SSCM_ASSERT(ng == (unsigned)popcount64(gt1), "sscm_eval_gt1_f64 count");
-        for (unsigned k = 0u; k < ng; k++) {
-            unsigned u = pos_out[k];
-            double ref = ref_point_eval_f64(&V, 0, (int32_t)u, (int32_t)u, vals[u]);
-            cbmc_assert_f64_0ulp_poszero(wv_out[k], ref, "sscm_eval_gt1_f64 0-ULP parity");
-        }
-#if defined(SSCM_VAL_EVAL_CALL) && SSCM_VAL_EVAL_CALL == 4
-        zero_canon_hit = (ng > 0u && wv_out[0] == 0.0);
-#endif
+    RUN_4T_VT(SSCM_VT_F64)
+    RUN_4T_VT(SSCM_VT_F32)
+    RUN_4T_VT(SSCM_VT_INT)
+    RUN_4T_VT(SSCM_VT_BOOL)
+#undef RUN_4T_VT
+#if defined(SSCM_VAL_EVAL_PART) && SSCM_VAL_EVAL_PART == 2 && (!defined(SSCM_VAL_EVAL_DCALL) || SSCM_VAL_EVAL_DCALL != 3)
+    {
+        /* Explicitly exercise the `L->row_scale == 1.0` elision branch (`val_eval.h:501`) as well. */
+        const uint32_t vals_one[3] = {7u, 0u, 0u};
+        const double rvec_one[2] = {1.0, 0.5};
+        const double *op_vecs_one[3] = {rvec_one, NULL, NULL};
+        check_val_eval_4tier_cfg(e, ids, sids, lrs, vals_one, 0ULL, r_post_arr, c_post_arr, SSCM_VT_F64, 1, 1, tier_sel, nops, op_codes, op_args, op_args2, op_vecs_one, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg);
+        check_val_eval_4tier_cfg(e, ids, sids, lrs, vals_one, 0ULL, r_post_arr, c_post_arr, SSCM_VT_F32, 0, 1, tier_sel, nops, op_codes, op_args, op_args2, op_vecs_one, &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg);
     }
 #endif
-#endif /* SSCM_VAL_EVAL_DIRECT_VEC */
+#else
+    check_val_eval_4tier_cfg(
+        e, ids, sids, lrs, vals, hi_mask, r_post_arr, c_post_arr,
+        vt, use_rpost, use_cpost, tier_sel, nops, op_codes, op_args, op_args2, op_vecs,
+        &eval_mode_obs, &is_scale_log1p_obs, &hit_zero_canon_rneg
+    );
+#endif
 
 #if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART == 1
-    SSCM_COVER(V.eval_mode == SSCM_EVAL_RAW);
+    SSCM_COVER(eval_mode_obs == SSCM_EVAL_RAW);
 #endif
 #if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART == 2
-    SSCM_COVER(V.eval_mode == SSCM_EVAL_LUT && V.is_scale_log1p == 1u && hi_mask == 0ULL);
+    SSCM_COVER(eval_mode_obs == SSCM_EVAL_LUT && is_scale_log1p_obs == 1u && hi_mask == 0ULL);
 #endif
 #if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART == 2 || (SSCM_VAL_EVAL_PART == 6 && defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 0)
-    SSCM_COVER(zero_canon_hit && use_rpost && r_post_arr[0] <= 0.0);
+    SSCM_COVER(hit_zero_canon_rneg);
 #endif
 #if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART == 3 || SSCM_VAL_EVAL_PART == 4 || (SSCM_VAL_EVAL_PART == 6 && defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 1)
-    SSCM_COVER(V.eval_mode == SSCM_EVAL_LUT && hi_mask != 0ULL && (e == 1u || hi_mask != sscm_lowmask(e)));
+    SSCM_COVER(eval_mode_obs == SSCM_EVAL_LUT && hi_mask != 0ULL && (e == 1u || hi_mask != sscm_lowmask(e)));
+#endif
+#if !defined(SSCM_VAL_EVAL_PART) || (SSCM_VAL_EVAL_PART == 6 && defined(SSCM_VAL_EVAL_HI_REGIME) && SSCM_VAL_EVAL_HI_REGIME == 1)
+    SSCM_COVER(eval_mode_obs == SSCM_EVAL_LUT && e == 3u && vals[0] == 1u && vals[1] >= 2u && vals[1] < 64u && vals[2] >= 64u);
 #endif
 #if !defined(SSCM_VAL_EVAL_PART) || SSCM_VAL_EVAL_PART == 5
-    SSCM_COVER(V.eval_mode == SSCM_EVAL_INLINE);
+    SSCM_COVER(eval_mode_obs == SSCM_EVAL_INLINE);
 #endif
 }
 
@@ -721,35 +1014,24 @@ void harness_val_eval_4tier_parity(void) {
  *     across `H.all_ones` (`vals == NULL`), mixed `[1u, x_gt1]` chunks, `r_post`, `c_post`, and `vt`
  *     for `sscm_eval_seg_chunk_f64`, `sscm_eval_sids_chunk_f64`, `sscm_eval_tile_inline_chunk_f64`,
  *     and `sscm_eval_entry`. */
-void harness_val_eval_col_w1_parity(void) {
-    int32_t col_cuts[2] = {0, 2};
-    sscm_store St = {0};
-    St.n_rows = 2;
-    St.total_nnz = 4ULL;
-    St.L.n_cols = 2;
-    St.L.grid_cols = 1;
-    St.L.col_cuts[0] = col_cuts[0];
-    St.L.col_cuts[1] = col_cuts[1];
-
-    double cvec[2] = {(double)cbmc_range_u32(0u, 8u) * 0.25, (double)cbmc_range_u32(1u, 8u) * 0.25};
-    double r_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 1.5};
-    double c_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 0.75};
-
-    static const uint8_t vts[4] = {SSCM_VT_F64, SSCM_VT_F32, SSCM_VT_INT, SSCM_VT_BOOL};
-    uint8_t vt = vts[cbmc_range_u32(0u, 3u)];
-    int use_rpost = (int)cbmc_range_u32(0u, 1u);
-    int use_cpost = (int)cbmc_range_u32(0u, 1u);
-    int all_ones = (int)cbmc_range_u32(0u, 1u);
-
-    int32_t op_codes[2] = {SSCM_OP_COLMUL, 0};
+static void check_col_w1_cfg(
+    const sscm_store *St,
+    const double cvec[2],
+    const double r_post_arr[2],
+    const double c_post_arr[2],
+    int32_t gop,
+    uint8_t vt,
+    int use_rpost,
+    int use_cpost,
+    int all_ones,
+    uint32_t v1,
+    int *hit_cov0,
+    int *hit_cov1
+) {
+    int32_t op_codes[2] = {SSCM_OP_COLMUL, gop};
     double op_args[2] = {0.0, 0.0};
     double op_args2[2] = {0.0, 0.0};
     const double *op_vecs[2] = {cvec, NULL};
-#ifdef SSCM_COLW1_GOP
-    op_codes[1] = SSCM_COLW1_GOP;
-#else
-    op_codes[1] = (cbmc_range_u32(0u, 1u) == 0u) ? SSCM_OP_SQRT : SSCM_OP_LOG1P;
-#endif
 
     sscm_view V = {0};
     V.n_out_rows = 2;
@@ -769,18 +1051,18 @@ void harness_val_eval_col_w1_parity(void) {
     V.c_post_st = use_cpost ? c_post_arr : NULL;
     sscm_init_view_eval(&V);
 
-    int want_col_w1 = (op_codes[1] == SSCM_OP_LOG1P || op_codes[1] == SSCM_OP_EXPM1 ||
-                       op_codes[1] == SSCM_OP_ASINH || op_codes[1] == SSCM_OP_POW);
-    SSCM_ASSERT(sscm_can_use_col_w1(&St, &V) == want_col_w1, "row-independent transcendental EVAL_INLINE eligible for col_w1");
+    int want_col_w1 = (gop == SSCM_OP_LOG1P || gop == SSCM_OP_EXPM1 ||
+                       gop == SSCM_OP_ASINH || gop == SSCM_OP_POW);
+    SSCM_ASSERT(sscm_can_use_col_w1(St, &V) == want_col_w1, "row-independent transcendental EVAL_INLINE eligible for col_w1");
     double col_w1_buf[2] = {0.0, 0.0};
-    sscm_populate_col_w1(&St, &V, col_w1_buf);
+    sscm_populate_col_w1(St, &V, col_w1_buf);
     SSCM_ASSERT(V.col_w1 == col_w1_buf, "col_w1 attached");
     SSCM_ASSERT(V.col_w1_finished == (uint8_t)(!use_rpost && !use_cpost), "col_w1_finished matches post flags");
 
     uint32_t ids[2] = {0u, 1u};
     int32_t sids[2] = {0, 1};
     uint8_t lrs[2] = {0u, 1u};
-    uint32_t vals[2] = {1u, cbmc_range_u32(1u, 16u)};
+    uint32_t vals[2] = {1u, v1};
     const uint32_t *vptr = all_ones ? NULL : vals;
 
     double out_seg[2] = {0.0}, out_sids[2] = {0.0}, out_tr[2] = {0.0};
@@ -790,17 +1072,80 @@ void harness_val_eval_col_w1_parity(void) {
 
     for (unsigned j = 0u; j < 2u; j++) {
         uint32_t rx = all_ones ? 1u : vals[j];
-        double ref0 = ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, rx);
-        double ref_lr = ref_point_eval_f64(&V, (int64_t)lrs[j], (int32_t)j, (int32_t)j, rx);
+        double ref0 = standalone_ref_raw_eval_f64(
+            2, op_codes, op_args, op_args2, op_vecs, 0,
+            use_rpost, r_post_arr, use_cpost, c_post_arr, vt, 0, (int32_t)j, (int32_t)j, rx
+        );
+        double ref_lr = standalone_ref_raw_eval_f64(
+            2, op_codes, op_args, op_args2, op_vecs, 0,
+            use_rpost, r_post_arr, use_cpost, c_post_arr, vt, (int64_t)lrs[j], (int32_t)j, (int32_t)j, rx
+        );
         double ent0 = sscm_eval_entry(&V, NULL, 0, (int32_t)j, (int32_t)j, rx);
+        cbmc_assert_f64_0ulp_poszero(orig_ref_point_eval_f64(&V, 0, (int32_t)j, (int32_t)j, rx), ref0, "col_w1 orig_ref == standalone spec");
         cbmc_assert_f64_0ulp_poszero(out_seg[j], ref0, "col_w1 eval_seg_chunk_f64 0-ULP");
         cbmc_assert_f64_0ulp_poszero(out_sids[j], ref0, "col_w1 eval_sids_chunk_f64 0-ULP");
         cbmc_assert_f64_0ulp_poszero(out_tr[j], ref_lr, "col_w1 eval_tile_inline_chunk_f64 0-ULP");
         cbmc_assert_f64_0ulp_poszero(ent0, ref0, "col_w1 eval_entry 0-ULP");
     }
+    if (V.col_w1_finished == 1u && !all_ones && vals[1] > 1u) *hit_cov0 = 1;
+    if (V.col_w1_finished == 0u && all_ones) *hit_cov1 = 1;
+}
 
-    SSCM_COVER(V.col_w1_finished == 1u && !all_ones && vals[1] > 1u);
-    SSCM_COVER(V.col_w1_finished == 0u && all_ones);
+void harness_val_eval_col_w1_parity(void) {
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ELEM_UF)
+    cbmc_uf_seed();
+#endif
+    int32_t col_cuts[2] = {0, 2};
+    sscm_store St = {0};
+    St.n_rows = 2;
+    St.total_nnz = 4ULL;
+    St.L.n_cols = 2;
+    St.L.grid_cols = 1;
+    St.L.col_cuts[0] = col_cuts[0];
+    St.L.col_cuts[1] = col_cuts[1];
+
+    double cvec[2] = {(double)cbmc_range_u32(0u, 8u) * 0.25, (double)cbmc_range_u32(1u, 8u) * 0.25};
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ELEM_UF)
+    double r_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, -2.0};
+    double c_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 0.5};
+#else
+    double r_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 1.5};
+    double c_post_arr[2] = {(double)cbmc_range_i32(-2, 2) * 0.5, 0.75};
+#endif
+
+#ifdef SSCM_COLW1_GOP
+    int32_t gop = SSCM_COLW1_GOP;
+#else
+    int32_t gop = (cbmc_range_u32(0u, 1u) == 0u) ? SSCM_OP_SQRT : SSCM_OP_LOG1P;
+#endif
+    int hit_cov0 = 0, hit_cov1 = 0;
+
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_ELEM_UF)
+    uint32_t v1_gt1 = cbmc_range_u32(2u, 16u);
+    /* (a) col_w1_finished == 1 (!r_post && !c_post): mixed [1, v1_gt1] across all 4 vt modes + all_ones + ng == 0 */
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_F64,  0, 0, 0, v1_gt1, &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_F32,  0, 0, 0, v1_gt1, &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_INT,  0, 0, 0, v1_gt1, &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_BOOL, 0, 0, 0, v1_gt1, &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_F64,  0, 0, 1, 1u,     &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_INT,  0, 0, 0, 1u,     &hit_cov0, &hit_cov1);
+    /* (b) col_w1_finished == 0 (r_post, c_post, and r_post+c_post) across all 4 vt modes + all_ones & mixed [1, v1_gt1] */
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_F64,  1, 0, 1, 1u,     &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_F32,  0, 1, 0, v1_gt1, &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_INT,  1, 1, 0, v1_gt1, &hit_cov0, &hit_cov1);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, SSCM_VT_BOOL, 1, 1, 0, v1_gt1, &hit_cov0, &hit_cov1);
+#else
+    static const uint8_t vts[4] = {SSCM_VT_F64, SSCM_VT_F32, SSCM_VT_INT, SSCM_VT_BOOL};
+    uint8_t vt = vts[cbmc_range_u32(0u, 3u)];
+    int use_rpost = (int)cbmc_range_u32(0u, 1u);
+    int use_cpost = (int)cbmc_range_u32(0u, 1u);
+    int all_ones = (int)cbmc_range_u32(0u, 1u);
+    uint32_t v1 = cbmc_range_u32(1u, 16u);
+    check_col_w1_cfg(&St, cvec, r_post_arr, c_post_arr, gop, vt, use_rpost, use_cpost, all_ones, v1, &hit_cov0, &hit_cov1);
+#endif
+
+    SSCM_COVER(hit_cov0);
+    SSCM_COVER(hit_cov1);
 }
 
 /* 3. Exact IEEE-754 QF_BVFP proofs closing compositional fast-path specialization identities:
