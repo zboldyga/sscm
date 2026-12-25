@@ -92,12 +92,10 @@ SIMD_TARGETS: dict[str, dict[str, Any]] = {
             "-target",
             "x86_64-unknown-linux-gnu",
             "-DSSCM_FORCE_SCALAR=1",
-            "-DSSCM_VERIFY_DIRECT_PLANES=1",
         ],
         "tgt_flags": [
             "-target",
             "x86_64-unknown-linux-gnu",
-            "-DSSCM_VERIFY_DIRECT_PLANES=1",
             "-mavx2",
             "-mbmi",
             "-mbmi2",
@@ -111,12 +109,10 @@ SIMD_TARGETS: dict[str, dict[str, Any]] = {
             "-target",
             "x86_64-unknown-linux-gnu",
             "-DSSCM_FORCE_SCALAR=1",
-            "-DSSCM_VERIFY_DIRECT_PLANES=1",
         ],
         "tgt_flags": [
             "-target",
             "x86_64-unknown-linux-gnu",
-            "-DSSCM_VERIFY_DIRECT_PLANES=1",
             "-mavx2",
             "-mbmi",
             "-mbmi2",
@@ -134,9 +130,8 @@ SIMD_TARGETS: dict[str, dict[str, Any]] = {
             "-target",
             "aarch64-unknown-linux-gnu",
             "-DSSCM_FORCE_SCALAR=1",
-            "-DSSCM_VERIFY_DIRECT_PLANES=1",
         ],
-        "tgt_flags": ["-target", "aarch64-unknown-linux-gnu", "-DSSCM_VERIFY_DIRECT_PLANES=1"],
+        "tgt_flags": ["-target", "aarch64-unknown-linux-gnu"],
     },
 }
 
@@ -189,10 +184,20 @@ SUITES: list[dict[str, Any]] = [
         "source": ALIVE2_DIR / "tv_decode_units.c",
         "lang": "c",
         "opt": "-O2",
-        "extra_src_flags": ["-fno-vectorize", "-fno-slp-vectorize"],
-        "extra_tgt_flags": ["-fno-vectorize", "-fno-slp-vectorize"],
+        "extra_src_flags": ["-DSSCM_VERIFY_DIRECT_PLANES=1", "-fno-vectorize", "-fno-slp-vectorize"],
+        "extra_tgt_flags": ["-DSSCM_VERIFY_DIRECT_PLANES=1", "-fno-vectorize", "-fno-slp-vectorize"],
         "targets": SIMD_TARGETS,
         "unroll": 64,
+    },
+    {
+        "name": "decode_prod",
+        "source": ALIVE2_DIR / "tv_decode_units.c",
+        "lang": "c",
+        "opt": "-O2",
+        "extra_src_flags": ["-DSSCM_TV_DECODE_PROD=1", "-fno-vectorize", "-fno-slp-vectorize"],
+        "extra_tgt_flags": ["-DSSCM_TV_DECODE_PROD=1", "-fno-vectorize", "-fno-slp-vectorize"],
+        "targets": SIMD_TARGETS,
+        "unroll": 36,
     },
     {
         "name": "vmath",
@@ -860,10 +865,10 @@ def _audit_and_rewrite_byte_luts(ir_text: str) -> tuple[str, list[str]]:
 
     # Rewrite function bodies one by one so function-local `%gep` SSA names never collide across functions.
     gep_bit_re = re.compile(
-        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds(?:\s+nuw)?\s+\[256\s*x\s*\[8\s*x\s*i8\]\],\s*ptr\s+@sscm_byte_bit_lut,\s*i64\s+0,\s*i64\s+(%[a-zA-Z0-9_.]+|-?\d+)(?:,\s*i64\s+0)?\s*$"
+        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr(?:\s+(?:inbounds|nuw|nusw))*\s+\[256\s*x\s*\[8\s*x\s*i8\]\],\s*ptr\s+@sscm_byte_bit_lut,\s*i64\s+0,\s*i64\s+(%[a-zA-Z0-9_.]+|-?\d+)(?:,\s*i64\s+0)?\s*$"
     )
     gep_pop_re = re.compile(
-        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds(?:\s+nuw)?\s+\[256\s*x\s*i8\],\s*ptr\s+@sscm_byte_pop_lut,\s*i64\s+0,\s*i64\s+(%[a-zA-Z0-9_.]+|-?\d+)\s*$"
+        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr(?:\s+(?:inbounds|nuw|nusw))*\s+\[256\s*x\s*i8\],\s*ptr\s+@sscm_byte_pop_lut,\s*i64\s+0,\s*i64\s+(%[a-zA-Z0-9_.]+|-?\d+)\s*$"
     )
     load_bit_re = re.compile(r"^(\s*%[a-zA-Z0-9_.]+\s*)=\s*load\s+<8\s*x\s*i8>,\s*ptr\s+(%[a-zA-Z0-9_.]+)\b.*$")
     load_pop_re = re.compile(r"^(\s*%[a-zA-Z0-9_.]+\s*)=\s*load\s+i8,\s*ptr\s+(%[a-zA-Z0-9_.]+)\b.*$")
@@ -1057,14 +1062,24 @@ def _compile_and_link_ir(
             check=True,
         )
         if has_fp_vectors or has_fp_scalars:
+            use_pass_param = False
+            if has_fp_vectors:
+                probe = subprocess.run(
+                    [opt_bin, "--print-passes"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                use_pass_param = "scalarizer<load-store" in (probe.stdout or "")
+            scal_tok = "scalarizer<load-store>" if use_pass_param else "scalarizer"
             fp_passes = (
-                "function(sroa,scalarizer,sroa,instcombine<no-verify-fixpoint>,simplifycfg<bonus-inst-threshold=64>,instcombine<no-verify-fixpoint>,early-cse,dse,dce,instnamer),function-attrs"
+                f"function(sroa,{scal_tok},sroa,instcombine<no-verify-fixpoint>,simplifycfg<bonus-inst-threshold=64>,instcombine<no-verify-fixpoint>,early-cse,dse,dce,instnamer),function-attrs"
                 if has_fp_vectors
                 else "function(sroa,instcombine<no-verify-fixpoint>,simplifycfg<bonus-inst-threshold=64>,instcombine<no-verify-fixpoint>,early-cse,dse,dce,instnamer),function-attrs"
             )
             fp_out = raw_out.with_suffix(".fp.ll")
             opt_cmd = [opt_bin, "-S"]
-            if has_fp_vectors:
+            if has_fp_vectors and not use_pass_param:
                 opt_cmd.append("-scalarize-load-store")
             opt_cmd.extend([f"-passes={fp_passes}", str(int_out), "-o", str(fp_out)])
             subprocess.run(opt_cmd, check=True)
@@ -1158,6 +1173,13 @@ def _compile_and_link_ir(
                 f"HARD FAILURE: Un-inlined or uninterpreted call to {call_sym!r} inside {final_out.name}"
             )
 
+    # Audit 4: Zero volatile/atomic/concurrency instructions unsupported by Alive2's llvm2alive translator.
+    unsupported_mem = sorted(set(re.findall(r"\b(?:volatile|atomicrmw|cmpxchg|fence)\b", final_ir)))
+    if unsupported_mem:
+        raise RuntimeError(
+            f"HARD FAILURE: Alive2-unsupported memory/atomic keyword(s) {unsupported_mem} in {final_out.name}"
+        )
+
     return defined_fns, rewritten_models
 
 
@@ -1178,10 +1200,16 @@ def _parse_alive_summary(output: str) -> dict[str, int]:
 
 def _func_unroll(fn_name: str, default_unroll: int) -> int:
     """Return tight, loop-complete unroll bound for `fn_name` so nested loops do not blow up 64x64."""
+    if "oddeven_sort" in fn_name:
+        return 12
     if fn_name.startswith("tv_gpu_"):
         return 10
     if "pdep64" in fn_name or "_e64" in fn_name or "sef64_get" in fn_name:
         return 64
+    if "_e33" in fn_name:
+        return 35
+    if "_k32" in fn_name:
+        return 34
     if "select32" in fn_name:
         return 33
     if "sef_high_scan_fallback" in fn_name:
@@ -1192,13 +1220,15 @@ def _func_unroll(fn_name: str, default_unroll: int) -> int:
         return 6
     if "ef_unpack_low" in fn_name or "popcount64" in fn_name:
         return 4
+    if "_e7" in fn_name:
+        return 9
     if "_e15" in fn_name:
         return 16
     if "_e16" in fn_name:
         return 17
-    if "_e17" in fn_name or "vchunk_gt1" in fn_name:
+    if "_e17" in fn_name or "_ovf1" in fn_name or ("vchunk_gt1" in fn_name and "_e19" not in fn_name):
         return 18
-    if any(tok in fn_name for tok in ("_k15", "_k16", "ge64_mask", "or_u32")):
+    if "_e19" in fn_name or any(tok in fn_name for tok in ("_k15", "_k16", "ge64_mask", "or_u32")):
         return 20
     if "sef_high_scan_1w_tail13" in fn_name:
         return 14
@@ -1433,8 +1463,8 @@ def main() -> int:
     assert clang_bin is not None
     clangxx_bin = _find_tool("CLANGXX", ["clang++-19", "clang++"], required=True)
     assert clangxx_bin is not None
-    llvm_link_bin = _find_tool("LLVM_LINK", ["llvm-link-19", "llvm-link"], required=False)
-    opt_bin = _find_tool("OPT", ["opt-19", "opt"], required=False)
+    llvm_link_bin = _find_tool("LLVM_LINK", ["llvm-link-21", "llvm-link-19", "llvm-link"], required=False)
+    opt_bin = _find_tool("OPT", ["opt-21", "opt-19", "opt"], required=False)
     alive_tv_bin = _find_tool("ALIVE_TV", ["alive-tv"], required=not args.emit_only)
     z3_bin = _find_tool("Z3", ["z3"], required=False)
 
