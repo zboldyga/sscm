@@ -897,12 +897,13 @@ typedef struct {
 /* Generate a symbolic bijection `perm[0..n)` over `{0..n-1}` (`n <= 7`). */
 static inline void cbmc_gen_perm_i32(int32_t n, int32_t *perm, int32_t *inv) {
 #if defined(__CPROVER__) && defined(SSCM_VERIFY_FAST_PERM)
-    /* Non-trivial cross-tile reversal bijection (`perm[i] = n - 1 - i`) for Phase-7 SymFPU proofs
-     * (`Suites 9 & 10`), avoiding `G!` symbolic coordinate scatter while exercising `src_of_stored != id`;
-     * full `S_G x S_N` universal permutation algebra is proved over all `G! x N!` bijections in `Suite 8`. */
+    /* Non-involutive cyclic shift (`perm[i] = (i + 1) % n`, so `perm != inv` on every index for `n >= 3`,
+     * and `[1, 0]` for `n == 2`) for Phase-7 SymFPU proofs (`Suites 9 & 10`), avoiding `G!` symbolic
+     * coordinate scatter while catching any `p` vs `p^-1` direction swap; full `S_G x S_N` universal
+     * permutation algebra is proved over all `G! x N!` bijections in `Suite 8`. */
     for (int32_t i = 0; i < n; i++) {
-        perm[i] = (n - 1) - i;
-        if (inv) inv[i] = (n - 1) - i;
+        perm[i] = (i + 1 < n) ? (i + 1) : 0;
+        if (inv) inv[i] = (i > 0) ? (i - 1) : (n - 1);
     }
     return;
 #elif defined(__CPROVER__)
@@ -941,7 +942,7 @@ static inline void cbmc_gen_perm_i32(int32_t n, int32_t *perm, int32_t *inv) {
 
 static inline void cbmc_gen_perm_i64(int64_t n, int64_t *perm) {
 #if defined(__CPROVER__) && defined(SSCM_VERIFY_FAST_PERM)
-    for (int64_t i = 0; i < n; i++) perm[i] = (n - 1) - i;
+    for (int64_t i = 0; i < n; i++) perm[i] = (i + 1 < n) ? (i + 1) : 0;
     return;
 #elif defined(__CPROVER__)
     uint32_t seen_mask = 0u;
@@ -1105,18 +1106,32 @@ static inline int cbmc_build_store_from_oracle(
     if (S > 0) L.col_cuts[S] = gnz;
 
 #ifdef SSCM_VERIFY_FAST_PERM
-    /* Closed-form cross-tile block-reversal bijection (0 sorting loops, strictly ascending inside every tile!). */
-    for (int s = 0; s < S; s++) {
-        int32_t rlo = L.col_cuts[s], rhi = L.col_cuts[s + 1];
-        for (int32_t g = rlo; g < rhi; g++) {
-            int32_t sc = (gnz - rhi) + (g - rlo);
+    /* Closed-form cross-tile non-involutive bijection (`0` sorting loops, strictly ascending inside every tile!).
+     * - When `S >= 2` and `2 * w0 != gnz` (including all `S >= 3` and odd `gnz >= 3`), cyclic shift by `-w0`
+     *   (`g in [0, w0) -> gnz - w0 + g`, `g in [w0, gnz) -> g - w0`) rotates tile assignments and satisfies
+     *   `src_of_stored[g] != stored_of_src[g]` on EVERY `g in [0, gnz)` whenever `gnz >= 3`!
+     * - When `S == 2` and `2 * w0 == gnz` with `gnz >= 4` (`col_cuts = {0, w0, 2*w0}`), odd/even interleave
+     *   (`Tile 0 -> 2*g + 1`, `Tile 1 -> 2*(g - w0)`) stays strictly ascending inside each tile while satisfying
+     *   `src_of_stored[g] != stored_of_src[g]` on EVERY `g in [0, gnz)`! */
+    if (S >= 2) {
+        int32_t w0 = L.col_cuts[1];
+        int use_interleave = (S == 2 && (w0 << 1) == gnz && gnz >= 4);
+        for (int32_t g = 0; g < gnz; g++) {
+            int32_t sc = use_interleave
+                             ? ((g < w0) ? ((g << 1) + 1) : ((g - w0) << 1))
+                             : ((g < w0) ? (gnz - w0 + g) : (g - w0));
             bs->src_of_stored[g] = sc;
             bs->stored_of_src[sc] = g;
         }
-    }
-    for (int32_t g = gnz; g < G; g++) {
-        bs->src_of_stored[g] = g;
-        bs->stored_of_src[g] = g;
+        for (int32_t g = gnz; g < G; g++) {
+            bs->src_of_stored[g] = g;
+            bs->stored_of_src[g] = g;
+        }
+    } else {
+        for (int32_t g = 0; g < G; g++) {
+            bs->src_of_stored[g] = g;
+            bs->stored_of_src[g] = g;
+        }
     }
 #else
     cbmc_gen_perm_i32(G, bs->src_of_stored, bs->stored_of_src);
@@ -1190,7 +1205,9 @@ static inline int cbmc_build_store_from_oracle(
     const int64_t *ro_ptr = NULL;
     if (use_row_order && N > 0) {
 #if defined(__CPROVER__) && defined(SSCM_VERIFY_FAST_PERM)
-        for (int64_t r = 0; r < N; r++) bs->row_order[r] = (N - 1) - r;
+        /* Non-involutive cyclic shift `(0 -> 1 -> ... -> N-1 -> 0)` (`row_order != stored_of_row` on every index
+         * whenever `N >= 3`; in particular `row_order = {1, 2, 0}` and `stored_of_row = {2, 0, 1}` for `N == 3`). */
+        for (int64_t r = 0; r < N; r++) bs->row_order[r] = (r + 1 < N) ? (r + 1) : 0;
 #else
         cbmc_gen_perm_i64(N, bs->row_order);
 #endif

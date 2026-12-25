@@ -30,6 +30,7 @@
 #include "cbmc_common.h"
 
 void harness_tile_contract_bridge(void);
+void harness_real_bytes_e2e_integration(void);
 void harness_matrix_views_transcode_and_cursor(void);
 void harness_matrix_csr_csc_and_reduce_u64(void);
 void harness_validator_soundness_and_col_nnz_exact(void);
@@ -71,13 +72,79 @@ static void rehash_framed_stream(uint8_t *buf) {
     store_u64_le(buf + 56u, sscm_xxh64(buf, 56u, 0ULL));
 }
 
+static void bridge_verify_seek_batch(
+    const uint8_t *buf,
+    const sscm_rec *R,
+    int s,
+    uint32_t m_s,
+    uint32_t U_phys,
+    size_t exp_vpos,
+    const uint32_t *exp_ids_s,
+    const uint32_t *exp_vals_s,
+    const uint32_t *want_q,
+    int nw
+) {
+    for (int w = 0; w < nw; w++) {
+        SSCM_ASSERT(want_q[w] < U_phys, "bridge seek query id in [0, U_phys)");
+        if (w > 0) SSCM_ASSERT(want_q[w] > want_q[w - 1], "bridge seek query ids strictly ascending");
+    }
+
+    for (int need_aux = 0; need_aux <= 1; need_aux++) {
+        uint32_t srk[8] = {0}, swi[8] = {0}, sm_out = 0u;
+        size_t svpos = 0u;
+        uint32_t nf = 0u;
+        if (R->tag[s] == SSCM_TAG_BITMAP64) {
+            nf = sscm_bitmap_seek_many(buf, R->tile_pos[s], R->tile_end[s], m_s, U_phys,
+                                       want_q, nw, need_aux, srk, swi, &sm_out);
+            SSCM_ASSERT(sm_out == m_s, "bridge bitmap_seek_many m_out === m_s");
+            svpos = sscm_bitmap_bpos(R->tile_pos[s], m_s, U_phys) + U_phys;
+            SSCM_ASSERT(svpos == exp_vpos, "bridge bitmap_seek_many derived vpos === sscm_tile vpos");
+        } else if (R->tag[s] == SSCM_TAG_SEF64) {
+            nf = sscm_sef64_seek_many(buf, R->tile_pos[s], R->tile_end[s], m_s, U_phys,
+                                      want_q, nw, need_aux, srk, swi, &svpos);
+            if (need_aux) SSCM_ASSERT(svpos == exp_vpos, "bridge sef64_seek_many vpos === sscm_tile vpos");
+        } else {
+            nf = sscm_absef64_seek_many(buf, R->tile_pos[s], R->tile_end[s], m_s, U_phys,
+                                        want_q, nw, need_aux, srk, swi, &svpos);
+            if (need_aux) SSCM_ASSERT(svpos == exp_vpos, "bridge absef64_seek_many vpos === sscm_tile vpos");
+        }
+
+        sscm_vh H_seek = {0};
+        if (need_aux && nf > 0u) {
+            SSCM_ASSERT(
+                sscm_vhdr(buf, svpos, R->tile_end[s], m_s, &H_seek) == R->tile_end[s],
+                "bridge seek_many vpos parses exact sscm_vhdr"
+            );
+        }
+
+        uint32_t exp_nf = 0u;
+        for (int w = 0; w < nw; w++) {
+            for (uint32_t j = 0u; j < m_s; j++) {
+                if (exp_ids_s[j] == want_q[w]) {
+                    SSCM_ASSERT(exp_nf < nf && swi[exp_nf] == (uint32_t)w, "bridge seek_many out_widx === contract");
+                    if (need_aux) {
+                        SSCM_ASSERT(srk[exp_nf] == j, "bridge seek_many out_ranks === contract");
+                        SSCM_ASSERT(
+                            sscm_value_at_vh(buf, &H_seek, m_s, srk[exp_nf]) == exp_vals_s[j],
+                            "bridge seek_many + sscm_value_at_vh === contract"
+                        );
+                    }
+                    exp_nf++;
+                }
+            }
+        }
+        SSCM_ASSERT(nf == exp_nf, "bridge seek_many hit count === contract");
+    }
+}
+
 void harness_tile_contract_bridge(void) {
 #ifdef SSCM_VERIFY_ORACLE_TILE_CONTRACT
     SSCM_ASSERT(0, "harness_tile_contract_bridge must compile WITHOUT SSCM_VERIFY_ORACLE_TILE_CONTRACT");
 #endif
-    /* Compositional bridge proof: proves real `sscm_encode_csr_payload` + real `decode.h`
-     * (`sscm_rec_open_impl`, `sscm_tile`, `sscm_vhdr`, `sscm_values_from_vh`, `sscm_value_at_vh`,
-     * `sscm_vchunk_gt1`, `sscm_*_seek_many`) equal `SSCM_VERIFY_ORACLE_TILE_CONTRACT` bit-for-bit. */
+    /* Explicit `TileEnumerator` Producer-Consumer Compositional Bridge Proof:
+     * Proves real `sscm_encode_csr_payload` + real `decode.h` (`sscm_rec_open_impl`, `sscm_tile`, `sscm_vhdr`,
+     * `sscm_values_from_vh`, `sscm_value_at_vh`, `sscm_vchunk_gt1`, `sscm_*_seek_many`) establish 100% of the
+     * logical-to-physical producer postconditions assumed by `SSCM_VERIFY_ORACLE_TILE_CONTRACT`. */
 #ifdef SSCM_BRIDGE_TH
     unsigned th_sh = (unsigned)(SSCM_BRIDGE_TH);
 #else
@@ -85,38 +152,45 @@ void harness_tile_contract_bridge(void) {
 #endif
     cbmc_dense_oracle orc = {0};
 #ifdef __CPROVER__
-    /* Under `SSCM_VERIFY_FAST_PERM=1`, `src_of_stored = {2, 1, 0}` sorted per tile (`col_cuts = {0, 1, 3}`)
-     * gives Tile 0 = `{src_c = 2}` (`U_phys = 1 << th_sh`) and Tile 1 = `{src_c = 0, 1}` (`U_phys = 2 << th_sh`).
-     * `N = 3` on `th_sh == 2` (`< B = 4` unaligned tail) allows `m_s = 3 > U_phys / 2 = 2` on Tile 0 so all 3
-     * position tags (`BITMAP64`, `SEF64`, `ABSEF64`) and both `all_ones` & `gt1` value blocks are reachable! */
+    /* Under `SSCM_VERIFY_FAST_PERM=1`, `src_of_stored = {2, 0, 1}` (non-involutive 3-cycle, inverse `{1, 2, 0}`)
+     * sorted per tile (`col_cuts = {0, 1, 3}`) gives Tile 0 = `{src_c = 2}` (`U_phys = 1 << th_sh`) and
+     * Tile 1 = `{src_c = 0, 1}` (`U_phys = 2 << th_sh`).
+     * For `th_sh == 2`, `N = 3` (`< B = 4` unaligned tail) with `use_ro = 1` (`row_order = {1, 2, 0}`, non-involutive
+     * 3-cycle!) places active IDs at `{1, 2, 4}` (`b_dense == 0`) or `{1, 2, 4, 5, 6}` (`b_dense == 1`) in Tile 1
+     * (`U_phys = 8`), exercising `< min` (`0`), min (`1`), interior hit (`2`), interior gap (`3`), max (`4`/`6`),
+     * skipped ranks, and `> max` (`7 = U_phys - 1`) across all 3 position tags (`BITMAP64`, `SEF64`, `ABSEF64`)! */
     orc.n_rows = (th_sh == 2u) ? 3 : 2;
     orc.n_cols = 3;
-    orc.raw[0][0] = 1u;
-    orc.raw[1][0] = 1u;
 #ifdef SSCM_BRIDGE_V11
-    orc.raw[1][1] = (uint32_t)(SSCM_BRIDGE_V11);
+    const uint32_t v11 = (uint32_t)(SSCM_BRIDGE_V11);
 #else
-    orc.raw[1][1] = cbmc_range_u32(2u, 3u);
+    const uint32_t v11 = cbmc_range_u32(2u, 3u);
 #endif
-    orc.raw[1][2] = 1u;
 #ifdef SSCM_BRIDGE_DENSE
     const uint32_t b_dense = (uint32_t)(SSCM_BRIDGE_DENSE);
 #else
     const uint32_t b_dense = cbmc_range_u32(0u, 1u);
 #endif
-    if (th_sh == 1u) {
-        orc.raw[0][2] = b_dense;
-    } else if (th_sh == 2u) {
+    orc.raw[0][0] = 1u;
+    orc.raw[1][1] = v11;
+    orc.raw[1][2] = 1u;
+    if (th_sh < 2u) {
+        orc.raw[1][0] = 1u;
+        if (th_sh == 1u) orc.raw[0][2] = b_dense;
+    } else {
+        orc.raw[2][0] = 1u;
+        orc.raw[2][1] = b_dense;
+        orc.raw[0][1] = b_dense;
         orc.raw[0][2] = b_dense;
         orc.raw[2][2] = b_dense;
     }
     int grid_cols_req = 2;
-    int use_ro = (th_sh == 1u) ? 1 : 0;
+    int use_ro = (th_sh >= 1u) ? 1 : 0;
 #else
-    orc.n_rows = 2;
+    orc.n_rows = (int64_t)cbmc_range_u32(2u, 3u);
     orc.n_cols = 3;
     uint64_t tot_nnz = 0ULL;
-    for (int64_t r = 0; r < 2; r++) {
+    for (int64_t r = 0; r < orc.n_rows; r++) {
         for (int64_t c = 0; c < 3; c++) {
             uint32_t v = cbmc_range_u32(0u, 3u);
             orc.raw[r][c] = v;
@@ -142,8 +216,37 @@ void harness_tile_contract_bridge(void) {
 
     const sscm_store *St = &bs.St;
     const unsigned eff_th = St->L.tile_height_shift;
+    const uint32_t th_mask = (1u << eff_th) - 1u;
     const int64_t B_th = (int64_t)1 << eff_th;
     const int S = St->L.grid_cols;
+
+#if defined(__CPROVER__) && defined(SSCM_VERIFY_FAST_PERM)
+    if (St->L.has_row_order && St->n_rows >= 3) {
+        for (int64_t r = 0; r < St->n_rows; r++) {
+            int64_t lr = sscm_row_of_stored_at(St, r);
+            int64_t inv_r = sscm_stored_of_row_at(St, r);
+            SSCM_ASSERT(lr != r && lr != inv_r, "SSCM_VERIFY_FAST_PERM row_order is strictly non-involutive for N >= 3");
+        }
+    }
+    if (S >= 2 && St->L.col_cuts[S] >= 3) {
+        for (int32_t g = 0; g < St->L.col_cuts[S]; g++) {
+            SSCM_ASSERT(
+                bs.src_of_stored[g] != g && bs.src_of_stored[g] != bs.stored_of_src[g],
+                "SSCM_VERIFY_FAST_PERM src_of_stored is strictly non-involutive for S >= 2, gnz >= 3"
+            );
+        }
+    }
+#endif
+
+    /* Verify exact per-stored-column `col_nnz_st` agreement with `orc->raw` */
+    for (int32_t sid = 0; sid < St->L.n_cols; sid++) {
+        int32_t src_c = bs.src_of_stored[sid];
+        uint64_t exp_cn = 0ULL;
+        for (int64_t r = 0; r < orc.n_rows; r++) {
+            if (orc.raw[r][src_c] > 0u) exp_cn++;
+        }
+        SSCM_ASSERT(sscm_col_nnz_st_at(St, sid) == exp_cn, "bridge col_nnz_st[sid] === oracle column nnz");
+    }
 
     sscm_arena arena = {0};
     sscm_scratch sc = {0};
@@ -151,11 +254,15 @@ void harness_tile_contract_bridge(void) {
     SSCM_ASSERT(sscm_scratch_carve(&arena, &spec, &sc) == SSCM_OK, "bridge scratch carve");
 
     int saw_bm = 0, saw_sef = 0, saw_absef = 0, saw_ones = 0, saw_gt1 = 0;
+    int saw_lt_min = 0, saw_int_hit = 0, saw_int_gap = 0, saw_gt_max = 0;
+    uint64_t total_nnz_acc = 0ULL;
 
     for (int64_t ps = 0; ps < St->grid_rows; ps++) {
         int64_t ro_base = ps << eff_th;
         int64_t b_cnt = (St->n_rows - ro_base < B_th) ? (St->n_rows - ro_base) : B_th;
         uint64_t exp_mask = 0ULL;
+        uint32_t exp_ps_nnz = 0u;
+        uint64_t exp_ps_sum = 0ULL;
         uint32_t exp_nnz[2] = {0};
         uint8_t exp_tag[2] = {0};
         uint8_t exp_ones[2] = {0};
@@ -174,6 +281,8 @@ void harness_tile_contract_bridge(void) {
                         exp_vals[s][m_s] = v;
                         or_m1 |= (v - 1u);
                         m_s++;
+                        exp_ps_nnz++;
+                        exp_ps_sum += v;
                     }
                 }
             } else {
@@ -188,6 +297,8 @@ void harness_tile_contract_bridge(void) {
                             exp_vals[s][m_s] = v;
                             or_m1 |= (v - 1u);
                             m_s++;
+                            exp_ps_nnz++;
+                            exp_ps_sum += v;
                         }
                     }
                 }
@@ -240,27 +351,64 @@ void harness_tile_contract_bridge(void) {
             }
         }
 
+        /* 1. Producer grid-row metadata postconditions (`grid_row_nnz`, `grid_row_sum`, `rbo`, `tile_mask`) */
+        total_nnz_acc += exp_ps_nnz;
+        SSCM_ASSERT(sscm_grid_row_nnz_at(St, ps) == exp_ps_nnz, "bridge grid_row_nnz[ps] === sum(tile_nnz)");
+        SSCM_ASSERT(sscm_grid_row_sum_at(St, ps) == exp_ps_sum, "bridge grid_row_sum[ps] === exact tile value sum");
+        uint64_t b0 = 0ULL, b1 = 0ULL;
+        sscm_rbo_pair(St, ps, &b0, &b1);
+        SSCM_ASSERT((exp_ps_nnz == 0u) ? (b0 == b1) : (b0 < b1), "bridge rbo byte range iff grid_row_nnz > 0");
+
         sscm_rec R;
         const uint8_t *buf = sscm_rec_open_impl(St, ps, ~0ULL, eff_th, &R);
-        SSCM_ASSERT(!R.corrupt && R.tile_mask == exp_mask, "bridge rec_open_impl tile_mask === contract");
+        uint64_t s_domain_mask = (S > 0) ? ((1ULL << S) - 1ULL) : 0ULL;
+        SSCM_ASSERT(!R.corrupt && (R.tile_mask & ~s_domain_mask) == 0ULL && R.tile_mask == exp_mask,
+                    "bridge rec_open_impl tile_mask bit s set iff tile has >= 1 positive entry");
+
+        sscm_rec R_disj;
+        (void)sscm_rec_open_impl(St, ps, ~exp_mask, eff_th, &R_disj);
+        SSCM_ASSERT(!R_disj.corrupt && R_disj.tile_mask == 0ULL && R_disj.end_bit == 0u,
+                    "bridge rec_open_impl disjoint want_mask skips Zone-0 cleanly");
 
         for (int s = 0; s < S; s++) {
-            if (!((exp_mask >> s) & 1ULL)) continue;
+            int32_t glo = St->L.col_cuts[s], ghi = St->L.col_cuts[s + 1];
+            uint32_t U_phys = (uint32_t)(ghi - glo) << eff_th;
+            int has_pos = (exp_nnz[s] >= 1u);
+            SSCM_ASSERT((((R.tile_mask >> s) & 1ULL) != 0ULL) == has_pos, "bridge tile_mask bit s iff m_s >= 1");
+            if (!has_pos) {
+                uint32_t empty_ids[2] = {0};
+                size_t empty_vpos = 123u;
+                SSCM_ASSERT(sscm_tile(buf, &R, s, U_phys, empty_ids, NULL, &sc, &empty_vpos) == 0u &&
+                            !R.corrupt && empty_vpos == 0u,
+                            "bridge inactive tile sscm_tile returns 0");
+                for (int64_t lr_sub = 0; lr_sub < b_cnt; lr_sub++) {
+                    int64_t sr = ro_base + lr_sub;
+                    int64_t src_r = sscm_row_of_stored_at(St, sr);
+                    for (int32_t st_col = glo; st_col < ghi; st_col++) {
+                        SSCM_ASSERT(orc.raw[src_r][bs.src_of_stored[st_col]] == 0u,
+                                    "bridge inactive tile has all-zero raw counts");
+                    }
+                }
+                continue;
+            }
             uint32_t m_s = exp_nnz[s];
-            uint32_t U_phys = (uint32_t)(St->L.col_cuts[s + 1] - St->L.col_cuts[s]) << eff_th;
-            SSCM_ASSERT(R.tile_nnz[s] == m_s && R.tag[s] == exp_tag[s], "bridge tile_nnz & tag === contract");
+            SSCM_ASSERT(m_s >= 1u && m_s <= U_phys && R.tile_nnz[s] == m_s && R.tag[s] == exp_tag[s],
+                        "bridge tile_nnz & tag === contract");
             if (R.tag[s] == SSCM_TAG_BITMAP64) saw_bm = 1;
             if (R.tag[s] == SSCM_TAG_SEF64) saw_sef = 1;
             if (R.tag[s] == SSCM_TAG_ABSEF64) saw_absef = 1;
 
-            uint32_t got_ids[16] = {0}, got_vals[16] = {0};
-            size_t vpos = 0u;
+            /* 2. `sscm_tile` (with & without inline `vals`) + `sscm_vhdr` + `sscm_values_from_vh` */
+            uint32_t got_ids[16] = {0}, got_vals[16] = {0}, pos_only_ids[16] = {0}, vh_vals[16] = {0};
+            size_t vpos = 0u, vpos_only = 0u;
             uint32_t gm = sscm_tile(buf, &R, s, U_phys, got_ids, got_vals, &sc, &vpos);
-            SSCM_ASSERT(!R.corrupt && gm == m_s, "bridge sscm_tile count");
+            uint32_t gm_pos = sscm_tile(buf, &R, s, U_phys, pos_only_ids, NULL, &sc, &vpos_only);
+            SSCM_ASSERT(!R.corrupt && gm == m_s && gm_pos == m_s && vpos_only == vpos, "bridge sscm_tile count & vpos");
 
             sscm_vh H;
             SSCM_ASSERT(sscm_vhdr(buf, vpos, R.tile_end[s], m_s, &H) == R.tile_end[s], "bridge sscm_vhdr end");
             SSCM_ASSERT(H.all_ones == exp_ones[s], "bridge H.all_ones === contract");
+            sscm_values_from_vh(buf, &H, m_s, vh_vals);
             if (H.all_ones) saw_ones = 1;
             else saw_gt1 = 1;
 
@@ -271,57 +419,497 @@ void harness_tile_contract_bridge(void) {
             uint64_t gt1 = sscm_vchunk_gt1(buf, &H, m_s, 0u, m_s, &rk, &ov_cur, &next_ov_idx, &next_ov_val, vv);
 
             for (uint32_t j = 0u; j < m_s; j++) {
-                SSCM_ASSERT(got_ids[j] == exp_ids[s][j] && got_vals[j] == exp_vals[s][j], "bridge sscm_tile ids/vals === contract");
+                SSCM_ASSERT(got_ids[j] < U_phys && pos_only_ids[j] == got_ids[j], "bridge ids in [0, U_phys)");
+                if (j > 0u) SSCM_ASSERT(got_ids[j] > got_ids[j - 1u], "bridge ids strictly ascending");
+                SSCM_ASSERT(vh_vals[j] >= 1u && got_vals[j] == vh_vals[j], "bridge vals >= 1 and values_from_vh == tile");
+                SSCM_ASSERT(got_ids[j] == exp_ids[s][j] && vh_vals[j] == exp_vals[s][j], "bridge sscm_tile ids/vals === contract");
                 SSCM_ASSERT(sscm_value_at_vh(buf, &H, m_s, j) == exp_vals[s][j], "bridge sscm_value_at_vh === contract");
                 int is_gt = (int)((gt1 >> j) & 1ULL);
                 SSCM_ASSERT(is_gt == (exp_vals[s][j] > 1u), "bridge sscm_vchunk_gt1 mask === contract");
                 if (is_gt) SSCM_ASSERT(vv[j] == exp_vals[s][j], "bridge sscm_vchunk_gt1 val === contract");
             }
+
+            /* Bijective `(lr_sub, st_col)` inverse reconstruction across ALL `id in [0, U_phys)` (including omitted == 0!) */
+            uint32_t r_cur = 0u;
+            for (uint32_t id = 0u; id < U_phys; id++) {
+                uint32_t lr_sub = id & th_mask;
+                int32_t st_col = glo + (int32_t)(id >> eff_th);
+                int present = (r_cur < m_s && got_ids[r_cur] == id);
+                uint32_t recon = present ? vh_vals[r_cur] : 0u;
+                if (present) r_cur++;
+                if ((int64_t)lr_sub >= b_cnt) {
+                    SSCM_ASSERT(!present && recon == 0u, "unaligned multi-row tile padding ids must be omitted");
+                } else {
+                    int64_t sr = ro_base + (int64_t)lr_sub;
+                    int64_t src_r = sscm_row_of_stored_at(St, sr);
+                    SSCM_ASSERT(sscm_stored_of_row_at(St, src_r) == sr, "stored_of_row is exact inverse of row_order");
+                    int32_t src_c = bs.src_of_stored[st_col];
+                    SSCM_ASSERT(recon == orc.raw[src_r][src_c],
+                                "reconstructed (lr_sub, st_col) recovers exact raw[src_r][src_c] (0 iff omitted)");
+                }
+            }
+            SSCM_ASSERT(r_cur == m_s, "all m_s strictly ascending ids in [0, U_phys) visited");
 #endif
 
 #if !defined(SSCM_BRIDGE_SEEK) || SSCM_BRIDGE_SEEK == 1
-            /* Also verify `*_seek_many` matches `sscm_vrec_seek_many` contract on `[0, U_phys - 1]` */
-            uint32_t want2[2] = {0u, U_phys - 1u};
-            int nw = (U_phys > 1u) ? 2 : 1;
-            uint32_t srk[2] = {0}, swi[2] = {0}, sm_out = 0u;
-            size_t svpos = 0u;
-            uint32_t nf = 0u;
-            if (R.tag[s] == SSCM_TAG_BITMAP64) {
-                nf = sscm_bitmap_seek_many(buf, R.tile_pos[s], R.tile_end[s], m_s, U_phys, want2, nw, 1, srk, swi, &sm_out);
-            } else if (R.tag[s] == SSCM_TAG_SEF64) {
-                nf = sscm_sef64_seek_many(buf, R.tile_pos[s], R.tile_end[s], m_s, U_phys, want2, nw, 1, srk, swi, &svpos);
-                SSCM_ASSERT(svpos == vpos, "bridge sef64_seek_many vpos");
-            } else {
-                nf = sscm_absef64_seek_many(buf, R.tile_pos[s], R.tile_end[s], m_s, U_phys, want2, nw, 1, srk, swi, &svpos);
-                SSCM_ASSERT(svpos == vpos, "bridge absef64_seek_many vpos");
-            }
-            uint32_t exp_nf = 0u;
-            for (int w = 0; w < nw; w++) {
-                for (uint32_t j = 0u; j < m_s; j++) {
-                    if (exp_ids[s][j] == want2[w]) {
-                        SSCM_ASSERT(exp_nf < nf && swi[exp_nf] == (uint32_t)w && srk[exp_nf] == j, "bridge seek_many === contract");
-                        exp_nf++;
-                    }
+            /* 3a. Endpoint + min/max `seek_many` batch (`{0, min_id, max_id, U_phys - 1}` deduplicated) */
+            uint32_t want_ep[4] = {0};
+            int nw_ep = 0;
+            want_ep[nw_ep++] = 0u;
+            if (exp_ids[s][0] > want_ep[nw_ep - 1]) want_ep[nw_ep++] = exp_ids[s][0];
+            if (exp_ids[s][m_s - 1u] > want_ep[nw_ep - 1]) want_ep[nw_ep++] = exp_ids[s][m_s - 1u];
+            if (U_phys - 1u > want_ep[nw_ep - 1]) want_ep[nw_ep++] = U_phys - 1u;
+            bridge_verify_seek_batch(buf, &R, s, m_s, U_phys, vpos, exp_ids[s], exp_vals[s], want_ep, nw_ep);
+
+            /* 3b. Spectrum `seek_many` batch: missing `< min`, interior hit (skipping rank 0 when `0 < min_id`),
+             *     missing interior gap (`exp_ids[j] < gap < exp_ids[j+1]`), max hit (skipping intermediate ranks),
+             *     and missing `> max`! */
+            int has_int_hit = (m_s >= 3u);
+            uint32_t int_hit_id = has_int_hit ? exp_ids[s][1] : 0u;
+            int has_gap = 0;
+            uint32_t gap_id = 0u;
+            for (uint32_t j = 0u; j + 1u < m_s; j++) {
+                if (exp_ids[s][j] + 1u < exp_ids[s][j + 1u]) {
+                    has_gap = 1;
+                    gap_id = exp_ids[s][j] + 1u;
+                    break;
                 }
             }
-            SSCM_ASSERT(nf == exp_nf, "bridge seek_many hit count === contract");
+            if (exp_ids[s][0] > 0u) saw_lt_min = 1;
+            if (has_int_hit) saw_int_hit = 1;
+            if (has_gap) saw_int_gap = 1;
+            if (exp_ids[s][m_s - 1u] + 1u < U_phys) saw_gt_max = 1;
+
+            uint32_t want_sp[5] = {0};
+            int nw_sp = 0;
+            want_sp[nw_sp++] = 0u;
+            if (has_int_hit && has_gap) {
+                uint32_t lo_mid = (int_hit_id < gap_id) ? int_hit_id : gap_id;
+                uint32_t hi_mid = (int_hit_id < gap_id) ? gap_id : int_hit_id;
+                if (lo_mid > want_sp[nw_sp - 1]) want_sp[nw_sp++] = lo_mid;
+                if (hi_mid > want_sp[nw_sp - 1]) want_sp[nw_sp++] = hi_mid;
+            } else if (has_int_hit && int_hit_id > want_sp[nw_sp - 1]) {
+                want_sp[nw_sp++] = int_hit_id;
+            } else if (has_gap && gap_id > want_sp[nw_sp - 1]) {
+                want_sp[nw_sp++] = gap_id;
+            }
+            if (exp_ids[s][m_s - 1u] > want_sp[nw_sp - 1]) want_sp[nw_sp++] = exp_ids[s][m_s - 1u];
+            if (U_phys - 1u > want_sp[nw_sp - 1]) want_sp[nw_sp++] = U_phys - 1u;
+            bridge_verify_seek_batch(buf, &R, s, m_s, U_phys, vpos, exp_ids[s], exp_vals[s], want_sp, nw_sp);
 #endif
         }
     }
+    SSCM_ASSERT(total_nnz_acc == St->total_nnz, "bridge sum(grid_row_nnz) === St->total_nnz");
 
 #if (!defined(SSCM_BRIDGE_GUARD) || SSCM_BRIDGE_GUARD == 0) && !(defined(SSCM_BRIDGE_TH) && SSCM_BRIDGE_TH == 1 && defined(SSCM_BRIDGE_DENSE) && SSCM_BRIDGE_DENSE == 1)
     SSCM_COVER(saw_bm == 1);
 #endif
-#if (!defined(SSCM_BRIDGE_GUARD) || SSCM_BRIDGE_GUARD == 1) && (!defined(SSCM_BRIDGE_DENSE) || SSCM_BRIDGE_DENSE == 0 || SSCM_BRIDGE_TH == 2)
+#if (!defined(SSCM_BRIDGE_GUARD) || SSCM_BRIDGE_GUARD == 1) && (!defined(SSCM_BRIDGE_DENSE) || SSCM_BRIDGE_DENSE == 0)
     SSCM_COVER(saw_sef == 1);
 #endif
 #if (!defined(SSCM_BRIDGE_GUARD) || SSCM_BRIDGE_GUARD == 1) && (!defined(SSCM_BRIDGE_DENSE) || SSCM_BRIDGE_DENSE == 1 || SSCM_BRIDGE_TH != 2)
     SSCM_COVER(saw_absef == 1);
 #endif
     SSCM_COVER(saw_ones == 1 && saw_gt1 == 1);
+#if (!defined(SSCM_BRIDGE_TH) || SSCM_BRIDGE_TH == 2) && (!defined(SSCM_BRIDGE_SEEK) || SSCM_BRIDGE_SEEK == 1)
+    SSCM_COVER(saw_lt_min == 1 && saw_int_hit == 1 && saw_int_gap == 1 && saw_gt_max == 1);
+#endif
 
     sscm_arena_free(&arena);
     cbmc_built_store_free(&bs);
+}
+
+static void verify_e2e_view_ops(
+    const sscm_store *St,
+    const int32_t *src_of_stored_known,
+    const uint32_t raw[3][4],
+    const int64_t *r_sel,
+    int64_t N_out,
+    const int64_t *c_sel,
+    int64_t G_out,
+    double mul_scale,
+    const double *r_post,
+    const double *c_post
+) {
+    const int32_t op_code = SSCM_OP_MUL;
+    const double op_arg = mul_scale;
+    cbmc_built_view bv;
+    cbmc_init_view(
+        St, src_of_stored_known,
+        r_sel, N_out, c_sel, G_out,
+        SSCM_VT_F64, 1, &op_code, &op_arg, NULL, NULL,
+        r_post, c_post, &bv
+    );
+    SSCM_ASSERT(bv.V.eval_mode == SSCM_EVAL_LUT, "e2e OP_MUL + r_post + c_post uses real 64-entry SSCM_EVAL_LUT");
+    if (r_sel && c_sel) {
+        SSCM_ASSERT(!bv.V.is_full_rows && !bv.V.is_full_cols && bv.V.has_dup_cols == 1u,
+                    "e2e Cartesian view activates simultaneous duplicate rows & duplicate columns");
+    } else {
+        SSCM_ASSERT(bv.V.is_full_rows == 1u && bv.V.is_full_cols == 1u && bv.V.has_dup_cols == 0u,
+                    "e2e full view flags");
+    }
+
+    /* Independent uncompressed reference matrix on the exact `Z * 2^-6` fixed-point lattice (`0` rounding) */
+    double ref_mat[4][4] = {{0.0}};
+    uint8_t ref_nz[4][4] = {{0}};
+    int64_t exp_total_nnz = 0;
+    for (int64_t ro = 0; ro < N_out; ro++) {
+        int64_t lr = r_sel ? r_sel[ro] : ro;
+        for (int64_t co = 0; co < G_out; co++) {
+            int64_t sc = c_sel ? c_sel[co] : co;
+            uint32_t x = raw[lr][sc];
+            if (x > 0u) {
+                ref_nz[ro][co] = 1u;
+                ref_mat[ro][co] = (((double)x * mul_scale) * r_post[ro]) * c_post[co];
+                exp_total_nnz++;
+            } else {
+                ref_nz[ro][co] = 0u;
+                ref_mat[ro][co] = 0.0;
+            }
+        }
+    }
+    (void)exp_total_nnz;
+
+    /* 1a. `sscm_to_dense` C row-major (`col_major = 0`) & Fortran col-major (`col_major = 1`) */
+    double dense_c[16] = {0.0}, dense_f[16] = {0.0};
+    SSCM_ASSERT(sscm_to_dense(St, &bv.V, dense_c, SSCM_OK_F64, 0, 1) == SSCM_OK, "e2e to_dense C");
+    SSCM_ASSERT(sscm_to_dense(St, &bv.V, dense_f, SSCM_OK_F64, 1, 1) == SSCM_OK, "e2e to_dense F");
+    for (int64_t ro = 0; ro < N_out; ro++) {
+        for (int64_t co = 0; co < G_out; co++) {
+            cbmc_assert_f64_0ulp_poszero(dense_c[ro * G_out + co], ref_mat[ro][co], "e2e to_dense C 0-ULP");
+            cbmc_assert_f64_0ulp_poszero(dense_f[co * N_out + ro], ref_mat[ro][co], "e2e to_dense F 0-ULP");
+        }
+    }
+
+    /* 1b. `sscm_to_csr` (checking sorted column indices + exact 0-ULP values) */
+    int idx_i64 = 0, over_lim = 0;
+    int64_t csr_nnz = 0;
+    uint8_t *csr_ip_raw = NULL, *csr_idx_raw = NULL, *csr_dat_raw = NULL;
+    size_t ip_b = 0u, idx_b = 0u, dat_b = 0u;
+    SSCM_ASSERT(
+        sscm_to_csr(St, &bv.V, 0, SSCM_OK_F64, 1, 1, -1,
+                    &idx_i64, &csr_nnz, &over_lim, &csr_ip_raw, &ip_b, &csr_idx_raw, &idx_b, &csr_dat_raw, &dat_b) == SSCM_OK,
+        "e2e to_csr"
+    );
+    SSCM_ASSERT(!idx_i64 && !over_lim && csr_nnz == exp_total_nnz, "e2e to_csr total nnz");
+    const int64_t *cip = (const int64_t *)csr_ip_raw;
+    const int32_t *cix = (const int32_t *)csr_idx_raw;
+    const double *cdat = (const double *)csr_dat_raw;
+    double csr_mat[4][4] = {{0.0}};
+    uint8_t csr_seen[4][4] = {{0}};
+    SSCM_ASSERT(cip[0] == 0 && cip[N_out] == csr_nnz, "e2e CSR indptr endpoints");
+    for (int64_t ro = 0; ro < N_out; ro++) {
+        int32_t prev_co = -1;
+        SSCM_ASSERT(cip[ro] <= cip[ro + 1], "e2e CSR indptr monotonic");
+        for (int64_t p = cip[ro]; p < cip[ro + 1]; p++) {
+            int32_t co = cix[p];
+            SSCM_ASSERT(co > prev_co && co < G_out, "e2e CSR column indices strictly ascending & in-range");
+            prev_co = co;
+            csr_seen[ro][co] = 1u;
+            csr_mat[ro][co] = cdat[p];
+        }
+        for (int64_t co = 0; co < G_out; co++) {
+            SSCM_ASSERT(csr_seen[ro][co] == ref_nz[ro][co], "e2e CSR structural sparsity exact");
+            cbmc_assert_f64_0ulp_poszero(csr_mat[ro][co], ref_mat[ro][co], "e2e to_csr 0-ULP");
+        }
+    }
+    free(csr_ip_raw);
+    free(csr_idx_raw);
+    free(csr_dat_raw);
+
+    /* 1c. `sscm_to_csc_indptr` + `sscm_to_csc_fill` (checking sorted row indices + exact 0-ULP values) */
+    int64_t csc_ip[6] = {0};
+    int32_t csc_idx[16] = {0};
+    double csc_dat[16] = {0.0};
+    SSCM_ASSERT(sscm_to_csc_indptr(St, &bv.V, 0, 1, csc_ip) == SSCM_OK, "e2e to_csc_indptr");
+    SSCM_ASSERT(csc_ip[0] == 0 && csc_ip[G_out] == exp_total_nnz, "e2e CSC indptr endpoints");
+    SSCM_ASSERT(sscm_to_csc_fill(St, &bv.V, 0, csc_ip, csc_idx, 0, csc_dat, SSCM_OK_F64, 1) == SSCM_OK, "e2e to_csc_fill");
+    double csc_mat[4][4] = {{0.0}};
+    uint8_t csc_seen[4][4] = {{0}};
+    for (int64_t co = 0; co < G_out; co++) {
+        int32_t prev_ro = -1;
+        SSCM_ASSERT(csc_ip[co] <= csc_ip[co + 1], "e2e CSC indptr monotonic");
+        for (int64_t p = csc_ip[co]; p < csc_ip[co + 1]; p++) {
+            int32_t ro = csc_idx[p];
+            SSCM_ASSERT(ro > prev_ro && ro < N_out, "e2e CSC row indices strictly ascending & in-range");
+            prev_ro = ro;
+            csc_seen[ro][co] = 1u;
+            csc_mat[ro][co] = csc_dat[p];
+        }
+    }
+    for (int64_t ro = 0; ro < N_out; ro++) {
+        for (int64_t co = 0; co < G_out; co++) {
+            SSCM_ASSERT(csc_seen[ro][co] == ref_nz[ro][co], "e2e CSC structural sparsity exact");
+            cbmc_assert_f64_0ulp_poszero(csc_mat[ro][co], ref_mat[ro][co], "e2e to_csc 0-ULP");
+        }
+    }
+    /* 2a. `sscm_reduce` (`row_sum`, `col_sum`, `row_nnz`, `col_nnz`) */
+    double rsum[4] = {0.0}, csum[4] = {0.0};
+    int64_t rnnz[4] = {0}, cnnz[4] = {0};
+    SSCM_ASSERT(
+        sscm_reduce(St, &bv.V, 0, 1, rsum, NULL, rnnz, NULL, NULL, csum, NULL, cnnz, NULL, NULL) == SSCM_OK,
+        "e2e sscm_reduce"
+    );
+    for (int64_t ro = 0; ro < N_out; ro++) {
+        double es = 0.0;
+        int64_t en = 0;
+        for (int64_t co = 0; co < G_out; co++) {
+            es += ref_mat[ro][co];
+            en += (int64_t)ref_nz[ro][co];
+        }
+        SSCM_ASSERT(rnnz[ro] == en, "e2e reduce row_nnz exact");
+        cbmc_assert_f64_0ulp_poszero(rsum[ro], es, "e2e reduce row_sum 0-ULP");
+    }
+    for (int64_t co = 0; co < G_out; co++) {
+        double es = 0.0;
+        int64_t en = 0;
+        for (int64_t ro = 0; ro < N_out; ro++) {
+            es += ref_mat[ro][co];
+            en += (int64_t)ref_nz[ro][co];
+        }
+        SSCM_ASSERT(cnnz[co] == en, "e2e reduce col_nnz exact");
+        cbmc_assert_f64_0ulp_poszero(csum[co], es, "e2e reduce col_sum 0-ULP");
+    }
+
+    /* 2b. `sscm_matmul` (`Y = A @ D`) & `sscm_rmatmul` (`Z = A^T @ U`) on the `Z * 2^-6` fixed-point lattice */
+    static const double D_rhs[4 * 3] = {
+        1.5, -0.5, -999.0,
+       -1.0,  0.5, -999.0,
+        0.5,  1.5, -999.0,
+       -0.5,  1.0, -999.0
+    };
+    static const double U_lhs[3 * 3] = {
+        1.0, -0.5, -888.0,
+       -1.5,  0.5, -888.0,
+        0.5,  1.5, -888.0
+    };
+    double Y_out[3 * 3];
+    double Z_out[4 * 3];
+    for (int i = 0; i < 9; i++) Y_out[i] = -777.0;
+    for (int i = 0; i < 12; i++) Z_out[i] = -555.0;
+
+    SSCM_ASSERT(sscm_matmul(St, &bv.V, D_rhs, 3, 2, SSCM_OK_F64, 1, Y_out, 3) == SSCM_OK, "e2e sscm_matmul");
+    for (int64_t ro = 0; ro < N_out; ro++) {
+        for (int j = 0; j < 2; j++) {
+            double ref_y = 0.0;
+            for (int64_t co = 0; co < G_out; co++) ref_y += ref_mat[ro][co] * D_rhs[co * 3 + j];
+            cbmc_assert_f64_0ulp_allow_negzero(Y_out[ro * 3 + j], ref_y, "e2e matmul 0-ULP");
+        }
+        SSCM_ASSERT(Y_out[ro * 3 + 2] == -777.0, "e2e matmul stride sentinel intact");
+    }
+
+    SSCM_ASSERT(sscm_rmatmul(St, &bv.V, U_lhs, 3, 2, SSCM_OK_F64, 1, Z_out, 3) == SSCM_OK, "e2e sscm_rmatmul");
+    for (int64_t co = 0; co < G_out; co++) {
+        for (int j = 0; j < 2; j++) {
+            double ref_z = 0.0;
+            for (int64_t ro = 0; ro < N_out; ro++) ref_z += ref_mat[ro][co] * U_lhs[ro * 3 + j];
+            cbmc_assert_f64_0ulp_allow_negzero(Z_out[co * 3 + j], ref_z, "e2e rmatmul 0-ULP");
+        }
+        SSCM_ASSERT(Z_out[co * 3 + 2] == -555.0, "e2e rmatmul stride sentinel intact");
+    }
+}
+
+void harness_real_bytes_e2e_integration(void) {
+#if defined(SSCM_VERIFY_ORACLE_TILE_CONTRACT) || defined(SSCM_VERIFY_DIRECT_VAL_EVAL) || \
+    defined(SSCM_SKIP_ORACLE_DEEP_VALIDATE) || defined(SSCM_SKIP_BUILD_XXH) || \
+    defined(SSCM_SKIP_AUX_XXH) || defined(SSCM_VERIFY_FAST_PERM) || \
+    defined(SSCM_VERIFY_DIRECT_PLANES)
+    SSCM_ASSERT(0, "harness_real_bytes_e2e_integration must compile WITHOUT any verification stub defines");
+#endif
+    /* Un-stubbed real-byte end-to-end integration proof (`N = 3, G = 4`):
+     *   - Real `sscm_encode_csr_payload` + `sscm_frame_data_chunks` + `sscm_build_aux` (`xxHash64` verified!)
+     *     + `sscm_open_and_validate_store` + `sscm_validate_grid_rows`,
+     *   - `tile_height = 2` (`th_sh = 1`, so grid row 1 is a partial final multi-row tile with 1 valid row of 2),
+     *   - `grid_cols = 2` (`col_cuts = {0, 2, 4}`), non-involutive 3-cycle `row_order = {1, 2, 0}`, and
+     *     non-involutive 4-cycle `src_of_stored = {1, 3, 0, 2}` (`stored_of_src = {2, 0, 3, 1}`),
+     *   - Symbolic/mixed raw counts `{2, 63, 1, cbmc_range_u32(64u, 70u)}` in row 0 crossing the `63/64`
+     *     LUT/hybrid outlier boundary (`sscm_lut_fill_mask` + `sscm_eval_lut_chunk_hi_f64` `< 64` + `>= 64` splitter)
+     *     under `OP_MUL(0.5)` + `r_post` (`0.5`..`1.0`) + `c_post` (`0.25`..`1.0`),
+     *   - Full view AND simultaneous duplicate-row + duplicate-column Cartesian view (`r_sel = {2, 0, 2}`,
+     *     `c_sel = {3, 1, 3}`) across `to_dense` (C/F), `to_csr`, `to_csc`, `reduce`, `matmul`, `rmatmul`,
+     *     and layout-changing `sscm_transcode_rows` (`tile_height: 2 -> 1`, `grid_cols: 2 -> 1`, `col_cuts = {0, 3}`). */
+    const int64_t N = 3;
+    const int32_t G = 4;
+#ifdef SSCM_E2E_HI
+    const uint32_t hi_v = (uint32_t)(SSCM_E2E_HI);
+    SSCM_ASSERT(hi_v >= 64u && hi_v <= 70u, "e2e SSCM_E2E_HI domain [64, 70]");
+#else
+    const uint32_t hi_v = cbmc_range_u32(64u, 70u);
+#endif
+    const uint32_t raw[3][4] = {
+        {2u, 63u, 1u, hi_v}, /* logical row 0 -> stored row 2 (`ps = 1` partial final multi-row tile!) */
+        {0u,  0u, 1u,   1u}, /* logical row 1 -> stored row 0 (`ps = 0` row 0) */
+        {0u,  8u, 1u,   0u}  /* logical row 2 -> stored row 1 (`ps = 0` row 1) */
+    };
+
+    const int32_t nnz = 8;
+    const int32_t indptr[4] = {0, 4, 6, 8};
+    const int32_t indices[8] = {0, 1, 2, 3, 2, 3, 1, 2};
+    const uint32_t data[8] = {2u, 63u, 1u, hi_v, 1u, 1u, 8u, 1u};
+    const uint64_t col_nnz_src[4] = {1ULL, 2ULL, 3ULL, 2ULL};
+
+    static const int32_t src_of_stored[4] = {1, 3, 0, 2};
+    static const int32_t stored_of_src[4] = {2, 0, 3, 1};
+    static const int64_t row_order[3] = {1, 2, 0};
+
+    sscm_layout L = {0};
+    L.n_cols = G;
+    L.grid_cols = 2;
+    L.max_value = hi_v;
+    L.col_nnz_exact = 1u;
+    L.has_row_order = 1u;
+    L.tile_height_shift = 1u; /* tile_height = 2 -> grid_rows = 2 (ps = 1 has 1 valid row out of 2!) */
+    L.sef_guard_pct = 100u;
+    L.absef_guard_pct = 80u;
+    L.col_cuts[0] = 0;
+    L.col_cuts[1] = 2;
+    L.col_cuts[2] = 4;
+    for (int s = 0; s < 2; s++) {
+        uint32_t u_s = (uint32_t)(L.col_cuts[s + 1] - L.col_cuts[s]) << L.tile_height_shift;
+        L.wm[s] = (uint8_t)sscm_bw32(u_s - 1u);
+        L.wl[s] = 16u;
+    }
+    L.src_of_stored = src_of_stored;
+    L.stored_of_src = stored_of_src;
+
+    uint32_t row_len[2] = {0}, gr_nnz[2] = {0};
+    uint64_t gr_sum[2] = {0}, col_nnz_st[4] = {0};
+    for (int32_t sid = 0; sid < G; sid++) col_nnz_st[sid] = col_nnz_src[src_of_stored[sid]];
+
+    uint8_t *pay = NULL;
+    size_t pay_len = 0u;
+    SSCM_ASSERT(
+        sscm_encode_csr_payload(&L, N, nnz, indptr, 0, indices, 0, data, SSCM_IN_U32,
+                                row_order, 1, &pay, &pay_len, row_len, gr_nnz, gr_sum, NULL) == SSCM_OK,
+        "e2e real sscm_encode_csr_payload"
+    );
+
+    uint8_t *framed_data = NULL, *framed_aux = NULL;
+    size_t framed_data_len = 0u, framed_aux_len = 0u;
+    const uint8_t *chunks[1] = {pay};
+    const size_t clens[1] = {pay_len};
+    SSCM_ASSERT(
+        sscm_frame_data_chunks(&L, (uint64_t)N, (uint64_t)nnz, chunks, clens, 1u, &framed_data, &framed_data_len) == SSCM_OK,
+        "e2e real sscm_frame_data_chunks"
+    );
+    free(pay);
+
+    const uint8_t *prov = (const uint8_t *)"{\"e2e\":1}";
+    SSCM_ASSERT(
+        sscm_build_aux(&L, N, (uint64_t)nnz, row_len, gr_nnz, gr_sum, col_nnz_st,
+                       row_order, prov, 9u, &framed_aux, &framed_aux_len) == SSCM_OK,
+        "e2e real sscm_build_aux"
+    );
+    cbmc_assert_zero_pad(framed_data, framed_data_len);
+    cbmc_assert_zero_pad(framed_aux, framed_aux_len);
+
+    const int e2e_vxxh = 1;
+    sscm_store St = {0};
+    sscm_store_owned ow = {0};
+    SSCM_ASSERT(
+        sscm_open_and_validate_store(framed_data, framed_data_len + SSCM_PAD,
+                                     framed_aux, framed_aux_len + SSCM_PAD, e2e_vxxh, &St, &ow) == SSCM_OK,
+        "e2e real sscm_open_and_validate_store"
+    );
+    int64_t bad_row = -1;
+    SSCM_ASSERT(sscm_validate_grid_rows(&St, 1, &bad_row) == SSCM_OK && bad_row == -1,
+                "e2e real sscm_validate_grid_rows");
+    SSCM_ASSERT(St.grid_rows == 2 && St.L.tile_height_shift == 1u && St.L.grid_cols == 2 && St.L.has_row_order == 1u,
+                "e2e validated store layout metadata");
+    SSCM_ASSERT(sscm_stored_of_row_at(&St, 0) == 2 &&
+                sscm_stored_of_row_at(&St, 1) == 0 &&
+                sscm_stored_of_row_at(&St, 2) == 1,
+                "e2e non-involutive stored_of_row = {2, 0, 1} != row_order = {1, 2, 0}");
+
+    static const int64_t r_sel[3] = {2, 0, 2};
+    static const int64_t c_sel[3] = {3, 1, 3};
+
+    /* Test 1: Full view (`3 x 4`) with `OP_MUL(0.5)` + `r_post` (`0.5` on outlier row 0) + `c_post` (`0.5` on col 0) */
+    static const double r_post_full[3] = {0.5, 1.0, 0.25};
+    static const double c_post_full[4] = {0.5, 0.25, 1.0, 0.5};
+    verify_e2e_view_ops(&St, src_of_stored, raw, NULL, 3, NULL, 4, 0.5, r_post_full, c_post_full);
+
+    /* Test 2: Simultaneous duplicate-row + duplicate-column Cartesian view (`r_sel = {2, 0, 2}`, `c_sel = {3, 1, 3}`)
+     * Note distinct `r_post_sub[0] != r_post_sub[2]` and `c_post_sub[0] != c_post_sub[2]` on duplicated source axes! */
+    static const double r_post_sub[3] = {0.5, 0.5, 0.25};
+    static const double c_post_sub[3] = {0.5, 0.25, 0.75};
+    verify_e2e_view_ops(&St, src_of_stored, raw, r_sel, 3, c_sel, 3, 0.5, r_post_sub, c_post_sub);
+
+    /* Test 3: Layout-changing `sscm_transcode_rows` on `(r_sel = {2, 0, 2}, c_sel = {3, 1, 3})` into
+     * `dst_tile_height = 1` (`tile_height_shift = 0`), `dst_grid_cols = 1`, `col_cuts = {0, 3}`! */
+    cbmc_built_view sub_raw_bv;
+    cbmc_init_view(&St, src_of_stored, r_sel, 3, c_sel, 3, SSCM_VT_F64, 0, NULL, NULL, NULL, NULL, NULL, NULL, &sub_raw_bv);
+    SSCM_ASSERT(sub_raw_bv.V.has_dup_cols == 1u && sub_raw_bv.V.st_rows != NULL, "e2e transcode source view");
+
+    static const int32_t dst_identity_3[3] = {0, 1, 2};
+    static const int32_t unused_newst[4] = {-1, -1, -1, -1};
+    sscm_layout DstL = {0};
+    DstL.n_cols = 3;
+    DstL.grid_cols = 1;
+    DstL.max_value = hi_v;
+    DstL.col_nnz_exact = 1u;
+    DstL.has_row_order = 0u;
+    DstL.tile_height_shift = 0u;
+    DstL.sef_guard_pct = 100u;
+    DstL.absef_guard_pct = 80u;
+    DstL.col_cuts[0] = 0;
+    DstL.col_cuts[1] = 3;
+    DstL.wm[0] = (uint8_t)sscm_bw32(3u - 1u);
+    DstL.wl[0] = 16u;
+    DstL.src_of_stored = dst_identity_3;
+    DstL.stored_of_src = dst_identity_3;
+
+    uint8_t *tr_data = NULL, *tr_aux = NULL;
+    size_t tr_dlen = 0u, tr_alen = 0u;
+    uint32_t tr_rlen[3] = {0}, tr_rnnz[3] = {0};
+    uint64_t tr_rsum[3] = {0};
+    uint64_t tr_cnnz[3] = {1ULL, 3ULL, 1ULL};
+
+    SSCM_ASSERT(
+        sscm_transcode_rows(&St, &DstL, sub_raw_bv.V.st_rows, 3, unused_newst,
+                            sub_raw_bv.V.col_dup_ptr, sub_raw_bv.V.col_dup_out,
+                            sub_raw_bv.V.want_mask, 1, &tr_data, &tr_dlen, tr_rlen, tr_rnnz, tr_rsum) == SSCM_OK,
+        "e2e layout-changing sscm_transcode_rows (tile_height 2->1, grid_cols 2->1, duplicate rows+cols)"
+    );
+    SSCM_ASSERT(
+        sscm_build_aux(&DstL, 3, 5ULL, tr_rlen, tr_rnnz, tr_rsum, tr_cnnz, NULL, NULL, 0u, &tr_aux, &tr_alen) == SSCM_OK,
+        "e2e transcoded store sscm_build_aux"
+    );
+
+    sscm_store TrSt = {0};
+    sscm_store_owned TrOw = {0};
+    SSCM_ASSERT(
+        sscm_open_and_validate_store(tr_data, tr_dlen + SSCM_PAD, tr_aux, tr_alen + SSCM_PAD, e2e_vxxh, &TrSt, &TrOw) == SSCM_OK,
+        "e2e transcoded store open_and_validate_store"
+    );
+    int64_t tr_bad_row = -1;
+    SSCM_ASSERT(sscm_validate_grid_rows(&TrSt, 1, &tr_bad_row) == SSCM_OK && tr_bad_row == -1,
+                "e2e transcoded store sscm_validate_grid_rows");
+    SSCM_ASSERT(TrSt.L.tile_height_shift == 0u && TrSt.L.grid_cols == 1 &&
+                TrSt.L.col_cuts[0] == 0 && TrSt.L.col_cuts[1] == 3 && TrSt.total_nnz == 5ULL,
+                "e2e transcoded store destination layout invariants");
+
+    cbmc_built_view tr_bv;
+    cbmc_init_view(&TrSt, dst_identity_3, NULL, 3, NULL, 3, SSCM_VT_F64, 0, NULL, NULL, NULL, NULL, NULL, NULL, &tr_bv);
+    uint32_t tr_dense[9] = {0};
+    SSCM_ASSERT(sscm_to_dense(&TrSt, &tr_bv.V, tr_dense, SSCM_OK_U32, 0, 1) == SSCM_OK, "e2e transcoded to_dense U32");
+    for (int64_t ro = 0; ro < 3; ro++) {
+        for (int64_t co = 0; co < 3; co++) {
+            SSCM_ASSERT(tr_dense[ro * 3 + co] == raw[r_sel[ro]][c_sel[co]],
+                        "e2e transcoded decoded matrix === logical Cartesian submatrix bit-for-bit");
+        }
+    }
+    SSCM_COVER(St.grid_rows == 2 && St.L.tile_height_shift == 1u && St.L.has_row_order == 1u);
+    SSCM_COVER(TrSt.L.tile_height_shift == 0u && TrSt.L.grid_cols == 1 && TrSt.total_nnz == 5ULL);
+    SSCM_COVER(hi_v >= 64u && hi_v <= 70u);
+
+    sscm_store_owned_free(&TrOw);
+    free(tr_data);
+    free(tr_aux);
+
+    sscm_store_owned_free(&ow);
+    free(framed_data);
+    free(framed_aux);
 }
 
 void harness_matrix_views_transcode_and_cursor(void) {
@@ -1357,6 +1945,7 @@ void harness_validator_soundness_and_col_nnz_exact(void) {
 #ifndef __CPROVER__
 int main(void) {
     CBMC_RUN_HARNESS(harness_tile_contract_bridge, 1500ULL);
+    CBMC_RUN_HARNESS(harness_real_bytes_e2e_integration, 256ULL);
     CBMC_RUN_HARNESS(harness_matrix_views_transcode_and_cursor, 2500ULL);
     CBMC_RUN_HARNESS(harness_matrix_csr_csc_and_reduce_u64, 2500ULL);
     CBMC_RUN_HARNESS(harness_validator_soundness_and_col_nnz_exact, 2500ULL);
