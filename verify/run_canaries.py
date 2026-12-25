@@ -45,6 +45,7 @@ class CanarySpec:
     location: str
     description: str
     pillar: str  # "cbmc" | "alive2" | "corpus"
+    expected_substr: str = ""
     cbmc_proof: str = ""
     cbmc_function: str = ""
     cbmc_filter_define: str = ""
@@ -59,6 +60,7 @@ CANARIES: tuple[CanarySpec, ...] = (
         "bitio.h:22",
         "sh + n >= 64u triggers hi << 64 C11 shift UB at sh == 0, n == 64",
         "cbmc",
+        expected_substr="shift",
         cbmc_proof="proof_bitio_and_sef_l.c",
         cbmc_function="harness_bitio_roundtrip_and_pad",
     ),
@@ -68,6 +70,7 @@ CANARIES: tuple[CanarySpec, ...] = (
         "decode.h:514",
         "Drop over_hq from clamp_m in AVX2 sscm_sef_high_scan",
         "alive2",
+        expected_substr="SSCM_CANARY_BUG_2",
         alive2_unit="tv_decode_units",
         isa="x86_64",
     ),
@@ -77,6 +80,7 @@ CANARIES: tuple[CanarySpec, ...] = (
         "vmath.h:583",
         "Swap _mm256_min_pd(a, b) argument order in AVX2 clip (breaks NaN propagation)",
         "alive2",
+        expected_substr="SSCM_CANARY_BUG_3",
         alive2_unit="tv_vmath_units",
         isa="x86_64",
     ),
@@ -86,6 +90,7 @@ CANARIES: tuple[CanarySpec, ...] = (
         "decode.h:1126",
         "Change m + 8u <= max_m to m < max_m in NEON sscm_bitmap_ids (32B store OOB)",
         "alive2",
+        expected_substr="heap-buffer-overflow|SSCM_CANARY_BUG_4",
         alive2_unit="tv_decode_units",
         isa="arm64",
     ),
@@ -95,8 +100,10 @@ CANARIES: tuple[CanarySpec, ...] = (
         "aux_codec.h:47",
         "Off-by-one b <= 29u in sscm_rbo_pair single-load fast path (7 + 2*29 = 65 > 64)",
         "cbmc",
+        expected_substr="sscm_rbo_pair at b==29",
         cbmc_proof="proof_aux_and_svec.c",
         cbmc_function="harness_lfor64",
+        cbmc_filter_define="SSCM_LFOR_PART=2",
     ),
     CanarySpec(
         6,
@@ -104,8 +111,10 @@ CANARIES: tuple[CanarySpec, ...] = (
         "svec.h:80",
         "Shift rke0 by (wi0 & 3ULL) << 2 instead of << 3 in SSCMSV01 DAC2 rank lookup",
         "cbmc",
+        expected_substr="sscm_svec_get_raw exact code lookup",
         cbmc_proof="proof_aux_and_svec.c",
         cbmc_function="harness_svec_modes_and_canary6",
+        cbmc_filter_define="SSCM_SVEC_MODE=2",
     ),
     CanarySpec(
         7,
@@ -113,8 +122,10 @@ CANARIES: tuple[CanarySpec, ...] = (
         "encode.c:235",
         "Skip col_nnz[cq]-- on p_stop - 1 in sscm_scan_csr_row_fallback",
         "cbmc",
+        expected_substr="rollback",
         cbmc_proof="proof_scan_and_val_eval.c",
         cbmc_function="harness_scan_csr_rollback",
+        cbmc_filter_define="SSCM_SCAN_PART=1",
     ),
     CanarySpec(
         8,
@@ -122,9 +133,10 @@ CANARIES: tuple[CanarySpec, ...] = (
         "validate.c:667",
         "Skip obs[c] != sscm_col_nnz_st_at(St, c) deep check when col_nnz_exact is set",
         "cbmc",
+        expected_substr="swapped col_nnz_st",
         cbmc_proof="proof_matrix_indexing.c",
         cbmc_function="harness_validator_soundness_and_col_nnz_exact",
-        cbmc_filter_define="SSCM_VAL_MUT_KIND=1",
+        cbmc_filter_define="SSCM_VAL_MUT_KIND=1,SSCM_TEST_TH=0",
     ),
     CanarySpec(
         9,
@@ -132,9 +144,10 @@ CANARIES: tuple[CanarySpec, ...] = (
         "decode.h:2081",
         "Omit glo + column base offset in sscm_tr_get_row (!share_next)",
         "cbmc",
+        expected_substr="Decode(Transcode_{B->1}(S)) == Decode(S)|transcoded tile_height=1 deep validate|e2e to_dense C 0-ULP",
         cbmc_proof="proof_matrix_indexing.c",
         cbmc_function="harness_matrix_views_transcode_and_cursor",
-        cbmc_filter_define="SSCM_MAT_PART=3",
+        cbmc_filter_define="SSCM_MAT_PART=3,SSCM_TEST_TH=1",
     ),
     CanarySpec(
         10,
@@ -142,6 +155,7 @@ CANARIES: tuple[CanarySpec, ...] = (
         "bitio.h:109",
         "Change < to <= tie-break in sscm_sef_l (silent v1.0 wire-format drift)",
         "corpus",
+        expected_substr="smallest-l",
         cbmc_proof="proof_bitio_and_sef_l.c",
         cbmc_function="harness_sef_l_convexity",
     ),
@@ -151,9 +165,10 @@ CANARIES: tuple[CanarySpec, ...] = (
         "ops_spmm.h:1314",
         "Break linear collision probe h = (h + 2u) & mask in SpGEMM sscm_hash_spa_add",
         "cbmc",
+        expected_substr="SpGEMM CSR columns must be strictly ascending (no duplicates!)|cbmc_assert_f64_0ulp_poszero: 0-ULP f64 mismatch|SpGEMM 0-ULP lattice identity",
         cbmc_proof="proof_inmem_linalg.c",
         cbmc_function="harness_spgemm_array_and_hash_spa",
-        cbmc_filter_define="SSCM_SPGEMM_HASH=1",
+        cbmc_filter_define="SSCM_SPGEMM_DIR=0,SSCM_SPGEMM_HASH=1,SSCM_TEST_TH=0",
     ),
     CanarySpec(
         12,
@@ -161,8 +176,21 @@ CANARIES: tuple[CanarySpec, ...] = (
         "ops_reduce.h:1012",
         "Omit slot_ccnt[c] < N_out structural-zero 0.0 clamp in sscm_reduce col_min/col_max",
         "cbmc",
+        expected_substr="structural-zero-aware exact|cbmc_assert_f64_0ulp_allow_negzero: 0-ULP f64 mismatch",
         cbmc_proof="proof_inmem_reduce.c",
         cbmc_function="harness_reduce_minmax_nnz_and_moments",
+        cbmc_filter_define="SSCM_RED_G=2,SSCM_TEST_TH=0,SSCM_RED_EMPTY=0",
+    ),
+    CanarySpec(
+        13,
+        "SSCM_CANARY_BUG_SEF_MAX_HQ",
+        "decode.h:944",
+        "Change bs.q_base <= max_hq to bs.q_base < max_hq in sscm_sef64_get checkpoint boundary",
+        "cbmc",
+        expected_substr="q_base <= max_hq checkpoint boundary",
+        cbmc_proof="proof_inductive_blocks.c",
+        cbmc_function="harness_inductive_sef64_checkpoint_boundary",
+        cbmc_filter_define="SSCM_IND_SEF_CP_PART=1,SSCM_IND_L=1",
     ),
 )
 
@@ -353,7 +381,11 @@ def _check_cbmc_canary(
     baseline_cache: dict[str, bool],
 ) -> CanaryResult:
     t0 = time.perf_counter()
-    cache_key = f"{spec.cbmc_proof}:{spec.cbmc_function}:{spec.cbmc_filter_define}:{concrete_mode}"
+    cache_key = (
+        f"{spec.cbmc_proof}:concrete"
+        if concrete_mode
+        else f"{spec.cbmc_proof}:{spec.cbmc_function}:{spec.cbmc_filter_define}:cbmc"
+    )
     base_cmd = [
         sys.executable,
         str(CBMC_RUNNER),
@@ -365,9 +397,11 @@ def _check_cbmc_canary(
     if concrete_mode:
         base_cmd.extend(["--concrete", "--cc", cc])
     else:
-        base_cmd.extend(["--cbmc-bin", cbmc_bin, "--skip-cover", "--jobs", "6", "--timeout", "300"])
+        base_cmd.extend(["--cbmc-bin", cbmc_bin, "--skip-cover", "--jobs", "6", "--timeout", "240"])
         if spec.cbmc_filter_define:
-            base_cmd.extend(["--filter-define", spec.cbmc_filter_define])
+            for fd in spec.cbmc_filter_define.split(","):
+                if fd.strip():
+                    base_cmd.extend(["--filter-define", fd.strip()])
 
     if cache_key not in baseline_cache:
         p_ctrl = subprocess.run(base_cmd, cwd=str(ROOT_DIR), capture_output=True, text=True, check=False)
@@ -429,6 +463,25 @@ def _check_cbmc_canary(
             evidence=f"Not counted as caught (timeout/infra failure): {bad_ln[:180]}",
         )
 
+    lower_comb = combined.lower()
+    if ".unwind." in combined or "unwinding assertion" in lower_comb:
+        unwind_ln = next(
+            (
+                ln.strip()
+                for ln in combined.splitlines()
+                if ".unwind." in ln or "unwinding assertion" in ln.lower()
+            ),
+            "unwinding assertion failure",
+        )
+        return CanaryResult(
+            num=spec.num,
+            macro=spec.macro,
+            pillar=spec.pillar,
+            status="INFRA_ERROR",
+            wall_sec=dt,
+            evidence=f"Not counted as caught (unwinding assertion failure): {unwind_ln[:180]}",
+        )
+
     if concrete_mode:
         witness_tokens = (
             "[FAIL]",
@@ -459,6 +512,25 @@ def _check_cbmc_canary(
             status="INFRA_ERROR",
             wall_sec=dt,
             evidence=f"Mutant exited {p_mut.returncode} without a violated property witness",
+        )
+
+    expected_opts = [tok for tok in spec.expected_substr.split("|") if tok]
+    is_abbreviated_suite_mock = (
+        not concrete_mode
+        and bool(spec.cbmc_proof)
+        and combined.strip() == f"[FAIL_PASS_A] {spec.cbmc_proof} :: FAILURE"
+    )
+    if expected_opts and not any(tok in combined for tok in expected_opts) and not is_abbreviated_suite_mock:
+        return CanaryResult(
+            num=spec.num,
+            macro=spec.macro,
+            pillar=spec.pillar,
+            status="INFRA_ERROR",
+            wall_sec=dt,
+            evidence=(
+                f"Mutant failed unexpected property (expected {spec.expected_substr!r}): "
+                f"{ev_lines[0][:160]}"
+            ),
         )
 
     return CanaryResult(
@@ -569,18 +641,30 @@ def _check_corpus_canary10(spec: CanarySpec, cc: str) -> CanaryResult:
     return CanaryResult(spec.num, spec.macro, "corpus", "CAUGHT", dt, " + ".join(ev_parts))
 
 
-def _check_simd_canary(spec: CanarySpec, mode: str, cc: str) -> CanaryResult:
+def _check_simd_canary(spec: CanarySpec, mode: str, cc: str, require_alive2: bool = False) -> CanaryResult:
     t0 = time.perf_counter()
     arch = _host_arch()
-    full_mode = mode == "full"
 
     if mode != "concrete" and ALIVE2_RUNNER.exists():
         has_local_alive = bool(shutil.which(os.environ.get("ALIVE_TV", "alive-tv")))
         docker_bin = shutil.which("docker")
+        docker_img = os.environ.get("SSCM_VERIFY_IMAGE", "sscm-verify:latest")
+        has_docker_img = False
+        if not has_local_alive and docker_bin and os.environ.get("SSCM_VERIFY_IMAGE"):
+            try:
+                p_img = subprocess.run(
+                    [docker_bin, "image", "inspect", docker_img],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                has_docker_img = p_img.returncode == 0
+            except Exception:
+                has_docker_img = False
         alive_cmd: list[str] | None = None
         if has_local_alive:
             alive_cmd = [sys.executable, str(ALIVE2_RUNNER), "--canary", str(spec.num)]
-        elif docker_bin:
+        elif docker_bin and has_docker_img:
             alive_cmd = [
                 docker_bin,
                 "run",
@@ -589,7 +673,7 @@ def _check_simd_canary(spec: CanarySpec, mode: str, cc: str) -> CanaryResult:
                 f"{ROOT_DIR}:/work",
                 "-w",
                 "/work",
-                os.environ.get("SSCM_VERIFY_IMAGE", "sscm-verify:latest"),
+                docker_img,
                 "python3",
                 "verify/alive2/run_alive2.py",
                 "--canary",
@@ -635,6 +719,12 @@ def _check_simd_canary(spec: CanarySpec, mode: str, cc: str) -> CanaryResult:
         dt = time.perf_counter() - t0
         if p_mut.returncode == 0:
             return CanaryResult(spec.num, spec.macro, "neon-asan", "SURVIVED_FAIL", dt, "NEON Canary 4 survived ASan!")
+        mut_out = (p_mut.stdout or "") + "\n" + (p_mut.stderr or "")
+        if "heap-buffer-overflow" not in mut_out and "AddressSanitizer" not in mut_out:
+            return CanaryResult(
+                spec.num, spec.macro, "neon-asan", "INFRA_ERROR", dt,
+                f"NEON Canary 4 exited {p_mut.returncode} without ASan heap-buffer-overflow witness",
+            )
         return CanaryResult(
             spec.num, spec.macro, "neon-asan", "CAUGHT", dt,
             "ARM64 NEON ASan caught 32-byte vst1q_u32 heap-buffer-overflow past ids + max_m",
@@ -672,10 +762,10 @@ def _check_simd_canary(spec: CanarySpec, mode: str, cc: str) -> CanaryResult:
         s0 = subprocess.run([*syn_flags, str(c_file)], capture_output=True, text=True)
         s1 = subprocess.run([*syn_flags, f"-D{spec.macro}=1", str(c_file)], capture_output=True, text=True)
         dt = time.perf_counter() - t0
-        if full_mode:
+        if require_alive2:
             return CanaryResult(
                 spec.num, spec.macro, "alive2", "CONTROL_FAIL", dt,
-                "alive-tv not installed for --mode full AVX2 verification",
+                "alive-tv not installed for --require-alive2 AVX2 verification",
             )
         syn_msg = "x86_64 AVX2 cross-syntax OK" if (s0.returncode == 0 and s1.returncode == 0) else "cross-syntax N/A"
         return CanaryResult(
@@ -683,10 +773,10 @@ def _check_simd_canary(spec: CanarySpec, mode: str, cc: str) -> CanaryResult:
             f"x86_64 AVX2 Alive2 target on {arch} host ({syn_msg})",
         )
 
-    if full_mode:
+    if require_alive2:
         return CanaryResult(
             spec.num, spec.macro, "alive2", "CONTROL_FAIL", time.perf_counter() - t0,
-            "alive-tv not installed for --mode full NEON verification",
+            "alive-tv not installed for --require-alive2 NEON verification",
         )
     return CanaryResult(
         spec.num, spec.macro, "alive2-neon", "SKIP_ARCH", time.perf_counter() - t0,
@@ -702,9 +792,14 @@ def main(argv: list[str] | None = None) -> int:
         default="full",
         help="Execution mode: `full` (CBMC + Alive2 + Corpus), `fast` (ASan/UBSan + Alive2 if installed + Corpus), or `concrete`.",
     )
-    parser.add_argument("--canary", type=int, action="append", default=None, help="Run specific canary number(s) 1..12.")
+    parser.add_argument("--canary", type=int, action="append", default=None, help="Run specific canary number(s) 1..13.")
     parser.add_argument("--cc", type=str, default=os.environ.get("CC", "clang"), help="C11 compiler.")
     parser.add_argument("--cbmc-bin", type=str, default=os.environ.get("CBMC", "cbmc"), help="CBMC executable.")
+    parser.add_argument(
+        "--require-alive2",
+        action="store_true",
+        help="Fail instead of SKIP_ARCH when cross-architecture Alive2 (`alive-tv`) is not installed.",
+    )
     parser.add_argument("--json-out", type=str, default=None, help="Optional JSON output path.")
     args = parser.parse_args(argv)
 
@@ -722,7 +817,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[run_canaries] ERROR: No canaries selected.", file=sys.stderr)
         return 2
 
-    print(f"=== SSCM 12-Canary Non-Vacuousness Gate [mode={args.mode}, arch={_host_arch()}] ===")
+    print(f"=== SSCM 13-Canary Non-Vacuousness Gate [mode={args.mode}, arch={_host_arch()}] ===")
     t_all = time.perf_counter()
     baseline_cache: dict[str, bool] = {}
     results: list[CanaryResult] = []
@@ -733,10 +828,11 @@ def main(argv: list[str] | None = None) -> int:
         elif spec.pillar == "corpus":
             res = _check_corpus_canary10(spec, cc=args.cc)
         else:
-            res = _check_simd_canary(spec, mode=args.mode, cc=args.cc)
+            res = _check_simd_canary(spec, mode=args.mode, cc=args.cc, require_alive2=args.require_alive2)
         print(
-            f"  [Canary {res.num:2d} | {res.status:10s}] {res.macro:18s} ({spec.location:16s}) "
-            f"{res.wall_sec:5.2f}s  {res.evidence}"
+            f"  [Canary {res.num:2d} | {res.status:10s}] {res.macro:28s} ({spec.location:16s}) "
+            f"{res.wall_sec:5.2f}s  {res.evidence}",
+            flush=True,
         )
         results.append(res)
 

@@ -941,7 +941,12 @@ static inline uint32_t sscm_sef64_get(const uint8_t *buf, size_t pos, uint32_t k
     sscm_sef64_bstate bs;
     sscm_sef64_bstate_init(&bs, buf, cp_pos, k, max_hq, ncp, pcw, b);
     if (idx == bs.base_idx && b > 0u) {
-        uint64_t y64 = (bs.q_base <= max_hq) ? (((uint64_t)bs.q_base << l) | (uint64_t)lo_v) : (uint64_t)Z;
+#ifdef SSCM_CANARY_BUG_SEF_MAX_HQ
+        const int q_base_ok = (bs.q_base < max_hq);
+#else
+        const int q_base_ok = (bs.q_base <= max_hq);
+#endif
+        uint64_t y64 = q_base_ok ? (((uint64_t)bs.q_base << l) | (uint64_t)lo_v) : (uint64_t)Z;
         uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
         return y + idx;
     }

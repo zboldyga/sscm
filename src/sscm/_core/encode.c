@@ -1255,8 +1255,7 @@ static int sscm_encode_row_from_sorted_st(
 
         sscm_plan_vblock(vals_buf + i0, m, &P->vp);
         P->Ls = P->pos_bits + P->vp.bits;
-        if (L->wl[s] < 32u && P->Ls >= (1ULL << L->wl[s])) return SSCM_EOVERFLOW;
-        if (L->wl[s] == 32u && P->Ls > 0xFFFFFFFFULL) return SSCM_EOVERFLOW;
+        if (!sscm_tile_bits_fit_wl(P->Ls, L->wl[s])) return SSCM_EOVERFLOW;
     }
     if (cur != nnz || tile_mask == 0ULL) return SSCM_EINVAL;
 
