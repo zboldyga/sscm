@@ -772,7 +772,7 @@ def test_runner_evidence_classification_rejects_timeouts_and_incomplete_covers()
         (s, h)
         for s in cbmc_runner.CBMC_MANIFEST
         for h in s.harnesses
-        if h.function == "harness_inductive_bitmap_ra_and_term"
+        if h.function == "harness_inductive_sef64_step" and "SSCM_IND_SEF_STEP_PART=1" in h.extra_defines
     )
     prop_ok = (0, "VERIFICATION SUCCESSFUL", 0.01, 0.0, False)
     short_cov = (0, "** 1 of 1 covered (100.0%)", 0.01, 0.0, False)
