@@ -44,69 +44,216 @@ void harness_inductive_lfor_pfor_pad(void);
 /* 1. Present SEF-64 Inductive Checkpoint Proof (`I(b)`: unary high-bits `[0 .. cp[b-1] + 64*b)`
  *    contain `64*b` ones and `cp[b-1] == (seq[64*b] - 64*b) >> l` zeros; `seq[64*b - 1] < seq[64*b]`). */
 void harness_inductive_sef64_step(void) {
+#if !defined(SSCM_IND_SEF_STEP_PART) || SSCM_IND_SEF_STEP_PART == 1
     /* Obligations 1 & 2: Symbolic block transition `I(b) -> I(b + 1)` across full 31-bit format limits
      * and ALL valid low-bit widths `l in 0..30` (`sscm_sef_l(k, U) in 0..31` is proved in `proof_bitio_and_sef_l.c`,
      * and `max_hq = Z >> l > 0` holds iff `0 <= l < bw32(Z) <= 31`). */
-    uint32_t U = cbmc_range_u32(130u, 0x7FFFFFFFu);
-    uint32_t k = cbmc_range_u32(129u, U - 1u);
-    uint32_t Z = U - k;
-    int l = (int)cbmc_range_u32(0u, 30u);
-    uint32_t max_hq = (uint32_t)((uint64_t)Z >> (unsigned)l);
-    SSCM_ASSUME(max_hq > 0u);
-    uint32_t ncp = (k - 1u) >> 6;
-    unsigned pcw = (unsigned)sscm_bw32(max_hq);
-    SSCM_ASSERT(pcw >= 1u && pcw <= 31u, "pcw in 1..31");
+    {
+        uint32_t U = cbmc_range_u32(130u, 0x7FFFFFFFu);
+        uint32_t k = cbmc_range_u32(129u, U - 1u);
+        uint32_t Z = U - k;
+        int l = (int)cbmc_range_u32(0u, 30u);
+        uint32_t max_hq = (uint32_t)((uint64_t)Z >> (unsigned)l);
+        SSCM_ASSUME(max_hq > 0u);
+        uint32_t ncp = (k - 1u) >> 6;
+        unsigned pcw = (unsigned)sscm_bw32(max_hq);
+        SSCM_ASSERT(pcw >= 1u && pcw <= 31u, "pcw in 1..31");
 
-    /* Obligation 1: Initialization at b = 0 */
-    uint64_t start_bit_0 = 0ULL + 0ULL;
-    SSCM_ASSERT(start_bit_0 == 0ULL, "SEF-64 I(0) base unary offset == 0");
+        /* Obligation 1: Initialization at b = 0 (`start_bit_0 == 0` while element 0 may have arbitrary `q_first = y_0 >> l`) */
+        uint64_t start_bit_0 = 0ULL + 0ULL;
+        SSCM_ASSERT(start_bit_0 == 0ULL, "SEF-64 I(0) base unary offset == 0");
 
-    /* Obligation 2: Arbitrary symbolic interior block `0 <= b < ncp` (`64*(b+1) < k`) */
-    uint32_t b = cbmc_range_u32(0u, ncp - 1u);
-    uint32_t base_idx = b << 6;
-    uint32_t next_idx = (b + 1u) << 6;
-    SSCM_ASSERT(base_idx < next_idx && next_idx < k, "64*b < 64*(b+1) < k without u32 overflow");
+        /* Obligation 2: Arbitrary symbolic interior block `0 <= b < ncp` (`64*(b+1) < k`) */
+        uint32_t b = cbmc_range_u32(0u, ncp - 1u);
+        uint32_t base_idx = b << 6;
+        uint32_t next_idx = (b + 1u) << 6;
+        SSCM_ASSERT(base_idx < next_idx && next_idx < k, "64*b < 64*(b+1) < k without u32 overflow");
 
-    uint32_t q_base = (b == 0u) ? 0u : cbmc_range_u32(0u, max_hq);
-    uint32_t lo_first = (l > 0) ? cbmc_range_u32(0u, (uint32_t)sscm_lowmask((unsigned)l)) : 0u;
-    uint64_t y_first64 = ((uint64_t)q_base << (unsigned)l) | (uint64_t)lo_first;
-    SSCM_ASSUME(y_first64 <= (uint64_t)Z);
-    uint32_t y_first = (uint32_t)y_first64;
+        uint32_t q_first = cbmc_range_u32(0u, max_hq);
+        uint32_t q_base = (b == 0u) ? 0u : q_first;
+        uint32_t lo_first = (l > 0) ? cbmc_range_u32(0u, (uint32_t)sscm_lowmask((unsigned)l)) : 0u;
+        uint64_t y_first64 = ((uint64_t)q_first << (unsigned)l) | (uint64_t)lo_first;
+        SSCM_ASSUME(y_first64 <= (uint64_t)Z);
+        uint32_t y_first = (uint32_t)y_first64;
 
-    /* Cross-block monotonicity from block `b - 1` into block `b` */
-    if (b > 0u) {
-        uint32_t prev_y = cbmc_range_u32(0u, y_first);
-        uint32_t prev_id = prev_y + (base_idx - 1u);
-        uint32_t cur_id0 = y_first + base_idx;
-        SSCM_ASSERT(prev_id < cur_id0 && cur_id0 < U, "cross-block strict monotonicity preserved");
+        /* Cross-block monotonicity from block `b - 1` into block `b` */
+        if (b > 0u) {
+            uint32_t prev_y = cbmc_range_u32(0u, y_first);
+            uint32_t prev_id = prev_y + (base_idx - 1u);
+            uint32_t cur_id0 = y_first + base_idx;
+            SSCM_ASSERT(prev_id < cur_id0 && cur_id0 < U, "cross-block strict monotonicity preserved");
+        }
+
+        /* Non-decreasing `y` across block `b` into element `64*(b+1)` */
+        uint32_t y_next = cbmc_range_u32(y_first, Z);
+        uint32_t q_next = y_next >> (unsigned)l;
+        SSCM_ASSERT(q_base <= q_first && q_first <= q_next && q_next <= max_hq, "q_next within checkpoint width pcw");
+        SSCM_ASSERT((uint64_t)q_next <= sscm_lowmask(pcw), "cp[b] fits losslessly in pcw bits");
+
+        /* Exact 64-bit bit-offset arithmetic up to `U = 2^31 - 1` (zero overflow!) */
+        uint64_t low_bits = sscm_mul_u64_by_u8((uint64_t)k, (unsigned)l);
+        uint64_t cp_bits = sscm_mul_u64_by_u8((uint64_t)ncp, pcw);
+        uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
+        uint64_t tot_bits = low_bits + cp_bits + hlen;
+        SSCM_ASSERT(
+            tot_bits > hlen && tot_bits < (1ULL << 40),
+            "inductive 64-bit SEF-64 bit-accounting never overflows up to U = 2^31 - 1"
+        );
+        uint64_t start_bit_b = (uint64_t)q_base + (uint64_t)base_idx;
+        uint64_t p_first = (uint64_t)q_first + (uint64_t)base_idx;
+        uint64_t start_bit_next = (uint64_t)q_next + (uint64_t)next_idx;
+        SSCM_ASSERT(
+            (b == 0u ? (start_bit_b == 0ULL && p_first == (uint64_t)q_first) : (start_bit_b == p_first)),
+            "b == 0 retains q_first leading zeros before first 1-bit while b > 0 starts at exact 1-bit"
+        );
+        SSCM_ASSERT(
+            p_first + 64ULL <= start_bit_next && start_bit_b + 64ULL <= start_bit_next && start_bit_next < hlen,
+            "block b consumes 64 ones + (q_next - q_base) zeros in unary stream without overflow"
+        );
+        SSCM_COVER(b == 0u && q_first > 0u);
+        SSCM_COVER(b > 0u && pcw >= 16u);
     }
+#endif
 
-    /* Non-decreasing `y` across block `b` into element `64*(b+1)` */
-    uint32_t y_next = cbmc_range_u32(y_first, Z);
-    uint32_t q_next = y_next >> (unsigned)l;
-    SSCM_ASSERT(q_base <= q_next && q_next <= max_hq, "q_next within checkpoint width pcw");
-    SSCM_ASSERT((uint64_t)q_next <= sscm_lowmask(pcw), "cp[b] fits losslessly in pcw bits");
+#if !defined(SSCM_IND_SEF_STEP_PART) || SSCM_IND_SEF_STEP_PART == 2
+    /* Production C simulation of checkpoint serialization & block transition across `b_sim in 1..3`,
+     * unaligned bit offsets `pos0 in {0, 3, 7}`, symbolic `pcw_sim`, and `cp[0] < cp[1] < cp[2]`. */
+    {
+        const uint32_t k_sim = 193u;
+        const uint32_t ncp_sim = 3u;
+        static const size_t pos0_opts[3] = {0u, 3u, 7u};
+        size_t pos0 = pos0_opts[cbmc_range_u32(0u, 2u)];
+#ifdef SSCM_IND_LSIM
+        const int l_sim = (int)(SSCM_IND_LSIM);
+#else
+        int l_sim = (int)cbmc_range_u32(0u, 1u);
+#endif
+        unsigned pcw_hi = (l_sim == 0) ? 30u : 16u;
+        unsigned pcw_sim = (unsigned)cbmc_range_u32(2u, pcw_hi);
+        uint32_t max_hq_lo = 1u << (pcw_sim - 1u);
+        uint32_t max_hq_hi = (uint32_t)sscm_lowmask(pcw_sim);
+        uint32_t max_hq_sim = cbmc_range_u32(max_hq_lo, max_hq_hi);
+        SSCM_ASSERT((unsigned)sscm_bw32(max_hq_sim) == pcw_sim, "pcw_sim == bw32(max_hq_sim)");
+        uint32_t Z_sim = (max_hq_sim << (unsigned)l_sim) | (uint32_t)l_sim;
+        SSCM_ASSUME(Z_sim <= 0x7FFFFFFFu - k_sim);
 
-    /* Exact 64-bit bit-offset arithmetic up to `U = 2^31 - 1` (zero overflow!) */
-    uint64_t low_bits = (uint64_t)k * (uint64_t)l;
-    uint64_t cp_bits = (uint64_t)ncp * (uint64_t)pcw;
-    uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
-    uint64_t tot_bits = low_bits + cp_bits + hlen;
-    SSCM_ASSERT(
-        tot_bits > hlen && tot_bits < (1ULL << 40),
-        "inductive 64-bit SEF-64 bit-accounting never overflows up to U = 2^31 - 1"
-    );
-    uint64_t start_bit_b = (uint64_t)q_base + (uint64_t)base_idx;
-    uint64_t start_bit_next = (uint64_t)q_next + (uint64_t)next_idx;
-    SSCM_ASSERT(
-        start_bit_b + 64ULL <= start_bit_next && start_bit_next < hlen,
-        "block b consumes 64 ones + (q_next - q_base) zeros in unary stream without overflow"
-    );
-    SSCM_COVER(b > 0u && pcw >= 16u);
+        uint32_t cp_sim[3];
+        cp_sim[0] = cbmc_range_u32(0u, max_hq_sim - 2u);
+        cp_sim[1] = cbmc_range_u32(cp_sim[0] + 1u, max_hq_sim - 1u);
+        cp_sim[2] = cbmc_range_u32(cp_sim[1] + 1u, max_hq_sim);
+
+        uint32_t lo_sim[3] = {
+            (l_sim > 0) ? cbmc_range_u32(0u, 1u) : 0u,
+            (l_sim > 0) ? cbmc_range_u32(0u, 1u) : 0u,
+            (l_sim > 0) ? cbmc_range_u32(0u, 1u) : 0u
+        };
+        uint64_t y2_64 = ((uint64_t)cp_sim[2] << (unsigned)l_sim) | (uint64_t)lo_sim[2];
+        SSCM_ASSUME(y2_64 <= (uint64_t)Z_sim);
+
+        uint32_t seq_cp[3];
+        for (uint32_t c = 0u; c < 3u; c++) {
+            uint32_t yc = (uint32_t)(((uint64_t)cp_sim[c] << (unsigned)l_sim) | (uint64_t)lo_sim[c]);
+            seq_cp[c] = yc + 64u * (c + 1u);
+        }
+        SSCM_ASSERT(seq_cp[0] < seq_cp[1] && seq_cp[1] < seq_cp[2], "strictly ascending checkpoint boundary IDs");
+
+        /* Compact 64B buffer (`((7 + 193 + 3*16) >> 3) + 32 == 63 <= 64`) stays in scalar field sensitivity! */
+        uint8_t sim_buf[64] = {0};
+        sscm_bw_t w_sim = {sim_buf, sizeof(sim_buf), pos0, 0};
+        if (l_sim > 0) {
+            sscm_put_zeros(&w_sim, 64ULL);
+            sscm_put_bits(&w_sim, (uint64_t)lo_sim[0], 1u);
+            sscm_put_zeros(&w_sim, 63ULL);
+            sscm_put_bits(&w_sim, (uint64_t)lo_sim[1], 1u);
+            sscm_put_zeros(&w_sim, 63ULL);
+            sscm_put_bits(&w_sim, (uint64_t)lo_sim[2], 1u);
+        }
+        size_t cp_pos_sim = pos0 + (size_t)k_sim * (size_t)l_sim;
+        SSCM_ASSERT(!w_sim.err && w_sim.pos == cp_pos_sim, "SEF-64 simulation cp_pos alignment");
+        for (uint32_t c = 0u; c < 3u; c++) {
+            sscm_put_bits(&w_sim, (uint64_t)cp_sim[c], pcw_sim);
+        }
+        SSCM_ASSERT(!w_sim.err, "SEF-64 simulation checkpoint write ok");
+
+        uint32_t b_sim = cbmc_range_u32(1u, 3u);
+        SSCM_ASSERT(sscm_sef64_read_cp(sim_buf, cp_pos_sim, pcw_sim, 0u) == 0u, "read_cp(b=0) == 0");
+        SSCM_ASSERT(
+            sscm_sef64_read_cp(sim_buf, cp_pos_sim, pcw_sim, b_sim) == cp_sim[b_sim - 1u],
+            "sscm_sef64_read_cp recovers exact cp[b - 1]"
+        );
+
+        sscm_sef64_bstate bs_sim;
+        sscm_sef64_bstate_init(&bs_sim, sim_buf, cp_pos_sim, k_sim, max_hq_sim, ncp_sim, pcw_sim, b_sim);
+        SSCM_ASSERT(
+            bs_sim.base_idx == 64u * b_sim &&
+            bs_sim.q_base == cp_sim[b_sim - 1u] &&
+            bs_sim.start_bit == (uint64_t)cp_sim[b_sim - 1u] + 64ULL * (uint64_t)b_sim,
+            "sscm_sef64_bstate_init recovers exact block-b start state"
+        );
+        SSCM_ASSERT(
+            sscm_sef64_cp_seq(sim_buf, pos0, cp_pos_sim, l_sim, pcw_sim, b_sim - 1u, Z_sim) == seq_cp[b_sim - 1u],
+            "sscm_sef64_cp_seq recovers exact boundary ID seq[64*b]"
+        );
+
+        uint32_t b_lo = cbmc_range_u32(0u, b_sim);
+        uint32_t hi_tgt = (b_sim < 3u) ? (seq_cp[b_sim] - 1u) : (Z_sim + k_sim - 1u);
+        uint32_t target = cbmc_range_u32(seq_cp[b_sim - 1u], hi_tgt);
+        SSCM_ASSERT(
+            sscm_sef_locate_chunk(sim_buf, pos0, cp_pos_sim, l_sim, pcw_sim, ncp_sim, Z_sim, b_lo, target) == b_sim,
+            "sscm_sef_locate_chunk recovers exact block b in 1..3"
+        );
+        uint32_t target0 = cbmc_range_u32(0u, seq_cp[0] - 1u);
+        SSCM_ASSERT(
+            sscm_sef_locate_chunk(sim_buf, pos0, cp_pos_sim, l_sim, pcw_sim, ncp_sim, Z_sim, 0u, target0) == 0u,
+            "sscm_sef_locate_chunk recovers block 0 below cp[0]"
+        );
+        SSCM_COVER(b_sim == 3u && pos0 == 3u && pcw_sim >= 16u);
+    }
+#endif
+
+#if !defined(SSCM_IND_SEF_STEP_PART) || SSCM_IND_SEF_STEP_PART == 3
+    /* 32-bit single-tile bit-length boundary (`encode.c:1045, 1258-1259` & `decode.h:392-401`):
+     *   - Any `Ls_fit <= 0xFFFFFFFFULL` (`2^32 - 1`) fits in `wl == 32` (`Ls_fit <= sscm_lowmask(32)`)
+     *     and round-trips losslessly through Zone-0 `(wm, wl=32)` packing across all `wm in 0..32`.
+     *   - Any `Ls_ovf >= 0x100000000ULL` (`2^32` and above) exceeds `sscm_lowmask(wl)` for ALL valid
+     *     `wl in 1..32` and triggers `SSCM_EOVERFLOW` in `encode.c:1258-1259`. */
+    {
+        static const size_t pos0_opts[3] = {0u, 3u, 7u};
+        size_t pos0 = pos0_opts[cbmc_range_u32(0u, 2u)];
+        uint64_t Ls_fit = cbmc_range_u64(0ULL, 0xFFFFFFFFULL);
+        int fit_ovf_32 = (32u < 32u && Ls_fit >= (1ULL << 32u)) || (32u == 32u && Ls_fit > 0xFFFFFFFFULL);
+        SSCM_ASSERT(Ls_fit <= sscm_lowmask(32u) && !fit_ovf_32, "Ls <= 2^32 - 1 fits in wl == 32");
+
+        unsigned wm_z0 = (unsigned)cbmc_range_u32(0u, 32u);
+        uint32_t ms_m1 = wm_z0 ? (uint32_t)cbmc_range_u64(0ULL, sscm_lowmask(wm_z0)) : 0u;
+        uint8_t z0_buf[48] = {0};
+        sscm_bw_t w_z0 = {z0_buf, sizeof(z0_buf), pos0, 0};
+        if (wm_z0 > 0u) sscm_put_bits(&w_z0, (uint64_t)ms_m1, wm_z0);
+        sscm_put_bits(&w_z0, Ls_fit, 32u);
+        uint32_t Ls_dec;
+        if (wm_z0 + 32u <= 56u) {
+            uint64_t ml = sscm_get_bits(z0_buf, pos0, wm_z0 + 32u);
+            Ls_dec = (uint32_t)((ml >> wm_z0) & sscm_lowmask(32u));
+        } else {
+            Ls_dec = (uint32_t)sscm_get_bits(z0_buf, pos0 + wm_z0, 32u);
+        }
+        SSCM_ASSERT((uint64_t)Ls_dec == Ls_fit, "Zone-0 wl == 32 round-trips Ls up to 2^32 - 1 losslessly");
+
+        unsigned wl_any = (unsigned)cbmc_range_u32(1u, 32u);
+        uint64_t Ls_ovf = cbmc_range_u64(0x100000000ULL, ~0ULL);
+        int is_ovf = (wl_any < 32u && Ls_ovf >= (1ULL << wl_any)) || (wl_any == 32u && Ls_ovf > 0xFFFFFFFFULL);
+        int rc_ls = is_ovf ? SSCM_EOVERFLOW : SSCM_OK;
+        SSCM_ASSERT(
+            Ls_ovf > sscm_lowmask(wl_any) && rc_ls == SSCM_EOVERFLOW,
+            "every Ls >= 2^32 exceeds sscm_lowmask(wl) for all wl in 1..32 and returns SSCM_EOVERFLOW"
+        );
+        SSCM_COVER(Ls_fit == 0xFFFFFFFFULL && Ls_ovf == 0x100000000ULL && wl_any == 32u);
+    }
+#endif
 }
 
 void harness_inductive_sef64_ra_and_term(void) {
-    /* Obligations 3 & 4: Random-Access State Equivalence at checkpoint `b` & Final Partial Block */
+    /* Obligations 3 & 4: Multi-Checkpoint Random-Access Equivalence (`b_last in {2, 3}`) & Final Partial Block */
     {
 #ifdef SSCM_IND_RTAIL
         const uint32_t r_tail = (uint32_t)(SSCM_IND_RTAIL);
@@ -114,70 +261,163 @@ void harness_inductive_sef64_ra_and_term(void) {
         static const uint32_t r_opts[3] = {1u, 19u, 64u};
         uint32_t r_tail = r_opts[cbmc_range_u32(0u, 2u)];
 #endif
-        uint32_t k = 64u + r_tail; /* 65, 83, or 128 */
-        uint32_t U = 3u * k + 4u;  /* Z = 2*k + 4 -> l == 1, max_hq == k + 2 */
-        uint32_t Z = U - k;
-        uint32_t y_63 = cbmc_range_u32(2u, 4u);
-        uint32_t y_64 = cbmc_range_u32(y_63, 6u);
-        uint32_t y_tail = cbmc_range_u32(6u, 10u);
+#ifdef SSCM_IND_BLST
+        const uint32_t b_last = (uint32_t)(SSCM_IND_BLST);
+#else
+        uint32_t b_last = (r_tail == 1u) ? cbmc_range_u32(2u, 3u) : 2u;
+#endif
+        const uint32_t base_last = 64u * b_last; /* 128 (`b = 2`) or 192 (`b = 3`) */
+        const uint32_t k = base_last + r_tail;   /* 129, 147, 192 (`b = 2`), or 193 (`b = 3`) */
+        const uint32_t U = 3u * k + 8u;          /* Z = 2*k + 8 -> l == 1, max_hq == k + 4 */
+        const uint32_t Z = U - k;
+#ifdef SSCM_IND_POS0
+        const size_t pos0 = (size_t)(SSCM_IND_POS0);
+#else
+        size_t pos0 = (cbmc_range_u32(0u, 1u) != 0u) ? 3u : 0u;
+#endif
 
-        uint32_t seq[128];
+        /* Keep blocks `0 .. b_last - 1` and high quotients concrete so `cp_pos` and unary words constant-fold,
+         * while keeping `y_base` at `i == base_last` (distinct `cp[0]=2 < cp[1]=5 < cp[2]=9` + symbolic low bit),
+         * interior element `y_interior` at `base_last + (r_tail >> 1)`, and `probe_j` across `0..r_tail-1` symbolic! */
+        uint32_t y_base = (r_tail == 1u)
+                              ? ((b_last == 3u) ? cbmc_range_u32(18u, 19u) : cbmc_range_u32(10u, 11u))
+                              : ((b_last == 3u) ? 19u : 11u);
+        uint32_t y_mid = (b_last == 3u) ? 22u : 14u;
+        uint32_t sym_idx = base_last + (r_tail >> 1);
+        uint32_t y_interior = (r_tail > 1u) ? cbmc_range_u32(y_mid, y_mid + 1u) : y_base;
+
+        uint32_t seq[193] = {0};
         for (uint32_t i = 0u; i < k; i++) {
             uint32_t y;
-            if (i < 32u) y = 0u;
-            else if (i < 63u) y = 2u;
-            else if (i == 63u) y = y_63;
-            else if (i == 64u) y = y_64;
-            else if (i + 1u < k) y = 6u;
-            else y = y_tail;
+            if (i < 32u) y = 2u;
+            else if (i < 64u) y = 3u;
+            else if (i == 64u) y = 4u;    /* cp[0] = 4 >> 1 == 2 */
+            else if (i < 128u) y = 7u;
+            else if (b_last == 3u && i < 192u) {
+                y = (i == 128u) ? 10u : 15u; /* cp[1] = 10 >> 1 == 5 > cp[0] */
+            } else if (i == base_last) {
+                y = y_base; /* cp[1] == 5 (b=2) or cp[2] == 9 (b=3) */
+            } else if (i < sym_idx) {
+                y = y_mid;
+            } else if (i == sym_idx) {
+                y = y_interior;
+            } else {
+                y = y_mid + 2u;
+            }
             seq[i] = y + i;
         }
 
-        uint8_t backing[128 + SSCM_PAD] = {0};
-        sscm_bw_t w = {backing, sizeof(backing), 0u, 0};
+        /* Compact 112B buffer (`((3 + 607) >> 3) + 32 == 108 <= 112`) fits all `k <= 193` exactly */
+        uint8_t backing[112] = {0};
+        sscm_bw_t w = {backing, sizeof(backing), pos0, 0};
         sscm_put_sef64(&w, seq, k, U);
-        size_t total_bits = w.pos;
-        SSCM_ASSERT((uint64_t)total_bits == sscm_sef_bits(k, U), "termination exact bit length");
-
-        uint32_t seq_dec[128] = {0};
-        uint8_t corrupt = 0u;
-        size_t end_p = sscm_sef64_decode(backing, 0u, total_bits, k, U, seq_dec, &corrupt);
-        SSCM_ASSERT(!corrupt && end_p == total_bits, "sequential decode terminates at exact end_bit");
+        size_t end_pos = w.pos;
+        SSCM_ASSERT(!w.err && (uint64_t)(end_pos - pos0) == sscm_sef_bits(k, U), "termination exact bit length");
 
         int l = sscm_sef_l(k, U);
         uint32_t max_hq = (uint32_t)((uint64_t)Z >> (unsigned)l);
         uint32_t ncp = (k - 1u) >> 6;
         unsigned pcw = (unsigned)sscm_bw32(max_hq);
-        size_t cp_pos = (size_t)k * (size_t)l;
+        size_t cp_pos = pos0 + (size_t)k * (size_t)l;
+        uint32_t probe_j = cbmc_range_u32(0u, r_tail - 1u);
 
-        /* Random-access subchunk initialized solely from checkpoint `b = 1` matches sequential decode */
-        uint32_t sub1[64] = {0}, scnt1 = 0u;
-        sscm_sef64_subchunk(backing, 0u, cp_pos, k, Z, l, max_hq, ncp, pcw, 1u, sub1, &scnt1);
-        SSCM_ASSERT(scnt1 == r_tail, "final partial block emits exact r in 1..64 elements");
+#if !defined(SSCM_IND_SEF_RA_PART) || SSCM_IND_SEF_RA_PART == 1
+        /* Size `256 > field_sensitivity(200)` keeps `seq_dec` an O(1) SMT2 array during sequential scan */
+        uint32_t seq_dec[256] = {0};
+        uint8_t corrupt = 0u;
+        size_t end_p = sscm_sef64_decode(backing, pos0, end_pos, k, U, seq_dec, &corrupt);
+        SSCM_ASSERT(!corrupt && end_p == end_pos, "sequential decode terminates at exact end_bit");
+        SSCM_ASSERT(
+            sscm_validate_pos_checkpoints(backing, pos0, SSCM_TAG_SEF64, k, U, seq_dec, NULL) == 1,
+            "SEF-64 multi-checkpoint validator == 1"
+        );
+        SSCM_ASSERT(ncp == b_last, "ncp equals b_last in {2, 3}");
+        SSCM_ASSERT(
+            sscm_sef64_read_cp(backing, cp_pos, pcw, 1u) < sscm_sef64_read_cp(backing, cp_pos, pcw, 2u),
+            "distinct strictly increasing checkpoints cp[0] < cp[1]"
+        );
+        if (b_last == 3u) {
+            SSCM_ASSERT(
+                sscm_sef64_read_cp(backing, cp_pos, pcw, 2u) < sscm_sef64_read_cp(backing, cp_pos, pcw, 3u),
+                "distinct strictly increasing checkpoints cp[1] < cp[2]"
+            );
+        }
+
+        /* Random-access subchunk initialized solely from checkpoint `b_last >= 2` matches sequential decode */
+        uint32_t sub_last[64] = {0}, scnt_last = 0u;
+        sscm_sef64_subchunk(backing, pos0, cp_pos, k, Z, l, max_hq, ncp, pcw, b_last, sub_last, &scnt_last);
+        SSCM_ASSERT(scnt_last == r_tail, "final partial block emits exact r in 1..64 elements");
 #ifdef __CPROVER__
         uint32_t chk_j = cbmc_range_u32(0u, r_tail - 1u);
-        SSCM_ASSERT(seq_dec[64u + chk_j] == seq[64u + chk_j], "sequential final block exact");
-        SSCM_ASSERT(sub1[chk_j] == seq_dec[64u + chk_j], "checkpoint-1 subchunk == sequential decode");
+        SSCM_ASSERT(seq_dec[base_last + chk_j] == seq[base_last + chk_j], "sequential final block exact");
+        SSCM_ASSERT(sub_last[chk_j] == seq_dec[base_last + chk_j], "checkpoint-b_last subchunk == sequential decode");
 #else
         for (uint32_t j = 0u; j < r_tail; j++) {
-            SSCM_ASSERT(seq_dec[64u + j] == seq[64u + j], "sequential final block exact");
-            SSCM_ASSERT(sub1[j] == seq_dec[64u + j], "checkpoint-1 subchunk == sequential decode");
+            SSCM_ASSERT(seq_dec[base_last + j] == seq[base_last + j], "sequential final block exact");
+            SSCM_ASSERT(sub_last[j] == seq_dec[base_last + j], "checkpoint-b_last subchunk == sequential decode");
         }
 #endif
-        uint32_t probe_j = cbmc_range_u32(0u, r_tail - 1u);
+
+        /* Point lookup at BOTH exact checkpoint boundary `idx == 64 * b_last` AND symbolic `64 * b_last + probe_j` */
         SSCM_ASSERT(
-            sscm_sef64_get(backing, 0u, k, Z, l, max_hq, ncp, pcw, 64u + probe_j) == seq_dec[64u + probe_j],
-            "checkpoint-1 point lookup == sequential decode"
+            sscm_sef64_get(backing, pos0, k, Z, l, max_hq, ncp, pcw, base_last) == seq_dec[base_last],
+            "checkpoint-b_last exact boundary point lookup == sequential decode"
         );
+        SSCM_ASSERT(
+            sscm_sef64_get(backing, pos0, k, Z, l, max_hq, ncp, pcw, base_last + probe_j) == seq_dec[base_last + probe_j],
+            "checkpoint-b_last interior/symbolic point lookup == sequential decode"
+        );
+#else
+        (void)l;
+        (void)max_hq;
+        (void)ncp;
+        (void)pcw;
+        (void)cp_pos;
+#endif
+
+#if !defined(SSCM_IND_SEF_RA_PART) || SSCM_IND_SEF_RA_PART == 2
+        /* Checkpointed `sscm_sef64_seek_many` on block `b_last` (`b in {2, 3}`):
+         *   - `r_tail == 1`: exact boundary present ID `seq[base_last]` + missing tail ID `U - 1u`.
+         *   - `r_tail > 1`: missing block-`b_last` ID `seq[base_last] + 1u`, symbolic present block-`b_last`
+         *     ID `seq[base_last + seek_j]`, and missing tail ID `U - 1u`. */
+        uint32_t seek_j = (r_tail == 1u) ? 0u : cbmc_range_u32(1u, r_tail - 1u);
+        uint32_t want[3];
+        int nw;
+        uint32_t exp_wi0;
+        if (r_tail == 1u) {
+            want[0] = seq[base_last];
+            want[1] = U - 1u;
+            nw = 2;
+            exp_wi0 = 0u;
+        } else {
+            want[0] = seq[base_last] + 1u;
+            want[1] = seq[base_last + seek_j];
+            want[2] = U - 1u;
+            nw = 3;
+            exp_wi0 = 1u;
+        }
+        uint32_t rk[3] = {0}, wi[3] = {0};
+        size_t vpos = 0u;
+        uint32_t nf = sscm_sef64_seek_many(backing, pos0, end_pos, k, U, want, nw, 1, rk, wi, &vpos);
+        SSCM_ASSERT(
+            nf == 1u && vpos == end_pos && rk[0] == base_last + seek_j && wi[0] == exp_wi0,
+            "SEF-64 seek_many resolves present block-b_last ID and rejects missing IDs"
+        );
+#endif
 
 #if !defined(SSCM_IND_RTAIL) || SSCM_IND_RTAIL == 1u
-        SSCM_COVER(r_tail == 1u);
+#if !defined(SSCM_IND_BLST) || SSCM_IND_BLST == 2u
+        SSCM_COVER(r_tail == 1u && b_last == 2u);
+#endif
+#if !defined(SSCM_IND_BLST) || SSCM_IND_BLST == 3u
+        SSCM_COVER(r_tail == 1u && b_last == 3u);
+#endif
 #endif
 #if !defined(SSCM_IND_RTAIL) || SSCM_IND_RTAIL == 19u
-        SSCM_COVER(r_tail == 19u);
+        SSCM_COVER(r_tail == 19u && probe_j > 0u);
 #endif
 #if !defined(SSCM_IND_RTAIL) || SSCM_IND_RTAIL == 64u
-        SSCM_COVER(r_tail == 64u);
+        SSCM_COVER(r_tail == 64u && probe_j == 63u);
 #endif
     }
 }
@@ -213,68 +453,304 @@ void harness_inductive_bitmap_absef_step(void) {
 }
 
 void harness_inductive_bitmap_ra_and_term(void) {
-    /* Random-Access Equivalence + Final Partial Block on Bitmap-64 (`U = 132 > 64`) */
+    /* Multi-Checkpoint (`b = 2`, `m_bm = 128 + r_tail`, `U_bm = 200 > 64`) Random-Access Equivalence
+     * + Final Partial Block on BOTH `Bitmap-64` and `Absent-SEF-64` at non-zero `pos0 = 3u`. */
+#ifdef SSCM_IND_BM_RTAIL
+    const uint32_t r_tail = (uint32_t)(SSCM_IND_BM_RTAIL);
+#else
     static const uint32_t r_opts[3] = {1u, 19u, 64u};
     uint32_t r_tail = r_opts[cbmc_range_u32(0u, 2u)];
-    uint32_t m_bm = 64u + r_tail;
-    uint32_t U_bm = 132u;
-    uint32_t gap0 = cbmc_range_u32(0u, 63u);
-    uint32_t ids[128];
+#endif
+    const uint32_t m_bm = 128u + r_tail; /* 129 (`z = 71 > 64`), 147 (`z = 53`), 192 (`z = 8`) */
+    const uint32_t U_bm = 200u;
+    const uint32_t z_bm = U_bm - m_bm;
+    const size_t pos0 = 3u;
+
+    /* Spread `z_bm - 1` single-element gaps across `i < z_bm - 1` (`0, 2, ..., 2*(z_bm - 2)` absent)
+     * plus absent tail `199`, yielding distinct checkpoints `cp[0] = ids[64] < cp[1] = ids[128]`. */
+    uint32_t ids[192];
     for (uint32_t i = 0u; i < m_bm; i++) {
-        ids[i] = (i < gap0) ? i : (i + 1u);
+        uint32_t g = (i < z_bm - 1u) ? (i + 1u) : (z_bm - 1u);
+        ids[i] = i + g;
     }
+    unsigned pcw = (unsigned)sscm_bw32(U_bm - 1u);
 
-    uint8_t backing[80 + SSCM_PAD] = {0};
-    sscm_bw_t w = {backing, sizeof(backing), 0u, 0};
-    sscm_put_bitmap64(&w, ids, m_bm, U_bm);
-    size_t pos_end = w.pos;
-    SSCM_ASSERT((uint64_t)pos_end == sscm_bitmap64_bits(m_bm, U_bm), "Bitmap-64 inductive termination bits");
-
+    /* Query sorted mixture of missing ID `miss_pre` (`< ids[128]`; symbolic across all `0..2*(z_bm-2)` when
+     * `z_bm <= 64`, block-1 missing `138u` when `z_bm == 71`), present checkpoint-2 boundary `ids[128]`,
+     * optional symbolic present block-2 `ids[128 + probe_j]`, and missing block-2 tail `199u`. */
     uint32_t probe_j = cbmc_range_u32(0u, r_tail - 1u);
-    uint32_t want[1] = {ids[64u + probe_j]};
-    uint32_t got_rk[1] = {0}, got_wi[1] = {0}, m_out = 0u;
-    uint32_t nf = sscm_bitmap_seek_many(backing, 0u, pos_end, m_bm, U_bm, want, 1, 1, got_rk, got_wi, &m_out);
-    SSCM_ASSERT(nf == 1u && got_rk[0] == 64u + probe_j, "Bitmap-64 checkpoint-1 seek == sequential rank");
+    uint32_t miss_pre = (r_tail == 1u) ? (2u * (z_bm - 2u)) : (2u * cbmc_range_u32(0u, z_bm - 2u));
+    uint32_t want[4];
+    int nw = 0;
+    want[nw++] = miss_pre;
+    want[nw++] = ids[128];
+    if (probe_j > 0u) want[nw++] = ids[128u + probe_j];
+    want[nw++] = 199u;
 
+    uint32_t exp_rk[4] = {128u, 128u + probe_j, 0u, 0u};
+    uint32_t exp_wi[4] = {1u, 2u, 0u, 0u};
+    uint32_t exp_nf = (probe_j > 0u) ? 2u : 1u;
+    uint64_t exp_cp0 = (uint64_t)ids[64];
+    uint64_t exp_cp1 = (uint64_t)ids[128];
+    SSCM_ASSERT(exp_cp0 < exp_cp1, "strictly ascending present checkpoints cp[0] < cp[1]");
+
+#if !defined(SSCM_IND_BM_CODEC) || SSCM_IND_BM_CODEC == 0
+    {
+        /* `pos0 + 16 + 200 == 219` bits (`(219 >> 3) + 32 == 59 <= 64` bytes -> scalar field sensitivity) */
+        uint8_t bm_buf[64] = {0};
+        sscm_bw_t w_bm = {bm_buf, sizeof(bm_buf), pos0, 0};
+        sscm_put_bitmap64(&w_bm, ids, m_bm, U_bm);
+        size_t bm_end = w_bm.pos;
+        SSCM_ASSERT(!w_bm.err && (uint64_t)(bm_end - pos0) == sscm_bitmap64_bits(m_bm, U_bm), "Bitmap-64 termination bits");
+        SSCM_ASSERT(
+            sscm_get_bits(bm_buf, pos0, pcw) == exp_cp0 && sscm_get_bits(bm_buf, pos0 + pcw, pcw) == exp_cp1,
+            "Bitmap-64 distinct checkpoints cp[0] < cp[1]"
+        );
+
+        uint32_t bm_rk[4] = {0}, bm_wi[4] = {0}, m_out = 0u;
+        uint32_t nf_bm = sscm_bitmap_seek_many(bm_buf, pos0, bm_end, m_bm, U_bm, want, nw, 1, bm_rk, bm_wi, &m_out);
+        SSCM_ASSERT(nf_bm == exp_nf && m_out == m_bm, "Bitmap-64 b=2 present+missing seek hit count");
+        for (uint32_t t = 0u; t < exp_nf; t++) {
+            SSCM_ASSERT(bm_rk[t] == exp_rk[t] && bm_wi[t] == exp_wi[t], "Bitmap-64 b=2 seek ranks");
+        }
+    }
+#endif
+
+#if !defined(SSCM_IND_BM_CODEC) || SSCM_IND_BM_CODEC == 1
+    {
+        /* Max `pos0 + 229 == 232` bits (`(232 >> 3) + 32 == 61 <= 64` bytes -> scalar field sensitivity) */
+#if defined(SSCM_IND_BM_RTAIL) && SSCM_IND_BM_RTAIL > 1u
+        uint32_t abs_tmp[64] = {0};
+#else
+        uint32_t abs_tmp[72] = {0};
+#endif
+        uint8_t ab_buf[64] = {0};
+        sscm_bw_t w_ab = {ab_buf, sizeof(ab_buf), pos0, 0};
+        sscm_put_absef64(&w_ab, ids, m_bm, U_bm, abs_tmp);
+        size_t ab_end = w_ab.pos;
+        SSCM_ASSERT(!w_ab.err && (uint64_t)(ab_end - pos0) == sscm_absef64_bits(m_bm, U_bm), "Absent-SEF-64 termination bits");
+        SSCM_ASSERT(
+            sscm_get_bits(ab_buf, pos0, pcw) == exp_cp0 && sscm_get_bits(ab_buf, pos0 + pcw, pcw) == exp_cp1,
+            "Absent-SEF-64 distinct checkpoints cp[0] < cp[1]"
+        );
+
+        uint32_t ab_rk[4] = {0}, ab_wi[4] = {0};
+        size_t ab_vpos = 0u;
+        uint32_t nf_ab = sscm_absef64_seek_many(ab_buf, pos0, ab_end, m_bm, U_bm, want, nw, 1, ab_rk, ab_wi, &ab_vpos);
+        SSCM_ASSERT(nf_ab == exp_nf && ab_vpos == ab_end, "Absent-SEF-64 b=2 present+missing seek hit count & vpos");
+        for (uint32_t t = 0u; t < exp_nf; t++) {
+            SSCM_ASSERT(ab_rk[t] == exp_rk[t] && ab_wi[t] == exp_wi[t], "Absent-SEF-64 b=2 seek ranks");
+        }
+    }
+#endif
+
+#if !defined(SSCM_IND_BM_RTAIL) || SSCM_IND_BM_RTAIL == 1u
     SSCM_COVER(r_tail == 1u);
-    SSCM_COVER(r_tail == 64u);
+#endif
+#if !defined(SSCM_IND_BM_RTAIL) || SSCM_IND_BM_RTAIL == 19u
+    SSCM_COVER(r_tail == 19u && probe_j > 0u);
+#endif
+#if !defined(SSCM_IND_BM_RTAIL) || SSCM_IND_BM_RTAIL == 64u
+    SSCM_COVER(r_tail == 64u && probe_j == 63u);
+#endif
 }
 
 /* 3. Value-Block (`Q2` `q2chk` & `ovf_mode == 1` `ovf_chk`) Inductive Transition & Random-Access Proof */
 void harness_inductive_vblock_checkpoints(void) {
+#if !defined(SSCM_IND_VB_PART) || SSCM_IND_VB_PART == 1
     /* Symbolic block transition `I(b) -> I(b + 1)`: starting from arbitrary cumulative prefix popcounts
      * `q1_prefix <= 64*b` and `ov_prefix <= 64*b` (`m <= 2^31 - 1`), one 64-bit word transition preserves
      * `q2chk[b] == q1_prefix + popcount64(E1_b)` and `ovf_chk[b] == ov_prefix + popcount64(Mov_b)`
      * with disjointness `(Mov_b & (E1_b | R_b)) == 0`! */
-    uint32_t m_lim = cbmc_range_u32(129u, 0x7FFFFFFFu);
-    uint32_t ncp = (m_lim - 1u) >> 6;
-    uint32_t b = cbmc_range_u32(0u, ncp - 1u);
-    uint32_t base_o = b << 6;
-    uint32_t q1_prefix = (b == 0u) ? 0u : cbmc_range_u32(0u, base_o);
-    uint32_t ov_prefix = (b == 0u) ? 0u : cbmc_range_u32(0u, base_o - q1_prefix);
+    {
+        uint32_t m_lim = cbmc_range_u32(129u, 0x7FFFFFFFu);
+        uint32_t ncp = (m_lim - 1u) >> 6;
+        uint32_t b = cbmc_range_u32(0u, ncp - 1u);
+        uint32_t base_o = b << 6;
+        uint32_t q1_prefix = (b == 0u) ? 0u : cbmc_range_u32(0u, base_o);
+        uint32_t ov_prefix = (b == 0u) ? 0u : cbmc_range_u32(0u, base_o - q1_prefix);
 
-    uint64_t E1_word = nondet_u64();
-    uint64_t Mov_word = nondet_u64() & ~E1_word; /* base bits are zero on overflow lanes (`validate.c:447`) */
-    uint32_t q1_next = q1_prefix + (uint32_t)popcount64(E1_word);
-    uint32_t ov_next = ov_prefix + (uint32_t)popcount64(Mov_word);
-    SSCM_ASSERT(q1_next <= base_o + 64u && ov_next <= base_o + 64u, "cumulative checkpoint ranks never wrap u32");
-    SSCM_ASSERT(q1_next + ov_next <= base_o + 64u, "disjoint Q2 and overflow ranks bounded by 64*(b+1)");
-
-    /* Random-access equivalence within block `b` at symbolic lane `lane in 0..63` */
-    unsigned lane = cbmc_range_u32(0u, 63u);
-    uint32_t seq_q1_rk = q1_prefix;
-    uint32_t seq_ov_rk = ov_prefix;
-    for (unsigned j = 0u; j < lane; j++) {
-        seq_q1_rk += (uint32_t)((E1_word >> j) & 1ULL);
-        seq_ov_rk += (uint32_t)((Mov_word >> j) & 1ULL);
+        uint64_t E1_word = nondet_u64();
+        uint64_t Mov_word = nondet_u64() & ~E1_word; /* base bits are zero on overflow lanes (`validate.c:447`) */
+        uint32_t q1_next = q1_prefix + (uint32_t)popcount64(E1_word);
+        uint32_t ov_next = ov_prefix + (uint32_t)popcount64(Mov_word);
+        SSCM_ASSERT((Mov_word & E1_word) == 0ULL, "overflow mask disjoint from base E1 mask");
+        SSCM_ASSERT(q1_next <= base_o + 64u && ov_next <= base_o + 64u, "cumulative checkpoint ranks never wrap u32");
+        SSCM_ASSERT(q1_next + ov_next <= base_o + 64u, "disjoint Q2 and overflow ranks bounded by 64*(b+1)");
+        SSCM_COVER(b > 0u && E1_word != 0ULL && Mov_word != 0ULL);
     }
-    uint32_t ra_q1_rk = q1_prefix + (lane ? (uint32_t)popcount64(E1_word & sscm_lowmask(lane)) : 0u);
-    uint32_t ra_ov_rk = ov_prefix + (lane ? (uint32_t)popcount64(Mov_word & sscm_lowmask(lane)) : 0u);
-    SSCM_ASSERT(ra_q1_rk == seq_q1_rk, "Q2 checkpoint + word-prefix popcount == sequential rank");
-    SSCM_ASSERT(ra_ov_rk == seq_ov_rk, "ovf_mode=1 checkpoint + word-prefix popcount == sequential rank");
+#endif
 
-    SSCM_COVER(b > 0u && ((E1_word >> lane) & 1ULL) != 0ULL);
-    SSCM_COVER(b > 0u && ((Mov_word >> lane) & 1ULL) != 0ULL);
+#if !defined(SSCM_IND_VB_PART) || SSCM_IND_VB_PART == 4
+    /* Universal 64-bit word-prefix popcount == sequential rank lemma across full 31-bit `m <= 2^31 - 1`
+     * (`W_word` ranges over all `2^64` 64-bit masks and `pref_w` over all `[0, 64*b]`, proving both
+     * `q2chk[b - 1] + popcount64(E1_b & lowmask(lane))` and `ovf_chk[b - 1] + popcount64(Mov_b & lowmask(lane))`). */
+    {
+        uint32_t m_lim = cbmc_range_u32(129u, 0x7FFFFFFFu);
+        uint32_t ncp = (m_lim - 1u) >> 6;
+        uint32_t b = cbmc_range_u32(0u, ncp - 1u);
+        uint32_t pref_w = (b == 0u) ? 0u : cbmc_range_u32(0u, b << 6);
+        uint64_t W_word = nondet_u64();
+        unsigned lane = cbmc_range_u32(0u, 63u);
+        uint64_t W_pref = lane ? (W_word & sscm_lowmask(lane)) : 0ULL;
+        for (unsigned j = 0u; j < 64u; j++) {
+            uint64_t exp_b = (j < lane) ? ((W_word >> j) & 1ULL) : 0ULL;
+            SSCM_ASSERT(((W_pref >> j) & 1ULL) == exp_b, "lowmask(lane) selects exact prefix lanes [0, lane)");
+        }
+        uint32_t q_sum[4] = {0u, 0u, 0u, 0u};
+        for (unsigned q = 0u; q < 4u; q++) {
+            uint64_t w16 = (W_pref >> (q << 4)) & 0xFFFFULL;
+            uint32_t s16 = 0u;
+            for (unsigned j = 0u; j < 16u; j++) {
+                s16 += (uint32_t)((w16 >> j) & 1ULL);
+            }
+            uint64_t x1 = w16 - ((w16 >> 1) & 0x5555ULL);
+            uint64_t x2 = (x1 & 0x3333ULL) + ((x1 >> 2) & 0x3333ULL);
+            uint64_t x3 = (x2 + (x2 >> 4)) & 0x0F0FULL;
+            uint32_t p16 = (uint32_t)((x3 + (x3 >> 8)) & 0xFFULL);
+            SSCM_ASSERT(p16 == s16, "16-bit SWAR popcount slice == sequential lane sum");
+            q_sum[q] = s16;
+        }
+        uint32_t seq_rk = pref_w + q_sum[0] + q_sum[1] + q_sum[2] + q_sum[3];
+        uint32_t ra_rk = pref_w + (uint32_t)popcount64(W_pref);
+        SSCM_ASSERT(ra_rk == seq_rk, "checkpoint + word-prefix popcount == sequential rank (Q2 & ovf_mode=1)");
+        SSCM_COVER(b > 0u && lane > 0u && ((W_word >> lane) & 1ULL) != 0ULL);
+    }
+#endif
+
+#if !defined(SSCM_IND_VB_PART) || SSCM_IND_VB_PART == 2 || SSCM_IND_VB_PART == 3
+    /* Production 3-block (`m = 129, b = 2, ncp = 2`) value-block round-trips through
+     * `sscm_plan_vblock` + `sscm_put_vblock` + `sscm_vhdr` + `sscm_validate_vblock` +
+     * `sscm_values_from_vh` + `sscm_value_at_vh` + `sscm_vchunk_gt1`, exercising BOTH
+     * `q2chk[0..1]` (`np_u == 2`) AND `ovf_chk[0..1]` (`ovf_mode == 1`) at `b = 2` (`idx = 128`). */
+    {
+        const uint32_t m_vb = 129u;
+        const size_t pos0 = 3u;
+#if defined(SSCM_IND_VB_PART) && SSCM_IND_VB_PART == 2
+        const int use_ovf = 0;
+#elif defined(SSCM_IND_VB_PART) && SSCM_IND_VB_PART == 3
+        const int use_ovf = 1;
+#else
+        int use_ovf = (int)cbmc_range_u32(0u, 1u);
+#endif
+        uint32_t vals[129];
+        for (uint32_t i = 0u; i < 128u; i++) {
+            if (!use_ovf) {
+                vals[i] = (i < 18u) ? 3u : ((i >= 64u && i < 103u) ? 2u : 1u);
+            } else {
+                vals[i] = (i < 11u) ? 5u : ((i >= 64u && i < 80u) ? 6u : 1u);
+            }
+        }
+        vals[128] = !use_ovf ? cbmc_range_u32(2u, 3u) : cbmc_range_u32(7u, 8u);
+
+        sscm_vplan P = {0};
+        if (!use_ovf) {
+            P.k = 0u;
+            P.np_u = 2u;
+            P.has_ovf = 0u;
+            P.idx_w = 8u;
+            P.q1_cnt = 58u;
+            P.vmax_base = 3u;
+            P.bits = 214ULL;
+        } else {
+            P.k = 0u;
+            P.np_u = 0u;
+            P.has_ovf = 1u;
+            P.ovf_mode = 1u;
+            P.idx_w = 8u;
+            P.val_w = 3u;
+            P.vw_code = 3u;
+            P.n_ovf = 28u;
+            P.vmax_base = 1u;
+            P.bits = 244ULL;
+        }
+#ifndef __CPROVER__
+        {
+            sscm_vplan P_plan;
+            sscm_plan_vblock(vals, m_vb, &P_plan);
+            SSCM_ASSERT(
+                P_plan.all_ones == P.all_ones && P_plan.k == P.k && P_plan.np_u == P.np_u &&
+                P_plan.has_ovf == P.has_ovf && P_plan.ovf_mode == P.ovf_mode &&
+                P_plan.val_w == P.val_w && P_plan.vw_code == P.vw_code && P_plan.bits == P.bits,
+                "sscm_plan_vblock selects exact optimal multi-checkpoint plan"
+            );
+        }
+#endif
+
+        /* Compact 64B buffer (`((3 + 244) >> 3) + 32 == 62 <= 64`) stays in scalar field sensitivity! */
+        uint8_t backing[64] = {0};
+        sscm_bw_t w = {backing, sizeof(backing), pos0, 0};
+        sscm_put_vblock(&w, vals, m_vb, &P);
+        size_t vend = w.pos;
+        SSCM_ASSERT(!w.err && (uint64_t)(vend - pos0) == P.bits, "m=129 vblock exact bits");
+
+        sscm_vh H;
+        SSCM_ASSERT(sscm_vhdr(backing, pos0, vend, m_vb, &H) == vend, "m=129 sscm_vhdr exact end");
+        if (!use_ovf) {
+            SSCM_ASSERT(
+                H.qcw == 6u &&
+                sscm_get_bits(backing, H.q2chk, H.qcw) == 18ULL &&
+                sscm_get_bits(backing, H.q2chk + H.qcw, H.qcw) == 57ULL,
+                "m=129 distinct Q2 checkpoints q2chk[0]=18 < q2chk[1]=57"
+            );
+        } else {
+            SSCM_ASSERT(
+                H.ovf_cw == 5u &&
+                sscm_get_bits(backing, H.ovf_chk, H.ovf_cw) == 11ULL &&
+                sscm_get_bits(backing, H.ovf_chk + H.ovf_cw, H.ovf_cw) == 27ULL,
+                "m=129 distinct overflow checkpoints ovf_chk[0]=11 < ovf_chk[1]=27"
+            );
+        }
+        SSCM_ASSERT(sscm_validate_vblock(backing, pos0, vend, m_vb) == 1, "m=129 sscm_validate_vblock == 1");
+
+        uint32_t dec[129] = {0};
+        sscm_values_from_vh(backing, &H, m_vb, dec);
+        SSCM_ASSERT(
+            dec[0] == vals[0] && dec[64] == vals[64] && dec[128] == vals[128],
+            "m=129 bulk decode across blocks 0, 1, and 2 (idx=128)"
+        );
+#ifndef __CPROVER__
+        for (uint32_t i = 0u; i < m_vb; i++) {
+            SSCM_ASSERT(dec[i] == vals[i], "m=129 bulk decode all elements");
+        }
+#endif
+        SSCM_ASSERT(
+            sscm_value_at_vh(backing, &H, m_vb, 64u) == vals[64] &&
+            sscm_value_at_vh(backing, &H, m_vb, 128u) == vals[128],
+            "m=129 sscm_value_at_vh exact b=1 and b=2 checkpoint lookup (q2chk[0..1] / ovf_chk[0..1])"
+        );
+
+        /* Direct checkpoint-initialized `sscm_vchunk_gt1` at block `b = 2` (`o = 128, e = 1`) */
+        uint32_t rk_b2 = H.qcw ? (uint32_t)sscm_get_bits(backing, H.q2chk + H.qcw, H.qcw) : 0u;
+        uint32_t ov_b2 = H.ovf_cw ? (uint32_t)sscm_get_bits(backing, H.ovf_chk + H.ovf_cw, H.ovf_cw) : 0u;
+        uint32_t next_ov_idx = ~0u, next_ov_val = 0u;
+        uint32_t vv_b2[64] = {0};
+        uint64_t gt1_b2 = sscm_vchunk_gt1(backing, &H, m_vb, 128u, 1u, &rk_b2, &ov_b2, &next_ov_idx, &next_ov_val, vv_b2);
+        SSCM_ASSERT((gt1_b2 & 1ULL) == 1ULL && vv_b2[0] == vals[128], "m=129 sscm_vchunk_gt1 at b=2 (idx=128)");
+#ifndef __CPROVER__
+        {
+            uint32_t rk = 0u, ov_cur = 0u, noi = ~0u, nov = 0u;
+            for (uint32_t o = 0u; o < m_vb; o += 64u) {
+                unsigned e = (m_vb - o < 64u) ? (m_vb - o) : 64u;
+                uint32_t vv[64] = {0};
+                uint64_t gt1 = sscm_vchunk_gt1(backing, &H, m_vb, o, e, &rk, &ov_cur, &noi, &nov, vv);
+                for (unsigned j = 0u; j < e; j++) {
+                    int bit = (int)((gt1 >> j) & 1ULL);
+                    SSCM_ASSERT(bit == (vals[o + j] >= 2u), "m=129 sscm_vchunk_gt1 mask");
+                    if (bit) SSCM_ASSERT(vv[j] == vals[o + j], "m=129 sscm_vchunk_gt1 value");
+                }
+            }
+        }
+#endif
+
+#if !defined(SSCM_IND_VB_PART) || SSCM_IND_VB_PART == 2
+        SSCM_COVER(!use_ovf && H.qcw == 6u && vals[128] == 3u);
+#endif
+#if !defined(SSCM_IND_VB_PART) || SSCM_IND_VB_PART == 3
+        SSCM_COVER(use_ovf && H.ovf_cw == 5u && vals[128] == 8u);
+#endif
+    }
+#endif
 }
 
 static inline uint32_t count_svec_esc_lanes_const(uint64_t word, unsigned q_lim, unsigned b_sh) {

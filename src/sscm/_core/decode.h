@@ -873,14 +873,47 @@ static inline size_t sscm_sef64_decode(const uint8_t *buf, size_t pos, size_t bi
     return hp + (size_t)hlen;
 }
 
+/* Read `SEF-64` unary high-quotient checkpoint `cp[b - 1]` for 64-entry block `b` (`0u` when `b == 0 || pcw == 0`). */
+static inline uint32_t sscm_sef64_read_cp(const uint8_t *buf, size_t cp_pos, unsigned pcw, uint32_t b) {
+    return (b == 0u || pcw == 0u)
+               ? 0u
+               : (uint32_t)sscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
+}
+
+/* Shared 64-entry `SEF-64` block-step / subchunk state initialized from checkpoint `b - 1` (`0` at `b == 0`). */
+typedef struct {
+    uint32_t base_idx;
+    uint32_t cnt;
+    uint32_t q_base;
+    size_t hp;
+    uint64_t hlen;
+    uint64_t start_bit;
+} sscm_sef64_bstate;
+
+static inline void sscm_sef64_bstate_init(
+    sscm_sef64_bstate *st, const uint8_t *buf, size_t cp_pos, uint32_t k,
+    uint32_t max_hq, uint32_t ncp, unsigned pcw, uint32_t b
+) {
+    const uint32_t base_idx = b << 6;
+    const uint32_t rem = (k > base_idx) ? (k - base_idx) : 0u;
+    const uint32_t q_base = sscm_sef64_read_cp(buf, cp_pos, max_hq ? pcw : 0u, b);
+    st->base_idx = base_idx;
+    st->cnt = (rem < 64u) ? rem : 64u;
+    st->q_base = q_base;
+    st->hp = cp_pos + (size_t)ncp * (size_t)pcw;
+    st->hlen = (uint64_t)k + (uint64_t)max_hq;
+    st->start_bit = (uint64_t)q_base + (uint64_t)base_idx;
+}
+
 static inline uint32_t sscm_sef64_cp_seq(const uint8_t *buf, size_t pos, size_t cp_pos, int l, unsigned pcw,
                                          uint32_t c, uint32_t Z) {
-    uint32_t idx = 64u * (c + 1u);
-    uint32_t cp = pcw ? (uint32_t)sscm_get_bits(buf, cp_pos + (size_t)c * (size_t)pcw, pcw) : 0u;
-    uint32_t lo_v = l ? (uint32_t)sscm_get_bits(buf, pos + (size_t)idx * (size_t)l, (unsigned)l) : 0u;
-    uint64_t y64 = (cp <= (Z >> l)) ? (((uint64_t)cp << l) | (uint64_t)lo_v) : ((uint64_t)Z + 1ULL);
+    const uint32_t max_hq = Z >> l;
+    sscm_sef64_bstate bs;
+    sscm_sef64_bstate_init(&bs, buf, cp_pos, 0u, max_hq, 0u, pcw, c + 1u);
+    uint32_t lo_v = l ? (uint32_t)sscm_get_bits(buf, pos + (size_t)bs.base_idx * (size_t)l, (unsigned)l) : 0u;
+    uint64_t y64 = (bs.q_base <= max_hq) ? (((uint64_t)bs.q_base << l) | (uint64_t)lo_v) : ((uint64_t)Z + 1ULL);
     uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
-    return y + idx;
+    return y + bs.base_idx;
 }
 
 /* Locate the 64-element sub-chunk index `b in [b_lo, ncp]` containing `target` via `SEF-64` checkpoints. */
@@ -904,24 +937,18 @@ static inline uint32_t sscm_sef64_get(const uint8_t *buf, size_t pos, uint32_t k
         return y + idx;
     }
     const size_t cp_pos = pos + (size_t)k * (size_t)l;
-    const size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
-    const uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
     const uint32_t b = idx >> 6;
-    const uint32_t base_idx = b << 6;
-    if (idx == base_idx && b > 0u) {
-        uint32_t cp = pcw ? (uint32_t)sscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw) : 0u;
-        uint64_t y64 = (cp <= max_hq) ? (((uint64_t)cp << l) | (uint64_t)lo_v) : (uint64_t)Z;
+    sscm_sef64_bstate bs;
+    sscm_sef64_bstate_init(&bs, buf, cp_pos, k, max_hq, ncp, pcw, b);
+    if (idx == bs.base_idx && b > 0u) {
+        uint64_t y64 = (bs.q_base <= max_hq) ? (((uint64_t)bs.q_base << l) | (uint64_t)lo_v) : (uint64_t)Z;
         uint32_t y = (y64 <= (uint64_t)Z) ? (uint32_t)y64 : Z;
         return y + idx;
     }
-    const uint32_t q_base = (b == 0u || pcw == 0u)
-                                ? 0u
-                                : (uint32_t)sscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
-    uint64_t start_bit = (uint64_t)q_base + (uint64_t)base_idx;
-    uint32_t need = idx - base_idx;
-    for (uint64_t off = start_bit; off < hlen; off += 64ULL) {
-        unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
-        uint64_t w = sscm_get_bits(buf, hp + (size_t)off, nb);
+    uint32_t need = idx - bs.base_idx;
+    for (uint64_t off = bs.start_bit; off < bs.hlen; off += 64ULL) {
+        unsigned nb = bs.hlen - off < 64ULL ? (unsigned)(bs.hlen - off) : 64u;
+        uint64_t w = sscm_get_bits(buf, bs.hp + (size_t)off, nb);
         uint32_t c1 = (uint32_t)popcount64(w);
         if (need < c1) {
             uint64_t p = off + (uint64_t)ctz64(pdep64(1ULL << need, w));
@@ -938,8 +965,10 @@ static inline uint32_t sscm_sef64_get(const uint8_t *buf, size_t pos, uint32_t k
 static inline void sscm_sef64_subchunk(const uint8_t *buf, size_t pos, size_t cp_pos, uint32_t k, uint32_t Z,
                                        int l, uint32_t max_hq, uint32_t ncp, unsigned pcw, uint32_t b,
                                        uint32_t sub[64], uint32_t *cnt_out) {
-    uint32_t base_idx = 64u * b;
-    uint32_t cnt = (k - base_idx < 64u) ? (k - base_idx) : 64u;
+    sscm_sef64_bstate bs;
+    sscm_sef64_bstate_init(&bs, buf, cp_pos, k, max_hq, ncp, pcw, b);
+    const uint32_t base_idx = bs.base_idx;
+    const uint32_t cnt = bs.cnt;
     *cnt_out = cnt;
     sscm_ef_unpack_low(buf, pos + (size_t)base_idx * (size_t)l, cnt, l, sub);
     if (max_hq == 0u) {
@@ -949,11 +978,9 @@ static inline void sscm_sef64_subchunk(const uint8_t *buf, size_t pos, size_t cp
         }
         return;
     }
-    size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
-    uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
-    uint32_t q_base = (b == 0u || pcw == 0u) ? 0u
-                      : (uint32_t)sscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
-    uint64_t start_bit = (uint64_t)q_base + (uint64_t)base_idx;
+    const size_t hp = bs.hp;
+    const uint64_t hlen = bs.hlen;
+    const uint64_t start_bit = bs.start_bit;
     uint32_t j = 0u;
     for (uint64_t off = start_bit; off < hlen && j < cnt; off += 64ULL) {
         unsigned nb = hlen - off < 64ULL ? (unsigned)(hlen - off) : 64u;
@@ -975,13 +1002,13 @@ static inline void sscm_sef64_subchunk(const uint8_t *buf, size_t pos, size_t cp
 static inline int sscm_sef64_find_in_subchunk(const uint8_t *buf, size_t pos, size_t cp_pos, uint32_t k, uint32_t Z,
                                               int l, uint32_t max_hq, uint32_t ncp, unsigned pcw, uint32_t b,
                                               uint32_t target, uint32_t *rank_out) {
-    const uint32_t base_idx = 64u * b;
-    const uint32_t cnt = (k - base_idx < 64u) ? (k - base_idx) : 64u;
-    const size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
-    const uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
-    const uint32_t q_base = (b == 0u || pcw == 0u) ? 0u
-                            : (uint32_t)sscm_get_bits(buf, cp_pos + (size_t)(b - 1u) * (size_t)pcw, pcw);
-    const uint64_t start_bit = (uint64_t)q_base + (uint64_t)base_idx;
+    sscm_sef64_bstate bs;
+    sscm_sef64_bstate_init(&bs, buf, cp_pos, k, max_hq, ncp, pcw, b);
+    const uint32_t base_idx = bs.base_idx;
+    const uint32_t cnt = bs.cnt;
+    const size_t hp = bs.hp;
+    const uint64_t hlen = bs.hlen;
+    const uint64_t start_bit = bs.start_bit;
     const uint64_t lmask = sscm_lowmask((unsigned)l);
     uint32_t j = 0u;
     for (uint64_t off = start_bit; off < hlen && j < cnt; off += 64ULL) {
