@@ -35,23 +35,23 @@ SSCM_INLINE unsigned SSCM_SFX(sscm_spmm_eval_gt1)(
 
 SSCM_INLINE void SSCM_SFX(sscm_spmm_eval_chunk)(
     const sscm_view *V, sscm_row_lut *lut, int64_t ro, uint32_t glo, const uint32_t *ids, const uint32_t *vals,
-    unsigned e, SSCM_SCALAR wv_out[64]
+    unsigned e, int apply_c_post, SSCM_SCALAR wv_out[64]
 ) {
     if (sizeof(SSCM_SCALAR) == sizeof(float)) {
-        sscm_eval_seg_chunk_f32(V, lut, ro, glo, ids, vals, e, 1, (float *)wv_out);
+        sscm_eval_seg_chunk_f32(V, lut, ro, glo, ids, vals, e, apply_c_post, (float *)wv_out);
     } else {
-        sscm_eval_seg_chunk_f64(V, lut, ro, glo, ids, vals, e, 1, (double *)wv_out);
+        sscm_eval_seg_chunk_f64(V, lut, ro, glo, ids, vals, e, apply_c_post, (double *)wv_out);
     }
 }
 
 SSCM_INLINE void SSCM_SFX(sscm_spmm_eval_sids_chunk)(
     const sscm_view *V, sscm_row_lut *lut, int64_t ro, const int32_t *sids, const uint32_t *vals,
-    unsigned e, SSCM_SCALAR wv_out[64]
+    unsigned e, int apply_c_post, SSCM_SCALAR wv_out[64]
 ) {
     if (sizeof(SSCM_SCALAR) == sizeof(float)) {
-        sscm_eval_sids_chunk_f32(V, lut, ro, sids, vals, e, 1, (float *)wv_out);
+        sscm_eval_sids_chunk_f32(V, lut, ro, sids, vals, e, apply_c_post, (float *)wv_out);
     } else {
-        sscm_eval_sids_chunk_f64(V, lut, ro, sids, vals, e, 1, (double *)wv_out);
+        sscm_eval_sids_chunk_f64(V, lut, ro, sids, vals, e, apply_c_post, (double *)wv_out);
     }
 }
 
@@ -124,7 +124,7 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
     SSCM_SCALAR *SSCM_RESTRICT Y_base = (SSCM_SCALAR *)ctx->Y;
     SSCM_SCALAR acc1_stk[16];
     SSCM_SCALAR *SSCM_RESTRICT acc1 = (K <= 16) ? acc1_stk : (SSCM_SCALAR *)sc->extra;
-    const int per_entry = (V->eval_mode == SSCM_EVAL_INLINE || (V->c_post && !ctx->cpost_in_wst));
+    const int per_entry_view = (!ctx->wst_in_band || V->eval_mode == SSCM_EVAL_INLINE || (V->c_post && !ctx->cpost_in_wst));
     uint32_t vv[64];
     uint8_t gpos[64];
     SSCM_SCALAR wv_arr[64];
@@ -145,16 +145,19 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
 
             int64_t ro = cb0 + bi;
             size_t y_off = (size_t)(ro * ctx->ldy);
+            SSCM_SCALAR w1 = per_entry_view ? (SSCM_SCALAR)0 : (SSCM_SCALAR)w1_d[bi];
+            const int unit_w1 = (!per_entry_view && w1 == (SSCM_SCALAR)1);
+            const int factor_w1 = (!per_entry_view && (unit_w1 || (ctx->wst_in_band && SSCM_SFX(sscm_spmm_w1_in_band)(w1))));
 
-            if (per_entry) {
-                sscm_row_lut *lut = SSCM_LUT_AT(luts, bi);
+            if (per_entry_view || !factor_w1) {
+                sscm_row_lut *lut = (V->eval_mode == SSCM_EVAL_LUT) ? SSCM_LUT_AT(luts, bi) : NULL;
                 if (!H.all_ones) sscm_values_from_vh(bufs[bi], &H, m, sc->vals);
                 if (tile_col_all) {
                     for (uint32_t o = 0; o < m; o += 64u) {
                         unsigned e = (m - o < 64u) ? (m - o) : 64u;
                         const uint32_t *id = sc->ids + o;
                         const uint32_t *vc = H.all_ones ? NULL : (sc->vals + o);
-                        SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, wv_arr);
+                        SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, !ctx->cpost_in_wst, wv_arr);
                         for (unsigned j = 0; j < e; j++) {
                             SSCM_SCALAR wv = wv_arr[j];
                             size_t w_off = (size_t)(glo + id[j]) * (size_t)K;
@@ -171,7 +174,7 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                         sel_sid[ns] = sid;
                         if (!H.all_ones) sel_v[ns] = sc->vals[j];
                         if (++ns == 64u) {
-                            SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, wv_arr);
+                            SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, !ctx->cpost_in_wst, wv_arr);
                             for (unsigned u = 0; u < 64u; u++) {
                                 SSCM_SCALAR wv = wv_arr[u];
                                 size_t w_off = (size_t)sel_sid[u] * (size_t)K;
@@ -181,7 +184,7 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                         }
                     }
                     if (ns > 0u) {
-                        SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, wv_arr);
+                        SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, !ctx->cpost_in_wst, wv_arr);
                         for (unsigned u = 0; u < ns; u++) {
                             SSCM_SCALAR wv = wv_arr[u];
                             size_t w_off = (size_t)sel_sid[u] * (size_t)K;
@@ -192,10 +195,7 @@ static inline void SSCM_SFX(sscm_matmul_fast_tile)(
                 continue;
             }
 
-            SSCM_SCALAR w1 = (SSCM_SCALAR)w1_d[bi];
-            const int unit_w1 = (w1 == (SSCM_SCALAR)1);
             const int zero_w1 = (ctx->wst_in_band && w1 == (SSCM_SCALAR)0);
-            const int factor_w1 = unit_w1 || (ctx->wst_in_band && SSCM_SFX(sscm_spmm_w1_in_band)(w1));
 
             if (H.all_ones) {
                 if (zero_w1) continue;
@@ -373,8 +373,10 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
     const int32_t *st_col = ctx->st_col;
     SSCM_SCALAR *Y_base = (SSCM_SCALAR *)ctx->Y;
     size_t y_off = (size_t)(ro * ctx->ldy);
-    const int per_entry = (V->eval_mode == SSCM_EVAL_INLINE || V->c_post);
+    const int per_entry_view = (!ctx->sv_in_band || V->eval_mode == SSCM_EVAL_INLINE || V->c_post);
     SSCM_SCALAR w1 = (SSCM_SCALAR)w1_d;
+    const int factor_w1 = (!per_entry_view && (w1 == (SSCM_SCALAR)1 || (ctx->sv_in_band && SSCM_SFX(sscm_spmm_w1_in_band)(w1))));
+    const int per_entry = (per_entry_view || !factor_w1);
     uint32_t vv[64];
     uint8_t gpos[64];
     SSCM_SCALAR wv_arr[64];
@@ -390,12 +392,13 @@ static inline void SSCM_SFX(sscm_matmul_sparse_fast_row)(
         sscm_vhdr(buf, vpos, R->tile_end[s], m, &H);
 
         if (per_entry) {
+            sscm_row_lut *lp = (V->eval_mode == SSCM_EVAL_LUT) ? lut : NULL;
             if (!H.all_ones) sscm_values_from_vh(buf, &H, m, sc->vals);
             for (uint32_t o = 0; o < m; o += 64u) {
                 unsigned e = (m - o < 64u) ? (m - o) : 64u;
                 const uint32_t *id = sc->ids + o;
                 const uint32_t *vc = H.all_ones ? NULL : (sc->vals + o);
-                SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, wv_arr);
+                SSCM_SFX(sscm_spmm_eval_chunk)(V, lp, ro, glo, id, vc, e, 1, wv_arr);
                 for (unsigned j = 0; j < e; j++) {
                     uint32_t sid = glo + id[j];
                     SSCM_SCALAR wv = wv_arr[j];
@@ -481,7 +484,7 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     unsigned e = (m - o < 64u) ? (m - o) : 64u;
                     const uint32_t *id = sc->ids + o;
                     const uint32_t *vc = H.all_ones ? NULL : (sc->vals + o);
-                    SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, wv_arr);
+                    SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, 1, wv_arr);
                     for (unsigned j = 0; j < e; j++) {
                         uint32_t sid = glo + id[j];
                         SSCM_SCALAR wv = wv_arr[j];
@@ -500,7 +503,7 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     sel_sid[ns] = sid;
                     if (!H.all_ones) sel_v[ns] = sc->vals[j];
                     if (++ns == 64u) {
-                        SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, wv_arr);
+                        SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, 1, wv_arr);
                         for (unsigned u = 0; u < 64u; u++) {
                             SSCM_SCALAR wv = wv_arr[u];
                             size_t z_off = z_slot_off + (size_t)sel_sid[u] * (size_t)kt;
@@ -511,7 +514,7 @@ static inline void SSCM_SFX(sscm_rmatmul_fast_row)(
                     }
                 }
                 if (ns > 0u) {
-                    SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, wv_arr);
+                    SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, 1, wv_arr);
                     for (unsigned u = 0; u < ns; u++) {
                         SSCM_SCALAR wv = wv_arr[u];
                         size_t z_off = z_slot_off + (size_t)sel_sid[u] * (size_t)kt;
@@ -672,7 +675,7 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                 unsigned e = (m - o < 64u) ? (m - o) : 64u;
                 const uint32_t *id = sc->ids + o;
                 const uint32_t *vc = H.all_ones ? NULL : (sc->vals + o);
-                SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, wv_arr);
+                SSCM_SFX(sscm_spmm_eval_chunk)(V, lut, ro, glo, id, vc, e, 1, wv_arr);
                 for (unsigned j = 0; j < e; j++) {
                     uint32_t idj = id[j];
                     SSCM_SCALAR wv = wv_arr[j];
@@ -699,7 +702,7 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                 sel_id[ns] = idj;
                 if (!H.all_ones) sel_v[ns] = sc->vals[j];
                 if (++ns == 64u) {
-                    SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, wv_arr);
+                    SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, 64u, 1, wv_arr);
                     for (unsigned u = 0; u < 64u; u++) {
                         uint32_t idu = sel_id[u];
                         SSCM_SCALAR wv = wv_arr[u];
@@ -716,7 +719,7 @@ SSCM_INLINE void SSCM_SFX(sscm_rmm_seg_row)(
                 }
             }
             if (ns > 0u) {
-                SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, wv_arr);
+                SSCM_SFX(sscm_spmm_eval_sids_chunk)(V, lut, ro, sel_sid, H.all_ones ? NULL : sel_v, ns, 1, wv_arr);
                 for (unsigned u = 0; u < ns; u++) {
                     uint32_t idu = sel_id[u];
                     SSCM_SCALAR wv = wv_arr[u];

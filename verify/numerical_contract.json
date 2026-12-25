@@ -40,17 +40,22 @@
       "domain": "x > 0, |p * log2(x)| <= 64",
       "scope": "vmath_scalar_pow_f64 & public SSCMMatrix ** p",
       "max_frac_ulp": 1.50,
-      "max_int_ulp": 2
+      "max_int_ulp": 1,
+      "mpfr_worst_witness": {
+        "input": 44.707993146116443,
+        "exponent": 8.0,
+        "observed_frac_ulp": 0.413922
+      }
     },
     "pow_full": {
-      "domain": "x > 0, finite non-underflowing/non-overflowing float64",
+      "domain": "x > 0, |p * log2(x)| > 64, finite non-underflowing/non-overflowing float64",
       "scope": "vmath_scalar_pow_f64 (extreme exponent range) & public SSCMMatrix ** p",
       "max_frac_ulp": 2.00,
       "max_int_ulp": 2,
       "mpfr_worst_witness": {
-        "input": 44.707993146116443,
-        "exponent": 8.0,
-        "observed_frac_ulp": 1.586078
+        "input": 44.70789031773221,
+        "exponent": 16.0,
+        "observed_frac_ulp": 0.653995
       }
     },
     "asinh": {

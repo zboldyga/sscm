@@ -39,6 +39,7 @@ typedef struct {
     int dtype_tag;
     int ncols;
     int fast_gt1;
+    int sv_in_band;
     uint64_t w_mask;
     const int64_t *w_indptr;
     const int32_t *w_indices;
@@ -638,9 +639,11 @@ SSCM_UNUSED static int sscm_matmul_sparse(
     double *st_val_d = NULL;
     float *st_val_f = NULL;
     uint64_t w_mask = V->want_mask;
+    int sv_in_band = 0;
 
     if (fast_gt1) {
         const int32_t G = St_loc.L.n_cols;
+        sv_in_band = (dtype_tag == SSCM_OK_F32) ? (G < (1 << 24)) : 1;
         st_ptr = (int64_t *)calloc((size_t)(G + 1), sizeof(int64_t));
         if (!st_ptr) { free(tmp_sos); return SSCM_ENOMEM; }
         int64_t tot = 0;
@@ -697,8 +700,15 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                 int64_t dst = st_ptr[sid];
                 for (int64_t p = p0; p < p1; p++, dst++) {
                     st_col[dst] = w_indices[p];
-                    if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)w_data[p];
-                    else st_val_d[dst] = w_data[p];
+                    if (dtype_tag == SSCM_OK_F32) {
+                        float fv = (float)w_data[p];
+                        st_val_f[dst] = fv;
+                        if (sv_in_band && !sscm_f32_zero_or_exp_in(fv, 127u - 40u, 127u + 40u)) sv_in_band = 0;
+                    } else {
+                        double dv = w_data[p];
+                        st_val_d[dst] = dv;
+                        if (sv_in_band && !sscm_f64_zero_or_exp_in(dv, 1023u - 450u, 1023u + 450u)) sv_in_band = 0;
+                    }
                 }
             }
         } else {
@@ -715,8 +725,15 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                     int64_t dst = st_ptr[sid];
                     for (int64_t p = p0; p < p1; p++, dst++) {
                         st_col[dst] = w_indices[p];
-                        if (dtype_tag == SSCM_OK_F32) st_val_f[dst] = (float)w_data[p];
-                        else st_val_d[dst] = w_data[p];
+                        if (dtype_tag == SSCM_OK_F32) {
+                            float fv = (float)w_data[p];
+                            st_val_f[dst] = fv;
+                            if (sv_in_band && !sscm_f32_zero_or_exp_in(fv, 127u - 40u, 127u + 40u)) sv_in_band = 0;
+                        } else {
+                            double dv = w_data[p];
+                            st_val_d[dst] = dv;
+                            if (sv_in_band && !sscm_f64_zero_or_exp_in(dv, 1023u - 450u, 1023u + 450u)) sv_in_band = 0;
+                        }
                     }
                 }
             }
@@ -737,7 +754,7 @@ SSCM_UNUSED static int sscm_matmul_sparse(
     int64_t n_blocks = (M + block_rows - 1) / block_rows;
 
     sscm_sp_matmul_ctx ctx = {
-        &St_loc, V, dtype_tag, ncols, fast_gt1, w_mask,
+        &St_loc, V, dtype_tag, ncols, fast_gt1, sv_in_band, w_mask,
         w_indptr, w_indices, w_data,
         st_ptr, st_col, st_val_d, st_val_f,
         Y, ldy, block_rows, 0

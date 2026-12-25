@@ -354,7 +354,18 @@ static double ref_ulp_asinh_f64(double x, double y_hat) {
 #endif
 }
 
-static double ref_ulp_pow_f64(double x, double a, double y_hat) {
+static inline uint64_t int_ulp_f64(double y_hat, double y_rn) {
+    if (isnan(y_hat) && isnan(y_rn)) return 0ULL;
+    if (isnan(y_hat) || isnan(y_rn)) return 999999999ULL;
+    uint64_t a = vmath_f64_to_u64(y_hat);
+    uint64_t b = vmath_f64_to_u64(y_rn);
+    if ((a >> 63) != (b >> 63)) {
+        return (y_hat == 0.0 && y_rn == 0.0) ? 0ULL : 999999999ULL;
+    }
+    return (a > b) ? (a - b) : (b - a);
+}
+
+static double ref_ulp_pow_f64(double x, double a, double y_hat, uint64_t *out_int_ulp) {
 #ifdef SSCM_HAVE_MPFR
     mpfr_t mx, ma, mr;
     mpfr_init2(mx, 128);
@@ -364,6 +375,7 @@ static double ref_ulp_pow_f64(double x, double a, double y_hat) {
     mpfr_set_d(ma, a, MPFR_RNDN);
     mpfr_pow(mr, mx, ma, MPFR_RNDN);
     double hi = mpfr_get_d(mr, MPFR_RNDN);
+    if (out_int_ulp) *out_int_ulp = int_ulp_f64(y_hat, hi);
     double lo = 0.0;
     if (isfinite(hi)) {
         mpfr_sub_d(mr, mr, hi, MPFR_RNDN);
@@ -378,7 +390,10 @@ static double ref_ulp_pow_f64(double x, double a, double y_hat) {
     double ax = x;
     if (x < 0.0) {
         double fa = floor(a);
-        if (fa != a) return isnan(y_hat) ? 0.0 : 1e9;
+        if (fa != a) {
+            if (out_int_ulp) *out_int_ulp = isnan(y_hat) ? 0ULL : 999999999ULL;
+            return isnan(y_hat) ? 0.0 : 1e9;
+        }
         if (fabs(a) < 9007199254740992.0 && (((int64_t)fa & 1) != 0)) {
             sign_out = 0x8000000000000000ULL;
         }
@@ -387,10 +402,12 @@ static double ref_ulp_pow_f64(double x, double a, double y_hat) {
     dd_t prod = dd_mul_d(dd_ln_pos(dd_from_d(ax)), a);
     if (prod.hi > 709.78271289338398) {
         double inf_s = vmath_u64_to_f64(vmath_f64_to_u64(INFINITY) | sign_out);
+        if (out_int_ulp) *out_int_ulp = int_ulp_f64(y_hat, inf_s);
         return (y_hat == inf_s) ? 0.0 : 1e9;
     }
     if (prod.hi < -745.13321910194122) {
         double z_s = vmath_u64_to_f64(sign_out);
+        if (out_int_ulp) *out_int_ulp = int_ulp_f64(y_hat, z_s);
         return (y_hat == z_s) ? 0.0 : (fabs(y_hat) / ldexp(1.0, -1074));
     }
     int k = 0;
@@ -403,6 +420,7 @@ static double ref_ulp_pow_f64(double x, double a, double y_hat) {
         sc.hi = -sc.hi;
         sc.lo = -sc.lo;
     }
+    if (out_int_ulp) *out_int_ulp = int_ulp_f64(y_hat, sc.hi + sc.lo);
     return ulp_error_f64_from_hilopair(y_hat, sc.hi, sc.lo);
 #endif
 }
@@ -503,6 +521,7 @@ static void run_part_a_f64_audit(void) {
         -0.69314718055994530942,
         -0.5, -0.9, -0.999999, -0.999999999999,
         1.0, -1.0 + ldexp(1.0, -52),
+        44.707993146116443,                       /* pow^8 moderate-domain regression witness */
         268435456.0, -268435456.0,               /* +-2^28 (asinh normal -> large splice) */
         9007199254740992.0, -9007199254740992.0, /* +-2^53 (log1p huge splice) */
         -37.42994775023705,                      /* expm1 underflow splice */
@@ -569,23 +588,58 @@ static void run_part_a_f64_audit(void) {
         }
     }
 
-    /* 4. Sweep `pow_f64(x, a)` across positive bases (incl. subnormals) & diverse exponents */
+    /* 4. Sweep `pow_f64(x, a)` across positive bases (incl. subnormals) & diverse exponents,
+          partitioned by the `verify/numerical_contract.json` domain rule:
+          - `pow_moderate`: `x > 0 && |a * log2(x)| <= 64.0` (`max_frac_ulp <= 1.50`, `max_int_ulp <= 1`)
+          - `pow_full`:     `x > 0 && |a * log2(x)| >  64.0` (`max_frac_ulp <= 2.00`, `max_int_ulp <= 2`). */
     const double pow_exps[] = {
-        0.0, 0.1, 0.125, 0.25, 1.0 / 3.0, 0.37, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, -0.5, -1.0, -2.0
+        0.0, 0.1, 0.125, 0.25, 1.0 / 3.0, 0.37, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0,
+        16.0, 32.0, 64.0, 128.0, -0.5, -1.0, -2.0, -8.0, -16.0, -64.0
     };
     const size_t n_pe = sizeof(pow_exps) / sizeof(pow_exps[0]);
+    uint64_t max_int_pow_mod = 0ULL, max_int_pow_ext = 0ULL;
     for (size_t i = 0u; i < nx; i += 4u) {
         double x = fabs(xs[i]);
         if (!(x > 0.0 && isfinite(x))) continue;
-        double abs_lnx = fabs(log(x));
+        double log2_x = log2(x);
         for (size_t k = 0u; k < n_pe; k++) {
             double a = pow_exps[k];
             double yh = vmath_scalar_pow_f64(x, a);
-            double u = ref_ulp_pow_f64(x, a, yh);
-            if (fabs(a) <= 4.0 && fabs(a) * abs_lnx <= 24.0) {
+            uint64_t iu = 0ULL;
+            double u = ref_ulp_pow_f64(x, a, yh, &iu);
+            double abs_a_log2x = (a == 0.0) ? 0.0 : fabs(a * log2_x);
+            if (abs_a_log2x <= 64.0) {
                 record_f64(&st_pow, u, x, a, yh);
+                if (iu > max_int_pow_mod) max_int_pow_mod = iu;
             } else {
                 record_f64(&st_pow_ext, u, x, a, yh);
+                if (iu > max_int_pow_ext) max_int_pow_ext = iu;
+            }
+        }
+    }
+    /* High-amplification near-unity bases (`x = 1 +- eps`, large `|a|`, `|a * log2(x)| <= 64` and `> 64`) */
+    for (int e = -52; e <= -2; e++) {
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            double x = 1.0 + (double)sgn * ldexp(1.375, e);
+            if (x == 1.0 || x <= 0.0) continue;
+            double l2x = fabs(log2(x));
+            const double target_pl2[] = {16.0, 44.0, 63.99, 128.0, 512.0, 1020.0};
+            for (size_t t = 0u; t < sizeof(target_pl2) / sizeof(target_pl2[0]); t++) {
+                double a_mag = target_pl2[t] / l2x;
+                for (int as = -1; as <= 1; as += 2) {
+                    double a = (double)as * a_mag;
+                    if (a * log2(x) < -1021.0 || a * log2(x) > 1023.5) continue;
+                    double yh = vmath_scalar_pow_f64(x, a);
+                    uint64_t iu = 0ULL;
+                    double u = ref_ulp_pow_f64(x, a, yh, &iu);
+                    if (fabs(a * log2(x)) <= 64.0) {
+                        record_f64(&st_pow, u, x, a, yh);
+                        if (iu > max_int_pow_mod) max_int_pow_mod = iu;
+                    } else {
+                        record_f64(&st_pow_ext, u, x, a, yh);
+                        if (iu > max_int_pow_ext) max_int_pow_ext = iu;
+                    }
+                }
             }
         }
     }
@@ -664,10 +718,10 @@ static void run_part_a_f64_audit(void) {
            st_log1p_neg.max_ulp, st_log1p_neg.count, st_log1p_neg.worst_in1);
     printf("  vmath_scalar_expm1_f64        : max_frac_ulp = %.6f (<= 1 int ULP, limit <= 1.10, n = %" PRIu64 ", worst_x = %.17g)\n",
            st_expm1.max_ulp, st_expm1.count, st_expm1.worst_in1);
-    printf("  vmath_scalar_pow_f64          : max_frac_ulp = %.6f (<= 1 int ULP, limit <= 1.50, n = %" PRIu64 ", worst=(%.17g, %.17g))\n",
-           st_pow.max_ulp, st_pow.count, st_pow.worst_in1, st_pow.worst_in2);
-    printf("  vmath_scalar_pow_f64 (extreme): max_frac_ulp = %.6f (<= 2 int ULP, limit <= 2.00, n = %" PRIu64 ", worst=(%.17g, %.17g))\n",
-           st_pow_ext.max_ulp, st_pow_ext.count, st_pow_ext.worst_in1, st_pow_ext.worst_in2);
+    printf("  vmath_scalar_pow_f64          : max_frac_ulp = %.6f, max_int_ulp = %" PRIu64 " (limit <= 1.50 / <= 1 int ULP, n = %" PRIu64 ", worst=(%.17g, %.17g))\n",
+           st_pow.max_ulp, max_int_pow_mod, st_pow.count, st_pow.worst_in1, st_pow.worst_in2);
+    printf("  vmath_scalar_pow_f64 (extreme): max_frac_ulp = %.6f, max_int_ulp = %" PRIu64 " (limit <= 2.00 / <= 2 int ULP, n = %" PRIu64 ", worst=(%.17g, %.17g))\n",
+           st_pow_ext.max_ulp, max_int_pow_ext, st_pow_ext.count, st_pow_ext.worst_in1, st_pow_ext.worst_in2);
     printf("  vmath_scalar_asinh_f64        : max_frac_ulp = %.6f (<= 1 int ULP, limit <= 2.00, n = %" PRIu64 ", worst_x = %.17g)\n",
            st_asinh.max_ulp, st_asinh.count, st_asinh.worst_in1);
     printf("  vmath_scale_log1p_u32_f64     : max_frac_ulp = %.6f (<= 1 int ULP, limit <= 1.50, n = %" PRIu64 ")\n",
@@ -676,8 +730,10 @@ static void run_part_a_f64_audit(void) {
     check_cond(st_log1p.max_ulp <= 1.10,     "vmath_scalar_log1p_f64 (z>=0) exceeded 1.10 frac ULP (1 int ULP)!");
     check_cond(st_log1p_neg.max_ulp <= 1.15, "vmath_scalar_log1p_f64 (-1<z<0) exceeded 1.15 frac ULP (1 int ULP)!");
     check_cond(st_expm1.max_ulp <= 1.10,     "vmath_scalar_expm1_f64 exceeded 1.10 frac ULP (1 int ULP)!");
-    check_cond(st_pow.max_ulp <= 1.5,        "vmath_scalar_pow_f64 exceeded 1.5 ULP!");
-    check_cond(st_pow_ext.max_ulp <= 2.0,    "vmath_scalar_pow_f64 (extreme) exceeded 2.0 ULP!");
+    check_cond(st_pow.max_ulp <= 1.50 && max_int_pow_mod <= 1ULL,
+               "vmath_scalar_pow_f64 (|a*log2(x)|<=64) exceeded 1.50 frac ULP or 1 int ULP!");
+    check_cond(st_pow_ext.max_ulp <= 2.00 && max_int_pow_ext <= 2ULL,
+               "vmath_scalar_pow_f64 (|a*log2(x)|>64) exceeded 2.00 frac ULP or 2 int ULP!");
     check_cond(st_asinh.max_ulp <= 2.0,      "vmath_scalar_asinh_f64 exceeded 2.0 ULP!");
     check_cond(st_sclog.max_ulp <= 1.5,      "vmath_scale_log1p_u32_f64 exceeded 1.5 ULP!");
 }
