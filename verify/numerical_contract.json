@@ -1,0 +1,199 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Single versioned source-of-truth numerical accuracy, dot-product, variance, and proof-scope contract for SSCM v1.0.",
+  "ulp_metrics": {
+    "fractional_ulp": "|y_hat - f(x)| / ulp(RN(f(x))), where ulp(v) is the IEEE-754 spacing at the rounded reference RN(f(x)). Note: fractional_ulp < 1.50 implies integer_ulp <= 1 whenever f(x) lies near a midpoint.",
+    "integer_ulp": "|bits(y_hat) - bits(RN(f(x)))| in IEEE-754 significand steps from the correctly rounded value RN(f(x))."
+  },
+  "float64_elementary": {
+    "log1p_nonneg": {
+      "domain": "z >= 0.0",
+      "scope": "vmath_scalar_log1p_f64 & public np.log1p(SSCMMatrix)",
+      "max_frac_ulp": 1.10,
+      "max_int_ulp": 1,
+      "mpfr_worst_witness": {
+        "input": 0.41421356237306395,
+        "observed_frac_ulp": 1.046300
+      }
+    },
+    "log1p_neg": {
+      "domain": "-1.0 < z < 0.0",
+      "scope": "vmath_scalar_log1p_f64 & public np.log1p(SSCMMatrix)",
+      "max_frac_ulp": 1.15,
+      "max_int_ulp": 1,
+      "mpfr_worst_witness": {
+        "input": -0.35355339059325347,
+        "observed_frac_ulp": 1.093711
+      }
+    },
+    "expm1": {
+      "domain": "finite float64 (non-overflowing)",
+      "scope": "vmath_scalar_expm1_f64 & public np.expm1(SSCMMatrix)",
+      "max_frac_ulp": 1.10,
+      "max_int_ulp": 1,
+      "mpfr_worst_witness": {
+        "input": 37.083374159957081,
+        "observed_frac_ulp": 1.036620
+      }
+    },
+    "pow_moderate": {
+      "domain": "x > 0, |p * log2(x)| <= 64",
+      "scope": "vmath_scalar_pow_f64 & public SSCMMatrix ** p",
+      "max_frac_ulp": 1.50,
+      "max_int_ulp": 2
+    },
+    "pow_full": {
+      "domain": "x > 0, finite non-underflowing/non-overflowing float64",
+      "scope": "vmath_scalar_pow_f64 (extreme exponent range) & public SSCMMatrix ** p",
+      "max_frac_ulp": 2.00,
+      "max_int_ulp": 2,
+      "mpfr_worst_witness": {
+        "input": 44.707993146116443,
+        "exponent": 8.0,
+        "observed_frac_ulp": 1.586078
+      }
+    },
+    "asinh": {
+      "domain": "finite float64",
+      "scope": "vmath_scalar_asinh_f64 & public np.arcsinh(SSCMMatrix)",
+      "max_frac_ulp": 2.00,
+      "max_int_ulp": 2
+    },
+    "scale_log1p_u32": {
+      "domain": "u32 count * normal row_scale -> log1p",
+      "scope": "vmath_scale_log1p_u32_f64 fused row-LUT fast path",
+      "max_frac_ulp": 1.50,
+      "max_int_ulp": 2
+    },
+    "exact_ieee754_ops": {
+      "ops": ["sqrt", "clip", "gt", "abs", "sign", "floor", "ceil", "rint", "trunc"],
+      "max_frac_ulp": 0.0,
+      "max_int_ulp": 0
+    }
+  },
+  "float32_elementary": {
+    "scalar_log1p_f32_helper": {
+      "domain": "all 2^32 binary32 bit patterns",
+      "scope": "vmath_scalar_log1p_f32 C helper",
+      "max_frac_ulp": 1.50,
+      "max_int_ulp": 1,
+      "exhaustive_observed_frac_ulp": 1.412487
+    },
+    "scalar_expm1_f32_helper": {
+      "domain": "all 2^32 binary32 bit patterns",
+      "scope": "vmath_scalar_expm1_f32 C helper",
+      "max_frac_ulp": 1.50,
+      "max_int_ulp": 1,
+      "exhaustive_observed_frac_ulp": 1.233056
+    },
+    "scalar_asinh_f32_helper": {
+      "domain": "all 2^32 binary32 bit patterns",
+      "scope": "vmath_scalar_asinh_f32 C helper",
+      "max_frac_ulp": 2.00,
+      "max_int_ulp": 2,
+      "exhaustive_observed_frac_ulp": 1.740023
+    },
+    "public_val_eval_asinh_f64_to_f32": {
+      "domain": "all 2^32 binary32 bit patterns via float64 core evaluation + round-to-f32",
+      "scope": "public np.arcsinh(SSCMMatrix(..., dtype=np.float32))",
+      "max_frac_ulp": 1.50,
+      "observed_normal_frac_ulp": 0.500001
+    },
+    "scale_log1p_u32_f32": {
+      "domain": "u32 count * float64 row_scale -> log1p -> float32",
+      "scope": "vmath_scale_log1p_u32_f32 fused public float32 fast path",
+      "max_frac_ulp": 1.50,
+      "max_int_ulp": 1
+    }
+  },
+  "dot_product_contract": {
+    "unit_roundoff": {
+      "float32": "2^-24",
+      "float64": "2^-53"
+    },
+    "preconditions": [
+      "All intermediate products and partial sums remain finite normal IEEE-754 numbers (no overflow or subnormal underflow).",
+      "(k + s) * u < 1, where k = max(nnz_axis, 1) is the number of contributing nonzeros along the contracted axis and s = int(has_r_post) + int(has_c_post) in {0, 1, 2} counts active post-core scale stages (normal-band RHS pre-scaling into W_st and/or row/epilogue post-scaling)."
+    ],
+    "core_bound": "|y_hat_core - y_core| <= gamma_{k + s} * sum_{t=1..k} |a_hat_t| * |b_t| + (1 + gamma_{k + s}) * sum_{t=1..k} |a_hat_t - a_t| * |b_t|, with gamma_m = (m * u) / (1 - m * u)",
+    "offset_addition_bound": "|y_hat - (y_core + y_off)| <= (1 + u) * |y_hat_core - y_core| + (1 + u) * |y_hat_off - y_off| + u * (|y_core| + |y_off|)",
+    "column_scale_witness": {
+      "count": 3,
+      "c_post": 0.75,
+      "rhs": 0.8942143517142022,
+      "k": 1,
+      "s": 1,
+      "effective_gamma_index": 2
+    }
+  },
+  "variance_and_pca_contract": {
+    "mean_var_and_global_var_max_rel_error": 1e-10,
+    "pca_translation_invariance_rtol": 1e-10
+  },
+  "public_operations": [
+    {
+      "operation": "Store / SSCMMatrix / sscm.write raw count ingestion",
+      "reference": "Canonicalize(X) in {0..2^32-1}^{N x G} (per-entry validation prior to checked uint64 duplicate merge; strip zeros)",
+      "dtypes_and_ranges": "bool, int8..64, uint8..64, float16..64 -> normalized uint32; OverflowError if merged count > 2^32-1 or tile bits >= 2^32; NonCountInputError if < 0, fractional, or non-finite",
+      "postcondition": "Bit-exact uint32 matrix or deterministic exception (release blocker)",
+      "proof_scope": ["bounded_cbmc_scan_and_codecs", "inductive_block_cbmc", "python_coo_disk_memory_integration"],
+      "remaining_assumptions": "Host RAM sufficient or out-of-core chunk streaming enabled"
+    },
+    {
+      "operation": "Random-access lookup (X[i, j], seek_many, svec_get)",
+      "reference": "Decode(S)[i, j] across [0, N) x [0, G)",
+      "dtypes_and_ranges": "All supported dtypes; U <= 2^31-1, N <= 2^62",
+      "postcondition": "Bit-exact match with sequential decode across multi-block checkpoints (b >= 2) and partial tail tiles",
+      "proof_scope": ["inductive_block_cbmc", "bounded_cbmc_bridge", "differential_fuzz"],
+      "remaining_assumptions": "Validated store (sscm_open_and_validate_store + sscm_validate_grid_rows)"
+    },
+    {
+      "operation": "Views, slicing, transpose & Store.compact_subset",
+      "reference": "Phi(Decode(S))[R, C] preserving order, duplicate multiplicity, empty axes, and +0.0 zeros",
+      "dtypes_and_ranges": "Slices, int arrays, boolean masks, duplicate row/col selections, tile_height in {1,2,4,8,16,32,64}",
+      "postcondition": "Bit-exact count/index/order preservation across CPU, GPU B->1 upload, backed .sscm, .h5ad, and .zarr",
+      "proof_scope": ["bounded_cbmc_real_bytes_e2e", "bounded_cbmc_views", "multi_backend_integration"],
+      "remaining_assumptions": "None on validated stores"
+    },
+    {
+      "operation": "pack_tokens / DeviceSSCMMatrix.read_tokens / decode_packed_batch(tokens)",
+      "reference": "Row entries evaluated in pipeline order, rounded to float32; 'first' retains smallest k logical col_ids; 'top_values' ranks by (non-NaN, val_f32 desc, col_id asc); pad (-1, 0.0f)",
+      "dtypes_and_ranges": "col_ids int32, lengths int32, values float32 (exact integers <= 2^24)",
+      "postcondition": "Bit-exact col_ids, lengths, and float32 values across CPU, Warp32, and Wave64 (release blocker)",
+      "proof_scope": ["bounded_cbmc_pack_tokens", "gpu_warp32_wave64_differential"],
+      "remaining_assumptions": "GPU emulators verify kernel logic; physical CUDA/ROCm devices checked via hardware CI when available"
+    },
+    {
+      "operation": "Raw integer reductions (sum, axis_nnz, min/max on counts)",
+      "reference": "Exact integer sum over Z (chunked across overflow-safe row/col windows into Python int -> checked uint64/int64)",
+      "dtypes_and_ranges": "uint32/int64/uint64; raises OverflowError if integer output exceeds target 64-bit limit; GPU delegates to checked host path when bound > 2^53",
+      "postcondition": "Bit-exact integer result or OverflowError (release blocker)",
+      "proof_scope": ["bounded_cbmc_reduce", "python_gpu_64bit_boundary_integration"],
+      "remaining_assumptions": "None"
+    },
+    {
+      "operation": "Layer-1 lazy transforms (phi_core, r_post, c_post)",
+      "reference": "Ordered eager binary64 evaluation ((phi_core(x) * r_post) * c_post) -> finish_vt; 0-ULP cross-ISA & cross-tier parity",
+      "dtypes_and_ranges": "Up to 32 chained ops; float32/float64/int/bool output views",
+      "postcondition": "0-ULP across RAW/LUT/HYBRID/INLINE & CPU ISAs; transcendental ULP <= float64_elementary / float32_elementary bounds; exact boolean predicates on exact inputs",
+      "proof_scope": ["bounded_cbmc_unconstrained_uf", "alive2_simd_refinement", "mpfr_128bit_and_exhaustive_f32", "python_order_integration"],
+      "remaining_assumptions": "GPU kernels use device libm transcendentals within float32/float64 ULP tolerances"
+    },
+    {
+      "operation": "Matrix multiplication (X @ D, X.T @ U, spgemm, gram_matrix)",
+      "reference": "Uncompressed reference matrix product over Decode(X)",
+      "dtypes_and_ranges": "float32 and float64 dense or CSR operands",
+      "postcondition": "0-ULP on Z * 2^-6 fixed-point lattice; general normal floats obey gamma_{k + s} core bound + separate-magnitude offset bound; exact per-entry fallback outside normal exponent band [2^-450, 2^450]",
+      "proof_scope": ["bounded_cbmc_fixed_point_and_exp_band", "alive2_spmm_arbitrary_lane", "differential_fuzz"],
+      "remaining_assumptions": "Finite non-overflowing products for Higham forward bound"
+    },
+    {
+      "operation": "Centered moments & PCA (mean_var, var, std, linalg.pca)",
+      "reference": "Two-pass Sterbenz-centered float128/MPFR variance and SVD of centered matrix (X - mu)",
+      "dtypes_and_ranges": "float32/float64 outputs across counts up to 2^32-1 and additive offsets",
+      "postcondition": "mean_var / var relative error < 1e-10 across CPU/Warp32/Wave64; PCA eigenvalues, singular values, and score variances consistent & translation-invariant (subspace-equivalent under repeated eigenvalues)",
+      "proof_scope": ["mpmath_133bit_layer2_pbt", "high_count_cancellation_regressions"],
+      "remaining_assumptions": "Standard LAPACK eigh / ARPACK / QR conditioning on repaired centered scatter"
+    }
+  ]
+}

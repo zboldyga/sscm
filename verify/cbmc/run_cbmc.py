@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+import hashlib
 import itertools
 import json
 import os
@@ -2810,6 +2811,12 @@ class RunRecord:
     covers_hit: int
     covers_total: int
     detail: str = ""
+    source_sha256: str = ""
+    preprocessed_sha256: str = ""
+    defines: tuple[str, ...] = ()
+    unwind: int = 0
+    unwindset: tuple[str, ...] = ()
+    reached_goals: tuple[str, ...] = ()
 
 
 def _tool_version(cmd: list[str]) -> str:
@@ -2832,24 +2839,79 @@ def _count_source_covers(c_path: Path) -> int:
     return len(re.findall(r"\bSSCM_COVER\s*\(", no_comments))
 
 
+def _extract_c_function_body(text: str, fn_name: str) -> str:
+    m = re.search(rf"\bvoid\s+{re.escape(fn_name)}\s*\(\s*void\s*\)\s*\{{", text)
+    if not m:
+        return ""
+    depth = 1
+    pos = m.end()
+    n = len(text)
+    in_str = False
+    in_chr = False
+    while pos < n and depth > 0:
+        ch = text[pos]
+        if ch == "\\" and (in_str or in_chr):
+            pos += 2
+            continue
+        if ch == '"' and not in_chr:
+            in_str = not in_str
+        elif ch == "'" and not in_str:
+            in_chr = not in_chr
+        elif not in_str and not in_chr:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        pos += 1
+    return text[m.end() : pos]
+
+
 def _count_function_covers(c_path: Path, fn_name: str) -> int:
     text = c_path.read_text(encoding="utf-8")
     no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     no_comments = re.sub(r"//[^\n]*", "", no_block)
-    m = re.search(rf"\bvoid\s+{re.escape(fn_name)}\s*\(\s*void\s*\)\s*\{{", no_comments)
-    if not m:
-        return 0
-    depth = 1
-    pos = m.end()
-    while pos < len(no_comments) and depth > 0:
-        ch = no_comments[pos]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        pos += 1
-    body = no_comments[m.end() : pos]
+    body = _extract_c_function_body(no_comments, fn_name)
     return len(re.findall(r"\bSSCM_COVER\s*\(", body))
+
+
+def _count_preprocessed_covers(c_path: Path, fn_name: str, defines: list[str]) -> tuple[int, str]:
+    """Preprocess `c_path` with the exact active CBMC macros to obtain:
+      1. Exact active `__CPROVER_cover(...)` goal count inside `fn_name` after `#if`/`#ifdef` evaluation.
+      2. SHA-256 digest of the preprocessed translation unit for audit traceability.
+    """
+    cc_cand = (
+        shutil.which(os.environ.get("CC", "clang"))
+        or shutil.which("clang")
+        or shutil.which("cc")
+        or shutil.which("gcc")
+    )
+    if cc_cand:
+        try:
+            p = subprocess.run(
+                [
+                    cc_cand,
+                    "-E",
+                    "-P",
+                    "-std=c11",
+                    "-D__CPROVER__=1",
+                    "-DSSCM_CBMC_COVER_PASS=1",
+                    *defines,
+                    str(c_path),
+                ],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if p.returncode == 0 and p.stdout:
+                pp_sha = hashlib.sha256(p.stdout.encode("utf-8")).hexdigest()
+                body = _extract_c_function_body(p.stdout, fn_name)
+                if body:
+                    return len(re.findall(r"\b__CPROVER_cover\s*\(", body)), pp_sha
+        except Exception:
+            pass
+    return _count_function_covers(c_path, fn_name), ""
 
 
 def _run_timed(cmd: list[str], timeout_sec: int) -> tuple[int, str, float, float, bool]:
@@ -2926,16 +2988,24 @@ def _run_timed(cmd: list[str], timeout_sec: int) -> tuple[int, str, float, float
     return retcode, combined, dt, rss_mb, False
 
 
-def _parse_cbmc_cover(output: str) -> tuple[int, int] | None:
-    # CBMC 5.x / 6.x summary format: `** 4 of 4 covered (100.0%)`
+def _parse_cbmc_cover_detailed(output: str) -> tuple[int, int, tuple[str, ...]] | None:
+    sat_ids = tuple(m.group(1) for m in re.finditer(r"\[([^\]]+\.coverage\.\d+)\].*?:\s*SATISFIED\b", output))
+    fail_ids = tuple(m.group(1) for m in re.finditer(r"\[([^\]]+\.coverage\.\d+)\].*?:\s*FAILED\b", output))
     m = re.search(r"\*\*\s*(\d+)\s+of\s+(\d+)\s+covered", output)
     if m:
-        return int(m.group(1)), int(m.group(2))
-    sat = len(re.findall(r"\.coverage\.\d+\].*?:\s*SATISFIED\b", output))
-    fail = len(re.findall(r"\.coverage\.\d+\].*?:\s*FAILED\b", output))
-    if sat + fail > 0:
-        return sat, sat + fail
+        hit_s, tot_s = int(m.group(1)), int(m.group(2))
+        if sat_ids or fail_ids:
+            if len(sat_ids) != hit_s or (len(sat_ids) + len(fail_ids)) != tot_s:
+                return min(hit_s, len(sat_ids)), max(tot_s, len(sat_ids) + len(fail_ids)), sat_ids
+        return hit_s, tot_s, sat_ids
+    if sat_ids or fail_ids:
+        return len(sat_ids), len(sat_ids) + len(fail_ids), sat_ids
     return None
+
+
+def _parse_cbmc_cover(output: str) -> tuple[int, int] | None:
+    res = _parse_cbmc_cover_detailed(output)
+    return (res[0], res[1]) if res is not None else None
 
 
 def _run_concrete_suite(
@@ -3085,7 +3155,7 @@ def _run_cbmc_harness(
     cbmc_bin: str,
 ) -> RunRecord:
     c_path = CBMC_DIR / suite.filename
-    exp_fn_covers = _count_function_covers(c_path, hspec.function)
+    src_sha256 = hashlib.sha256(c_path.read_bytes()).hexdigest()
     defines = [
         "-DSSCM_FORCE_SCALAR=1",
         "-DSSCM_VERIFY_SEQ=1",
@@ -3095,6 +3165,7 @@ def _run_cbmc_harness(
         *(f"-D{d}" for d in hspec.extra_defines),
         *(f"-D{d}" for d in cli_defines),
     ]
+    exp_fn_covers, pp_sha256 = _count_preprocessed_covers(c_path, hspec.function, defines)
     target_label = hspec.function
     if hspec.extra_defines:
         target_label += f" [{','.join(hspec.extra_defines)}]"
@@ -3274,6 +3345,13 @@ def _run_cbmc_harness(
         *defines,
         str(c_path),
     ]
+    audit_meta = {
+        "source_sha256": src_sha256,
+        "preprocessed_sha256": pp_sha256,
+        "defines": tuple(defines),
+        "unwind": hspec.unwind,
+        "unwindset": hspec.unwindset,
+    }
     rc_a, out_a, dt_a, rss_a, to_a = _run_timed(pass_a_cmd, timeout_sec)
     if to_a:
         return RunRecord(
@@ -3286,6 +3364,7 @@ def _run_cbmc_harness(
             covers_hit=0,
             covers_total=exp_fn_covers,
             detail=f"Pass A timed out after {timeout_sec}s",
+            **audit_meta,
         )
     lower_a = out_a.lower()
     if "unsupported" in lower_a and "verification successful" not in lower_a:
@@ -3299,6 +3378,7 @@ def _run_cbmc_harness(
             covers_hit=0,
             covers_total=exp_fn_covers,
             detail="Solver reported unsupported operation",
+            **audit_meta,
         )
     if rc_a != 0 or "VERIFICATION SUCCESSFUL" not in out_a:
         fail_lines = [ln.strip() for ln in out_a.splitlines() if "FAILURE" in ln or "VERIFICATION FAILED" in ln]
@@ -3318,6 +3398,7 @@ def _run_cbmc_harness(
             covers_hit=0,
             covers_total=exp_fn_covers,
             detail=" | ".join(fail_lines[:3]) if fail_lines else f"Pass A exit={rc_a}",
+            **audit_meta,
         )
 
     if skip_cover:
@@ -3325,12 +3406,13 @@ def _run_cbmc_harness(
             suite=suite.filename,
             target=target_label,
             mode="cbmc",
-            status="PASS",
+            status="PASS_NO_COVER",
             wall_sec=dt_a,
             peak_rss_mb=rss_a,
-            covers_hit=exp_fn_covers,
+            covers_hit=0,
             covers_total=exp_fn_covers,
-            detail="Pass A VERIFICATION SUCCESSFUL (--skip-cover)",
+            detail=f"Pass A VERIFICATION SUCCESSFUL (--skip-cover; 0/{exp_fn_covers} covers verified)",
+            **audit_meta,
         )
 
     # Pass B: Explicit Branch & Regime Reachability (--cover cover, WITHOUT --unwinding-assertions)
@@ -3369,8 +3451,9 @@ def _run_cbmc_harness(
             covers_hit=0,
             covers_total=exp_fn_covers,
             detail=f"Pass B timed out after {timeout_sec}s",
+            **audit_meta,
         )
-    parsed = _parse_cbmc_cover(out_b)
+    parsed = _parse_cbmc_cover_detailed(out_b)
     if rc_b != 0 or parsed is None:
         return RunRecord(
             suite=suite.filename,
@@ -3382,9 +3465,10 @@ def _run_cbmc_harness(
             covers_hit=0,
             covers_total=exp_fn_covers,
             detail=f"Pass B failed to parse coverage (exit={rc_b})",
+            **audit_meta,
         )
-    hit_c, tot_c = parsed
-    if (exp_fn_covers > 0 and tot_c == 0) or hit_c < tot_c:
+    hit_c, tot_c, sat_ids = parsed
+    if (exp_fn_covers > 0 and tot_c == 0) or tot_c != exp_fn_covers or hit_c < tot_c:
         return RunRecord(
             suite=suite.filename,
             target=target_label,
@@ -3393,8 +3477,10 @@ def _run_cbmc_harness(
             wall_sec=tot_dt,
             peak_rss_mb=peak_rss,
             covers_hit=hit_c,
-            covers_total=tot_c,
-            detail=f"Pass B satisfied only {hit_c}/{tot_c} cover goals (source={exp_fn_covers})",
+            covers_total=max(tot_c, exp_fn_covers),
+            detail=f"Pass B satisfied {hit_c}/{tot_c} cover goals (expected {exp_fn_covers} preprocessed goals)",
+            reached_goals=sat_ids,
+            **audit_meta,
         )
 
     return RunRecord(
@@ -3407,6 +3493,8 @@ def _run_cbmc_harness(
         covers_hit=hit_c,
         covers_total=tot_c,
         detail=f"Pass A OK ({dt_a:.2f}s) + Pass B {hit_c}/{tot_c} (100%, {dt_b:.2f}s)",
+        reached_goals=sat_ids,
+        **audit_meta,
     )
 
 
@@ -3536,24 +3624,29 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     total_wall = time.perf_counter() - t_start
-    n_pass = sum(1 for r in records if r.status == "PASS")
+    allowed_ok = ("PASS", "PASS_NO_COVER") if args.skip_cover else ("PASS",)
+    n_pass = sum(1 for r in records if r.status in allowed_ok)
     n_fail = len(records) - n_pass
     tot_cov_hit = sum(r.covers_hit for r in records if r.target.endswith("default") or r.mode == "cbmc")
     tot_cov_exp = sum(r.covers_total for r in records if r.target.endswith("default") or r.mode == "cbmc")
 
     print()
+    pass_tag = "PASS (--skip-cover)" if args.skip_cover else "PASS"
     print(
-        f"=== Summary: {n_pass}/{len(records)} PASS, {n_fail} FAIL | "
+        f"=== Summary: {n_pass}/{len(records)} {pass_tag}, {n_fail} FAIL | "
         f"Covers: {tot_cov_hit}/{tot_cov_exp} | Total wall: {total_wall:.2f}s ==="
     )
 
     if args.json_out:
         payload = {
-            "mode": "concrete" if args.concrete else "cbmc",
+            "mode": "concrete" if args.concrete else ("cbmc_skip_cover" if args.skip_cover else "cbmc"),
+            "skip_cover": bool(args.skip_cover),
             "tools": {"clang": clang_ver, "cbmc": cbmc_ver, "bitwuzla": bitwuzla_ver},
             "total_wall_sec": total_wall,
             "passed": n_pass,
             "failed": n_fail,
+            "covers_hit": tot_cov_hit,
+            "covers_total": tot_cov_exp,
             "records": [asdict(r) for r in records],
         }
         Path(args.json_out).write_text(json.dumps(payload, indent=2), encoding="utf-8")

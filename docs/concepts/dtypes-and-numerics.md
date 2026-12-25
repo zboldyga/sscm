@@ -136,12 +136,13 @@ total_u64 = X.sum()                    # uint64 with checked overflow protection
 total_f64 = X.sum(dtype=np.float64)    # float64 accumulation
 ```
 
-### Shift-Invariant `float64` Moments (`mean_var`, `var`, `group_reduce`)
+### Shift-Invariant `float64` Moments & PCA (`mean_var`, `var`, `group_reduce`, `linalg.pca`)
 
-`mean_var`, `var`, `std`, `group_reduce`, and `group_mean_var` always accumulate internal sums and sums of squares in `float64`:
+`mean_var`, `var`, `std`, `group_reduce`, `group_mean_var`, and `linalg.pca` accumulate internal moments in `float64`:
 
 - **Two-pass Sterbenz-compensated centering:** Centered offset factors (`LowRankOffset`, `GroupOffset`, `CompositeOffset`) subtract their mean in two compensated passes so large constant shifts (e.g. `+1e8` or `+1e9`) leave `< 1e-15` residual mean and cause zero catastrophic `E[X^2] - E[X]^2` cancellation.
-- **Automatic residual refinement:** If any column or row exhibits severe cancellation (`ss_raw <= 1e-3 * sumsq`), `mean_var` (on both CPU and GPU) automatically runs a bounded two-pass shifted residual pass `(blk - mu)` on only the ill-conditioned subset of columns/rows.
+- **Automatic residual refinement (`axis=0`, `axis=1`, and `axis=None`):** If any column, row, or global matrix reduction exhibits severe cancellation (`ss_raw <= 1e-3 * sumsq` on axes, or `ss_all <= 1e-4 * ref_energy` globally, including odd column widths and `CompositeOffset` views), `mean_var` and `var` (on both CPU and GPU) automatically run a bounded two-pass Sterbenz-centered residual pass `(Z - mu_z) + sum_t (O_t - mu_t)` so relative error remains `< 1e-10` up to `UINT32_MAX`.
+- **Condition-guarded centered PCA (`linalg.pca`):** `covariance_eigh`, `arpack`, and `randomized` monitor per-column diagonal cancellation (`ss_diag <= 1e-3 * scale_diag`) at `O(G)` cost (`0.0 ms` overhead on standard sparse count data) and surgically repair ill-conditioned columns via two-pass centered scatter and split `(good_cols, bad_cols)` projection without densifying `N x G`.
 
 ---
 
@@ -157,7 +158,7 @@ Y = Diag(r_post) * phi_core(X) * Diag(c_post) + Offset
 
 IEEE-754 floating-point multiplication and nonlinear functions are neither associative nor distributive with respect to rounding, overflow, or underflow. SSCM **never** reorders scales across nonlinearities or pre-multiplies consecutive scales:
 
-- **Scales before powers and roots:** `(X * c) ** p` multiplies each nonzero entry by `c` first and evaluates `pow(x * c, p)` — it is never rewritten into `(X ** p) * (c ** p)` (which can overflow `x ** p` or underflow `c ** p` even when `(x * c) ** p` is well-scaled).
+- **Scales before powers and roots:** `(X * c) ** p` multiplies each nonzero entry by `c` first and evaluates `pow(x * c, p)` — it is never rewritten into `(X ** p) * (c ** p)` (which can overflow `x ** p` or underflow `c ** p` even when `(x * c) ** p` is well-scaled, or alter rounding across comparison thresholds like `np.sqrt(X * 0.5) > 1.0`).
 - **Consecutive scales:** `(X * a) * b` keeps both `mul(a)` and `mul(b)` in execution order rather than folding `a * b` eagerly (since `a * b` could overflow to `Inf` or flush to `0.0` when `a = 1e200, b = 1e200` or `a = 1e-200, b = 1e-200`, whereas `((x * a) * b)` or intermediate scales remain distinct). Each chained operation counts toward the `32`-operation `phi_core` pipeline limit (`SSCM_MAX_OPS = 32`).
 - **Composed nonlinearities:** `np.expm1(np.log1p(X))` executes `log1p` followed by `expm1` rather than simplifying algebraically to `X`, matching written IEEE-754 rounding.
 - **Trailing post-core scale slots:** Canonicalization peels **only** an exact trailing `[ROWMUL] -> [COLMUL]` suffix into `(r_post, c_post)`, because kernels evaluate `((phi_core(x) * r_post[ro]) * c_post[co])` in that exact order. A `COLMUL` followed by `ROWMUL` keeps `COLMUL` inside `phi_core` and moves only the final `ROWMUL` into `r_post`.
@@ -168,9 +169,9 @@ All CPU compilation units (`portable`, `NEON`, `SVE`, `AVX2`, `AVX-512`) compile
 
 Kernel optimizations activate **only** when provably range- and rounding-safe:
 
-1. **Per-row `< 64` Lookup Tables (`TIER_FAST_LUT`):** When `phi_core` contains no column-wise `COLMUL`, each row lazily populates a 64-entry bitmask-memoized `double[64]` LUT for raw integer counts `1 .. 63` and evaluates counts `>= 64` via 64-lane SIMD chunks. When a `COLMUL` precedes a nonlinear op (`TIER_INLINE`), SSCM evaluates every entry inline and reports `[INFO — ORDER MATTERS] (COLMUL_BEFORE_NONLINEAR)` in [`X.check_performance()`](../api/python/runtime.md).
-2. **`0-ULP` `count == 1` Memoization:** Because `count == 1` frequently comprises `70–90%` of sparse count nonzeros, `w1 = phi_row(1)` is memoized per row (or per dictionary entry `w1_dict[U]` when row scales are `SSCMSV01` dictionary-encoded) with `0 ULP` difference from per-entry evaluation.
-3. **Guarded `SpMM` / `rSpMM` Scale Application:** In `X @ D` (`ops_spmm.h`) and `X.T @ U`, SSCM permutes `D` into stored-column order (`W_st`) **without** pre-multiplying `c_post` into `D` (since `c_post * D` could overflow or underflow before `r_post` takes effect), and accumulates products `w1 * W_st[...]` rather than factoring `w1 * sum(W_st[...])` whenever unscaled RHS sums could overflow or lose exponent range. Extreme exponents, subnormals, `Inf`, and `NaN` always preserve exact per-entry IEEE-754 behavior.
+1. **Per-row `< 64` Lookup Tables (`TIER_FAST_LUT`):** When `phi_core` contains no column-wise `COLMUL`, each row lazily populates a 64-entry bitmask-memoized `double[64]` LUT for raw integer counts `1 .. 63` and evaluates counts `>= 64` via 64-lane SIMD chunks. When a `COLMUL` precedes a nonlinear op (`TIER_INLINE`), SSCM reports `[INFO — ORDER MATTERS] (COLMUL_BEFORE_NONLINEAR)` in [`X.check_performance()`](../api/python/runtime.md).
+2. **`0-ULP` `count == 1` Memoization (`w1`, `w1_dict`, and `col_w1[G]`):** Because `count == 1` frequently comprises `70–90%` of sparse count nonzeros and `1.0 * c === c` bit-for-bit across all $2^{64}$ IEEE-754 `binary64` values, `w1 = phi_row(1)` (for row-LUT views) and `col_w1[g] = phi_core(1, col=g)` (for row-independent transcendental `TIER_INLINE` views such as `(X * c) ** p` or `np.log1p(X * c)`) are memoized with **`0 ULP`** difference from per-entry evaluation.
+3. **Exponent-Band-Guarded `SpMM` / `rSpMM` Scale Factoring:** In `X @ D` and `X.T @ U`, integer biased-exponent checks verify whether active scales (`r_post`, `c_post`, `w1`) and dense RHS entries lie strictly within the overflow/underflow-free normal exponent band `[2^-450, 2^+450]` (or equal `±0.0`, with `w1 == 1.0` unconditional `0-ULP`). Inside this band, SSCM safely pre-scales `c_post` into `W_st`, factors `w1` over singleton tiles, and applies `c_post` in the `rSpMM` epilogue; any extreme exponent, subnormal, `Inf`, or `NaN` falls back automatically to exact per-entry IEEE-754 scaling.
 
 ### Tiny-Divisor (`|d| <= 2^-1024`) Split Scaling
 
@@ -188,11 +189,29 @@ Both `2^54` and `2^-54 / d` are finite normal `float64` numbers across the entir
 
 When scaling a structured additive offset (`LowRankOffset(u, v)` or `GroupOffset(group_id, table, row_scale)`), SSCM multiplies the target factor under `np.errstate(over="raise", under="raise")`:
 
-- If multiplying one factor overflows `DBL_MAX` or underflows to `0` (for example, `(X + LowRankOffset(u, v)) * 1e250` where `v ~ 1e100` and `u ~ 1e-200`), SSCM extracts a binary exponent shift via `math.frexp` and transfers `2**shift` between the two factors via `np.ldexp(scale, -shift)` and `np.ldexp(other_factor, shift)`.
-- Because radix-2 `ldexp` scaling only adjusts the IEEE-754 exponent field without altering significand bits, every representable product `u @ v.T` remains `0-ULP` exact without densifying `N x G`.
-- If the rebalanced factors still overflow or underflow `float64`, SSCM raises `OverflowError("Cannot represent the scaled lazy offset factors in float64")`.
+- If multiplying one factor overflows `DBL_MAX` or underflows to `0` (including mixed-magnitude vectors such as `[[1.0], [2**-60]] * 1e300`), SSCM computes the min/max finite binary exponent interval via `np.frexp` and transfers `2**shift` between the two factors via `np.ldexp`, preserving `DictVec` dictionary encoding on `GroupOffset.row_scale` in `O(n_dict)`.
+- Genuine IEEE-754 underflow across the full entry product (such as `(1e-200) ** 3 -> 0.0`) flushes cleanly to `+0.0`, while genuine product overflow raises `OverflowError("Cannot represent the scaled lazy offset factors in float64")`.
 - By contrast, genuine elementwise floating-point overflow in Layer-1 arithmetic produces `+-Inf`, and invalid arithmetic (such as `0.0 * Inf`) produces `NaN` according to IEEE-754.
 
 ### Conservative Finiteness Check (`X.guarantees_finite_values`)
 
-`X.guarantees_finite_values` propagates a closed-form upper bound starting from `[0, 4,294,967,295]` through every operation in `phi_core`, `r_post`, `c_post`, `Offset`, and the output dtype's finite maximum (`finfo(float32).max` or `finfo(float64).max`), returning `True` in `O(n_ops)` time without decoding matrix payloads when every materialized entry is guaranteed to be finite.
+`X.guarantees_finite_values` propagates a closed signed interval starting from `[0, 4,294,967,295]` through every operation in `phi_core`, `r_post`, `c_post`, `Offset`, and the output dtype's finite range (`finfo(float32)` or `finfo(float64)`), returning `True` in `O(n_ops)` time without decoding matrix payloads when every materialized entry is guaranteed to be finite.
+
+---
+
+## 7. Elementary Function ULP & Matrix-Multiply Error Bounds
+
+All numerical accuracy bounds are versioned in `verify/numerical_contract.json` and enforced identically by the 128-bit MPFR C audit (`verify/diff_pbt/vmath_mpfr_accuracy.c`) and Python contract suite (`tests/test_verification_contracts.py`):
+
+| Operation & Precision | Scope | Max Fractional ULP (`|y_hat - f(x)| / ulp(RN(f(x)))`) | Max Integer ULP (`|bits(y_hat) - bits(RN(f(x)))|`) |
+|---|---|---:|---:|
+| `log1p` (`float64`, `z >= 0`) | `vmath` & public `np.log1p(X)` | `<= 1.10` | `<= 1` |
+| `log1p` (`float64`, `-1 < z < 0`) | `vmath` & public `np.log1p(X)` | `<= 1.15` | `<= 1` |
+| `expm1` (`float64`) | `vmath` & public `np.expm1(X)` | `<= 1.10` | `<= 1` |
+| `pow` (`float64`, `|p log2(x)| <= 64` / full finite) | `vmath` & public `X ** p` | `<= 1.50` / `<= 2.00` | `<= 2` |
+| `arcsinh` (`float64`) | `vmath` & public `np.arcsinh(X)` | `<= 2.00` | `<= 2` |
+| `sqrt`, `clip`, `>`, `abs`, `sign`, `floor`, `ceil`, `rint`, `trunc` | All `float32` & `float64` views | `0.0` (exact) | `0` |
+| `log1p` / `expm1` (`float32`, exhaustive `2^32`) | Scalar `vmath` & fused `scale_log1p_u32_f32` | `< 1.50` | `<= 1` |
+| `arcsinh` (`float32`, exhaustive `2^32`) | Public `f64 -> f32` view / C scalar helper | `< 1.50` / `< 2.00` | `<= 1` / `<= 2` |
+
+- **Normal-band matrix-multiply forward bound:** For finite normal products with `k = max(nnz_axis, 1)` contributing nonzeros, `s = int(has_r_post) + int(has_c_post) in {0, 1, 2}` active post-core scale stages, and `(k + s) * u < 1` (`u = 2^-53` for `float64`, `2^-24` for `float32`), each core inner product obeys Higham's bound `|y_hat_core - y_core| <= gamma_{k + s} * sum(|a_hat_t| * |b_t|) + (1 + gamma_{k + s}) * sum(|a_hat_t - a_t| * |b_t|)` with `gamma_m = (m * u) / (1 - m * u)`. When an additive `Offset` is attached, `|y_hat - (y_core + y_off)| <= (1 + u) * |y_hat_core - y_core| + (1 + u) * |y_hat_off - y_off| + u * (|y_core| + |y_off|)`.

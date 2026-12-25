@@ -405,19 +405,69 @@ def _check_cbmc_canary(
             evidence=f"CRITICAL: {spec.macro} SURVIVED (exit=0)!",
         )
 
+    infra_tokens = (
+        "TIMEOUT_PASS_A",
+        "TIMEOUT_PASS_B",
+        "[TIMEOUT",
+        "UNSUPPORTED_OP",
+        "COMPILE_FAIL",
+        "[run_cbmc] ERROR:",
+        "unrecognized arguments",
+        "Traceback (most recent call last)",
+    )
+    if any(tok in combined for tok in infra_tokens):
+        bad_ln = next(
+            (ln.strip() for ln in combined.splitlines() if any(tok in ln for tok in infra_tokens)),
+            f"Runner/solver error (exit={p_mut.returncode})",
+        )
+        return CanaryResult(
+            num=spec.num,
+            macro=spec.macro,
+            pillar=spec.pillar,
+            status="INFRA_ERROR",
+            wall_sec=dt,
+            evidence=f"Not counted as caught (timeout/infra failure): {bad_ln[:180]}",
+        )
+
+    if concrete_mode:
+        witness_tokens = (
+            "[FAIL]",
+            "[CBMC-CONCRETE FAIL]",
+            "Assertion",
+            "assertion",
+            "runtime error:",
+            "AddressSanitizer",
+            "UndefinedBehaviorSanitizer",
+        )
+    else:
+        witness_tokens = (
+            "[FAIL_PASS_A]",
+            "VERIFICATION FAILED",
+            "FAILURE",
+        )
+
     ev_lines = [
         ln.strip()
         for ln in combined.splitlines()
-        if any(tok in ln for tok in ("FAIL", "runtime error:", "AddressSanitizer", "FAILURE"))
+        if any(tok in ln for tok in witness_tokens)
     ]
-    evidence = ev_lines[0] if ev_lines else f"Rejected with exit={p_mut.returncode}"
+    if not ev_lines:
+        return CanaryResult(
+            num=spec.num,
+            macro=spec.macro,
+            pillar=spec.pillar,
+            status="INFRA_ERROR",
+            wall_sec=dt,
+            evidence=f"Mutant exited {p_mut.returncode} without a violated property witness",
+        )
+
     return CanaryResult(
         num=spec.num,
         macro=spec.macro,
         pillar=spec.pillar,
         status="CAUGHT",
         wall_sec=dt,
-        evidence=evidence[:220],
+        evidence=ev_lines[0][:220],
     )
 
 

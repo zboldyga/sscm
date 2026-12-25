@@ -88,6 +88,14 @@ def test_frozen_v1_0_wire_corpus_cpu_ref_warp32_and_wave64() -> None:
         assert _canonical_csr_sha256(X_u32.tocsr()) == item["canonical_csr_sha256"]
         assert _canonical_csr_sha256(X_u32.tocsc().tocsr()) == item["canonical_csr_sha256"]
 
+        # Direct live array comparison against independent `ref_decoder` (`toarray`, sorted `tocsr`, sorted `tocsc`)
+        np.testing.assert_array_equal(dense_cpu, ref.csr.toarray().astype(np.uint32), err_msg=item["name"])
+        for got_sp, exp_sp in ((X_u32.tocsr(), ref.csr.tocsr()), (X_u32.tocsc(), ref.csr.tocsc())):
+            exp_sp.sort_indices()
+            np.testing.assert_array_equal(got_sp.indptr, exp_sp.indptr, err_msg=f"{item['name']} indptr")
+            np.testing.assert_array_equal(got_sp.indices, exp_sp.indices, err_msg=f"{item['name']} indices")
+            np.testing.assert_array_equal(got_sp.data, exp_sp.data.astype(np.uint32), err_msg=f"{item['name']} data")
+
         # GPU Warp32 & Wave64 lossless float64 / uint32 recovery (exact up to 2^53, covering full uint32!)
         X_f64 = sscm.SSCMMatrix(st, dtype=np.float64)
         gpu_rows = (
@@ -303,11 +311,32 @@ def test_property2_and_property3_random_access_views_and_gpu_tile_height_transco
 
 
 def test_property4_independent_100bit_mpmath_vmath_ulp_and_higham_dot_bounds() -> None:
-    """Verify Property 4:
-    1. Independent 100-bit `mpmath` ULP bounds on `log1p`, `expm1`, `asinh`, and `pow` (separate from SIMD parity).
-    2. Exact `0-ULP` associative equality on the §5.3 fixed-point `Z * 2^-6` lattice across `tile_height` & GPU.
-    3. Higham's condition-scaled absolute forward bound `gamma_k * sum(|a_i| * |b_i|)` under severe cancellation.
+    """Verify Property 4 against the single versioned `verify/numerical_contract.json` table:
+    1. Synchronization between `verify/numerical_contract.json` and `verify/diff_pbt/vmath_mpfr_accuracy.c`.
+    2. Independent 100-bit `mpmath` & 100-digit `Decimal` ULP bounds (including all 4 MPFR worst-case witnesses).
+    3. Exact `0-ULP` associative equality on the §5.3 fixed-point `Z * 2^-6` lattice across `tile_height` & GPU.
+    4. Higham's condition-scaled `gamma_{k + s}` core bound + separate-magnitude offset cancellation bound.
     """
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+    import re
+
+    contract = json.loads((ROOT / "verify" / "numerical_contract.json").read_text(encoding="utf-8"))
+    f64_c = contract["float64_elementary"]
+    f32_c = contract["float32_elementary"]
+
+    # 1. Cross-check `vmath_mpfr_accuracy.c` executable `check_cond(...)` thresholds against `numerical_contract.json`
+    mpfr_c_src = (ROOT / "verify" / "diff_pbt" / "vmath_mpfr_accuracy.c").read_text(encoding="utf-8")
+    assert f"st_log1p.max_ulp <= {f64_c['log1p_nonneg']['max_frac_ulp']:.2f}" in mpfr_c_src
+    assert f"st_log1p_neg.max_ulp <= {f64_c['log1p_neg']['max_frac_ulp']:.2f}" in mpfr_c_src
+    assert f"st_expm1.max_ulp <= {f64_c['expm1']['max_frac_ulp']:.2f}" in mpfr_c_src
+    assert re.search(rf"st_pow\.max_ulp\s*<=\s*{f64_c['pow_moderate']['max_frac_ulp']:g}", mpfr_c_src)
+    assert re.search(rf"st_pow_ext\.max_ulp\s*<=\s*{f64_c['pow_full']['max_frac_ulp']:g}", mpfr_c_src)
+    assert re.search(rf"st_asinh\.max_ulp\s*<=\s*{f64_c['asinh']['max_frac_ulp']:g}", mpfr_c_src)
+    assert re.search(rf"max_log1p\s*<\s*{f32_c['scalar_log1p_f32_helper']['max_frac_ulp']:g}", mpfr_c_src)
+    assert re.search(rf"max_expm1\s*<\s*{f32_c['scalar_expm1_f32_helper']['max_frac_ulp']:g}", mpfr_c_src)
+    assert re.search(rf"max_asinh\s*<\s*{f32_c['scalar_asinh_f32_helper']['max_frac_ulp']:g}", mpfr_c_src)
+
     mp.mp.dps = 40  # ~133 bits of significand precision
 
     def _ulp64(got: float, exact_mp: mp.mpf) -> float:
@@ -316,6 +345,11 @@ def test_property4_independent_100bit_mpmath_vmath_ulp_and_higham_dot_bounds() -
             return 0.0
         u = math.ulp(ex_f)
         return float(abs(mp.mpf(got) - exact_mp) / mp.mpf(u))
+
+    def _int_ulp64(got: float, ref_rn: float) -> int:
+        b0 = struct.unpack("<Q", struct.pack("<d", got))[0]
+        b1 = struct.unpack("<Q", struct.pack("<d", ref_rn))[0]
+        return abs(int(b0) - int(b1))
 
     xs = np.concatenate(
         [
@@ -337,10 +371,68 @@ def test_property4_independent_100bit_mpmath_vmath_ulp_and_higham_dot_bounds() -
     max_u_asinh = max(_ulp64(float(g), mp.asinh(mp.mpf(float(x)))) for g, x in zip(got_asinh, xs))
     max_u_pow = max(_ulp64(float(g), mp.power(mp.mpf(float(x)), mp.mpf(0.37))) for g, x in zip(got_pow, xs))
 
-    assert max_u_log1p <= 1.0, f"log1p exceeded 1.0 ULP: {max_u_log1p}"
-    assert max_u_expm1 <= 1.0, f"expm1 exceeded 1.0 ULP: {max_u_expm1}"
-    assert max_u_pow <= 1.5, f"pow exceeded 1.5 ULP: {max_u_pow}"
-    assert max_u_asinh <= 2.0, f"asinh exceeded 2.0 ULP: {max_u_asinh}"
+    assert max_u_log1p <= f64_c["log1p_nonneg"]["max_frac_ulp"], f"log1p exceeded bound: {max_u_log1p}"
+    assert max_u_expm1 <= f64_c["expm1"]["max_frac_ulp"], f"expm1 exceeded bound: {max_u_expm1}"
+    assert max_u_pow <= f64_c["pow_moderate"]["max_frac_ulp"], f"pow exceeded bound: {max_u_pow}"
+    assert max_u_asinh <= f64_c["asinh"]["max_frac_ulp"], f"asinh exceeded bound: {max_u_asinh}"
+
+    # Replay all 4 worst-case MPFR float64 inputs with 100-digit Decimal arithmetic against `numerical_contract.json`
+    witness_cases = [
+        ("log1p", f64_c["log1p_nonneg"]["mpfr_worst_witness"]["input"], None, f64_c["log1p_nonneg"]),
+        ("log1p", f64_c["log1p_neg"]["mpfr_worst_witness"]["input"], None, f64_c["log1p_neg"]),
+        ("expm1", f64_c["expm1"]["mpfr_worst_witness"]["input"], None, f64_c["expm1"]),
+        (
+            "pow",
+            f64_c["pow_full"]["mpfr_worst_witness"]["input"],
+            f64_c["pow_full"]["mpfr_worst_witness"]["exponent"],
+            f64_c["pow_full"],
+        ),
+    ]
+    for op_name, v_in, p_exp, spec_entry in witness_cases:
+        xw = sscm.SSCMMatrix(np.ones((1, 1), np.uint32), dtype=np.float64) * np.array([[v_in]])
+        with localcontext() as ctx:
+            ctx.prec = 100
+            a_dec = Decimal.from_float(float(v_in))
+            if op_name == "log1p":
+                got_w, ref_dec = np.log1p(xw), (1 + a_dec).ln()
+            elif op_name == "expm1":
+                got_w, ref_dec = np.expm1(xw), a_dec.exp() - 1
+            else:
+                assert p_exp is not None
+                got_w, ref_dec = xw ** float(p_exp), a_dec ** int(p_exp)
+            obs_f = float(got_w.toarray()[0, 0])
+            ref_rn = float(ref_dec)
+            frac_err = abs(Decimal.from_float(obs_f) - ref_dec) / Decimal.from_float(math.ulp(ref_rn))
+            assert frac_err <= Decimal.from_float(float(spec_entry["max_frac_ulp"])), (op_name, v_in, float(frac_err))
+            assert _int_ulp64(obs_f, ref_rn) <= int(spec_entry["max_int_ulp"]), (op_name, v_in, obs_f, ref_rn)
+
+    # 4a. Column-scaled dot-product witness (`3 * 0.75 * 0.8942143517142022`, k=1 nonzero + s=1 c_post -> gamma_2)
+    wit = contract["dot_product_contract"]["column_scale_witness"]
+    x_dw = sscm.SSCMMatrix(np.array([[wit["count"], 0], [1, 1]], np.uint32), dtype=np.float64, tile_height=1) * np.array(
+        [[wit["c_post"], 1.0]]
+    )
+    w_dw = np.array([wit["rhs"], 0.0], dtype=np.float64)
+    exact_dw = Fraction(int(wit["count"])) * Fraction(float(wit["c_post"])) * Fraction(float(w_dw[0]))
+    actual_dw = Fraction(float((x_dw @ w_dw)[0]))
+    m_steps = int(wit["k"]) + int(wit["s"])
+    assert m_steps == int(wit["effective_gamma_index"]) == 2
+    u64_frac = Fraction(1, 2**53)
+    gamma_m = (m_steps * u64_frac) / (1 - m_steps * u64_frac)
+    assert abs(actual_dw - exact_dw) <= gamma_m * abs(exact_dw)
+
+    # 4b. Core + Offset cancellation bound: accounts separately for |y_core| and |y_off|
+    x_cancel = sscm.SSCMMatrix(np.array([[100_000_000, 1]], dtype=np.uint32), dtype=np.float64) + sscm.LowRankOffset(
+        np.array([[1.0]], dtype=np.float64),
+        np.array([[-100_000_000.0], [0.0]], dtype=np.float64),
+    )
+    rhs_cancel = np.array([0.8942143517142022, 0.3333333333333333], dtype=np.float64)
+    got_cancel = Fraction(float((x_cancel @ rhs_cancel)[0]))
+    y_core_ex = Fraction(100_000_000) * Fraction(float(rhs_cancel[0])) + Fraction(float(rhs_cancel[1]))
+    y_off_ex = Fraction(-100_000_000) * Fraction(float(rhs_cancel[0]))
+    g2 = (2 * u64_frac) / (1 - 2 * u64_frac)
+    core_cond = Fraction(100_000_000) * abs(Fraction(float(rhs_cancel[0]))) + abs(Fraction(float(rhs_cancel[1])))
+    off_bound = (1 + u64_frac) * (g2 * core_cond) + u64_frac * (abs(y_core_ex) + abs(y_off_ex))
+    assert abs(got_cancel - (y_core_ex + y_off_ex)) <= off_bound
 
     # 2. Proved §5.3 fixed-point `Z * 2^-6` lattice: 0-ULP equality across tile_height 1, 4, 16 & Warp32/Wave64 in float32!
     rng = np.random.default_rng(31415)
@@ -543,3 +635,154 @@ def test_ordered_scale_and_sqrt_against_eager_binary64(steps):
         np.testing.assert_array_equal(np.sqrt(x).toarray(), np.sqrt(reference))
         if x.guarantees_finite_values:
             assert np.all(np.isfinite(reference))
+
+
+def test_live_ref_decoder_across_newly_written_codecs_and_multipath_views(tmp_path: Path) -> None:
+    """Section D Conformance vs Operation Equivalence Gate:
+    1. Compare newly written stores across every codec preset ('compact', 'balanced', 'fast'), tile heights,
+       `row_order`, and counts spanning `[0, 1, 63, 64, 2^32 - 1]` directly against live `ref_decoder`.
+    2. Exercise the same logical view (with row/col scales, duplicate row/col selections, empty axes,
+       partitioned `vstack`, and composed vs flattened slices) across in-memory, copied, reopened `.sscm`,
+       backed `.sscm`, `.h5ad` (chunk boundary != tile boundary), and `.zarr` (chunk boundary != tile boundary).
+    """
+    rng = np.random.default_rng(20261224)
+    raw = np.zeros((19, 73), dtype=np.uint32)
+    # Dense block (ABSEF64 / BITMAP64), sparse block (SEF64), and outlier counts up to UINT32_MAX
+    raw[:11, :24] = rng.choice(np.array([1, 1, 1, 2, 63, 64, 511], dtype=np.uint32), size=(11, 24))
+    for r_i in range(19):
+        c_i = (r_i * 7) % 73
+        raw[r_i, c_i] = np.uint32(1 if r_i % 3 else (0xFFFFFFFF if r_i == 18 else 65))
+    ro = np.roll(np.arange(19, dtype=np.int64), -5)  # non-involutive permutation
+
+    for preset in ("compact", "balanced", "fast"):
+        for th in (1, 4):
+            p_sscm = tmp_path / f"live_{preset}_th{th}.sscm"
+            sscm.write(
+                p_sscm,
+                raw.copy(),
+                codec_preset=preset,
+                tile_height=th,
+                row_order=(ro if th == 1 else None),
+                validate=True,
+            )
+            d_bytes = (p_sscm / "data.bin").read_bytes()
+            a_bytes = (p_sscm / "aux.bin").read_bytes()
+            ref_dec = ref_decoder.decode_store(d_bytes, a_bytes)
+            got_m = sscm.read(p_sscm, validate=True)
+            np.testing.assert_array_equal(got_m.toarray(), raw, strict=True)
+            np.testing.assert_array_equal(ref_dec.csr.toarray().astype(np.uint32), raw, strict=True)
+            for cand_sp, ref_sp in ((got_m.tocsr(), ref_dec.csr.tocsr()), (got_m.tocsc(), ref_dec.csr.tocsc())):
+                ref_sp.sort_indices()
+                np.testing.assert_array_equal(cand_sp.indptr, ref_sp.indptr)
+                np.testing.assert_array_equal(cand_sp.indices, ref_sp.indices)
+                np.testing.assert_array_equal(cand_sp.data, ref_sp.data.astype(np.uint32))
+
+    # Multi-path & multi-partition view equivalence with unaligned HDF5/Zarr chunks vs tile_height=4
+    raw_a = raw[:11].copy()
+    raw_b = raw[11:].copy()
+    r_scale = np.linspace(0.5, 2.25, 19, dtype=np.float64)[:, None]
+    c_scale = np.linspace(0.25, 1.75, 73, dtype=np.float64)[None, :]
+    oracle_full = np.log1p(raw.copy().astype(np.float64) * r_scale) * c_scale
+
+    m_a = np.log1p(sscm.SSCMMatrix(sscm.Store.from_dense(raw_a, tile_height=4, cut_step=16), dtype=np.float64) * r_scale[:11]) * c_scale
+    m_b = np.log1p(sscm.SSCMMatrix(sscm.Store.from_dense(raw_b, tile_height=2, cut_step=24), dtype=np.float64) * r_scale[11:]) * c_scale
+    m_stack = sscm.vstack([m_a, m_b])
+
+    p_h5 = tmp_path / "multipath.h5ad"
+    p_zr = tmp_path / "multipath.zarr"
+    p_raw_dir = tmp_path / "raw_backed.sscm"
+    # Chunk size 7 deliberately crosses both partition boundary (11) and tile_height boundaries (4, 2)
+    sscm.write(p_h5, m_stack, chunk_rows=7, validate=True)
+    sscm.write(p_zr, m_stack, chunk_rows=7, validate=True)
+    sscm.write(p_raw_dir, raw.copy(), tile_height=4, validate=True)
+
+    backed_raw = sscm.read(p_raw_dir, backed="r", validate=True)
+    h5_ad = sscm.read(p_h5, validate=True)
+    zr_ad = sscm.read(p_zr, validate=True)
+    candidates = [
+        ("in_memory_vstack", m_stack),
+        ("copied_vstack", m_stack.copy()),
+        ("h5ad_reopened", h5_ad.X if hasattr(h5_ad, "X") else h5_ad),
+        ("zarr_reopened", zr_ad.X if hasattr(zr_ad, "X") else zr_ad),
+    ]
+
+    r_sel1 = np.array([18, 0, 11, 10, 11, 3, 18], dtype=np.int64)
+    c_sel1 = np.array([72, 0, 16, 15, 16, 72, 5], dtype=np.int64)
+    r_sel2 = np.array([6, 2, 4, 0, 2], dtype=np.int64)
+    c_sel2 = np.array([5, 1, 2, 1], dtype=np.int64)
+    exp_sub1 = oracle_full[np.ix_(r_sel1, c_sel1)]
+    exp_sub2 = exp_sub1[np.ix_(r_sel2, c_sel2)]
+
+    for label, mat in candidates:
+        # Check composed successive slices across partition boundaries vs flattened index composition
+        v1 = mat[r_sel1, :][:, c_sel1]
+        v2_composed = v1[r_sel2, :][:, c_sel2]
+        v2_flat = mat[r_sel1[r_sel2], :][:, c_sel1[c_sel2]]
+        np.testing.assert_allclose(v1.toarray(), exp_sub1, rtol=0.0, atol=1e-15, err_msg=label)
+        np.testing.assert_array_equal(v2_composed.toarray(), v2_flat.toarray(), err_msg=label)
+        np.testing.assert_allclose(v2_composed.toarray(), exp_sub2, rtol=0.0, atol=1e-15, err_msg=label)
+
+        # CSR / CSC index ordering & duplicate multiplicity
+        csr_v = v2_composed.tocsr()
+        csc_v = v2_composed.tocsc()
+        for r_idx in range(csr_v.shape[0]):
+            row_cols = csr_v.indices[csr_v.indptr[r_idx] : csr_v.indptr[r_idx + 1]]
+            assert np.all(row_cols[:-1] < row_cols[1:]), f"{label} unsorted CSR cols"
+        for c_idx in range(csc_v.shape[1]):
+            col_rows = csc_v.indices[csc_v.indptr[c_idx] : csc_v.indptr[c_idx + 1]]
+            assert np.all(col_rows[:-1] < col_rows[1:]), f"{label} unsorted CSC rows"
+        np.testing.assert_allclose(csr_v.toarray(), exp_sub2, rtol=0.0, atol=1e-15, err_msg=label)
+        np.testing.assert_allclose(csc_v.toarray(), exp_sub2, rtol=0.0, atol=1e-15, err_msg=label)
+
+        # Empty axes preservation
+        assert mat[:0, c_sel1].toarray().shape == (0, len(c_sel1))
+        assert mat[r_sel1, :0].toarray().shape == (len(r_sel1), 0)
+
+    # Backed raw `.sscm` slice + compact equivalence
+    np.testing.assert_array_equal(backed_raw[r_sel1, :][:, c_sel1].toarray(), raw[np.ix_(r_sel1, c_sel1)], strict=True)
+
+
+def test_runner_evidence_classification_rejects_timeouts_and_incomplete_covers() -> None:
+    """Lock in `run_canaries.py` and `run_cbmc.py` evidence accounting:
+    - A mutant timeout or solver/CLI error is classified as `INFRA_ERROR`, never `CAUGHT`.
+    - `--skip-cover` records `PASS_NO_COVER` with `0` credited covers.
+    - Fewer reported CBMC cover goals than preprocessed active goals records `INCOMPLETE_COVER`.
+    """
+    import subprocess as sp_mod
+    from unittest.mock import patch
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import verify.cbmc.run_cbmc as cbmc_runner
+    import verify.run_canaries as canary_runner
+
+    spec = next(c for c in canary_runner.CANARIES if c.num == 11)
+    ctrl_ok = sp_mod.CompletedProcess([], 0, stdout="control pass", stderr="")
+    mut_timeout = sp_mod.CompletedProcess([], 1, stdout="[TIMEOUT_PASS_A] 1 FAIL", stderr="")
+    with patch.object(sp_mod, "run", side_effect=[ctrl_ok, mut_timeout]):
+        rec_to = canary_runner._check_cbmc_canary(spec, False, "clang", "cbmc", {})
+    assert rec_to.status == "INFRA_ERROR"
+
+    mut_real_fail = sp_mod.CompletedProcess([], 1, stdout="  [FAIL_PASS_A] proof_inmem_linalg.c :: FAILURE", stderr="")
+    with patch.object(sp_mod, "run", side_effect=[ctrl_ok, mut_real_fail]):
+        rec_caught = canary_runner._check_cbmc_canary(spec, False, "clang", "cbmc", {})
+    assert rec_caught.status == "CAUGHT"
+
+    suite, harness = next(
+        (s, h)
+        for s in cbmc_runner.CBMC_MANIFEST
+        for h in s.harnesses
+        if h.function == "harness_inductive_bitmap_ra_and_term"
+    )
+    prop_ok = (0, "VERIFICATION SUCCESSFUL", 0.01, 0.0, False)
+    short_cov = (0, "** 1 of 1 covered (100.0%)", 0.01, 0.0, False)
+    with patch.object(cbmc_runner, "_run_timed", side_effect=[prop_ok, short_cov]):
+        rec_inc = cbmc_runner._run_cbmc_harness(suite, harness, [], False, 60, "cbmc")
+    assert rec_inc.status == "INCOMPLETE_COVER"
+    assert rec_inc.covers_hit < rec_inc.covers_total
+
+    with patch.object(cbmc_runner, "_run_timed", side_effect=[prop_ok]):
+        rec_skip = cbmc_runner._run_cbmc_harness(suite, harness, [], True, 60, "cbmc")
+    assert rec_skip.status == "PASS_NO_COVER"
+    assert rec_skip.covers_hit == 0
+    assert rec_skip.covers_total >= 2

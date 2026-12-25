@@ -5,11 +5,17 @@ and the C11 `cbmc_compute_widths_ref` mirror proved in `verify/cbmc/proof_vblock
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
+import sysconfig
+import tempfile
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "src") not in sys.path:
@@ -18,27 +24,60 @@ if str(ROOT / "src") not in sys.path:
 from sscm._plan import compute_widths  # noqa: E402
 
 
-def _compile_widths_shared_lib() -> ctypes.CDLL:
+def _compile_widths_shared_lib(out_dir: Path) -> ctypes.CDLL:
     src = Path(__file__).resolve().parent / "proof_vblock_and_widths.c"
-    ext = ".dylib" if sys.platform == "darwin" else ".so"
-    out = Path(f"/tmp/sscm_cbmc_widths_ref{ext}")
-    cmd = [
-        "clang",
-        "-O2",
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-shared",
-        "-fPIC",
-        "-DSSCM_FORCE_SCALAR=1",
-        "-DSSCM_VERIFY_SEQ=1",
-        "-DSSCM_EXPORT_WIDTHS_REF=1",
-        str(src),
-        "-o",
-        str(out),
-        "-lm",
-    ]
+    if sys.platform == "win32":
+        cc_env = (os.environ.get("SSCM_CC") or os.environ.get("CC") or "").strip()
+        cl_bin = shutil.which(cc_env) if cc_env else (shutil.which("clang-cl") or shutil.which("cl"))
+        if not cl_bin:
+            pytest.skip("No Windows C compiler (cl / clang-cl) on PATH for widths ctypes check")
+        out = out_dir / "sscm_cbmc_widths_ref.dll"
+        cmd = [
+            cl_bin,
+            "/O2",
+            "/std:c17",
+            "/LD",
+            "/DSSCM_FORCE_SCALAR=1",
+            "/DSSCM_VERIFY_SEQ=1",
+            "/DSSCM_EXPORT_WIDTHS_REF=1",
+            str(src),
+            f"/Fe:{out}",
+        ]
+    else:
+        raw_cc = (
+            os.environ.get("SSCM_CC")
+            or os.environ.get("CC")
+            or sysconfig.get_config_var("CC")
+            or "cc"
+        )
+        cc_tokens = shlex.split(raw_cc)
+        if not cc_tokens or shutil.which(cc_tokens[0]) is None:
+            for cand in ("clang", "gcc", "cc"):
+                if shutil.which(cand):
+                    cc_tokens = [cand]
+                    break
+            else:
+                pytest.skip("No C11 compiler found on PATH for widths ctypes check")
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        out = out_dir / f"sscm_cbmc_widths_ref{ext}"
+        cmd = [
+            *cc_tokens,
+            "-O2",
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-function",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            "-DSSCM_FORCE_SCALAR=1",
+            "-DSSCM_VERIFY_SEQ=1",
+            "-DSSCM_EXPORT_WIDTHS_REF=1",
+            str(src),
+            "-o",
+            str(out),
+            "-lm",
+        ]
     subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(out))
     lib.cbmc_compute_widths_ref.argtypes = [
@@ -58,7 +97,12 @@ def _compile_widths_shared_lib() -> ctypes.CDLL:
 
 
 def test_compute_widths_py_c_equivalence_10000_vectors() -> None:
-    lib = _compile_widths_shared_lib()
+    with tempfile.TemporaryDirectory(prefix="sscm_widths_eq_") as td:
+        lib = _compile_widths_shared_lib(Path(td))
+        _run_widths_vectors(lib)
+
+
+def _run_widths_vectors(lib: ctypes.CDLL) -> None:
     rng = np.random.default_rng(20261221)
 
     vectors: list[tuple[int, int, int, int, int, int, int]] = []
