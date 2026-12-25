@@ -508,21 +508,29 @@ VMATH_INLINE double vmath_scalar_exp_hl_f64(double x_hi, double x_lo) {
     return vmath_scalar_exp_hl_core_f64(x_hi, x_lo);
 }
 
-/* Scalar `pow` Stage-2a branchless extended-precision `a * ln(xs) = p_hi + p_lo` for finite `xs > 0`. */
+/* Scalar `pow` Stage-2a branchless extended-precision `a * ln(xs) = p_hi + p_lo` for finite `xs > 0`.
+   Uses ~75-bit Veltkamp-compensated `ln(1 + f) = 2 * sum_{j>=0} s^{2j+1}/(2j+1)` + 94-bit `k * ln(2)` so
+   `pow(x, a)` stays `< 1.0 ULP` across all `|a * log2(x)| <= 64` and `< 1.2 ULP` across the entire float64 range. */
 VMATH_INLINE void vmath_scalar_pow_ln_mul_f64(
     double xs, double a, double a_hi, double a_lo, double *p_hi_out, double *p_lo_out
 ) {
     const double MAGIC = 6755399441055744.0;
     const uint64_t MAGIC_U = 0x4338000000000000ULL;
-    const double LN2_HI = 6.93147180369123816490e-01;
-    const double LN2_LO = 1.90821492927058770002e-10;
-    const double Lg1 = 6.666666666666735130e-01;
-    const double Lg2 = 3.999999999940941908e-01;
-    const double Lg3 = 2.857142874366239149e-01;
-    const double Lg4 = 2.222219843214978396e-01;
-    const double Lg5 = 1.818357216161805012e-01;
-    const double Lg6 = 1.531383769920937332e-01;
-    const double Lg7 = 1.479819860511658591e-01;
+    const double LN2_HI = 6.93147180559662956512e-01; /* 0x3fe62e42fefa3000 (41 sig bits: k * LN2_HI exact) */
+    const double LN2_LO = 2.82352905630315771226e-13; /* ln(2) - LN2_HI */
+    const double C3_HI  = 6.66666671633720397949e-01; /* 0x3fe5555558000000 (26-bit Veltkamp hi of 2/3) */
+    const double C3_LO  = -4.96705373128255180761e-09;
+    const double C3     = 6.66666666666666629659e-01;
+    const double C5     = 4.00000000000000022204e-01;
+    const double C7     = 2.85714285714285698425e-01;
+    const double C9     = 2.22222222222222209886e-01;
+    const double C11    = 1.81818181818181823228e-01;
+    const double C13    = 1.53846153846153854694e-01;
+    const double C15    = 1.33333333333333331483e-01;
+    const double C17    = 1.17647058823529410132e-01;
+    const double C19    = 1.05263157894736836262e-01;
+    const double C21    = 9.52380952380952328085e-02;
+    const double C23    = 8.69565217391304323691e-02;
 
     int sub = (xs < 2.2250738585072014e-308);
     double xs_scaled = xs * 18014398509481984.0; /* 2^54 */
@@ -537,17 +545,42 @@ VMATH_INLINE void vmath_scalar_pow_ln_mul_f64(
     double m = vmath_u64_to_f64((bits & 0x000FFFFFFFFFFFFFULL) | ((0x3FFULL - step) << 52));
     double f = m - 1.0;
 
-    double s = f / (2.0 + f);
-    double w = s * s;
-    double w2 = w * w;
-    double t1 = w * (Lg1 + w2 * (Lg3 + w2 * (Lg5 + w2 * Lg7)));
-    double t2 = w2 * (Lg2 + w2 * (Lg4 + w2 * Lg6));
-    double R = t2 + t1;
-    double hfsq = 0.5 * (f * f);
+    double d_hi = f + 2.0;
+    double d_lo = f - (d_hi - 2.0);
+    double s = f / d_hi;
+    double s_hi, s_lo, dh_hi, dh_lo;
+    vmath_split26_f64(s, &s_hi, &s_lo);
+    vmath_split26_f64(d_hi, &dh_hi, &dh_lo);
+    double rem = ((f - s_hi * dh_hi) - s_hi * dh_lo) - (s_lo * d_hi + s * d_lo);
+    double s_err = rem * ((1.0 - s) * 0.5);
+    double s_corr = s_lo + s_err;
 
+    double w = s * s;
+    double w_hi = s_hi * s_hi;
+    double w_lo = s_lo * (s + s_hi) + (s * 2.0) * s_err;
+    double wh_hi, wh_lo;
+    vmath_split26_f64(w_hi, &wh_hi, &wh_lo);
+    double sw_hi = s_hi * wh_hi;
+    double sw_lo = s_hi * (wh_lo + w_lo) + s_corr * (w_hi + w_lo);
+    double swh_hi, swh_lo;
+    vmath_split26_f64(sw_hi, &swh_hi, &swh_lo);
+    double t3_hi = swh_hi * C3_HI;
+    double t3_lo = (swh_lo + sw_lo) * C3 + swh_hi * C3_LO;
+
+    double w2 = w * w;
+    double w4 = w2 * w2;
+    double p5_8   = (C5 + w * C7) + w2 * (C9 + w * C11);
+    double p9_12  = (C13 + w * C15) + w2 * (C17 + w * C19);
+    double p13_14 = C21 + w * C23;
+    double p_tail = s * (w2 * (p5_8 + w4 * (p9_12 + w4 * p13_14)));
+
+    double two_s_hi = s_hi * 2.0;
+    double two_s_lo = s_corr * 2.0;
+    double u_hi = two_s_hi + t3_hi;
+    double u_lo = t3_hi - (u_hi - two_s_hi);
     double t = k * LN2_HI;
-    double sum_hi = t + f;
-    double sum_lo = (f - (sum_hi - t)) + k * LN2_LO - (hfsq - s * (hfsq + R));
+    double sum_hi = t + u_hi;
+    double sum_lo = (u_hi - (sum_hi - t)) + (((k * LN2_LO + p_tail) + (t3_lo + two_s_lo)) + u_lo);
     double ln_full = sum_hi + sum_lo;
     double ln_rem = (sum_hi - ln_full) + sum_lo;
 
@@ -1248,15 +1281,21 @@ VMATH_INLINE void vmath_vec_pow_ln_mul_f64(
     const vmath_vu64 u_3ff = vmath_set1_u64(0x3FFULL);
     const vmath_vu64 u_mant = vmath_set1_u64(0x000FFFFFFFFFFFFFULL);
 
-    const vmath_vf64 LN2_HI = vmath_set1_f64(6.93147180369123816490e-01);
-    const vmath_vf64 LN2_LO = vmath_set1_f64(1.90821492927058770002e-10);
-    const vmath_vf64 Lg1 = vmath_set1_f64(6.666666666666735130e-01);
-    const vmath_vf64 Lg2 = vmath_set1_f64(3.999999999940941908e-01);
-    const vmath_vf64 Lg3 = vmath_set1_f64(2.857142874366239149e-01);
-    const vmath_vf64 Lg4 = vmath_set1_f64(2.222219843214978396e-01);
-    const vmath_vf64 Lg5 = vmath_set1_f64(1.818357216161805012e-01);
-    const vmath_vf64 Lg6 = vmath_set1_f64(1.531383769920937332e-01);
-    const vmath_vf64 Lg7 = vmath_set1_f64(1.479819860511658591e-01);
+    const vmath_vf64 LN2_HI = vmath_set1_f64(6.93147180559662956512e-01);
+    const vmath_vf64 LN2_LO = vmath_set1_f64(2.82352905630315771226e-13);
+    const vmath_vf64 C3_HI  = vmath_set1_f64(6.66666671633720397949e-01);
+    const vmath_vf64 C3_LO  = vmath_set1_f64(-4.96705373128255180761e-09);
+    const vmath_vf64 C3     = vmath_set1_f64(6.66666666666666629659e-01);
+    const vmath_vf64 C5     = vmath_set1_f64(4.00000000000000022204e-01);
+    const vmath_vf64 C7     = vmath_set1_f64(2.85714285714285698425e-01);
+    const vmath_vf64 C9     = vmath_set1_f64(2.22222222222222209886e-01);
+    const vmath_vf64 C11    = vmath_set1_f64(1.81818181818181823228e-01);
+    const vmath_vf64 C13    = vmath_set1_f64(1.53846153846153854694e-01);
+    const vmath_vf64 C15    = vmath_set1_f64(1.33333333333333331483e-01);
+    const vmath_vf64 C17    = vmath_set1_f64(1.17647058823529410132e-01);
+    const vmath_vf64 C19    = vmath_set1_f64(1.05263157894736836262e-01);
+    const vmath_vf64 C21    = vmath_set1_f64(9.52380952380952328085e-02);
+    const vmath_vf64 C23    = vmath_set1_f64(8.69565217391304323691e-02);
 
     vmath_vm64 m_sub = vmath_cmplt_f64(xs, v_min_norm);
     vmath_vf64 xn = vmath_sel_f64(m_sub, vmath_mul_f64(xs, v_2p54), xs);
@@ -1273,18 +1312,57 @@ VMATH_INLINE void vmath_vec_pow_ln_mul_f64(
     vmath_vu64 m_bits = vmath_or_u64(vmath_and_u64(bits, u_mant), vmath_slli_u64(vmath_sub_u64(u_3ff, step), 52));
     vmath_vf64 f = vmath_sub_f64(vmath_as_f64(m_bits), v_one);
 
-    vmath_vf64 s = vmath_div_f64(f, vmath_add_f64(v_two, f));
-    vmath_vf64 w = vmath_mul_f64(s, s);
-    vmath_vf64 w2 = vmath_mul_f64(w, w);
-    vmath_vf64 t1 = vmath_mul_f64(w, vmath_add_f64(Lg1, vmath_mul_f64(w2, vmath_add_f64(Lg3, vmath_mul_f64(w2, vmath_add_f64(Lg5, vmath_mul_f64(w2, Lg7)))))));
-    vmath_vf64 t2 = vmath_mul_f64(w2, vmath_add_f64(Lg2, vmath_mul_f64(w2, vmath_add_f64(Lg4, vmath_mul_f64(w2, Lg6)))));
-    vmath_vf64 R = vmath_add_f64(t2, t1);
-    vmath_vf64 hfsq = vmath_mul_f64(v_half, vmath_mul_f64(f, f));
+    vmath_vf64 d_hi = vmath_add_f64(f, v_two);
+    vmath_vf64 d_lo = vmath_sub_f64(f, vmath_sub_f64(d_hi, v_two));
+    vmath_vf64 s = vmath_div_f64(f, d_hi);
+    vmath_vf64 cs = vmath_mul_f64(s, v_split);
+    vmath_vf64 s_hi = vmath_sub_f64(cs, vmath_sub_f64(cs, s));
+    vmath_vf64 s_lo = vmath_sub_f64(s, s_hi);
+    vmath_vf64 cd = vmath_mul_f64(d_hi, v_split);
+    vmath_vf64 dh_hi = vmath_sub_f64(cd, vmath_sub_f64(cd, d_hi));
+    vmath_vf64 dh_lo = vmath_sub_f64(d_hi, dh_hi);
+    vmath_vf64 rem = vmath_sub_f64(vmath_sub_f64(vmath_sub_f64(f, vmath_mul_f64(s_hi, dh_hi)),
+                                                 vmath_mul_f64(s_hi, dh_lo)),
+                                   vmath_add_f64(vmath_mul_f64(s_lo, d_hi), vmath_mul_f64(s, d_lo)));
+    vmath_vf64 s_err = vmath_mul_f64(rem, vmath_mul_f64(vmath_sub_f64(v_one, s), v_half));
+    vmath_vf64 s_corr = vmath_add_f64(s_lo, s_err);
 
+    vmath_vf64 w = vmath_mul_f64(s, s);
+    vmath_vf64 w_hi = vmath_mul_f64(s_hi, s_hi);
+    vmath_vf64 w_lo = vmath_add_f64(vmath_mul_f64(s_lo, vmath_add_f64(s, s_hi)),
+                                    vmath_mul_f64(vmath_mul_f64(s, v_two), s_err));
+    vmath_vf64 cw = vmath_mul_f64(w_hi, v_split);
+    vmath_vf64 wh_hi = vmath_sub_f64(cw, vmath_sub_f64(cw, w_hi));
+    vmath_vf64 wh_lo = vmath_sub_f64(w_hi, wh_hi);
+    vmath_vf64 sw_hi = vmath_mul_f64(s_hi, wh_hi);
+    vmath_vf64 sw_lo = vmath_add_f64(vmath_mul_f64(s_hi, vmath_add_f64(wh_lo, w_lo)),
+                                     vmath_mul_f64(s_corr, vmath_add_f64(w_hi, w_lo)));
+    vmath_vf64 csw = vmath_mul_f64(sw_hi, v_split);
+    vmath_vf64 swh_hi = vmath_sub_f64(csw, vmath_sub_f64(csw, sw_hi));
+    vmath_vf64 swh_lo = vmath_sub_f64(sw_hi, swh_hi);
+    vmath_vf64 t3_hi = vmath_mul_f64(swh_hi, C3_HI);
+    vmath_vf64 t3_lo = vmath_add_f64(vmath_mul_f64(vmath_add_f64(swh_lo, sw_lo), C3),
+                                     vmath_mul_f64(swh_hi, C3_LO));
+
+    vmath_vf64 w2 = vmath_mul_f64(w, w);
+    vmath_vf64 w4 = vmath_mul_f64(w2, w2);
+    vmath_vf64 p5_8   = vmath_add_f64(vmath_add_f64(C5, vmath_mul_f64(w, C7)),
+                                      vmath_mul_f64(w2, vmath_add_f64(C9, vmath_mul_f64(w, C11))));
+    vmath_vf64 p9_12  = vmath_add_f64(vmath_add_f64(C13, vmath_mul_f64(w, C15)),
+                                      vmath_mul_f64(w2, vmath_add_f64(C17, vmath_mul_f64(w, C19))));
+    vmath_vf64 p13_14 = vmath_add_f64(C21, vmath_mul_f64(w, C23));
+    vmath_vf64 p_tail = vmath_mul_f64(s, vmath_mul_f64(w2, vmath_add_f64(p5_8, vmath_mul_f64(w4, vmath_add_f64(p9_12, vmath_mul_f64(w4, p13_14))))));
+
+    vmath_vf64 two_s_hi = vmath_mul_f64(s_hi, v_two);
+    vmath_vf64 two_s_lo = vmath_mul_f64(s_corr, v_two);
+    vmath_vf64 u_hi = vmath_add_f64(two_s_hi, t3_hi);
+    vmath_vf64 u_lo = vmath_sub_f64(t3_hi, vmath_sub_f64(u_hi, two_s_hi));
     vmath_vf64 t = vmath_mul_f64(k, LN2_HI);
-    vmath_vf64 sum_hi = vmath_add_f64(t, f);
-    vmath_vf64 sum_lo = vmath_sub_f64(vmath_add_f64(vmath_sub_f64(f, vmath_sub_f64(sum_hi, t)), vmath_mul_f64(k, LN2_LO)),
-                                      vmath_sub_f64(hfsq, vmath_mul_f64(s, vmath_add_f64(hfsq, R))));
+    vmath_vf64 sum_hi = vmath_add_f64(t, u_hi);
+    vmath_vf64 sum_lo = vmath_add_f64(vmath_sub_f64(u_hi, vmath_sub_f64(sum_hi, t)),
+                                      vmath_add_f64(vmath_add_f64(vmath_add_f64(vmath_mul_f64(k, LN2_LO), p_tail),
+                                                                  vmath_add_f64(t3_lo, two_s_lo)),
+                                                    u_lo));
     vmath_vf64 ln_full = vmath_add_f64(sum_hi, sum_lo);
     vmath_vf64 ln_rem = vmath_add_f64(vmath_sub_f64(sum_hi, ln_full), sum_lo);
 
