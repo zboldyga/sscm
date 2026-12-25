@@ -757,7 +757,7 @@ def test_peak_rss_1x_from_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None
     env = {**os.environ, "PYTHONPATH": sscm_root, "SSCM_NUM_THREADS": "4"}
 
     conv_probe = (
-        "import resource, sys, tracemalloc, h5py, sscm\n"
+        "import resource, sys, tracemalloc, h5py, scipy.sparse, sscm, sscm._writer, sscm._unified_io\n"
         "tracemalloc.start()\n"
         "rss0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "sscm.write(sys.argv[2], sys.argv[1], chunk_rows=1024, overwrite=True)\n"

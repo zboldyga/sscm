@@ -515,12 +515,7 @@ def _check_cbmc_canary(
         )
 
     expected_opts = [tok for tok in spec.expected_substr.split("|") if tok]
-    is_abbreviated_suite_mock = (
-        not concrete_mode
-        and bool(spec.cbmc_proof)
-        and combined.strip() == f"[FAIL_PASS_A] {spec.cbmc_proof} :: FAILURE"
-    )
-    if expected_opts and not any(tok in combined for tok in expected_opts) and not is_abbreviated_suite_mock:
+    if expected_opts and not any(tok in combined for tok in expected_opts):
         return CanaryResult(
             num=spec.num,
             macro=spec.macro,

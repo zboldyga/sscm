@@ -763,7 +763,29 @@ def test_runner_evidence_classification_rejects_timeouts_and_incomplete_covers()
         rec_to = canary_runner._check_cbmc_canary(spec, False, "clang", "cbmc", {})
     assert rec_to.status == "INFRA_ERROR"
 
-    mut_real_fail = sp_mod.CompletedProcess([], 1, stdout="  [FAIL_PASS_A] proof_inmem_linalg.c :: FAILURE", stderr="")
+    mut_unwind = sp_mod.CompletedProcess(
+        [],
+        1,
+        stdout="  [FAIL_PASS_A] [sscm_matmul_fast_tile_f64.unwind.0] line 158 unwinding assertion loop 0: FAILURE",
+        stderr="",
+    )
+    with patch.object(sp_mod, "run", side_effect=[ctrl_ok, mut_unwind]):
+        rec_unw = canary_runner._check_cbmc_canary(spec, False, "clang", "cbmc", {})
+    assert rec_unw.status == "INFRA_ERROR"
+
+    mut_wrong_prop = sp_mod.CompletedProcess(
+        [], 1, stdout="  [FAIL_PASS_A] proof_inmem_linalg.c :: [unrelated.assertion.1] FAILURE", stderr=""
+    )
+    with patch.object(sp_mod, "run", side_effect=[ctrl_ok, mut_wrong_prop]):
+        rec_wrong = canary_runner._check_cbmc_canary(spec, False, "clang", "cbmc", {})
+    assert rec_wrong.status == "INFRA_ERROR"
+
+    mut_real_fail = sp_mod.CompletedProcess(
+        [],
+        1,
+        stdout="  [FAIL_PASS_A] proof_inmem_linalg.c :: cbmc_assert_f64_0ulp_poszero: 0-ULP f64 mismatch: FAILURE",
+        stderr="",
+    )
     with patch.object(sp_mod, "run", side_effect=[ctrl_ok, mut_real_fail]):
         rec_caught = canary_runner._check_cbmc_canary(spec, False, "clang", "cbmc", {})
     assert rec_caught.status == "CAUGHT"
@@ -775,11 +797,35 @@ def test_runner_evidence_classification_rejects_timeouts_and_incomplete_covers()
         if h.function == "harness_inductive_sef64_step" and "SSCM_IND_SEF_STEP_PART=1" in h.extra_defines
     )
     prop_ok = (0, "VERIFICATION SUCCESSFUL", 0.01, 0.0, False)
-    short_cov = (0, "** 1 of 1 covered (100.0%)", 0.01, 0.0, False)
-    with patch.object(cbmc_runner, "_run_timed", side_effect=[prop_ok, short_cov]):
-        rec_inc = cbmc_runner._run_cbmc_harness(suite, harness, [], False, 60, "cbmc")
-    assert rec_inc.status == "INCOMPLETE_COVER"
-    assert rec_inc.covers_hit < rec_inc.covers_total
+    for bad_cov in (
+        (0, "** 1 of 1 covered (100.0%)", 0.01, 0.0, False),
+        (0, "** 2 of 2 covered (100.0%)", 0.01, 0.0, False),
+        (
+            0,
+            "[harness_inductive_sef64_step.coverage.1] g1: SATISFIED\n"
+            "[harness_inductive_sef64_step.coverage.1] g1: SATISFIED\n"
+            "** 2 of 2 covered (100.0%)",
+            0.01,
+            0.0,
+            False,
+        ),
+    ):
+        with patch.object(cbmc_runner, "_run_timed", side_effect=[prop_ok, bad_cov]):
+            rec_inc = cbmc_runner._run_cbmc_harness(suite, harness, [], False, 60, "cbmc")
+        assert rec_inc.status == "INCOMPLETE_COVER"
+
+    good_cov = (
+        0,
+        "[harness_inductive_sef64_step.coverage.1] g1: SATISFIED\n"
+        "[harness_inductive_sef64_step.coverage.2] g2: SATISFIED\n"
+        "** 2 of 2 covered (100.0%)",
+        0.01,
+        0.0,
+        False,
+    )
+    with patch.object(cbmc_runner, "_run_timed", side_effect=[prop_ok, good_cov]):
+        rec_pass = cbmc_runner._run_cbmc_harness(suite, harness, [], False, 60, "cbmc")
+    assert rec_pass.status == "PASS" and rec_pass.covers_hit == 2 and rec_pass.covers_total == 2
 
     with patch.object(cbmc_runner, "_run_timed", side_effect=[prop_ok]):
         rec_skip = cbmc_runner._run_cbmc_harness(suite, harness, [], True, 60, "cbmc")
