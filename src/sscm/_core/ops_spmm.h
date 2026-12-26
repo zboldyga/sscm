@@ -224,6 +224,399 @@ static inline int sscm_umat_f64_in_band(const double *U_mat, int64_t ldu, int64_
     return 1;
 }
 
+static inline int sscm_spmm_rvec_max_bexp(
+    const double *ptr, uint8_t kind, const void *codes, int64_t n_rows, int *out_all_zero
+) {
+    *out_all_zero = 1;
+    if (!ptr) { *out_all_zero = 0; return 1023; }
+    int64_t len = (kind == SSCM_VEC_SVEC && codes)
+                      ? (int64_t)((const sscm_svec *)codes)->n_dict
+                      : n_rows;
+    unsigned mx = 0u;
+    for (int64_t i = 0; i < len; i++) {
+        uint64_t u = vmath_f64_to_u64(ptr[i]) & 0x7FFFFFFFFFFFFFFFULL;
+        if (u == 0ULL) continue;
+        unsigned bexp = (unsigned)(u >> 52);
+        if (bexp == 2047u) return -1;
+        if (bexp == 0u) bexp = 1u;
+        if (*out_all_zero || bexp > mx) mx = bexp;
+        *out_all_zero = 0;
+    }
+    return (int)mx;
+}
+
+static inline int sscm_spmm_cpost_max_bexp(
+    const sscm_store *St, const sscm_view *V, int *out_all_zero
+) {
+    *out_all_zero = 1;
+    if (!V->c_post) { *out_all_zero = 0; return 1023; }
+    unsigned mx = 0u;
+    if (V->has_dup_cols || !V->c_post_st) {
+        for (int64_t co = 0; co < V->n_out_cols; co++) {
+            uint64_t u = vmath_f64_to_u64(V->c_post[co]) & 0x7FFFFFFFFFFFFFFFULL;
+            if (u == 0ULL) continue;
+            unsigned bexp = (unsigned)(u >> 52);
+            if (bexp == 2047u) return -1;
+            if (bexp == 0u) bexp = 1u;
+            if (*out_all_zero || bexp > mx) mx = bexp;
+            *out_all_zero = 0;
+        }
+        return (int)mx;
+    }
+    for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        int32_t s0 = St->L.col_cuts[s], s1 = St->L.col_cuts[s + 1];
+        for (int32_t sid = s0; sid < s1; sid++) {
+            if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+            uint64_t u = vmath_f64_to_u64(V->c_post_st[sid]) & 0x7FFFFFFFFFFFFFFFULL;
+            if (u == 0ULL) continue;
+            unsigned bexp = (unsigned)(u >> 52);
+            if (bexp == 2047u) return -1;
+            if (bexp == 0u) bexp = 1u;
+            if (*out_all_zero || bexp > mx) mx = bexp;
+            *out_all_zero = 0;
+        }
+    }
+    return (int)mx;
+}
+
+static inline int sscm_spmm_rvec_minmax(
+    const double *ptr, uint8_t kind, const void *codes, int64_t n_rows,
+    double *out_lo, double *out_hi
+) {
+    if (!ptr) return 0;
+    int64_t len = (kind == SSCM_VEC_SVEC && codes)
+                      ? (int64_t)((const sscm_svec *)codes)->n_dict
+                      : n_rows;
+    if (len <= 0) { *out_lo = 0.0; *out_hi = 0.0; return 1; }
+    double mn = ptr[0], mx = ptr[0];
+    if (!isfinite(mn)) return 0;
+    for (int64_t i = 1; i < len; i++) {
+        double v = ptr[i];
+        if (!isfinite(v)) return 0;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    *out_lo = mn;
+    *out_hi = mx;
+    return 1;
+}
+
+static inline int sscm_spmm_cvec_minmax(
+    const sscm_store *St, const sscm_view *V, const double *vec, int vec_is_logical,
+    double *out_lo, double *out_hi
+) {
+    if (!vec) return 0;
+    int any = 0;
+    double mn = 0.0, mx = 0.0;
+    if (vec_is_logical) {
+        for (int64_t co = 0; co < V->n_out_cols; co++) {
+            double v = vec[co];
+            if (!isfinite(v)) return 0;
+            if (!any) { mn = mx = v; any = 1; }
+            else { if (v < mn) mn = v; if (v > mx) mx = v; }
+        }
+    } else {
+        for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+            int s = ctz64(mk);
+            int32_t s0 = St->L.col_cuts[s], s1 = St->L.col_cuts[s + 1];
+            for (int32_t sid = s0; sid < s1; sid++) {
+                if (V->col_of_stored && V->col_of_stored[sid] < 0) continue;
+                double v = vec[sid];
+                if (!isfinite(v)) return 0;
+                if (!any) { mn = mx = v; any = 1; }
+                else { if (v < mn) mn = v; if (v > mx) mx = v; }
+            }
+        }
+    }
+    *out_lo = mn;
+    *out_hi = mx;
+    return 1;
+}
+
+static inline int sscm_spmm_mul_interval(double *lo, double *hi, double b_lo, double b_hi) {
+    if (!isfinite(b_lo) || !isfinite(b_hi)) return 0;
+    double p0 = (*lo) * b_lo;
+    double p1 = (*lo) * b_hi;
+    double p2 = (*hi) * b_lo;
+    double p3 = (*hi) * b_hi;
+    if (!isfinite(p0) || !isfinite(p1) || !isfinite(p2) || !isfinite(p3)) return 0;
+    double mn = p0, mx = p0;
+    if (p1 < mn) mn = p1;
+    if (p1 > mx) mx = p1;
+    if (p2 < mn) mn = p2;
+    if (p2 > mx) mx = p2;
+    if (p3 < mn) mn = p3;
+    if (p3 > mx) mx = p3;
+    *lo = mn;
+    *hi = mx;
+    return 1;
+}
+
+/* Sound upper-amplitude check guaranteeing that when RHS entries are in-band (`|b_t| < 2^451` in `f64`,
+ * `|b_t| < 2^41` in `f32`), every evaluated View entry `a_t` is finite with `|a_t| <= 2^499` (`f64`) or
+ * `<= 2^54` (`f32`), so `sum_{t=1}^k |a_t b_t| < 2^982 << DBL_MAX` (`f64`) / `< 2^119 << FLT_MAX` (`f32`)
+ * cannot overflow in ANY column permutation or `acc1` accumulation order. */
+static inline int sscm_spmm_view_amp_ok(const sscm_store *St, const sscm_view *V, int dtype_tag) {
+    if (dtype_tag == SSCM_OK_F32) {
+        if ((uint64_t)V->n_out_cols >= (1ULL << 24) || (uint32_t)St->L.n_cols >= (1u << 24)) return 0;
+    } else if (dtype_tag == SSCM_OK_F64) {
+        if ((uint64_t)V->n_out_cols >= (1ULL << 31)) return 0;
+    } else {
+        return 1;
+    }
+
+    if (V->nops == 0) {
+        if (!V->r_post && !V->c_post) return 1;
+        int rz = 0, cz = 0;
+        int rb = sscm_spmm_rvec_max_bexp(V->r_post, V->r_post_kind, V->r_post_codes, V->n_out_rows, &rz);
+        if (rb < 0) return 0;
+        int cb = sscm_spmm_cpost_max_bexp(St, V, &cz);
+        if (cb < 0) return 0;
+        if ((V->r_post && rz) || (V->c_post && cz)) return 1;
+        uint32_t max_v = (St->L.max_value >= 1u) ? St->L.max_value : 0xFFFFFFFFu;
+        int eb_x = (int)sscm_bw32(max_v);
+        int r_term = V->r_post ? (rb - 1023 + 1) : 0;
+        int c_term = V->c_post ? (cb - 1023 + 1) : 0;
+        if (V->r_post && (eb_x + r_term > 1020)) return 0;
+        int tot_exp = eb_x + r_term + c_term;
+        int lim_exp = (dtype_tag == SSCM_OK_F32) ? 54 : ((V->vt == SSCM_VT_F32) ? 126 : 499);
+        return tot_exp <= lim_exp;
+    }
+
+    double lo = 1.0;
+    double hi = (St->L.max_value >= 1u) ? (double)St->L.max_value : 4294967295.0;
+    for (int32_t i = 0; i < V->nops; i++) {
+        int32_t code = V->op_codes[i];
+        double a = V->op_args ? V->op_args[i] : 0.0;
+        switch (code) {
+        case SSCM_OP_ROWMUL: {
+            if (!V->op_vecs) return 0;
+            uint8_t k = V->op_vec_kinds ? V->op_vec_kinds[i] : SSCM_VEC_RAW;
+            const void *c = V->op_vec_codes ? V->op_vec_codes[i] : NULL;
+            double vlo = 0.0, vhi = 0.0;
+            if (!sscm_spmm_rvec_minmax(V->op_vecs[i], k, c, V->n_out_rows, &vlo, &vhi)) return 0;
+            if (!sscm_spmm_mul_interval(&lo, &hi, vlo, vhi)) return 0;
+            break;
+        }
+        case SSCM_OP_COLMUL: {
+            if (!V->op_vecs) return 0;
+            double vlo = 0.0, vhi = 0.0;
+            if (!sscm_spmm_cvec_minmax(St, V, V->op_vecs[i], (int)V->has_dup_cols, &vlo, &vhi)) return 0;
+            if (!sscm_spmm_mul_interval(&lo, &hi, vlo, vhi)) return 0;
+            break;
+        }
+        case SSCM_OP_MUL:
+            if (!sscm_spmm_mul_interval(&lo, &hi, a, a)) return 0;
+            break;
+        case SSCM_OP_LOG1P: {
+            if (!(lo > -1.0)) return 0;
+            double y0 = vmath_scalar_log1p_f64(lo);
+            double y1 = vmath_scalar_log1p_f64(hi);
+            if (a == 2.0) { y0 *= SSCM_INV_LN2; y1 *= SSCM_INV_LN2; }
+            else if (a == 10.0) { y0 *= SSCM_INV_LN10; y1 *= SSCM_INV_LN10; }
+            if (!isfinite(y0) || !isfinite(y1)) return 0;
+            lo = y0 - (1e-12 * fabs(y0) + 1e-15);
+            hi = y1 + (1e-12 * fabs(y1) + 1e-15);
+            break;
+        }
+        case SSCM_OP_EXPM1: {
+            double s0 = lo, s1 = hi;
+            if (a == 2.0) { s0 *= SSCM_LN2; s1 *= SSCM_LN2; }
+            else if (a == 10.0) { s0 *= SSCM_LN10; s1 *= SSCM_LN10; }
+            if (!isfinite(s0) || !isfinite(s1) || s1 > 700.0) return 0;
+            double y0 = vmath_scalar_expm1_f64(s0);
+            double y1 = vmath_scalar_expm1_f64(s1);
+            if (!isfinite(y0) || !isfinite(y1)) return 0;
+            lo = y0 - (1e-12 * fabs(y0) + 1e-15);
+            hi = y1 + (1e-12 * fabs(y1) + 1e-15);
+            break;
+        }
+        case SSCM_OP_SQRT:
+            if (lo < 0.0) return 0;
+            lo = sqrt(lo);
+            hi = sqrt(hi);
+            break;
+        case SSCM_OP_ASINH: {
+            double y0 = vmath_scalar_asinh_f64(lo);
+            double y1 = vmath_scalar_asinh_f64(hi);
+            if (!isfinite(y0) || !isfinite(y1)) return 0;
+            lo = y0 - (1e-12 * fabs(y0) + 1e-15);
+            hi = y1 + (1e-12 * fabs(y1) + 1e-15);
+            break;
+        }
+        case SSCM_OP_POW: {
+            if (!(a > 0.0) || !isfinite(a) || lo < 0.0) return 0;
+            double y0 = (lo == 0.0) ? 0.0 : vmath_scalar_pow_f64(lo, a);
+            double y1 = (hi == 0.0) ? 0.0 : vmath_scalar_pow_f64(hi, a);
+            if (!isfinite(y0) || !isfinite(y1)) return 0;
+            lo = 0.0;
+            if (y0 > 0.0) lo = y0 * (1.0 - 1e-12);
+            hi = y1 * (1.0 + 1e-12) + 1e-15;
+            break;
+        }
+        case SSCM_OP_CLIP: {
+            double c_hi = V->op_args2 ? V->op_args2[i] : 0.0;
+            if (isnan(a) || isnan(c_hi)) return 0;
+            if (lo < a) lo = a;
+            if (hi < a) hi = a;
+            if (lo > c_hi) lo = c_hi;
+            if (hi > c_hi) hi = c_hi;
+            if (!isfinite(lo) || !isfinite(hi)) return 0;
+            break;
+        }
+        case SSCM_OP_GT:
+        case SSCM_OP_BOOL:
+            lo = 0.0;
+            hi = 1.0;
+            break;
+        case SSCM_OP_ABS: {
+            double m0 = fabs(lo), m1 = fabs(hi);
+            double n_hi = (m0 >= m1) ? m0 : m1;
+            double n_lo = (lo <= 0.0 && hi >= 0.0) ? 0.0 : ((m0 <= m1) ? m0 : m1);
+            lo = n_lo;
+            hi = n_hi;
+            break;
+        }
+        case SSCM_OP_SIGN:
+            lo = -1.0;
+            hi = 1.0;
+            break;
+        case SSCM_OP_FLOOR:
+            lo = floor(lo);
+            hi = floor(hi);
+            break;
+        case SSCM_OP_CEIL:
+            lo = ceil(lo);
+            hi = ceil(hi);
+            break;
+        case SSCM_OP_RINT:
+        case SSCM_OP_TRUNC:
+            lo = floor(lo);
+            hi = ceil(hi);
+            break;
+        case SSCM_OP_INT_CAST: {
+            int im = (int)a;
+            if (im == 9) {
+                if (!(fabs(lo) <= 0x1p126 && fabs(hi) <= 0x1p126)) return 0;
+                lo -= 1e-6 * fabs(lo);
+                hi += 1e-6 * fabs(hi);
+            } else if (im >= 1 && im <= 6) {
+                lo = -4294967296.0;
+                hi = 4294967296.0;
+            } else if (im == 7 || im == 8) {
+                lo = -18446744073709551616.0;
+                hi = 18446744073709551616.0;
+            } else {
+                return 0;
+            }
+            break;
+        }
+        default:
+            return 0;
+        }
+        if (!isfinite(lo) || !isfinite(hi)) return 0;
+    }
+
+    if (V->r_post) {
+        double rlo = 0.0, rhi = 0.0;
+        if (!sscm_spmm_rvec_minmax(V->r_post, V->r_post_kind, V->r_post_codes, V->n_out_rows, &rlo, &rhi)) return 0;
+        if (!sscm_spmm_mul_interval(&lo, &hi, rlo, rhi)) return 0;
+    }
+    if (V->c_post) {
+        const double *cv = (V->has_dup_cols || !V->c_post_st) ? V->c_post : V->c_post_st;
+        double clo = 0.0, chi = 0.0;
+        if (!sscm_spmm_cvec_minmax(St, V, cv, (int)(V->has_dup_cols || !V->c_post_st), &clo, &chi)) return 0;
+        if (!sscm_spmm_mul_interval(&lo, &hi, clo, chi)) return 0;
+    }
+
+    double max_abs = (fabs(lo) >= fabs(hi)) ? fabs(lo) : fabs(hi);
+    if (!isfinite(max_abs)) return 0;
+    if (dtype_tag == SSCM_OK_F32) return max_abs <= 0x1p54;
+    if (V->vt == SSCM_VT_F32 && !(max_abs <= 0x1p126)) return 0;
+    return max_abs <= 0x1p499;
+}
+
+static inline int sscm_spmm_stored_is_logical_asc(const sscm_store *St, const sscm_view *V) {
+    if (V->has_dup_cols) return 0;
+    int32_t prev_co = -1;
+    for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
+        int s = ctz64(mk);
+        int32_t s0 = St->L.col_cuts[s], s1 = St->L.col_cuts[s + 1];
+        for (int32_t sid = s0; sid < s1; sid++) {
+            int32_t co = V->col_of_stored ? V->col_of_stored[sid] : St->L.src_of_stored[sid];
+            if (co < 0) continue;
+            if (co <= prev_co) return 0;
+            prev_co = co;
+        }
+    }
+    return 1;
+}
+
+static inline int sscm_spmm_dense_rhs_in_band(
+    const void *D, int64_t ldd, int64_t n_out_cols, int ncols, int32_t G, int dtype_tag
+) {
+    if (dtype_tag == SSCM_OK_F32) {
+        if (G >= (1 << 24) || n_out_cols >= (1LL << 24)) return 0;
+        const float *src = (const float *)D;
+        for (int64_t co = 0; co < n_out_cols; co++) {
+            size_t off = (size_t)(co * ldd);
+            for (int k = 0; k < ncols; k++) {
+                if (!sscm_f32_zero_or_exp_in(src[off + (size_t)k], 127u - 40u, 127u + 40u)) return 0;
+            }
+        }
+        return 1;
+    }
+    const double *src = (const double *)D;
+    for (int64_t co = 0; co < n_out_cols; co++) {
+        size_t off = (size_t)(co * ldd);
+        for (int k = 0; k < ncols; k++) {
+            if (!sscm_f64_zero_or_exp_in(src[off + (size_t)k], 1023u - 450u, 1023u + 450u)) return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int sscm_spmm_sparse_rhs_in_band(
+    const double *w_data, int64_t used_nnz, int32_t G, int dtype_tag
+) {
+    if (dtype_tag == SSCM_OK_F32) {
+        if (G >= (1 << 24)) return 0;
+        for (int64_t p = 0; p < used_nnz; p++) {
+            if (!sscm_f32_zero_or_exp_in((float)w_data[p], 127u - 40u, 127u + 40u)) return 0;
+        }
+        return 1;
+    }
+    for (int64_t p = 0; p < used_nnz; p++) {
+        if (!sscm_f64_zero_or_exp_in(w_data[p], 1023u - 450u, 1023u + 450u)) return 0;
+    }
+    return 1;
+}
+
+static inline int sscm_spmm_nonfast_needs_logical_order(
+    const sscm_store *St, const sscm_view *V, const void *D, int64_t ldd, int ncols, int dtype_tag
+) {
+    if (dtype_tag != SSCM_OK_F32 && dtype_tag != SSCM_OK_F64) return 0;
+    if (sscm_spmm_stored_is_logical_asc(St, V)) return 0;
+    if (sscm_spmm_dense_rhs_in_band(D, ldd, V->n_out_cols, ncols, St->L.n_cols, dtype_tag) &&
+        sscm_spmm_view_amp_ok(St, V, dtype_tag)) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int sscm_spmm_sparse_nonfast_needs_logical_order(
+    const sscm_store *St, const sscm_view *V, const double *w_data, int64_t used_nnz, int dtype_tag
+) {
+    if (dtype_tag != SSCM_OK_F32 && dtype_tag != SSCM_OK_F64) return 0;
+    if (sscm_spmm_stored_is_logical_asc(St, V)) return 0;
+    if (sscm_spmm_sparse_rhs_in_band(w_data, used_nnz, St->L.n_cols, dtype_tag) &&
+        sscm_spmm_view_amp_ok(St, V, dtype_tag)) {
+        return 0;
+    }
+    return 1;
+}
+
 #define SSCM_SCALAR float
 #define SSCM_SFX(name) name##_f32
 #include "ops_spmm_tmpl.h"
@@ -233,6 +626,414 @@ static inline int sscm_umat_f64_in_band(const double *U_mat, int64_t ldu, int64_
 #include "ops_spmm_tmpl.h"
 
 /* ---------------------------------------------------------------- 1. SpMM (`sscm_matmul`: Y = V @ D) */
+
+typedef struct {
+    const sscm_store *St;
+    const sscm_view *V;
+    int dtype_tag;
+    int is_sparse_rhs;
+    int ncols;
+    const void *D;
+    int64_t ldd;
+    const int64_t *w_indptr;
+    const int32_t *w_indices;
+    const double *w_data;
+    void *Y;
+    int64_t ldy;
+    int64_t block_rows;
+    atomic_i32 err;
+} sscm_spmm_logical_ctx;
+
+static inline int sscm_spmm_logical_grow(
+    uint64_t **p_keys, const uint64_t *stk_k,
+    uint64_t **p_tmp, const uint64_t *stk_t,
+    double **p_vals, const double *stk_v,
+    size_t *p_cap, size_t cur_n, size_t need
+) {
+    if (need <= *p_cap) return SSCM_OK;
+#ifdef __CPROVER__
+    (void)p_keys; (void)stk_k; (void)p_tmp; (void)stk_t; (void)p_vals; (void)stk_v; (void)cur_n;
+#ifndef SSCM_CBMC_COVER_PASS
+    __CPROVER_assert(need <= *p_cap, "cbmc small-store spmm logical entries <= 64");
+#endif
+    return SSCM_OK;
+#else
+    size_t nc = (*p_cap < 256u) ? 256u : (*p_cap + (*p_cap >> 1));
+    if (nc < need) nc = need;
+    uint64_t *nk = (*p_keys == stk_k) ? (uint64_t *)malloc(nc * sizeof(uint64_t))
+                                      : (uint64_t *)realloc(*p_keys, nc * sizeof(uint64_t));
+    if (nk) {
+        if (*p_keys == stk_k && cur_n > 0u) memcpy(nk, stk_k, cur_n * sizeof(uint64_t));
+        *p_keys = nk;
+    }
+    uint64_t *nt = (*p_tmp == stk_t) ? (uint64_t *)malloc(nc * sizeof(uint64_t))
+                                     : (uint64_t *)realloc(*p_tmp, nc * sizeof(uint64_t));
+    if (nt) *p_tmp = nt;
+    double *nv = (*p_vals == stk_v) ? (double *)malloc(nc * sizeof(double))
+                                    : (double *)realloc(*p_vals, nc * sizeof(double));
+    if (nv) {
+        if (*p_vals == stk_v && cur_n > 0u) memcpy(nv, stk_v, cur_n * sizeof(double));
+        *p_vals = nv;
+    }
+    if (!nk || !nt || !nv) return SSCM_ENOMEM;
+    *p_cap = nc;
+    return SSCM_OK;
+#endif
+}
+
+static inline int sscm_spmm_logical_emit(
+    const sscm_spmm_logical_ctx *ctx, sscm_row_lut *lut, int64_t ro, int32_t sid, uint32_t rx,
+    uint64_t **p_keys, const uint64_t *stk_k,
+    uint64_t **p_tmp, const uint64_t *stk_t,
+    double **p_vals, const double *stk_v,
+    size_t *p_cap, size_t *io_n, int32_t *io_prev_co, int *io_sorted
+) {
+    const sscm_store *St = ctx->St;
+    const sscm_view *V = ctx->V;
+    int64_t d_cnt = 1, d0 = 0;
+    int use_dup = 0;
+    int32_t single_co = 0;
+    if (!V->col_of_stored) {
+        single_co = St->L.src_of_stored[sid];
+    } else if (!V->has_dup_cols) {
+        single_co = V->col_of_stored[sid];
+        if (single_co < 0) return SSCM_OK;
+    } else {
+        int64_t d1 = V->col_dup_ptr[sid + 1];
+        d0 = V->col_dup_ptr[sid];
+        d_cnt = d1 - d0;
+        if (d_cnt <= 0) return SSCM_OK;
+        use_dup = 1;
+    }
+
+    size_t n_ent = *io_n;
+    if (sscm_spmm_logical_grow(p_keys, stk_k, p_tmp, stk_t, p_vals, stk_v, p_cap, n_ent, n_ent + (size_t)d_cnt) != SSCM_OK) {
+        return SSCM_ENOMEM;
+    }
+    uint64_t *keys = *p_keys;
+    double *vals_d = *p_vals;
+    int32_t prev_co = *io_prev_co;
+    int sorted = *io_sorted;
+
+    for (int64_t d = 0; d < d_cnt; d++) {
+        int32_t co = use_dup ? V->col_dup_out[d0 + d] : single_co;
+        if (ctx->is_sparse_rhs && ctx->w_indptr[co] >= ctx->w_indptr[co + 1]) continue;
+        double vd = sscm_eval_entry(V, lut, ro, co, sid, rx);
+        if (co <= prev_co) sorted = 0;
+        prev_co = co;
+        vals_d[n_ent] = vd;
+        keys[n_ent] = ((uint64_t)(uint32_t)co << 32) | (uint32_t)n_ent;
+        n_ent++;
+    }
+    *io_n = n_ent;
+    *io_prev_co = prev_co;
+    *io_sorted = sorted;
+    return SSCM_OK;
+}
+
+#ifdef __CPROVER__
+enum { SSCM_LOGICAL_SMALL_COLS = 8 };
+#else
+enum { SSCM_LOGICAL_SMALL_COLS = 64 };
+#endif
+
+static inline void sscm_spmm_logical_emit_small64(
+    const sscm_spmm_logical_ctx *ctx, sscm_row_lut *lut, int64_t ro, int32_t sid, uint32_t rx,
+    uint64_t *io_mask, double row_wv[SSCM_LOGICAL_SMALL_COLS]
+) {
+    const sscm_store *St = ctx->St;
+    const sscm_view *V = ctx->V;
+    const int32_t K_cols = (int32_t)V->n_out_cols;
+    if (!V->col_of_stored) {
+        int32_t co = St->L.src_of_stored[sid];
+        if ((uint32_t)co >= (uint32_t)K_cols) return;
+        if (ctx->is_sparse_rhs && ctx->w_indptr[co] >= ctx->w_indptr[co + 1]) return;
+        row_wv[co] = sscm_eval_entry(V, lut, ro, co, sid, rx);
+        *io_mask |= (1ULL << (uint32_t)co);
+        return;
+    }
+    if (!V->has_dup_cols) {
+        int32_t co = V->col_of_stored[sid];
+        if (co < 0 || co >= K_cols) return;
+        if (ctx->is_sparse_rhs && ctx->w_indptr[co] >= ctx->w_indptr[co + 1]) return;
+        row_wv[co] = sscm_eval_entry(V, lut, ro, co, sid, rx);
+        *io_mask |= (1ULL << (uint32_t)co);
+        return;
+    }
+    int64_t d0 = V->col_dup_ptr[sid], d1 = V->col_dup_ptr[sid + 1];
+    for (int64_t d = d0; d < d1; d++) {
+        int32_t co = V->col_dup_out[d];
+        if ((uint32_t)co >= (uint32_t)K_cols) continue;
+        if (ctx->is_sparse_rhs && ctx->w_indptr[co] >= ctx->w_indptr[co + 1]) continue;
+        row_wv[co] = sscm_eval_entry(V, lut, ro, co, sid, rx);
+        *io_mask |= (1ULL << (uint32_t)co);
+    }
+}
+
+static void sscm_spmm_logical_item(void *vctx, int64_t blk, sscm_scratch *sc) {
+    sscm_spmm_logical_ctx *ctx = (sscm_spmm_logical_ctx *)vctx;
+    if (atomic_get32(&ctx->err)) return;
+    const sscm_store *St = ctx->St;
+    const sscm_view *V = ctx->V;
+    const int K = ctx->ncols;
+    const int64_t r0 = blk * ctx->block_rows;
+    const int64_t r1 = (r0 + ctx->block_rows < V->n_out_rows) ? (r0 + ctx->block_rows) : V->n_out_rows;
+    const int use_tr = (St->L.tile_height_shift != 0u);
+
+    sscm_tr_cache cache;
+    sscm_tr_cache_init(&cache);
+    sscm_row_lut lut = {0};
+
+    /* Zero-sort small-column bitmask direct-order path (`V->n_out_cols <= SSCM_LOGICAL_SMALL_COLS`):
+     * O(1) scatter into `row_wv[co]` + exact ascending `co = 0 .. n_out_cols - 1` traversal! */
+    if (V->n_out_cols <= (int64_t)SSCM_LOGICAL_SMALL_COLS) {
+        const int32_t K_cols = (int32_t)V->n_out_cols;
+        double row_wv[SSCM_LOGICAL_SMALL_COLS];
+        for (int64_t ro = r0; ro < r1; ro++) {
+            size_t y_off = (size_t)(ro * ctx->ldy);
+            sscm_zero_typed(ctx->Y, ctx->dtype_tag, y_off, (size_t)K);
+            int64_t sr = sscm_view_stored_row(St, V, ro);
+            uint64_t pmask = 0ULL;
+
+            if (!use_tr) {
+                sscm_rec R;
+                const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
+                uint64_t mk = R.tile_mask & V->want_mask;
+                if (!mk) { if (sscm_job_stop_often(sc)) break; continue; }
+                if (V->eval_mode == SSCM_EVAL_LUT) sscm_lut_init(&lut, V, ro);
+                for (; mk; mk &= mk - 1ULL) {
+                    int s = ctz64(mk);
+                    uint32_t glo = (uint32_t)St->L.col_cuts[s];
+                    uint32_t U = sscm_tile_width(St, s);
+                    uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+                    for (uint32_t j = 0; j < m; j++) {
+                        sscm_spmm_logical_emit_small64(ctx, &lut, ro, (int32_t)(glo + sc->ids[j]), sc->vals[j], &pmask, row_wv);
+                    }
+                }
+            } else {
+                int share = sscm_tr_share_next(St, V, ro, r1, sr);
+                const int32_t *sids = NULL;
+                const uint32_t *vals = NULL;
+                uint32_t m = 0u;
+                int tr_rc = sscm_tr_get_row(&cache, St, sr, V->want_mask, 1, share, sc, &sids, &vals, &m);
+                if (tr_rc != SSCM_OK) { atomic_claim32(&ctx->err, tr_rc); break; }
+                if (cache.corrupt) { atomic_claim32(&ctx->err, SSCM_ECORRUPT); break; }
+                if (!m) { if (sscm_job_stop_often(sc)) break; continue; }
+                if (V->eval_mode == SSCM_EVAL_LUT) sscm_lut_init(&lut, V, ro);
+                for (uint32_t j = 0; j < m; j++) {
+                    sscm_spmm_logical_emit_small64(ctx, &lut, ro, sids[j], vals[j], &pmask, row_wv);
+                }
+            }
+
+            if (!pmask) { if (sscm_job_stop_often(sc)) break; continue; }
+            for (int32_t co = 0; co < K_cols; co++) {
+                if (!((pmask >> (uint32_t)co) & 1ULL)) continue;
+                double vd = row_wv[co];
+                if (!ctx->is_sparse_rhs) {
+                    size_t d_off = (size_t)((int64_t)co * ctx->ldd);
+                    if (ctx->dtype_tag == SSCM_OK_F32) {
+                        float vf = (float)vd;
+                        float *yb = (float *)ctx->Y;
+                        const float *db = (const float *)ctx->D;
+                        for (int k = 0; k < K; k++) yb[y_off + (size_t)k] += vf * db[d_off + (size_t)k];
+                    } else {
+                        double *yb = (double *)ctx->Y;
+                        const double *db = (const double *)ctx->D;
+                        for (int k = 0; k < K; k++) yb[y_off + (size_t)k] += vd * db[d_off + (size_t)k];
+                    }
+                } else {
+                    int64_t p0 = ctx->w_indptr[co], p1 = ctx->w_indptr[co + 1];
+                    if (ctx->dtype_tag == SSCM_OK_F32) {
+                        float vf = (float)vd;
+                        float *yb = (float *)ctx->Y;
+                        for (int64_t p = p0; p < p1; p++) yb[y_off + (size_t)ctx->w_indices[p]] += vf * (float)ctx->w_data[p];
+                    } else {
+                        double *yb = (double *)ctx->Y;
+                        for (int64_t p = p0; p < p1; p++) yb[y_off + (size_t)ctx->w_indices[p]] += vd * ctx->w_data[p];
+                    }
+                }
+            }
+            if (sscm_job_stop_often(sc)) break;
+        }
+        sscm_tr_cache_free(&cache);
+        return;
+    }
+
+#ifdef __CPROVER__
+#ifndef SSCM_CBMC_COVER_PASS
+    __CPROVER_assert(V->n_out_cols <= (int64_t)SSCM_LOGICAL_SMALL_COLS, "cbmc small-store n_out_cols <= 8");
+#endif
+    sscm_tr_cache_free(&cache);
+    return;
+#else
+    enum { SSCM_LOGICAL_STK_CAP = 64 };
+    uint64_t stk_keys[SSCM_LOGICAL_STK_CAP];
+    uint64_t stk_tmp[SSCM_LOGICAL_STK_CAP];
+    double stk_vals[SSCM_LOGICAL_STK_CAP];
+    uint64_t *keys = stk_keys;
+    uint64_t *keys_tmp = stk_tmp;
+    double *vals_d = stk_vals;
+    size_t cap = (size_t)SSCM_LOGICAL_STK_CAP;
+
+    for (int64_t ro = r0; ro < r1; ro++) {
+        size_t y_off = (size_t)(ro * ctx->ldy);
+        sscm_zero_typed(ctx->Y, ctx->dtype_tag, y_off, (size_t)K);
+        int64_t sr = sscm_view_stored_row(St, V, ro);
+        size_t n_ent = 0u;
+        int32_t prev_co = -1;
+        int sorted = 1;
+
+        if (!use_tr) {
+            sscm_rec R;
+            const uint8_t *buf = sscm_rec_open_mask(St, sr, V->want_mask, &R);
+            uint64_t mk = R.tile_mask & V->want_mask;
+            if (!mk) { if (sscm_job_stop_often(sc)) break; continue; }
+            if (V->eval_mode == SSCM_EVAL_LUT) sscm_lut_init(&lut, V, ro);
+            for (; mk; mk &= mk - 1ULL) {
+                int s = ctz64(mk);
+                uint32_t glo = (uint32_t)St->L.col_cuts[s];
+                uint32_t U = sscm_tile_width(St, s);
+                uint32_t m = sscm_tile(buf, &R, s, U, sc->ids, sc->vals, sc, NULL);
+                for (uint32_t j = 0; j < m; j++) {
+                    if (sscm_spmm_logical_emit(ctx, &lut, ro, (int32_t)(glo + sc->ids[j]), sc->vals[j],
+                                               &keys, stk_keys, &keys_tmp, stk_tmp, &vals_d, stk_vals,
+                                               &cap, &n_ent, &prev_co, &sorted) != SSCM_OK) {
+                        atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                        goto cleanup;
+                    }
+                }
+            }
+        } else {
+            int share = sscm_tr_share_next(St, V, ro, r1, sr);
+            const int32_t *sids = NULL;
+            const uint32_t *vals = NULL;
+            uint32_t m = 0u;
+            int tr_rc = sscm_tr_get_row(&cache, St, sr, V->want_mask, 1, share, sc, &sids, &vals, &m);
+            if (tr_rc != SSCM_OK) { atomic_claim32(&ctx->err, tr_rc); break; }
+            if (cache.corrupt) { atomic_claim32(&ctx->err, SSCM_ECORRUPT); break; }
+            if (!m) { if (sscm_job_stop_often(sc)) break; continue; }
+            if (V->eval_mode == SSCM_EVAL_LUT) sscm_lut_init(&lut, V, ro);
+            for (uint32_t j = 0; j < m; j++) {
+                if (sscm_spmm_logical_emit(ctx, &lut, ro, sids[j], vals[j],
+                                           &keys, stk_keys, &keys_tmp, stk_tmp, &vals_d, stk_vals,
+                                           &cap, &n_ent, &prev_co, &sorted) != SSCM_OK) {
+                    atomic_claim32(&ctx->err, SSCM_ENOMEM);
+                    goto cleanup;
+                }
+            }
+        }
+
+        if (!sorted && n_ent > 1u) {
+            sscm_sort_u64_asc(keys, keys_tmp, n_ent);
+        }
+
+        if (!ctx->is_sparse_rhs) {
+            if (ctx->dtype_tag == SSCM_OK_F32) {
+                float *yb = (float *)ctx->Y;
+                const float *db = (const float *)ctx->D;
+                for (size_t t = 0u; t < n_ent; t++) {
+                    int32_t co = (int32_t)(uint32_t)(keys[t] >> 32);
+                    float vf = (float)vals_d[(uint32_t)keys[t]];
+                    size_t d_off = (size_t)((int64_t)co * ctx->ldd);
+                    for (int k = 0; k < K; k++) yb[y_off + (size_t)k] += vf * db[d_off + (size_t)k];
+                }
+            } else {
+                double *yb = (double *)ctx->Y;
+                const double *db = (const double *)ctx->D;
+                for (size_t t = 0u; t < n_ent; t++) {
+                    int32_t co = (int32_t)(uint32_t)(keys[t] >> 32);
+                    double vd = vals_d[(uint32_t)keys[t]];
+                    size_t d_off = (size_t)((int64_t)co * ctx->ldd);
+                    for (int k = 0; k < K; k++) yb[y_off + (size_t)k] += vd * db[d_off + (size_t)k];
+                }
+            }
+        } else {
+            if (ctx->dtype_tag == SSCM_OK_F32) {
+                float *yb = (float *)ctx->Y;
+                for (size_t t = 0u; t < n_ent; t++) {
+                    int32_t co = (int32_t)(uint32_t)(keys[t] >> 32);
+                    float vf = (float)vals_d[(uint32_t)keys[t]];
+                    int64_t p0 = ctx->w_indptr[co], p1 = ctx->w_indptr[co + 1];
+                    for (int64_t p = p0; p < p1; p++) yb[y_off + (size_t)ctx->w_indices[p]] += vf * (float)ctx->w_data[p];
+                }
+            } else {
+                double *yb = (double *)ctx->Y;
+                for (size_t t = 0u; t < n_ent; t++) {
+                    int32_t co = (int32_t)(uint32_t)(keys[t] >> 32);
+                    double vd = vals_d[(uint32_t)keys[t]];
+                    int64_t p0 = ctx->w_indptr[co], p1 = ctx->w_indptr[co + 1];
+                    for (int64_t p = p0; p < p1; p++) yb[y_off + (size_t)ctx->w_indices[p]] += vd * ctx->w_data[p];
+                }
+            }
+        }
+
+        if (sscm_job_stop_often(sc)) break;
+    }
+
+cleanup:
+    sscm_tr_cache_free(&cache);
+    if (keys != stk_keys) free(keys);
+    if (keys_tmp != stk_tmp) free(keys_tmp);
+    if (vals_d != stk_vals) free(vals_d);
+#endif
+}
+
+static int sscm_matmul_logical_order(
+    const sscm_store *St, const sscm_view *V,
+    const void *D, int64_t ldd, int ncols, int dtype_tag, int nt,
+    void *Y, int64_t ldy
+) {
+    const int64_t M = V->n_out_rows;
+    sscm_store St_loc;
+    int32_t *tmp_sos = NULL;
+    if (sscm_store_with_sos(St, !V->col_of_stored, St->L.col_cuts[St->L.grid_cols], nt, &St_loc, &tmp_sos) != SSCM_OK) {
+        return SSCM_ENOMEM;
+    }
+    int64_t block_rows = 256;
+    if (M / block_rows < (int64_t)nt * 2) {
+        block_rows = ((M / ((int64_t)nt * 4)) + 63) & ~(int64_t)63;
+        if (block_rows < 64) block_rows = 64;
+    }
+    int64_t n_blocks = (M + block_rows - 1) / block_rows;
+    sscm_spmm_logical_ctx ctx = {
+        &St_loc, V, dtype_tag, 0, ncols, D, ldd, NULL, NULL, NULL, Y, ldy, block_rows, 0
+    };
+    sscm_scratch_spec spec = {sscm_tile_buf_len(&St_loc), 0u};
+    int rc = sscm_parallel_for(n_blocks, nt, sscm_spmm_logical_item, &ctx, &spec);
+    int err = atomic_get32(&ctx.err);
+    if (rc == SSCM_OK && err != 0) rc = err;
+    free(tmp_sos);
+    return rc;
+}
+
+static int sscm_matmul_sparse_logical_order(
+    const sscm_store *St, const sscm_view *V,
+    const int64_t *w_indptr, const int32_t *w_indices, const double *w_data,
+    int ncols, int dtype_tag, int nt,
+    void *Y, int64_t ldy
+) {
+    const int64_t M = V->n_out_rows;
+    sscm_store St_loc;
+    int32_t *tmp_sos = NULL;
+    if (sscm_store_with_sos(St, !V->col_of_stored, St->L.col_cuts[St->L.grid_cols], nt, &St_loc, &tmp_sos) != SSCM_OK) {
+        return SSCM_ENOMEM;
+    }
+    int64_t block_rows = 256;
+    if (M / block_rows < (int64_t)nt * 2) {
+        block_rows = ((M / ((int64_t)nt * 4)) + 63) & ~(int64_t)63;
+        if (block_rows < 64) block_rows = 64;
+    }
+    int64_t n_blocks = (M + block_rows - 1) / block_rows;
+    sscm_spmm_logical_ctx ctx = {
+        &St_loc, V, dtype_tag, 1, ncols, NULL, 0, w_indptr, w_indices, w_data, Y, ldy, block_rows, 0
+    };
+    sscm_scratch_spec spec = {sscm_tile_buf_len(&St_loc), 0u};
+    int rc = sscm_parallel_for(n_blocks, nt, sscm_spmm_logical_item, &ctx, &spec);
+    int err = atomic_get32(&ctx.err);
+    if (rc == SSCM_OK && err != 0) rc = err;
+    free(tmp_sos);
+    return rc;
+}
 
 static void sscm_matmul_item(void *vctx, int64_t blk, sscm_scratch *sc) {
     sscm_matmul_ctx *ctx = (sscm_matmul_ctx *)vctx;
@@ -401,6 +1202,8 @@ SSCM_UNUSED static int sscm_matmul(
 
         int raw_band_ok = (dtype_tag == SSCM_OK_F32) ? (G < (1 << 24)) : 1;
         int d_cpost_ok = 1;
+        int stored_is_logical_asc = 1;
+        int32_t prev_active_co = -1;
         for (uint64_t mk = V->want_mask; mk; mk &= mk - 1ULL) {
             int s = ctz64(mk);
             int32_t s0 = St_loc.L.col_cuts[s], s1 = St_loc.L.col_cuts[s + 1];
@@ -437,6 +1240,8 @@ SSCM_UNUSED static int sscm_matmul(
                     sscm_zero_typed(W_st, dtype_tag, w_off, (size_t)ncols);
                     continue;
                 }
+                if (co <= prev_active_co) stored_is_logical_asc = 0;
+                prev_active_co = co;
                 if (dtype_tag == SSCM_OK_F32) {
                     float *wf = (float *)W_st;
                     const float *src = (const float *)D;
@@ -481,6 +1286,18 @@ SSCM_UNUSED static int sscm_matmul(
             cpost_in_wst = 0;
             wst_in_band = raw_band_ok;
         }
+
+        if (wst_in_band && !sscm_spmm_view_amp_ok(&St_loc, V, dtype_tag)) {
+            wst_in_band = 0;
+        }
+        if (!stored_is_logical_asc && !wst_in_band) {
+            free(W_st);
+            free(tmp_sos);
+            return sscm_matmul_logical_order(St, V, D, ldd, ncols, dtype_tag, nt, Y, ldy);
+        }
+    } else if (sscm_spmm_nonfast_needs_logical_order(&St_loc, V, D, ldd, ncols, dtype_tag)) {
+        free(tmp_sos);
+        return sscm_matmul_logical_order(St, V, D, ldd, ncols, dtype_tag, nt, Y, ldy);
     }
 
     int64_t block_rows = 256;
@@ -691,10 +1508,17 @@ SSCM_UNUSED static int sscm_matmul_sparse(
             free(st_ptr); free(st_col); free(st_val_d); free(st_val_f); free(tmp_sos);
             return SSCM_ENOMEM;
         }
+        const int32_t gnz = St_loc.L.col_cuts[St_loc.L.grid_cols];
+        int stored_is_logical_asc = 1;
+        int32_t prev_active_co = -1;
         if (V->col_of_stored) {
             for (int32_t sid = 0; sid < G; sid++) {
                 int32_t co = V->col_of_stored[sid];
                 if (co < 0) continue;
+                if (sid < gnz) {
+                    if (co <= prev_active_co) stored_is_logical_asc = 0;
+                    prev_active_co = co;
+                }
                 int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
                 if (p0 >= p1) continue;
                 int64_t dst = st_ptr[sid];
@@ -720,6 +1544,10 @@ SSCM_UNUSED static int sscm_matmul_sparse(
                 for (int32_t i = 0; i < cnt; i++) {
                     int32_t sid = sid0 + i;
                     int32_t co = chunk[i];
+                    if (sid < gnz) {
+                        if (co <= prev_active_co) stored_is_logical_asc = 0;
+                        prev_active_co = co;
+                    }
                     int64_t p0 = w_indptr[co], p1 = w_indptr[co + 1];
                     if (p0 >= p1) continue;
                     int64_t dst = st_ptr[sid];
@@ -744,6 +1572,21 @@ SSCM_UNUSED static int sscm_matmul_sparse(
             if (st_ptr[St_loc.L.col_cuts[s + 1]] > st_ptr[St_loc.L.col_cuts[s]]) w_mask |= (1ULL << s);
         }
         w_mask &= V->want_mask;
+
+        if (sv_in_band && !sscm_spmm_view_amp_ok(&St_loc, V, dtype_tag)) {
+            sv_in_band = 0;
+        }
+        if (!stored_is_logical_asc && !sv_in_band) {
+            free(st_ptr);
+            free(st_col);
+            free(st_val_d);
+            free(st_val_f);
+            free(tmp_sos);
+            return sscm_matmul_sparse_logical_order(St, V, w_indptr, w_indices, w_data, ncols, dtype_tag, nt, Y, ldy);
+        }
+    } else if (sscm_spmm_sparse_nonfast_needs_logical_order(&St_loc, V, w_data, used_nnz, dtype_tag)) {
+        free(tmp_sos);
+        return sscm_matmul_sparse_logical_order(St, V, w_indptr, w_indices, w_data, ncols, dtype_tag, nt, Y, ldy);
     }
 
     int64_t block_rows = 256;
