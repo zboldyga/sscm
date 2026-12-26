@@ -124,10 +124,10 @@ jobs:
       - name: Run concrete ASan/UBSan proof suite and 100% cover gate
         run: python verify/cbmc/run_cbmc.py --concrete
 
-      - name: Run 13-canary non-vacuousness mutation gate
+      - name: Run 14-canary non-vacuousness mutation gate
         run: |
           python verify/run_canaries.py --mode fast
-          python verify/run_canaries.py --canary 1 --canary 7 --canary 13
+          python verify/run_canaries.py --canary 1 --canary 7 --canary 13 --canary 14
 
       - name: Run fast formal 2-pass CBMC proof gate
         run: |

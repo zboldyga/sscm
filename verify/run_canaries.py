@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""12-Canary Mutation Gate Runner (`verify/run_canaries.py`, §6.1).
+"""14-Canary Mutation Gate Runner (`verify/run_canaries.py`, §6.1).
 
-Verifies non-vacuousness across all 12 semantic/UB canary faults (`SSCM_CANARY_BUG_1..12`):
+Verifies non-vacuousness across all 14 semantic/UB canary faults (`1..14`):
   1. First verifies the unmodified baseline target exits 0 (control check).
-  2. Compiles/invokes the target check with `-DSSCM_CANARY_BUG_<k>=1` and asserts it
+  2. Compiles/invokes the target check with `-D<CANARY_MACRO>=1` and asserts it
      exits NON-ZERO with a concrete counterexample / ASan / UBSan / corpus rejection.
 
 Modes:
-  - `--mode full`     : Formal CBMC (`1, 5..9, 11, 12`) + Alive2 (`2, 3, 4`) + Frozen v1.0 Corpus (`10`).
-  - `--mode concrete` : Native ASan/UBSan concrete proof harnesses (`1, 5..9, 11, 12`),
+  - `--mode full`     : Formal CBMC (`1, 5..9, 11..14`) + Alive2 (`2, 3, 4`) + Frozen v1.0 Corpus (`10`).
+  - `--mode concrete` : Native ASan/UBSan concrete proof harnesses (`1, 5..9, 11..14`),
                         Frozen v1.0 Corpus C11 validator & SHA-256 digest verifier (`10`, plus `8`),
                         Native ARM64 NEON ASan OOB verifier (`4` on arm64/aarch64), and
                         Native x86_64 AVX2 verifier (`2, 3` on x86_64; cross-compiled syntax check on arm64).
@@ -191,6 +191,17 @@ CANARIES: tuple[CanarySpec, ...] = (
         cbmc_proof="proof_inductive_blocks.c",
         cbmc_function="harness_inductive_sef64_checkpoint_boundary",
         cbmc_filter_define="SSCM_IND_SEF_CP_PART=1,SSCM_IND_L=1",
+    ),
+    CanarySpec(
+        14,
+        "SSCM_CANARY_BUG_SEF_LO_MASK",
+        "decode.h:949",
+        "Truncate multi-bit low field lo_v to (lo_v & 1u) in sscm_sef64_get checkpoint boundary",
+        "cbmc",
+        expected_substr="sscm_sef64_get exact at q_base <= max_hq checkpoint boundary",
+        cbmc_proof="proof_inductive_blocks.c",
+        cbmc_function="harness_inductive_sef64_checkpoint_boundary",
+        cbmc_filter_define="SSCM_IND_SEF_CP_PART=1,SSCM_IND_L_MIN=2,SSCM_IND_L_MAX=4",
     ),
 )
 
@@ -780,14 +791,14 @@ def _check_simd_canary(spec: CanarySpec, mode: str, cc: str, require_alive2: boo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="SSCM 12-Canary Mutation Gate Runner (§6.1).")
+    parser = argparse.ArgumentParser(description="SSCM 14-Canary Mutation Gate Runner (§6.1).")
     parser.add_argument(
         "--mode",
         choices=("full", "fast", "concrete"),
         default="full",
         help="Execution mode: `full` (CBMC + Alive2 + Corpus), `fast` (ASan/UBSan + Alive2 if installed + Corpus), or `concrete`.",
     )
-    parser.add_argument("--canary", type=int, action="append", default=None, help="Run specific canary number(s) 1..13.")
+    parser.add_argument("--canary", type=int, action="append", default=None, help="Run specific canary number(s) 1..14.")
     parser.add_argument("--cc", type=str, default=os.environ.get("CC", "clang"), help="C11 compiler.")
     parser.add_argument("--cbmc-bin", type=str, default=os.environ.get("CBMC", "cbmc"), help="CBMC executable.")
     parser.add_argument(
@@ -812,7 +823,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[run_canaries] ERROR: No canaries selected.", file=sys.stderr)
         return 2
 
-    print(f"=== SSCM 13-Canary Non-Vacuousness Gate [mode={args.mode}, arch={_host_arch()}] ===")
+    print(f"=== SSCM 14-Canary Non-Vacuousness Gate [mode={args.mode}, arch={_host_arch()}] ===")
     t_all = time.perf_counter()
     baseline_cache: dict[str, bool] = {}
     results: list[CanaryResult] = []

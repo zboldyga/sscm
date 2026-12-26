@@ -436,9 +436,9 @@ void harness_inductive_sef64_ra_and_term(void) {
     }
 }
 
-/* Word-level little-endian LSB-first bit packer (`<= 320` stream bits + 24B reader guard = 64B,
- * staying strictly inside CBMC's 64-byte scalar field-sensitivity threshold!). */
-static inline void cbmc_or_bits_64b(uint64_t w[8], size_t pos, uint64_t val, unsigned nb) {
+/* Word-level little-endian LSB-first bit packer (`<= 688` stream bits + 42B reader guard = 128B,
+ * scalarized under `--max-field-sensitivity-array-size >= 128` for multi-bit `l in 0..4`!). */
+static inline void cbmc_or_bits_128b(uint64_t w[16], size_t pos, uint64_t val, unsigned nb) {
     if (nb == 0u) return;
     uint64_t v = (nb >= 64u) ? val : (val & sscm_lowmask(nb));
     unsigned wi = (unsigned)(pos >> 6);
@@ -451,36 +451,54 @@ static inline void cbmc_or_bits_64b(uint64_t w[8], size_t pos, uint64_t val, uns
     if (wi == 3u) w[3] |= lo;
     if (wi == 4u) w[4] |= lo;
     if (wi == 5u) w[5] |= lo;
+    if (wi == 6u) w[6] |= lo;
+    if (wi == 7u) w[7] |= lo;
+    if (wi == 8u) w[8] |= lo;
+    if (wi == 9u) w[9] |= lo;
+    if (wi == 10u) w[10] |= lo;
+    if (wi == 11u) w[11] |= lo;
     if (wi + 1u == 1u) w[1] |= hi;
     if (wi + 1u == 2u) w[2] |= hi;
     if (wi + 1u == 3u) w[3] |= hi;
     if (wi + 1u == 4u) w[4] |= hi;
     if (wi + 1u == 5u) w[5] |= hi;
+    if (wi + 1u == 6u) w[6] |= hi;
+    if (wi + 1u == 7u) w[7] |= hi;
+    if (wi + 1u == 8u) w[8] |= hi;
+    if (wi + 1u == 9u) w[9] |= hi;
+    if (wi + 1u == 10u) w[10] |= hi;
+    if (wi + 1u == 11u) w[11] |= hi;
 }
 
-/* 1b. Decisive Reachable-Checkpoint Production SEF-64 Decoder & Boundary Proof (`decode.h:944`):
+/* 1b. Decisive Reachable-Checkpoint Production SEF-64 Decoder & Boundary Proof (`decode.h:944-949`):
  *   - Part 1: Universal symbolic reachable checkpoint states across `b in {1, 2}`, `pos0 in 0..7`,
- *             `l in {0, 1}` (`SSCM_IND_L`), `max_hq in 1..7`, `Z = (max_hq << l) | z_lo`, `cnt in 1..3`,
- *             and FULL incoming `q_base in [0 .. max_hq]` (including `q_base == 0`, equal adjacent
- *             quotients `cp[0] == cp[1]`, and `q_base == max_hq` with `lo_v == 0` & `y < Z`), invoking
- *             BOTH production `sscm_sef64_get` AND `sscm_sef64_subchunk` (plus `sscm_sef64_cp_seq`)
- *             inside a compact 64B scalar-field-sensitive buffer.
+ *             `l in 0..4` (`SSCM_IND_L` or `SSCM_IND_L_MIN..SSCM_IND_L_MAX`), `max_hq in 1..7`,
+ *             `Z = (max_hq << l) | z_lo`, `cnt in 1..3`, and FULL incoming `q_base in [0 .. max_hq]`
+ *             (including `q_base == 0`, equal adjacent quotients `cp[0] == cp[1]`, `q_base == max_hq`
+ *             with `lo_v == 0` & `y < Z`, and multi-bit `(lo_base & ~1u) != 0u` catching Canary 14),
+ *             invoking BOTH production `sscm_sef64_get` AND `sscm_sef64_subchunk` (plus `sscm_sef64_cp_seq`)
+ *             inside a compact 128B scalar-field-sensitive buffer.
  *   - Part 2: Production `sscm_put_sef64` -> `sscm_sef64_decode` + `sscm_validate_pos_checkpoints` +
- *             `sscm_sef64_get` + `sscm_sef64_subchunk` on the exact `probe.c` `k = 129, U = 392`
- *             (`Z = 263, l = 1, max_hq = 131`) boundary (`vals[128] in {390, 391}`, where `390` has
- *             `q_base == max_hq == 131, lo_v == 0, y == 262 < Z`!). */
+ *             `sscm_sef64_get` + `sscm_sef64_subchunk` on the 1-bit `probe.c` `k = 129, U = 392`
+ *             (`Z = 263, l = 1, max_hq = 131`) boundary (`vals[128] in {390, 391}`).
+ *   - Part 3: Production `sscm_put_sef64` -> `sscm_sef64_decode` + `sscm_validate_pos_checkpoints` +
+ *             `sscm_sef64_get` + `sscm_sef64_subchunk` on the multi-bit `probe.c` `k = 129, U = 780`
+ *             (`Z = 651, l = 2, max_hq = 162`) boundary (`vals[128] in {390, 391}`, where `390 - 128 == 262
+ *             == (65 << 2) | 2` has `lo_v == 2 == 0b10`!). */
 void harness_inductive_sef64_checkpoint_boundary(void) {
 #if !defined(SSCM_IND_SEF_CP_PART) || SSCM_IND_SEF_CP_PART == 1
     {
         const size_t pos0 = (size_t)cbmc_range_u32(0u, 7u);
-#ifdef SSCM_IND_L
+#if defined(SSCM_IND_L_MIN) && defined(SSCM_IND_L_MAX)
+        const int l = (int)cbmc_range_u32((uint32_t)(SSCM_IND_L_MIN), (uint32_t)(SSCM_IND_L_MAX));
+#elif defined(SSCM_IND_L)
         const int l = (int)(SSCM_IND_L);
 #else
-        const int l = (int)cbmc_range_u32(0u, 1u);
+        const int l = (int)cbmc_range_u32(0u, 4u);
 #endif
         const uint32_t lmask = (uint32_t)sscm_lowmask((unsigned)l);
         const uint32_t max_hq = cbmc_range_u32(1u, 7u);
-        const uint32_t z_lo = (l > 0) ? cbmc_range_u32(0u, 1u) : 0u;
+        const uint32_t z_lo = (l > 0) ? cbmc_range_u32(0u, lmask) : 0u;
         const uint32_t Z = (max_hq << (unsigned)l) | z_lo;
         const uint32_t b = cbmc_range_u32(1u, 2u);
         const uint32_t cnt = cbmc_range_u32(1u, 3u);
@@ -502,39 +520,44 @@ void harness_inductive_sef64_checkpoint_boundary(void) {
         const uint32_t q1 = y_b[1] >> (unsigned)l;
         const uint32_t q2 = y_b[2] >> (unsigned)l;
 
-        /* Max bits: 7 + 131*1 + 2*3 + (131 + 7) == 282 bits (36B) + 28B zero guard == 64B (scalarized!) */
-        uint64_t words[8] = {0};
+        /* Max bits for l <= 4: 7 + 131*4 + 2*3 + (131 + 7) == 675 bits (85B) + 43B zero guard == 128B */
+        uint64_t words[16] = {0};
         if (l > 0) {
             if (b == 2u && lo_prev != 0u) {
-                cbmc_or_bits_64b(words, pos0 + 64u, ~0ULL, 64u);
+                cbmc_or_bits_128b(words, pos0 + 64u * (size_t)l, (uint64_t)lo_prev, (unsigned)l);
+#ifndef __CPROVER__
+                for (unsigned r = 65u; r < 128u; r++) {
+                    cbmc_or_bits_128b(words, pos0 + (size_t)r * (size_t)l, (uint64_t)lo_prev, (unsigned)l);
+                }
+#endif
             }
-            uint64_t lo_pack = (uint64_t)(y_b[0] & 1u);
-            if (cnt > 1u) lo_pack |= (uint64_t)(y_b[1] & 1u) << 1u;
-            if (cnt > 2u) lo_pack |= (uint64_t)(y_b[2] & 1u) << 2u;
-            cbmc_or_bits_64b(words, pos0 + (size_t)base_idx, lo_pack, cnt);
+            uint64_t lo_pack = (uint64_t)(y_b[0] & lmask);
+            if (cnt > 1u) lo_pack |= (uint64_t)(y_b[1] & lmask) << (unsigned)l;
+            if (cnt > 2u) lo_pack |= (uint64_t)(y_b[2] & lmask) << (2u * (unsigned)l);
+            cbmc_or_bits_128b(words, pos0 + (size_t)base_idx * (size_t)l, lo_pack, cnt * (unsigned)l);
         }
 
         const size_t cp_pos = pos0 + (size_t)k * (size_t)l;
         if (b == 2u) {
             uint64_t cp_pack = (uint64_t)q_prev | ((uint64_t)q_base << pcw);
-            cbmc_or_bits_64b(words, cp_pos, cp_pack, 2u * pcw);
+            cbmc_or_bits_128b(words, cp_pos, cp_pack, 2u * pcw);
         } else {
-            cbmc_or_bits_64b(words, cp_pos, (uint64_t)q_base, pcw);
+            cbmc_or_bits_128b(words, cp_pos, (uint64_t)q_base, pcw);
         }
 
         const size_t hp = cp_pos + (size_t)ncp * (size_t)pcw;
         const uint64_t hlen = (uint64_t)k + (uint64_t)max_hq;
-        cbmc_or_bits_64b(words, hp, ~0ULL, 64u);
+        cbmc_or_bits_128b(words, hp, ~0ULL, 64u);
         if (b == 2u) {
-            cbmc_or_bits_64b(words, hp + 64u + (size_t)q_prev, ~0ULL, 64u);
+            cbmc_or_bits_128b(words, hp + 64u + (size_t)q_prev, ~0ULL, 64u);
         }
         uint64_t unary_b = 1ULL;
         if (cnt > 1u) unary_b |= 1ULL << ((q1 - q_base) + 1u);
         if (cnt > 2u) unary_b |= 1ULL << ((q2 - q_base) + 2u);
-        cbmc_or_bits_64b(words, hp + (size_t)base_idx + (size_t)q_base, unary_b, 12u);
+        cbmc_or_bits_128b(words, hp + (size_t)base_idx + (size_t)q_base, unary_b, 12u);
 
-        uint8_t buf[64];
-        for (unsigned t = 0u; t < 8u; t++) {
+        uint8_t buf[128] = {0};
+        for (unsigned t = 0u; t < 12u; t++) {
             uint64_t wt = words[t];
             buf[8u * t + 0u] = (uint8_t)(wt);
             buf[8u * t + 1u] = (uint8_t)(wt >> 8);
@@ -563,6 +586,12 @@ void harness_inductive_sef64_checkpoint_boundary(void) {
         const uint32_t exp_base = y_b[0] + base_idx;
         const uint32_t exp_probe = y_b[probe_j] + base_idx + probe_j;
 
+        if (b == 2u) {
+            SSCM_ASSERT(
+                sscm_sef64_get(buf, pos0, k, Z, l, max_hq, ncp, pcw, 64u) == y_prev + 64u,
+                "sscm_sef64_get exact at q_base <= max_hq checkpoint boundary"
+            );
+        }
         SSCM_ASSERT(
             sscm_sef64_get(buf, pos0, k, Z, l, max_hq, ncp, pcw, base_idx) == exp_base,
             "sscm_sef64_get exact at q_base <= max_hq checkpoint boundary"
@@ -584,8 +613,11 @@ void harness_inductive_sef64_checkpoint_boundary(void) {
         );
 
         SSCM_COVER(q_base == max_hq);
-#if !defined(SSCM_IND_L) || SSCM_IND_L == 1
+#if !defined(SSCM_IND_L) || SSCM_IND_L >= 1
         SSCM_COVER(q_base == max_hq && lo_base == 0u && y_b[0] < Z);
+#endif
+#if (!defined(SSCM_IND_L) && !defined(SSCM_IND_L_MIN)) || (defined(SSCM_IND_L_MIN) && SSCM_IND_L_MIN >= 2)
+        SSCM_COVER(l >= 2 && (lo_base & ~1u) != 0u && q_base == max_hq && y_b[0] < Z);
 #endif
         SSCM_COVER(b == 2u && q_prev == q_base && q_base > 0u);
         SSCM_COVER(cnt > 1u && probe_j > 0u && q_base == 0u);
@@ -631,6 +663,49 @@ void harness_inductive_sef64_checkpoint_boundary(void) {
         SSCM_ASSERT(scnt == 1u && sub[0] == vals[128], "sscm_sef64_subchunk exact at q_base <= max_hq boundary");
 
         SSCM_COVER(q_base == max_hq && vals[128] == 390u);
+    }
+#endif
+
+#if !defined(SSCM_IND_SEF_CP_PART) || SSCM_IND_SEF_CP_PART == 3
+    {
+        const uint32_t k = 129u, U = 780u, Z = U - k;
+        const size_t pos0 = 0u;
+        uint32_t vals[129];
+        for (uint32_t i = 0u; i < 128u; i++) vals[i] = 3u * i;
+        /* vals[128] == 390 -> y == 262 == (65 << 2) | 2 (lo_v == 2 == 0b10), 391 -> lo_v == 3 == 0b11 */
+        vals[128] = cbmc_range_u32(390u, 391u);
+
+        uint8_t store[128] = {0};
+        sscm_bw_t w = {store, sizeof(store), pos0, 0};
+        sscm_put_sef64(&w, vals, k, U);
+        size_t end_pos = w.pos;
+        SSCM_ASSERT(!w.err && (uint64_t)(end_pos - pos0) == sscm_sef_bits(k, U), "l=2 probe SEF-64 exact bit length");
+
+        const int l = sscm_sef_l(k, U);
+        SSCM_ASSERT(l == 2, "k=129, U=780 selects multi-bit l == 2");
+        const uint32_t max_hq = Z >> (unsigned)l;
+        const uint32_t ncp = (k - 1u) >> 6;
+        const unsigned pcw = (unsigned)sscm_bw32(max_hq);
+        const size_t cp_pos = pos0 + (size_t)k * (size_t)l;
+        const uint32_t lo_128 = (vals[128] - 128u) & 3u;
+
+        uint32_t seq_dec[256] = {0};
+        uint8_t err = 0u;
+        size_t dec_end = sscm_sef64_decode(store, pos0, end_pos, k, U, seq_dec, &err);
+        SSCM_ASSERT(!err && dec_end == end_pos && seq_dec[128] == vals[128], "l=2 probe sequential decode exact");
+        SSCM_ASSERT(
+            sscm_validate_pos_checkpoints(store, pos0, SSCM_TAG_SEF64, k, U, seq_dec, NULL) == 1,
+            "l=2 probe SEF-64 checkpoint validator == 1"
+        );
+
+        uint32_t got_128 = sscm_sef64_get(store, pos0, k, Z, l, max_hq, ncp, pcw, 128u);
+        SSCM_ASSERT(got_128 == vals[128], "sscm_sef64_get exact at q_base <= max_hq checkpoint boundary");
+
+        uint32_t sub[64] = {0}, scnt = 0u;
+        sscm_sef64_subchunk(store, pos0, cp_pos, k, Z, l, max_hq, ncp, pcw, 2u, sub, &scnt);
+        SSCM_ASSERT(scnt == 1u && sub[0] == vals[128], "sscm_sef64_subchunk exact at l=2 checkpoint boundary");
+
+        SSCM_COVER(l == 2 && lo_128 == 2u && vals[128] == 390u);
     }
 #endif
 }
