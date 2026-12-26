@@ -1088,5 +1088,30 @@ def test_0_1_release_review_regressions_grouped_stats_offset_f64_out_buffer_and_
         assert (xf * dt_int(2)).dtype == np.dtype("float32")
         assert (xf / dt_int(2)).dtype == np.dtype("float32")
 
+    # 7. Permuted / reordered views evaluate out-of-band products in logical column order (`0 .. N_out - 1`)
+    big = 2.0**1023
+    rhs_d = np.array([[big], [-big / 2.0], [big]], dtype=np.float64)
+    rhs_s = sp.csr_matrix(rhs_d)
+    for th in (1, 4):
+        direct = sscm.SSCMMatrix(np.array([[1, 2, 1]], dtype=np.uint32), tile_height=th)
+        permuted = sscm.SSCMMatrix(np.array([[1, 1, 2]], dtype=np.uint32), tile_height=th)[:, [0, 2, 1]]
+        np.testing.assert_array_equal(direct.toarray(), permuted.toarray(), strict=True)
+        np.testing.assert_array_equal(direct @ rhs_d, [[big]])
+        np.testing.assert_array_equal(permuted @ rhs_d, [[big]])
+        np.testing.assert_array_equal(direct @ rhs_s, [[big]])
+        np.testing.assert_array_equal(permuted @ rhs_s, [[big]])
+        # Symmetric LHS out-of-band scale (`2 * 2^1022 = 2^1023` finite!) with in-band RHS `[[2], [-1], [2]]`
+        big_lhs = 2.0**1022
+        rhs_unit = np.array([[2.0], [-1.0], [2.0]], dtype=np.float64)
+        np.testing.assert_array_equal((permuted * big_lhs) @ rhs_unit, [[big]])
+        np.testing.assert_array_equal((permuted * big_lhs) @ sp.csr_matrix(rhs_unit), [[big]])
+        # Duplicate logical columns `[0, 1, 0]` on `[1, 2]` -> logical `[1, 2, 1]`
+        dup_perm = sscm.SSCMMatrix(np.array([[1, 2]], dtype=np.uint32), tile_height=th)[:, [0, 1, 0]]
+        np.testing.assert_array_equal(dup_perm @ rhs_d, [[big]])
+        np.testing.assert_array_equal(dup_perm @ rhs_s, [[big]])
+    for dev in ("emu", "emu64"):
+        d_perm = sscm.SSCMMatrix(np.array([[1, 1, 2]], dtype=np.uint32))[:, [0, 2, 1]].to(dev)
+        np.testing.assert_array_equal(d_perm.backend.to_numpy(d_perm @ d_perm.backend.asarray(rhs_d)), [[big]])
+
 
 

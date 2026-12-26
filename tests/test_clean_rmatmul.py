@@ -81,8 +81,9 @@ def _build_mode_view(
         v_lr = rng.normal(0.0, 0.1, size=(G, 2))
         return (
             np.log1p(base * r_scale)
+            .astype(dt)
             .add_group_offset(gid, gtab, subtract=True)
-            .add_offset(LowRankOffset(u_lr, v_lr), dtype=dt)
+            .add_offset(LowRankOffset(u_lr, v_lr))
         )
     raise ValueError(f"Unknown mode {mode!r}")
 
@@ -108,11 +109,12 @@ def test_rmatmul_widths_modes_and_subsets(tile_height: int, dt, mode: str) -> No
     rtol = 2e-4 if dt == np.float32 else 1e-11
     atol = 2e-4 if dt == np.float32 else 1e-11
 
+    exp_dt = np.dtype("float64") if mode == "offset" else dt
     for ncols in NCOLS_SWEEP:
         Q = np.ascontiguousarray(Q_max[:, :ncols])
         got = X.T @ Q
         assert got.shape == (G, ncols)
-        assert got.dtype == dt
+        assert got.dtype == exp_dt
         np.testing.assert_allclose(got, ref_max[:, :ncols], rtol=rtol, atol=atol)
 
     # Column-subsetted view (`grid_col_all == 0` + dropped grid columns) across single-panel & multi-panel widths
