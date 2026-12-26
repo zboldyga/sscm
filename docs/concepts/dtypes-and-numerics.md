@@ -80,22 +80,29 @@ Because SSCM stores immutable `uint32` raw counts and evaluates lazy floating-po
 |---|---|---|
 | `uint32` *(default on raw counts)* | Raw count views (`X.is_raw`) | Exact 32-bit unsigned stored counts (`0 .. 4,294,967,295`) with zero transformation overhead (`TIER_RAW`). Lazy casts from transformed or float/boolean views back to `uint32` raise `ValueError`. |
 | `bool` | Any view without an additive `Offset` | Presence/absence or predicate indicator (`v != 0`; negative and `NaN` transformed entries evaluate to `True`). Disallowed (`ValueError`) once a non-zero additive `Offset` is attached because background zeros are non-zero. |
-| `float64` *(default on transformed views)* | Any view | Exact IEEE-754 `binary64` representation for all integers `<= 2^53 = 9,007,199,254,740,992` (covers the entire `uint32` count domain losslessly) and full double-precision lazy transformations. |
-| `float32` | Any view | Compact IEEE-754 `binary32` view (`exact` for raw counts `<= 2^24 = 16,777,216`; counts `> 16,777,216` round to nearest-even `binary32`). Obeys written execution order so subsequent predicates, transforms, and moments see the `float32`-quantized entries. |
+| `float64` *(default on transformed & offset views)* | Any view | Exact IEEE-754 `binary64` representation for all integers `<= 2^53 = 9,007,199,254,740,992` (covers the entire `uint32` count domain losslessly), full double-precision lazy transformations, and all structured additive `Offset` views (`Layer 1 + Layer 2`). |
+| `float32` | Any view without an additive `Offset` | Compact IEEE-754 `binary32` view (`exact` for raw counts `<= 2^24 = 16,777,216`; counts `> 16,777,216` round to nearest-even `binary32`). Obeys written execution order on Layer 1; adding an additive `Offset` preserves any prior `float32` Layer-1 rounding and promotes the view to `float64` (explicit `.astype(np.float32)` on an offset-bearing view raises `ValueError`). |
 
 - **Unsupported view dtypes (`int8`, `uint8`, `int16`, `uint16`, `int32`, `int64`, `uint64`, `float16`, etc.):** Rejected with `TypeError`. SSCM never performs silent lazy two's-complement modular integer truncation on matrix views. When narrow or signed integer arrays are needed for an external consumer, materialize a bounded slice or sparse matrix first (e.g. `X[rows].toarray().astype(np.int32)` or `X.tocsr().astype(np.int64)`), or pass an explicit checked `dtype=` to reductions such as `X.sum(dtype=np.int64)`.
 - **Written-order `.astype(np.float32)` consistency:** Every lazy step—including `dtype=np.float32` and `.astype(np.float32)`—takes effect where written:
     - When `X` is raw counts and `X.store.max_value <= 16,777,216` (`2^24`), every stored count is already exact in `float32`, so no extra pipeline operation is emitted.
     - When `X.store.max_value > 16,777,216` or `.astype(np.float32)` is applied to a `float64` pipeline, `V.toarray()`, `V.tocsr()`, `(V > threshold).toarray()`, `V.sum()`, `V.mean()`, `V.var()`, and `V @ rhs` all observe the exact same `float32`-rounded entries (while internal reduction accumulators in `sum`, `mean`, and `var` still accumulate in `float64` to avoid summation drift).
 
+- **Offset-bearing views promote to `float64`:** Because structured additive offsets (`X + c`, `X - mu`, `LowRankOffset`, `GroupOffset`) represent virtually dense `N x G` operators evaluated in `O(nnz)` via factored linear algebra (`(Z + Offset) @ W = Z @ W + Offset @ W`), offset-bearing views always have `dtype == np.float64`. Adding an offset to a `float32` view first bakes the existing `float32` rounding into Layer 1 (`Z`) and promotes the combined view to `float64`; attempting to lazily cast an offset-bearing view to `float32`, `bool`, or `uint32` raises `ValueError` (materialize a bounded slice via `X[rows].toarray().astype(np.float32)` when a dense `float32` chunk is required).
+
 !!! note "Arithmetic promotion on typed views"
-    Unary nonlinear operations and scaling preserve `float32` when applied to a `float32` view with `float32` / integer operands and promote `uint32` or `bool` views (or operations with `float64` operands) to `float64`. For example, `np.log1p(X)` on raw `uint32` counts returns `float64`, whereas `np.log1p(X.astype(np.float32))` returns `float32`.
+    Unary nonlinear operations and multiplicative scaling (`*`, `/`) preserve `float32` when applied to an offset-free `float32` view with `float32`, integer, or boolean operands (for example, `X.astype(np.float32) * 2`, `X.astype(np.float32) / 2`, and `X.astype(np.float32) * np.float32(0.5)` all stay `float32`). Operations with Python `float` / `np.float64` operands (such as `0.5`), operations on `uint32` or `bool` views, and any additive offset (`+`, `-`, `add_offset`, `add_group_offset`) promote to `float64`.
 
 ```python
 X_f32 = X.astype(np.float32)          # Zero-copy float32 view sharing X.store
 assert X_f32.store is X.store
 assert np.log1p(X).dtype == np.dtype("float64")
 assert np.log1p(X_f32).dtype == np.dtype("float32")
+assert (X_f32 * 2).dtype == np.dtype("float32")
+assert (X_f32 / 2).dtype == np.dtype("float32")
+assert (X_f32 * 0.5).dtype == np.dtype("float64")              # Python float is float64
+assert (X_f32 * np.float32(0.5)).dtype == np.dtype("float32")  # Explicit float32 scalar
+assert (X_f32 - 1.0).dtype == np.dtype("float64")              # Offsets promote to float64
 
 # Materialize a slice when an explicit signed/narrow integer array is needed downstream
 sub_i32 = X[:128].toarray().astype(np.int32)
@@ -112,9 +119,9 @@ Dtype preservation on disk depends on whether [`sscm.write`](../api/python/io.md
 
 ```python
 # Preserves float32 dtype and lazy log1p pipeline in .h5ad / .zarr
-Y = np.log1p(X.astype(np.float32) * 0.5)
+Y = np.log1p(X.astype(np.float32) * np.float32(0.5))
 sscm.write("view.h5ad", Y, overwrite=True)
-Y_reloaded = sscm.read("view.h5ad")
+Y_reloaded = sscm.read("view.h5ad", elem="X")   # or sscm.read("view.h5ad").X
 assert Y_reloaded.dtype == np.dtype("float32")
 ```
 
@@ -127,7 +134,7 @@ assert Y_reloaded.dtype == np.dtype("float32")
 Reductions never silently wrap two's-complement integers:
 
 - **Default `.sum()` dtypes:** Raw `uint32` count views default to `uint64`; `bool` views default to `int64`; `float32` and `float64` views default to their respective floating-point dtype (accumulated internally in `float64`).
-- **Range-checked explicit integer `dtype=`:** Whenever an explicit integer `dtype` (`int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, or `uint64`) is requested via `X.sum(axis=..., dtype=...)` on either `SSCMMatrix` or `DeviceSSCMMatrix`, SSCM validates every reduced scalar or axis entry against `[np.iinfo(dtype).min, np.iinfo(dtype).max]` and raises `OverflowError` if any value falls outside the target integer type's representable range (for example, `X.sum(dtype=np.int64)` when the true unsigned sum exceeds `2^63 - 1 = 9,223,372,036,854,775,807`, or `X.sum(dtype=np.uint64)` past `2^64 - 1`).
+- **Range-checked explicit integer `dtype=` and `out=` buffers:** Whenever an explicit integer `dtype` (`int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, or `uint64`) is requested via `X.sum(axis=..., dtype=...)` on either `SSCMMatrix` or `DeviceSSCMMatrix`—or whenever a caller supplies a preallocated integer destination buffer `out=...` to any reduction (`sum`, `mean`, `var`, `std`, `min`, `max`)—SSCM validates every reduced scalar or axis entry against `[np.iinfo(target).min, np.iinfo(target).max]` **before** writing and raises `OverflowError` (leaving `out` unmodified) if any value falls outside the destination integer type's representable range.
 - **Arbitrary-precision windowing above `2^64 - 1`:** When `_raw_sum_bound(axis)` exceeds `2^64 - 1`, `SSCMMatrix.sum()` partitions native C `reduce_u64` passes into overflow-free windows of `floor((2^64 - 1) / max_value)` rows/columns and accumulates partial totals in Python big integers before checking the target `dtype` bounds (or converting to `float64` when `dtype=np.float64`).
 - **GPU integer sum delegation:** GPU reduction kernels (`sscm_reduce_4w`) accumulate in `binary64` (`exact` for integers up to `2^53`). Whenever an integer `dtype` is requested on `DeviceSSCMMatrix.sum` and the matrix is transformed, signed-bounded below zero, or `_raw_sum_bound(axis) > min(2^53, iinfo(dtype).max)`, SSCM runs the checked host reduction and uploads only the validated result tensor to the target device.
 
@@ -142,7 +149,7 @@ total_f64 = X.sum(dtype=np.float64)    # float64 accumulation for totals > 2^64 
 `sum`, `mean`, `mean_var`, `var`, `std`, `group_reduce`, `group_mean_var`, and `linalg.pca` accumulate internal sums and moments in `float64`:
 
 - **Cancellation-guarded offset `sum` and `mean`:** When an additive `Offset` cancels against Layer-1 entries or intra-row/column terms (detected in one pass via Cauchy-Schwarz + offset $L_1$ upper bounds `|cand_sum| <= 1e-3 * L1_bound`), `sum` and `mean` (on both CPU and GPU) refine only the affected rows/columns in bounded `8 MiB` blocks using 106-bit Knuth `two_sum` (`(Z + sum_t O_t)`) and exact `math.fsum` accumulation.
-- **Two-pass 106-bit `two_sum` residual refinement (`axis=0`, `axis=1`, and `axis=None`):** Centered offset factors subtract their mean in two Sterbenz-compensated passes, and whenever any column, row, or global reduction exhibits cancellation against pre-cancellation Layer-1 or `Offset` energy (including odd column widths, cancelling column scales `X * c - c`, `(X + 10^9) - 10^9`, and `CompositeOffset` views), `mean_var` and `var` run a bounded `8 MiB` two-pass 106-bit `two_sum` residual pass across `[Z, O_1, ..., -mu, -corr]` so relative error remains `< 1e-10` up to `UINT32_MAX`.
+- **Two-pass 106-bit `two_sum` residual refinement (`axis=0`, `axis=1`, `axis=None`, `group_reduce`, and `group_mean_var`):** Centered offset factors subtract their mean in two Sterbenz-compensated passes, and whenever any column, row, global, or per-group reduction exhibits cancellation against pre-cancellation Layer-1 or `Offset` energy (including high raw counts up to `UINT32_MAX`, odd column widths, cancelling column scales `X * c - c`, `(X + 10^9) - 10^9`, and `CompositeOffset` views), `mean_var`, `var`, `group_mean_var`, and `group_reduce` evaluate affected slices in bounded `8 MiB` 106-bit `two_sum` blocks so relative error remains `< 1e-10` and requesting subsets of `(nnz, sum, sumsq)` never changes the remaining outputs.
 - **Condition-guarded centered PCA (`linalg.pca`):** `covariance_eigh`, `arpack`, and `randomized` monitor per-column diagonal cancellation (`ss_diag <= 1e-3 * scale_diag`) at `O(G)` cost (`0.0 ms` overhead on standard sparse count data) and surgically repair ill-conditioned columns via two-pass centered scatter and split `(good_cols, bad_cols)` projection without densifying `N x G`.
 
 ---

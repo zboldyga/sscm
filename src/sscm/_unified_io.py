@@ -3634,6 +3634,8 @@ def _stream_concat_to_group(
     out_dt = np.dtype("float32") if raw_dt == np.dtype("float16") else np.dtype(raw_dt)
     if out_dt == np.dtype("uint32") and any(not p.is_raw for ps in src_pipes_raw for p in ps):
         out_dt = np.dtype("float64")
+    if any(p.has_offset for ps in src_pipes_raw for p in ps):
+        out_dt = np.dtype("float64")
     if out_dt.kind in ("i", "u") and out_dt != np.dtype("uint32"):
         out_dt = np.dtype("float64")
 

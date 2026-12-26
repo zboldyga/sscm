@@ -189,7 +189,8 @@ def test_read_write_pipelines_layers_shared_store_and_sscm_dir(tmp_path: Path) -
     sf = (1e4 / np.maximum(counts.sum(axis=1), 1.0))[:, None]
     gid = rng.integers(0, 3, size=N, dtype=np.int32)
     tab = rng.normal(0.0, 0.2, size=(3, G))
-    X_norm = np.log1p(X_raw.astype(np.float64) * sf).add_group_offset(gid, tab, subtract=True).astype(np.float32)
+    X_norm = np.log1p(X_raw.astype(np.float32) * np.float32(sf)).add_group_offset(gid, tab, subtract=True)
+    assert X_norm.dtype == np.dtype("float64")
     assert X_norm.store is X_raw.store
 
     adata = ad.AnnData(

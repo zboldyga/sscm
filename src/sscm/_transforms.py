@@ -1771,6 +1771,11 @@ class TransformPipeline:
 
     def __post_init__(self) -> None:
         dt = validate_view_dtype(self.dtype)
+        if self.offset is not None and dt != np.dtype("float64"):
+            raise ValueError(
+                f"Offset-bearing SSCMMatrix views require dtype=float64, got {dt}. "
+                "Apply float32 or bool casts before adding an offset, or materialize a slice (.toarray().astype(...))."
+            )
         object.__setattr__(self, "dtype", dt)
         if self.r_post is not None:
             object.__setattr__(self, "r_post", _make_row_vec(self.r_post))
@@ -2043,10 +2048,11 @@ class TransformPipeline:
                 "Cannot lazily cast a transformed or non-raw SSCMMatrix view to uint32; raw uint32 views represent "
                 "untransformed stored counts. Materialize a slice (.toarray() or .tocsr()) to cast values to integers."
             )
-        if self.offset is not None and target == np.dtype("bool"):
+        if self.offset is not None and target != np.dtype("float64"):
             raise ValueError(
-                f"Cannot lazily cast an SSCMMatrix with a non-zero additive offset to {target} because background "
-                f"zeros are non-zero; decode a slice or cast before adding an offset."
+                f"Cannot lazily cast an SSCMMatrix with a non-zero additive offset to {target}; "
+                "offset-bearing views require float64 so factored linear algebra matches entrywise values. "
+                "Cast Layer 1 before adding an offset, or materialize a slice (.toarray().astype(...))."
             )
         if target == np.dtype("bool") and self.offset is None:
             base_b = self._materialize_quantization(max_value=max_value)
@@ -2129,10 +2135,16 @@ class TransformPipeline:
         return res._materialize_quantization(max_value=max_value) if res.dtype == np.dtype("bool") else res
 
     def add_offset_term(
-        self, term: OffsetTerm, out_dtype: np.dtype, *, max_value: int | None = None
+        self, term: OffsetTerm, out_dtype: np.dtype = np.dtype("float64"), *, max_value: int | None = None
     ) -> TransformPipeline:
+        out_dt = validate_view_dtype(out_dtype)
+        if out_dt != np.dtype("float64"):
+            raise ValueError(
+                f"Offset-bearing SSCMMatrix views require dtype=float64, got {out_dt}. "
+                "Cast Layer 1 before adding an offset, or materialize a slice (.toarray().astype(...))."
+            )
         base = self._materialize_quantization(max_value=max_value)
-        return TransformPipeline(base.ops, base.r_post, base.c_post, add_offsets(base.offset, term), out_dtype)
+        return TransformPipeline(base.ops, base.r_post, base.c_post, add_offsets(base.offset, term), np.dtype("float64"))
 
     def build_core_view(
         self,
@@ -2399,6 +2411,10 @@ def coalesce_stacked_pipelines(
     if out_dt == np.dtype("uint32") and any(not p.is_raw for p in pipelines):
         raise ValueError(
             "Cannot stack transformed or non-raw SSCMMatrix views with dtype=uint32; use float64 or float32."
+        )
+    if out_dt != np.dtype("float64") and any(p.offset is not None for p in pipelines):
+        raise ValueError(
+            f"Cannot stack offset-bearing SSCMMatrix views with dtype={out_dt}; offset-bearing views require float64."
         )
     if out_dt == np.dtype("uint32"):
         pipelines = list(pipelines)

@@ -141,7 +141,7 @@
       "reference": "Canonicalize(X) in {0..2^32-1}^{N x G} (per-entry validation prior to checked uint64 duplicate merge; strip zeros)",
       "dtypes_and_ranges": "bool, int8..64, uint8..64, float16..64 -> normalized uint32; OverflowError if merged count > 2^32-1 or tile bits >= 2^32; NonCountInputError if < 0, fractional, or non-finite",
       "postcondition": "Bit-exact uint32 matrix or deterministic exception (release blocker)",
-      "proof_scope": ["bounded_cbmc_scan_and_codecs", "inductive_block_cbmc", "python_coo_disk_memory_integration"],
+      "proof_scope": ["bounded_cbmc_scan_and_codecs", "checkpoint_bound_cbmc_wl_guard", "python_coo_disk_memory_integration"],
       "remaining_assumptions": "Host RAM sufficient or out-of-core chunk streaming enabled"
     },
     {
@@ -149,8 +149,8 @@
       "reference": "Decode(S)[i, j] across [0, N) x [0, G)",
       "dtypes_and_ranges": "All supported dtypes; U <= 2^31-1, N <= 2^62",
       "postcondition": "Bit-exact match with sequential decode across multi-block checkpoints (b >= 2) and partial tail tiles",
-      "proof_scope": ["inductive_block_cbmc", "bounded_cbmc_bridge", "differential_fuzz"],
-      "remaining_assumptions": "Validated store (sscm_open_and_validate_store + sscm_validate_grid_rows)"
+      "proof_scope": ["bounded_checkpoint_boundary_cbmc", "bounded_cbmc_bridge", "differential_fuzz"],
+      "remaining_assumptions": "Validated store (sscm_open_and_validate_store + sscm_validate_grid_rows); CBMC proofs cover bounded multi-block checkpoint regimes (b <= 2, l <= 4) while larger checkpoint counts/widths rely on differential fuzzing"
     },
     {
       "operation": "Views, slicing, transpose & Store.compact_subset",
@@ -173,7 +173,7 @@
       "reference": "Exact integer sum over Z (chunked across overflow-safe row/col windows into Python int -> checked uint64/int64)",
       "dtypes_and_ranges": "uint32/int64/uint64; raises OverflowError if integer output exceeds target 64-bit limit; GPU delegates to checked host path when bound > 2^53",
       "postcondition": "Bit-exact integer result or OverflowError (release blocker)",
-      "proof_scope": ["bounded_cbmc_reduce", "python_gpu_64bit_boundary_integration"],
+      "proof_scope": ["bounded_cbmc_conditional_tile_oracle_and_e2e_bridge", "python_gpu_64bit_boundary_integration"],
       "remaining_assumptions": "None"
     },
     {
@@ -189,7 +189,7 @@
       "reference": "Uncompressed reference matrix product over Decode(X)",
       "dtypes_and_ranges": "float32 and float64 dense or CSR operands",
       "postcondition": "0-ULP on Z * 2^-6 fixed-point lattice; general normal floats obey gamma_{k + s} core bound + separate-magnitude offset bound; exact per-entry fallback outside normal exponent band [2^-450, 2^450]",
-      "proof_scope": ["bounded_cbmc_fixed_point_and_exp_band", "alive2_spmm_arbitrary_lane", "differential_fuzz"],
+      "proof_scope": ["bounded_cbmc_conditional_tile_oracle_and_e2e_bridge", "alive2_spmm_arbitrary_lane", "differential_fuzz"],
       "remaining_assumptions": "Finite non-overflowing products for Higham forward bound"
     },
     {

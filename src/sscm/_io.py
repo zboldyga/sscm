@@ -1352,7 +1352,10 @@ def _read_single_pipeline(
         else None
     )
 
-    return TransformPipeline(tuple(ops), r_post, c_post, offset, dt)
+    try:
+        return TransformPipeline(tuple(ops), r_post, c_post, offset, dt)
+    except ValueError as exc:
+        raise CorruptFormatError(f"Invalid serialized SSCM pipeline metadata: {exc}") from exc
 
 
 def _deserialize_pipeline_group(

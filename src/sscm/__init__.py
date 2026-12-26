@@ -13,7 +13,7 @@ from importlib import import_module as _import_module
 from pathlib import Path as _Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any
 
-__version__ = "1.0.0"
+__version__ = "0.1.0"
 
 from ._advisory import PerformanceAdvisory, PerformanceReport
 from ._backed import BackedAnnData, BackedSSCMMatrix

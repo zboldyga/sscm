@@ -1,4 +1,4 @@
-# `sscm` — Succinct Sparse Count Matrix (`v1.0.0`)
+# `sscm` — Succinct Sparse Count Matrix (`v0.1.0`)
 
 `sscm` is a succinct sparse non-negative integer count matrix format and compute runtime for Python, `AnnData`, `Scanpy`, CuPy, PyTorch, and downstream C/C++ extensions.
 

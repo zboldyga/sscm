@@ -51,11 +51,11 @@ def _float_out_dtype(dt: np.dtype) -> np.dtype:
 def _promote_arith_dtype(mat_dt: np.dtype, other_dt: np.dtype, *, truediv: bool = False) -> np.dtype:
     mat_dt = np.dtype(mat_dt)
     other_dt = np.dtype(other_dt)
+    if mat_dt == np.dtype("float32") and (
+        other_dt == np.dtype("float32") or other_dt.kind in ("b", "i", "u")
+    ):
+        return np.dtype("float32")
     if truediv:
-        if mat_dt == np.dtype("float32") and other_dt.kind in ("b", "i", "u") or (
-            mat_dt == np.dtype("float32") and other_dt == np.dtype("float32")
-        ):
-            return np.dtype("float32")
         if mat_dt.kind in ("b", "i", "u") and other_dt == np.dtype("float32"):
             return np.dtype("float32")
         return np.dtype("float64")
@@ -165,10 +165,11 @@ class SSCMUfuncMixin:
 
     def add_offset(self: Any, term: OffsetTerm, *, dtype: Any = None) -> Any:
         """Lazily add a structured `LowRankOffset` or `GroupOffset` without densifying `N x G`."""
-        dt = _float_out_dtype(self.dtype) if dtype is None else validate_view_dtype(dtype)
-        if dt in (np.dtype("uint32"), np.dtype("bool")):
+        dt = np.dtype("float64") if dtype is None else validate_view_dtype(dtype)
+        if dt != np.dtype("float64"):
             raise ValueError(
-                f"Cannot construct an offset-bearing SSCMMatrix view with dtype={dt}; use float64 or float32."
+                f"Cannot construct an offset-bearing SSCMMatrix view with dtype={dt}; "
+                "offset-bearing views require float64 (cast Layer 1 before adding an offset, or materialize a slice)."
             )
         if self._T:
             if isinstance(term, LowRankOffset):
@@ -201,13 +202,14 @@ class SSCMUfuncMixin:
         row_scale: np.ndarray | None = None,
         *,
         subtract: bool = False,
+        dtype: Any = None,
     ) -> Any:
         """Lazily add (or `subtract=True`) a per-group lookup vector `row_scale[i] * table[group_id[i]]`."""
         tab = np.asarray(table, dtype=np.float64)
         if subtract:
             tab = -tab
         term = GroupOffset(np.asarray(group_id, dtype=np.int32), tab, row_scale)
-        return self.add_offset(term)
+        return self.add_offset(term, dtype=dtype)
 
     # ------------------------------------------------------------------
     # Lazy Arithmetic, Elementwise Functions, Comparisons, & `__array_ufunc__`
@@ -327,7 +329,7 @@ class SSCMUfuncMixin:
         arr = np.asarray(other)
         if arr.dtype.kind not in ("b", "i", "u", "f"):
             return NotImplemented
-        out_dt = _promote_arith_dtype(self.dtype, arr.dtype)
+        out_dt = np.dtype("float64")
         R, C = self.shape
         if arr.ndim == 0 or (arr.size == 1 and arr.shape in ((1,), (1, 1))):
             val = sign * float(arr.reshape(-1)[0])

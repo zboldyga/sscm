@@ -139,9 +139,12 @@ def test_read_rows_contiguous_slice_fast_path_straddling_and_row_order(
     csr = sp.csr_matrix(
         np.where(rng.random((N, G)) < 0.22, rng.integers(1, 12, size=(N, G), dtype=np.int32), 0)
     )
-    sf = rng.uniform(0.5, 2.0, size=(N, 1))
+    sf = rng.uniform(0.5, 2.0, size=(N, 1)).astype(np.float32)
     mu = rng.normal(0.0, 0.2, size=(1, G))
-    X = (np.log1p(sscm.SSCMMatrix(csr, dtype=np.float64) * sf) - mu).astype(np.float32)
+    X = np.log1p(sscm.SSCMMatrix(csr, dtype=np.float32) * sf) - mu
+    assert X.dtype == np.dtype("float64")
+    with pytest.raises(ValueError, match="float64"):
+        _ = X.astype(np.float32)
     dense_ref = X.toarray()
 
     target = tmp_path / f"contig.{fmt}"

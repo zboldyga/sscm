@@ -350,6 +350,36 @@ def test_mkdocs_nav_links_and_cli_check_script() -> None:
     assert "OK: SSCM unified docs verified" in proc.stdout
 
 
+def test_documented_dtype_promotion_and_disk_io_examples(tmp_path: Path) -> None:
+    """Execute the `docs/concepts/dtypes-and-numerics.md` promotion and HDF5/Zarr persistence examples in CI."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == SSCM.__version__ == "0.1.0"
+    assert "Development Status :: 4 - Beta" in pyproject["project"]["classifiers"]
+
+    X = SSCM.SSCMMatrix(np.array([[0, 1, 3], [2, 0, 5]], dtype=np.uint32))
+    X_f32 = X.astype(np.float32)
+    assert X_f32.store is X.store
+    assert np.log1p(X).dtype == np.dtype("float64")
+    assert np.log1p(X_f32).dtype == np.dtype("float32")
+    assert (X_f32 * 2).dtype == np.dtype("float32")
+    assert (2 * X_f32).dtype == np.dtype("float32")
+    assert (X_f32 / 2).dtype == np.dtype("float32")
+    assert (X_f32 * 0.5).dtype == np.dtype("float64")
+    assert (X_f32 * np.float32(0.5)).dtype == np.dtype("float32")
+    assert (X_f32 - 1.0).dtype == np.dtype("float64")
+
+    Y = np.log1p(X.astype(np.float32) * np.float32(0.5))
+    assert Y.dtype == np.dtype("float32")
+    for ext in ("h5ad", "zarr"):
+        p = tmp_path / f"view.{ext}"
+        SSCM.write(p, Y, overwrite=True)
+        y_elem = SSCM.read(p, elem="X")
+        y_adata = SSCM.read(p)
+        assert y_elem.dtype == np.dtype("float32")
+        assert y_adata.X.dtype == np.dtype("float32")
+        np.testing.assert_array_equal(y_elem.toarray(), Y.toarray(), strict=True)
+
+
 def test_mkdocs_strict_build_when_installed(tmp_path: Path) -> None:
     has_spec = importlib.util.find_spec("mkdocs") is not None
     mkdocs_bin = shutil.which("mkdocs")

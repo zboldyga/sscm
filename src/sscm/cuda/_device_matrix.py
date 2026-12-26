@@ -2380,6 +2380,24 @@ class DeviceSSCMMatrix:
         if out_dt.kind not in ("f",):
             out_dt = np.dtype("float64")
 
+        # GPU warp-parallel SpMM reduces across 32/64 threads simultaneously. Whenever operands or view
+        # scales lie outside the overflow/underflow-safe normal exponent band, delegate to the host's
+        # sequential logical-column-order fallback so partial sums never spuriously overflow to +-Inf.
+        if R > 0 and C > 0 and K > 0:
+            hi_band = 2.0**40 if out_dt == np.dtype("float32") else 2.0**450
+            lo_band = 2.0**-40 if out_dt == np.dtype("float32") else 2.0**-450
+            xp = self.backend.xp
+            abs_rhs = xp.abs(rhs_2d)
+            rhs_nz = abs_rhs != 0
+            rhs_oob = bool(
+                self.backend.to_numpy(
+                    xp.any(~xp.isfinite(rhs_2d) | (abs_rhs > hi_band) | (rhs_nz & (abs_rhs < lo_band)))
+                )
+            )
+            if rhs_oob or not self._cpu.guarantees_finite_values:
+                res_cpu = self._cpu @ self.backend.to_numpy(rhs)
+                return self.backend.asarray(res_cpu, dtype=out_dt)
+
         base = self._cpu._base_matrix()
         if not self._cpu._T:
             use_f64 = out_dt == np.dtype("float64")

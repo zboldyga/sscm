@@ -40,12 +40,16 @@ def test_pca_solvers_and_offsets_without_dense_decode(solver: str, dt, zero_cent
 
     r_norm = rng.uniform(0.5, 2.0, size=(N, 1)).astype(dt)
     X_log = np.log1p(sscm.SSCMMatrix(csr, dtype=dt) * r_norm)
-    # Add a GroupOffset (e.g. batch control means) + LowRankOffset so Layer 1 + Layer 2 are both active!
+    assert X_log.dtype == np.dtype(dt)
+    # Add a GroupOffset (e.g. batch control means) + LowRankOffset so Layer 1 (f32 or f64) + Layer 2 (f64) are both active!
     gid = rng.integers(-1, 3, size=N, dtype=np.int32)
     batch_means = rng.normal(0.0, 0.25, size=(3, G))
     u_lr = rng.normal(0.0, 0.15, size=(N, 2))
     v_lr = rng.normal(0.0, 0.15, size=(G, 2))
-    X = X_log.add_group_offset(gid, batch_means, subtract=True).add_offset(LowRankOffset(u_lr, v_lr), dtype=dt)
+    X = X_log.add_group_offset(gid, batch_means, subtract=True).add_offset(LowRankOffset(u_lr, v_lr))
+    assert X.dtype == np.dtype("float64")
+    with pytest.raises(ValueError, match="float64"):
+        _ = X.astype(np.float32)
 
     ref_dense = X.toarray().astype(np.float64)
     ref_in = ref_dense - ref_dense.mean(axis=0, keepdims=True) if zero_center else ref_dense
@@ -55,11 +59,14 @@ def test_pca_solvers_and_offsets_without_dense_decode(solver: str, dt, zero_cent
     # Enforce a tight decode limit smaller than `N * G * itemsize` so `.toarray()` would fail if called!
     with sscm.decode_limit(48_000):
         res = sscm.linalg.pca(X, n_components=k, zero_center=zero_center, svd_solver=solver, random_state=0)
+        res_l1 = sscm.linalg.pca(X_log, n_components=k, zero_center=zero_center, svd_solver=solver, random_state=0)
 
     assert res.X_pca.shape == (N, k)
     assert res.components.shape == (k, G)
-    assert res.X_pca.dtype == np.dtype(dt)
-    assert res.components.dtype == np.dtype(dt)
+    assert res.X_pca.dtype == np.dtype("float64")
+    assert res.components.dtype == np.dtype("float64")
+    assert res_l1.X_pca.dtype == np.dtype(dt)
+    assert res_l1.components.dtype == np.dtype(dt)
 
     rtol = 2e-3 if (solver == "randomized" or dt == np.float32) else 1e-9
     atol = 2e-3 if (solver == "randomized" or dt == np.float32) else 1e-9

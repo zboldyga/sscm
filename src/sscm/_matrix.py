@@ -1545,8 +1545,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     def astype(self, dtype, copy: bool = False) -> SSCMMatrix:
         """Return a typed `SSCMMatrix` view with `dtype` in `{uint32, bool, float32, float64}`.
 
-        `uint32` is valid only on raw count views (`is_raw`); `bool` requires no additive
-        `Offset`; `float32` and `float64` apply in written execution order.
+        `uint32` is valid only on raw count views (`is_raw`); `bool` and `float32` require
+        no additive `Offset` (`has_offset == False`); `float64` is valid on all views.
         """
         target = validate_view_dtype(dtype)
         if target == self.dtype and not copy:
@@ -2643,8 +2643,10 @@ def hstack(
         raise ValueError(
             "Cannot stack transformed or non-raw SSCMMatrix views with dtype=uint32; use float64 or float32."
         )
-    if out_dt == np.dtype("bool") and any(m.has_offset for m in mats):
-        raise ValueError("Cannot stack offset-bearing SSCMMatrix views with dtype=bool.")
+    if out_dt != np.dtype("float64") and any(m.has_offset for m in mats):
+        raise ValueError(
+            f"Cannot stack offset-bearing SSCMMatrix views with dtype={out_dt}; offset-bearing views require float64."
+        )
 
     raw_mats = [
         SSCMMatrix._from_parts(

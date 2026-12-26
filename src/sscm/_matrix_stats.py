@@ -158,22 +158,57 @@ class SSCMStatsMixin:
         return out_sum
 
     @staticmethod
+    def _assign_reduction_out(res: Any, out: np.ndarray) -> np.ndarray:
+        if not isinstance(out, np.ndarray):
+            raise TypeError(f"out must be a numpy.ndarray, got {type(out)!r}")
+        exp_shape = np.shape(res)
+        if out.shape != exp_shape:
+            raise ValueError(f"out has shape {out.shape}, expected {exp_shape}")
+        if out.dtype.kind in ("i", "u"):
+            if np.ndim(res) == 0:
+                if isinstance(res, (float, np.floating)):
+                    fv = float(res)
+                    if not math.isfinite(fv):
+                        raise OverflowError(f"Cannot convert non-finite reduction {fv} to integer dtype {out.dtype}")
+                    iv = int(math.trunc(fv))
+                else:
+                    iv = int(res)
+                checked_s = _checked_scalar_int(iv, out.dtype)
+                out[...] = checked_s
+                return out
+            arr = np.asarray(res)
+            if arr.dtype.kind == "f":
+                if not bool(np.all(np.isfinite(arr))):
+                    raise OverflowError(f"Cannot convert non-finite reduction values to integer dtype {out.dtype}")
+                tr = np.trunc(arr)
+                info = np.iinfo(out.dtype)
+                lo_i, hi_i = int(info.min), int(info.max)
+                vals = [int(x) for x in tr.flat]
+                if any(x < lo_i or x > hi_i for x in vals):
+                    raise OverflowError(f"Reduction value is out of range for destination integer dtype {out.dtype}")
+                checked_a = np.array(vals, dtype=out.dtype).reshape(arr.shape)
+            else:
+                checked_a = _checked_array_int(arr, out.dtype)
+            out[...] = checked_a
+            return out
+        out[...] = res
+        return out
+
+    @staticmethod
     def _wrap_axis_result(
         val, axis: int | None, shape: tuple[int, int], keepdims: bool, out: np.ndarray | None = None
     ):
         if axis is None:
             res = np.array([[val]]) if keepdims else val
             if out is not None:
-                out[...] = res
-                return out
+                return SSCMStatsMixin._assign_reduction_out(res, out)
             return res
         ax = axis if axis >= 0 else axis + 2
         arr = np.asarray(val)
         if keepdims:
             arr = arr.reshape((1, shape[1]) if ax == 0 else (shape[0], 1))
         if out is not None:
-            out[...] = arr
-            return out
+            return SSCMStatsMixin._assign_reduction_out(arr, out)
         return arr
 
     def getnnz(self: Any, axis: int | None = None) -> int | np.ndarray:
@@ -381,26 +416,22 @@ class SSCMStatsMixin:
             return out
 
         # Multi-pipeline or offset-bearing fallback delegating to exact methods
-        if row_sum or row_sumsq:
+        if row_sum:
+            out["row_sum"] = np.asarray(self.sum(axis=1, dtype=np.float64), dtype=np.float64)
+        if row_sumsq:
             rm, rv = self.mean_var(axis=1, correction=0)
-            s1_r = rm * float(C) if C > 0 else np.zeros(R, dtype=np.float64)
-            if row_sum:
-                out["row_sum"] = s1_r
-            if row_sumsq:
-                out["row_sumsq"] = (rv + rm * rm) * float(C) if C > 0 else np.zeros(R, dtype=np.float64)
+            out["row_sumsq"] = (rv + rm * rm) * float(C) if C > 0 else np.zeros(R, dtype=np.float64)
         if row_nnz:
             out["row_nnz"] = self.axis_nnz(axis=1)
         if row_min:
             out["row_min"] = np.asarray(self.min(axis=1), dtype=np.float64)
         if row_max:
             out["row_max"] = np.asarray(self.max(axis=1), dtype=np.float64)
-        if col_sum or col_sumsq:
+        if col_sum:
+            out["col_sum"] = np.asarray(self.sum(axis=0, dtype=np.float64), dtype=np.float64)
+        if col_sumsq:
             cm, cv_arr = self.mean_var(axis=0, correction=0)
-            s1_c = cm * float(R) if R > 0 else np.zeros(C, dtype=np.float64)
-            if col_sum:
-                out["col_sum"] = s1_c
-            if col_sumsq:
-                out["col_sumsq"] = (cv_arr + cm * cm) * float(R) if R > 0 else np.zeros(C, dtype=np.float64)
+            out["col_sumsq"] = (cv_arr + cm * cm) * float(R) if R > 0 else np.zeros(C, dtype=np.float64)
         if col_nnz:
             out["col_nnz"] = self.axis_nnz(axis=0)
         if col_min:
@@ -1067,8 +1098,7 @@ class SSCMStatsMixin:
         tgt_dt = np.dtype(dtype) if dtype is not None else np.dtype("float64")
         res = s.astype(tgt_dt, copy=False) if isinstance(s, np.ndarray) else tgt_dt.type(s)
         if out is not None:
-            out[...] = res
-            return out
+            return self._assign_reduction_out(res, out)
         return res
 
     def _extrema(
@@ -1238,39 +1268,9 @@ class SSCMStatsMixin:
                 if out_sumsq is not None:
                     out_sumsq[g] = red["col_sumsq"]
         elif self.has_offset or self._T:
-            # Clipped transposes use the same bounded row chunks as offsets.
-            off_cur = self._pipe.offset if self._multi is None and not self._T else None
-            c_const = (
-                off_cur.is_constant_across_rows()
-                if (off_cur is not None and hasattr(off_cur, "is_constant_across_rows"))
-                else None
-            )
-            if off_cur is not None and clip_arr is None and not want_nnz and (c_const is not None or not want_sumsq):
-                p_z = self._pipe.layer1_f64_pipeline(max_value=int(self._store.max_value))
-                cv = p_z.build_core_view(
-                    self._store.core, R, C, self._row_idx, self._col_idx, force_f64=True
-                )
-                need_z_sum = want_sum or want_sumsq
-                z_sum = np.zeros((K, C), dtype=np.float64) if need_z_sum else None
-                z_sumsq = np.zeros((K, C), dtype=np.float64) if want_sumsq else None
-                M.group_reduce(cv, c_arr, K, None, False, False, get_num_threads(), None, z_sum, z_sumsq)
-                if c_const is not None:
-                    valid = (c_arr >= 0) & (c_arr < K)
-                    n_g = (
-                        np.bincount(c_arr[valid], minlength=K)[:K].astype(np.float64)[:, None]
-                        if np.any(valid)
-                        else np.zeros((K, 1), dtype=np.float64)
-                    )
-                    c_row = np.asarray(c_const, dtype=np.float64)[None, :]
-                    if out_sum is not None and z_sum is not None:
-                        out_sum[:] = z_sum + n_g * c_row
-                    if out_sumsq is not None and z_sum is not None and z_sumsq is not None:
-                        out_sumsq[:] = np.maximum(
-                            z_sumsq + 2.0 * c_row * z_sum + n_g * (c_row * c_row), 0.0
-                        )
-                elif out_sum is not None and z_sum is not None:
-                    out_sum[:] = z_sum + _offset_group_sums(off_cur, c_arr, K, C)
-            else:
+            # Clipped transposes and offset-bearing views accumulate over bounded 106-bit blocks so requesting
+            # subsets of `(nnz, sum, sumsq)` never changes the remaining outputs or suffers cancellation.
+            if self._T:
                 for r0, r1 in self.chunk_ranges(axis=0):
                     sub_codes = c_arr[r0:r1]
                     valid = (sub_codes >= 0) & (sub_codes < K)
@@ -1291,6 +1291,84 @@ class SSCMStatsMixin:
                             out_sum[g] += sub_b.sum(axis=0)
                         if out_sumsq is not None:
                             out_sumsq[g] += (sub_b * sub_b).sum(axis=0)
+            else:
+                from . import _memory
+
+                fast_sum_done = False
+                off_cur = self._pipe.offset if self._multi is None else None
+                if off_cur is not None and clip_arr is None and want_sum and not want_nnz and not want_sumsq:
+                    p_z = self._pipe.layer1_f64_pipeline(max_value=int(self._store.max_value))
+                    cv = p_z.build_core_view(
+                        self._store.core, R, C, self._row_idx, self._col_idx, force_f64=True
+                    )
+                    z_sum = np.zeros((K, C), dtype=np.float64)
+                    z_sumsq = np.zeros((K, C), dtype=np.float64)
+                    M.group_reduce(cv, c_arr, K, None, False, False, get_num_threads(), None, z_sum, z_sumsq)
+                    off_gsum = _offset_group_sums(off_cur, c_arr, K, C)
+                    cand_sum = z_sum + off_gsum
+                    valid_all = (c_arr >= 0) & (c_arr < K)
+                    n_g = (
+                        np.bincount(c_arr[valid_all], minlength=K)[:K].astype(np.float64)[:, None]
+                        if np.any(valid_all)
+                        else np.zeros((K, 1), dtype=np.float64)
+                    )
+                    z_l1 = np.sqrt(n_g * np.maximum(z_sumsq, 0.0))
+                    off_l1_tot = off_cur.col_l1_bounds()[None, :]
+                    l1_ub = z_l1 + off_l1_tot
+                    cancel_any = bool(
+                        np.any(np.isfinite(l1_ub) & (l1_ub > 0.0) & (np.abs(cand_sum) <= 1e-3 * l1_ub))
+                    )
+                    if not cancel_any and out_sum is not None:
+                        out_sum[:] = cand_sum
+                        fast_sum_done = True
+
+                if not fast_sum_done:
+                    sum_hi = np.zeros((K, C), dtype=np.float64) if want_sum else None
+                    sum_lo = np.zeros((K, C), dtype=np.float64) if want_sum else None
+                    step_r = max(1, min(R, _memory.chunk_bytes(8 << 20) // max(C * 8, 1)))
+                    for sub, out_r in self._iter_partitions():
+                        nr = len(out_r)
+                        if nr == 0:
+                            continue
+                        part_codes = c_arr[out_r]
+                        if not np.any((part_codes >= 0) & (part_codes < K)):
+                            continue
+                        p_z = sub._pipe.layer1_f64_pipeline(max_value=int(sub._store.max_value))
+                        z_sub = self._from_parts(
+                            sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx
+                        )
+                        off_sub = sub._pipe.offset
+                        for r0 in range(0, nr, step_r):
+                            r1 = min(r0 + step_r, nr)
+                            sub_codes = part_codes[r0:r1]
+                            if not np.any((sub_codes >= 0) & (sub_codes < K)):
+                                continue
+                            d_hi, d_lo = _eval_block_106(z_sub, off_sub, r0, r1)
+                            val_blk = d_hi + d_lo
+                            for g in range(K):
+                                gm = sub_codes == g
+                                if not np.any(gm):
+                                    continue
+                                g_hi = d_hi[gm]
+                                g_lo = d_lo[gm]
+                                g_val = val_blk[gm]
+                                if clip_arr is not None:
+                                    hi_lim = clip_arr[g] if clip_per_group else clip_arr
+                                    clipped = g_val > hi_lim
+                                    if np.any(clipped):
+                                        g_val = np.minimum(g_val, hi_lim)
+                                        g_hi = np.where(clipped, g_val, g_hi)
+                                        g_lo = np.where(clipped, 0.0, g_lo)
+                                if out_nnz is not None:
+                                    out_nnz[g] += np.count_nonzero(g_val, axis=0)
+                                if sum_hi is not None and sum_lo is not None:
+                                    for k_loc in range(g_hi.shape[0]):
+                                        sum_hi[g], sum_lo[g] = _two_sum_add(sum_hi[g], sum_lo[g], g_hi[k_loc])
+                                        sum_hi[g], sum_lo[g] = _two_sum_add(sum_hi[g], sum_lo[g], g_lo[k_loc])
+                                if out_sumsq is not None:
+                                    out_sumsq[g] += (g_val * g_val).sum(axis=0)
+                    if out_sum is not None and sum_hi is not None and sum_lo is not None:
+                        out_sum[:] = sum_hi + sum_lo
         else:
             nt = get_num_threads()
             for sub, out_r in self._iter_partitions():
@@ -1374,7 +1452,20 @@ class SSCMStatsMixin:
                 z_mean, z_var, _ = z_only.group_mean_var(c_arr, K, correction=correction)
                 c_row = np.asarray(c_const, dtype=np.float64)[None, :]
                 mean = np.where(counts[:, None] > 0, z_mean + c_row, np.nan)
-                return mean, z_var, counts
+                var = z_var.copy()
+                c_abs = np.abs(c_row[0])
+                for g in range(K):
+                    if int(counts[g]) == 0:
+                        continue
+                    scale_m = np.abs(z_mean[g]) + c_abs
+                    bad_c = np.isfinite(scale_m) & (scale_m > 0.0) & (np.abs(mean[g]) <= 1e-3 * scale_m)
+                    if bool(np.any(bad_c)):
+                        bad_cols = np.flatnonzero(bad_c)
+                        rows_g = np.flatnonzero(c_arr == g)
+                        mean[g, bad_cols], var[g, bad_cols] = self[rows_g, :][:, bad_cols].mean_var(
+                            axis=0, correction=correction
+                        )
+                return mean, var, counts
 
             red_z = z_only.group_reduce(c_arr, K, nnz=False, sum=True, sumsq=True)
             z_s1 = red_z["sum"]
@@ -1395,20 +1486,36 @@ class SSCMStatsMixin:
                 ng_f = float(ng)
                 z_mg = z_s1[g] / ng_f
                 mean[g] = z_mg + off_g.col_sums() / ng_f
+                l1_g = np.sqrt(ng_f * np.maximum(z_s2[g], 0.0)) + off_g.col_l1_bounds()
+                mean_cancel_g = np.isfinite(l1_g) & (l1_g > 0.0) & (np.abs(mean[g]) * ng_f <= 1e-3 * l1_g)
                 dof_g = ng_f - float(correction)
-                if dof_g <= 0.0:
-                    continue
-                if ng == 1:
-                    var[g] = 0.0
-                    continue
-                ss_g = np.maximum(z_s2[g] - z_s1[g] * z_mg, 0.0)
-                z_g = z_only[rows_g]
-                do2_g, cross_g = off_g.centered_col_ss_and_cross(
-                    z_g._layer1_rmatmul,
-                    lambda gid, B, rs, _zg=z_g: self._layer1_group_col_sums(_zg, gid, B, rs),
-                    z_s1[g],
-                )
-                var[g] = np.maximum(ss_g + do2_g + 2.0 * cross_g, 0.0) / dof_g
+                var_cancel_g = np.zeros(C, dtype=bool)
+                if dof_g > 0.0:
+                    if ng == 1:
+                        var[g] = 0.0
+                    else:
+                        ss_g = np.maximum(z_s2[g] - z_s1[g] * z_mg, 0.0)
+                        z_g = z_only[rows_g]
+                        do2_g, cross_g = off_g.centered_col_ss_and_cross(
+                            z_g._layer1_rmatmul,
+                            lambda gid, B, rs, _zg=z_g: self._layer1_group_col_sums(_zg, gid, B, rs),
+                            z_s1[g],
+                        )
+                        tot_ss_g = np.maximum(ss_g + do2_g + 2.0 * cross_g, 0.0)
+                        var[g] = tot_ss_g / dof_g
+                        scale_s2_g = np.maximum(
+                            z_s2[g] + np.maximum(do2_g, 0.0), (l1_g * l1_g) / ng_f
+                        )
+                        var_cancel_g = (
+                            ((z_s2[g] > 0.0) & (ss_g <= 1e-3 * z_s2[g]))
+                            | ((scale_s2_g > 0.0) & (tot_ss_g <= 1e-3 * scale_s2_g))
+                        )
+                bad_c = mean_cancel_g | var_cancel_g
+                if bool(np.any(bad_c)):
+                    bad_cols = np.flatnonzero(bad_c)
+                    mean[g, bad_cols], var[g, bad_cols] = self[rows_g, :][:, bad_cols].mean_var(
+                        axis=0, correction=correction
+                    )
             return mean, var, counts
 
         red = self.group_reduce(c_arr, K, nnz=False, sum=True, sumsq=True)
@@ -1420,4 +1527,14 @@ class SSCMStatsMixin:
             dof = cnt_col - float(correction)
             ss = np.maximum(s2 - s1 * mean, 0.0)
             var = np.where(dof > 0.0, ss / dof, np.nan)
+        for g in range(K):
+            if int(counts[g]) <= 1:
+                continue
+            bad_c = (s2[g] > 0.0) & (ss[g] <= 1e-3 * s2[g])
+            if bool(np.any(bad_c)):
+                bad_cols = np.flatnonzero(bad_c)
+                rows_g = np.flatnonzero(c_arr == g)
+                mean[g, bad_cols], var[g, bad_cols] = self[rows_g, :][:, bad_cols].mean_var(
+                    axis=0, correction=correction
+                )
         return mean, var, counts

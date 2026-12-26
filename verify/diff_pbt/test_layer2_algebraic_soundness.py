@@ -444,7 +444,7 @@ def test_gram_matrix_with_composite_offsets_and_vstack(density: float) -> None:
     np.testing.assert_allclose(cs64, ref_cs, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(g64, ref_gram, rtol=1e-11, atol=1e-11)
 
-    g32, cs32 = sscm.linalg.gram_matrix(m1.astype(np.float32), gram_dtype="float32")
+    g32, cs32 = sscm.linalg.gram_matrix(m1, gram_dtype="float32")
     o1_gram = o1.T @ o1
     np.testing.assert_allclose(cs32, o1.sum(axis=0), rtol=1e-6, atol=1e-5)
     np.testing.assert_allclose(g32, o1_gram, rtol=2e-5, atol=2e-4)
@@ -466,9 +466,10 @@ def test_pca_implicitly_centered_with_offsets_across_solvers_and_dtypes(
     counts = np.round(signal).astype(np.uint32)
 
     st = sscm.Store.from_csr(sp.csr_matrix(counts), cut_step=6, tile_height=4, validate=True)
-    r_sc = rng.uniform(0.7, 1.4, size=(N, 1))
-    mat = np.log1p(sscm.SSCMMatrix(st, dtype=np.float64) * r_sc)
-    ora = np.log1p(counts.astype(np.float64) * r_sc)
+    r_sc = rng.uniform(0.7, 1.4, size=(N, 1)).astype(view_dtype)
+    mat_l1 = np.log1p(sscm.SSCMMatrix(st, dtype=view_dtype) * r_sc)
+    assert mat_l1.dtype == np.dtype(view_dtype)
+    ora = np.log1p(counts.astype(view_dtype) * r_sc).astype(np.float64)
 
     # Add CompositeOffset (`LowRankOffset` + `GroupOffset` with unassigned `-1` rows)
     # Use a severe `+1e8` column shift across ALL solvers (including `covariance_eigh`!) under `zero_center=True`!
@@ -476,14 +477,12 @@ def test_pca_implicitly_centered_with_offsets_across_solvers_and_dtypes(
     col_shift = np.full(G, shift_mag, dtype=np.float64) + np.linspace(-3.0, 3.0, G)
     gid = rng.integers(-1, 3, size=N, dtype=np.int32)
     tab = rng.normal(0.0, 0.5, size=(3, G))
-    mat = mat.add_offset(LowRankOffset.from_col_vec(N, col_shift)).add_group_offset(gid, tab).astype(view_dtype)
+    mat = mat_l1.add_offset(LowRankOffset.from_col_vec(N, col_shift)).add_group_offset(gid, tab)
+    assert mat.dtype == np.dtype("float64")
 
     ora = ora + col_shift[None, :]
     valid = gid >= 0
     ora[valid] += tab[gid[valid]]
-    if view_dtype == np.float32:
-        # Match view float32 precision when comparing float32 covariance_eigh
-        pass
 
     res = sscm.linalg.pca(
         mat,
@@ -495,8 +494,8 @@ def test_pca_implicitly_centered_with_offsets_across_solvers_and_dtypes(
         n_oversamples=16,
         n_iter=7,
     )
-    assert res.X_pca.dtype == np.dtype(view_dtype)
-    assert res.components.dtype == np.dtype(view_dtype)
+    assert res.X_pca.dtype == np.dtype("float64")
+    assert res.components.dtype == np.dtype("float64")
     assert res.X_pca.shape == (N, k)
     assert res.components.shape == (k, G)
 

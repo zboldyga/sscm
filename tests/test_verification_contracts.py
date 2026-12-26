@@ -965,3 +965,128 @@ def test_out_of_band_spmm_and_pow_domain_ulp_contract() -> None:
     assert int_ulp <= mod_int_limit
 
 
+def test_0_1_release_review_regressions_grouped_stats_offset_f64_out_buffer_and_emu_scalar(tmp_path: Path) -> None:
+    """Cover all computational and API items from the 0.1 release review (`REVIEW.md` §§1–4):
+    1. `group_mean_var` high-count / near-constant cancellation invariance across groups, offsets, and corrections.
+    2. `group_reduce` output-flag invariance (`nnz=True/False`, `sum=True/False`, `sumsq=True/False`) under cancellation.
+    3. Offset-bearing views strictly promote to `float64` (preserving prior Layer-1 `float32` rounding) and reject
+       explicit `float32` casts across constructors, `astype`, `vstack`, `hstack`, GPU devices, and corrupt I/O.
+    4. Checked `out=` integer reduction destinations validate bounds before writing and leave `out` untouched on error.
+    5. `EmuBackend` 0-d scalar reductions (`shape == ()` when `keepdims=False`, `(1, 1)` when `keepdims=True`).
+    6. Integer scaling of `float32` views (`X_f32 * 2`, `X_f32 / 2`) preserves `float32`.
+    """
+    # 1. Grouped variance matches axis=0 variance on high raw counts & shifted offsets for correction in (0, 1)
+    x_hi = sscm.SSCMMatrix(np.array([[2**26, 2**32 - 2], [2**26 + 1, 2**32 - 1]], dtype=np.uint32))
+    for corr in (0, 1):
+        exp_m, exp_v = x_hi.mean_var(axis=0, correction=corr)
+        gm, gv, gn = x_hi.group_mean_var([0, 0], 1, correction=corr)
+        np.testing.assert_array_equal(gn, [2])
+        np.testing.assert_allclose(gm[0], exp_m, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(gv[0], exp_v, rtol=1e-12, atol=0.0)
+
+    x_sh3 = sscm.SSCMMatrix(np.array([[10**9], [10**9], [10**9 + 1]], dtype=np.uint32)) - 1e9
+    for corr in (0, 1):
+        exp_m3, exp_v3 = x_sh3.mean_var(axis=0, correction=corr)
+        gm3, gv3, gn3 = x_sh3.group_mean_var([0, 0, 0], 1, correction=corr)
+        np.testing.assert_array_equal(gn3, [3])
+        np.testing.assert_allclose(gm3[0], exp_m3, rtol=1e-10, atol=0.0)
+        np.testing.assert_allclose(gv3[0], exp_v3, rtol=1e-10, atol=0.0)
+
+    # 2. `group_reduce` output-flag invariance under severe cancellation (`10^9 - 1e9` and `x * 2^52 - 2^52`)
+    for y_can, exp_nnz, exp_s1, exp_s2 in (
+        (sscm.SSCMMatrix(np.array([[10**9], [10**9 + 1]], dtype=np.uint32)) - 1e9, [[1]], [[1.0]], [[1.0]]),
+        (
+            sscm.SSCMMatrix(np.array([[1, 1], [1, 2]], dtype=np.uint32)) * np.array([[2.0**52, 1.0]])
+            - np.array([[2.0**52, 1.0]]),
+            [[0, 1]],
+            [[0.0, 1.0]],
+            [[0.0, 1.0]],
+        ),
+    ):
+        full = y_can.group_reduce([0, 0], 1, nnz=True, sum=True, sumsq=True)
+        np.testing.assert_array_equal(full["nnz"], exp_nnz)
+        np.testing.assert_allclose(full["sum"], exp_s1, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(full["sumsq"], exp_s2, rtol=1e-12, atol=0.0)
+        for flags in (
+            dict(nnz=False, sum=True, sumsq=True),
+            dict(nnz=False, sum=False, sumsq=True),
+            dict(nnz=True, sum=False, sumsq=True),
+            dict(nnz=False, sum=True, sumsq=False),
+        ):
+            sub_red = y_can.group_reduce([0, 0], 1, **flags)
+            for k_f, want_f in flags.items():
+                if want_f:
+                    np.testing.assert_array_equal(sub_red[k_f], full[k_f])
+
+    # 3. Offset-bearing views promote to `float64`, preserve prior Layer-1 `float32` rounding, & reject `float32` casts
+    x01 = sscm.SSCMMatrix(np.array([[0], [1]], dtype=np.uint32))
+    v_off = x01 + 2.0**24
+    assert v_off.dtype == np.dtype("float64")
+    for bad_fn in (
+        lambda: v_off.astype(np.float32),
+        lambda: sscm.SSCMMatrix(v_off, dtype=np.float32),
+        lambda: x01.add_offset(sscm.LowRankOffset.from_scalar(2, 1, 1.0), dtype=np.float32),
+        lambda: sscm.vstack([x01.astype(np.float32), v_off], dtype=np.float32),
+        lambda: sscm.hstack([x01.astype(np.float32), v_off], dtype=np.float32),
+        lambda: v_off.to("emu").astype(np.float32),
+    ):
+        with pytest.raises(ValueError, match="float64"):
+            _ = bad_fn()
+
+    # Layer-1 float32 rounding before addition is preserved, while combined offset view is float64 and 100% consistent
+    x_hi_l1 = sscm.SSCMMatrix(np.array([[2**24], [2**24 + 1]], dtype=np.uint32)).astype(np.float32) + 1.0
+    assert x_hi_l1.dtype == np.dtype("float64")
+    np.testing.assert_array_equal(x_hi_l1.toarray(), np.array([[2**24 + 1.0], [2**24 + 1.0]], dtype=np.float64))
+    assert float(x_hi_l1.var()) == 0.0
+    np.testing.assert_array_equal(x_hi_l1 @ np.ones((1, 1)), x_hi_l1.toarray())
+
+    v_small = x01.astype(np.float32) * np.float32(1e-8) + np.float32(1.0)
+    assert v_small.dtype == np.dtype("float64")
+    exp_small = np.array([[1.0], [float(np.float32(1e-8)) + 1.0]], dtype=np.float64)
+    np.testing.assert_array_equal(v_small.toarray(), exp_small, strict=True)
+    np.testing.assert_array_equal(v_small.astype(np.float64).toarray(), exp_small, strict=True)
+    np.testing.assert_allclose(v_small @ np.ones((1, 1)), exp_small, rtol=0.0, atol=0.0)
+
+    # Tampered HDF5 pipeline claiming has_offset=True with dtype="float32" is rejected with CorruptFormatError
+    import h5py
+
+    p_bad_h5 = tmp_path / "tampered_f32_offset.h5ad"
+    sscm.write(p_bad_h5, v_off, overwrite=True)
+    with h5py.File(p_bad_h5, "a") as f_h5:
+        f_h5["X/pipeline"].attrs["dtype"] = "float32"
+    with pytest.raises(sscm.CorruptFormatError, match="float64"):
+        _ = sscm.read(p_bad_h5, elem="X")
+
+    # 4. Narrow integer `out=` destination buffers raise OverflowError BEFORE writing (leaving `out` unchanged)
+    x_sum = sscm.SSCMMatrix(np.array([[200, 100]], dtype=np.uint32))
+    for axis, sentinel in ((None, np.array(77, dtype=np.uint8)), (1, np.array([77], dtype=np.uint8))):
+        out_buf = sentinel.copy()
+        with pytest.raises(OverflowError):
+            _ = x_sum.sum(axis=axis, dtype=np.uint64, out=out_buf)
+        np.testing.assert_array_equal(out_buf, sentinel, strict=True)
+        with pytest.raises(OverflowError):
+            _ = x_sum.sum(axis=axis, out=out_buf)
+        np.testing.assert_array_equal(out_buf, sentinel, strict=True)
+
+    # Valid `out=` integer buffer succeeds cleanly
+    out_ok = np.zeros((), dtype=np.uint16)
+    ret_ok = x_sum.sum(out=out_ok)
+    assert ret_ok is out_ok and int(out_ok) == 300
+
+    # 5. Emulator global reductions return 0-d scalars (`shape == ()`) when `keepdims=False`
+    for dev in ("emu", "emu64"):
+        dm = sscm.SSCMMatrix(np.array([[1, 2], [3, 4]], dtype=np.uint32)).to(dev)
+        for fn in (dm.sum, dm.mean, dm.var, dm.std):
+            r0 = fn()
+            r2 = fn(keepdims=True)
+            assert np.shape(r0) == ()
+            assert np.shape(r2) == (1, 1)
+
+    # 6. Integer scaling of `float32` views preserves `float32`
+    xf = sscm.SSCMMatrix(np.array([[1, 2]], dtype=np.uint32)).astype(np.float32)
+    for dt_int in (int, np.int8, np.int32, np.int64, np.uint32):
+        assert (xf * dt_int(2)).dtype == np.dtype("float32")
+        assert (xf / dt_int(2)).dtype == np.dtype("float32")
+
+
+

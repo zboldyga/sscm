@@ -555,7 +555,8 @@ class EmuBackend:
         return np.empty(shape, dtype=dtype)
 
     def asarray(self, arr: Any, dtype: Any = None) -> np.ndarray:
-        return np.ascontiguousarray(arr, dtype=dtype)
+        a = np.asarray(arr, dtype=dtype)
+        return a if a.ndim == 0 else np.ascontiguousarray(a)
 
     def to_numpy(self, arr: Any) -> np.ndarray:
         return np.asarray(arr)
