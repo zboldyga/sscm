@@ -1860,6 +1860,54 @@ class DeviceSSCMMatrix:
         ):
             return self.backend.asarray(self._cpu.sum(axis=ax, dtype=tgt_dt, keepdims=keepdims))
         if ax is None:
+            if R == 0 or C == 0:
+                tot0 = self.backend.asarray(tgt_dt.type(0))
+                return tot0.reshape((1, 1)) if keepdims else tot0
+            if base.has_offset or not base._guarantees_nonnegative():
+                from .._matrix_stats import _ExactFsumAcc
+
+                bC_g = base._base_cols
+                parts_g = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
+                rs_parts: list[np.ndarray] = []
+                tot_l1_g = 0.0
+                for sub, _ in parts_g:
+                    rs_d, rss_d, _, _, _, _ = self._layer1_reduce_single(sub, want_row=True, want_col=False)
+                    rs_h = self.backend.to_numpy(rs_d)
+                    rss_h = self.backend.to_numpy(rss_d)
+                    off = sub._pipe.offset
+                    if off is not None:
+                        rs_h = rs_h + off.row_sums()
+                    rs_parts.append(rs_h)
+                    l1_p = np.sqrt(float(bC_g) * np.maximum(rss_h, 0.0))
+                    if off is not None:
+                        l1_p = l1_p + off.row_l1_bounds()
+                    tot_l1_g += float(l1_p.sum(dtype=np.float64))
+                rs_all_h = np.concatenate(rs_parts) if rs_parts else np.empty(0, dtype=np.float64)
+                s_tot_h = (
+                    float(math.fsum(rs_all_h))
+                    if bool(np.all(np.isfinite(rs_all_h)))
+                    else float(rs_all_h.sum(dtype=np.float64))
+                )
+                if math.isfinite(tot_l1_g) and tot_l1_g > 0.0 and abs(s_tot_h) <= 1e-3 * tot_l1_g:
+                    g_acc = _ExactFsumAcc()
+                    for sub, out_r in parts_g:
+                        nr = len(out_r)
+                        p_z = sub._pipe.layer1_f64_pipeline(max_value=int(sub._store.max_value))
+                        s64 = SSCMMatrix._from_parts(sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx)
+                        dev_z = (
+                            DeviceSSCMMatrix(s64, _dev_store=self._dev_store)
+                            if s64._store is self._cpu._store
+                            else DeviceSSCMMatrix(s64, backend=self.backend)
+                        )
+                        off_p = sub._pipe.offset
+                        step_g = max(1, min(nr, (8 << 20) // max(bC_g * 8, 1)))
+                        for r0 in range(0, nr, step_g):
+                            r1 = min(r0 + step_g, nr)
+                            hi_d, lo_d = self._dev_eval_block_106(dev_z, off_p, slice(r0, r1), r0, r1)
+                            g_acc.add_pair(self.backend.to_numpy(hi_d), self.backend.to_numpy(lo_d))
+                    s_tot_h = g_acc.value()
+                tot = self.backend.asarray(tgt_dt.type(s_tot_h))
+                return tot.reshape((1, 1)) if keepdims else tot
             r_s = self.sum(axis=1, dtype=np.float64)
             r_h = self.backend.to_numpy(r_s)
             if bool(np.all(np.isfinite(r_h))):

@@ -1339,6 +1339,207 @@ def test_cross_partition_expansion_expm1_bases_and_policy_boundaries() -> None:
             _ = sp.csr_matrix([[1.0, 2.0]]) @ dx
 
 
+def test_release_review_f32_spgemm_signed_totals_and_transposed_clipping() -> None:
+    """Permanent regressions for `a4eddc0` review findings:
+    1. `float32` coalesced sparse operand rounding parity between dense `@` and CSR `matmul_sparse_csr` / `rmatmul_sparse_csr`
+       (including nonzero pattern `nnz == 0` and explicit `dtype=np.float32` on offset-bearing views).
+    2. Signed / cancelling whole-matrix totals (`sum()`, `mean()`), fused `reduce(...)`, and multi-level offset `group_reduce`.
+    3. Orientation-invariant `group_reduce` clipping on `0.0` and negative caps (`EVAL_RAW` & transformed views, 1D & 2D caps).
+    """
+    # 1. Float32 duplicate sparse operand coefficient rounding parity (`2**24 + 1 -> 2**24`, `[0.1, 0.2, -0.3] -> 0`)
+    x_f32 = sscm.SSCMMatrix(np.array([[1, 1]], dtype=np.uint32), dtype=np.float32)
+    for vals in (
+        np.array([2.0**24, 1.0, -(2.0**24)], dtype=np.float32),
+        np.array([0.1, 0.2, -0.3], dtype=np.float32),
+    ):
+        for w in (
+            sp.coo_matrix((vals, ([0, 0, 1], [0, 0, 0])), shape=(2, 1)),
+            sp.csr_array((vals, [0, 0, 0], [0, 2, 3]), shape=(2, 1)),
+            sp.csc_matrix((vals, [0, 0, 1], [0, 3]), shape=(2, 1)),
+        ):
+            d_r = x_f32 @ w
+            s_r = x_f32.matmul_sparse_csr(w)
+            d_l = w.T @ x_f32.T
+            s_l = x_f32.T.rmatmul_sparse_csr(w.T)
+            assert d_r.dtype == s_r.dtype == d_l.dtype == s_l.dtype == np.dtype("float32")
+            assert float(d_r.item()) == 0.0 and float(s_r.toarray().item()) == 0.0 and s_r.nnz == 0
+            assert float(d_l.item()) == 0.0 and float(s_l.toarray().item()) == 0.0 and s_l.nnz == 0
+
+    w_24 = sp.coo_matrix((np.array([2.0**24, 1.0, -(2.0**24)], dtype=np.float32), ([0, 0, 1], [0, 0, 0])), shape=(2, 1))
+    assert float(x_f32.matmul_sparse(w_24, dtype=np.float64).item()) == 1.0
+    x_off = sscm.SSCMMatrix(np.array([[1, 1]], dtype=np.uint32)) - 0.5
+    assert float(x_off.matmul_sparse(w_24, dtype=np.float64).item()) == 0.5
+    assert float(x_off.matmul_sparse(w_24, dtype=np.float32).item()) == 0.0
+    assert float(x_off.T.rmatmul_sparse(w_24.T, dtype=np.float32).item()) == 0.0
+
+    # 2. Signed whole-matrix totals (`sum()`, `mean()`), fused `reduce`, transposed `group_reduce`, and 3-level `>106`-bit offset sum
+    for big, small in ((2.0**54, 1.0), (1.0e9, 0.1)):
+        x_tot = (
+            sscm.SSCMMatrix(np.array([[1, 1], [1, 0]], dtype=np.uint32))
+            * np.array([big, small])
+            * np.array([[1.0], [-1.0]])
+        )
+        target = math.fsum(x_tot.toarray().ravel())
+        for dev in ("cpu", "emu", "emu64"):
+            xd = x_tot if dev == "cpu" else x_tot.to(dev)
+            to_np = (lambda z: np.asarray(z)) if dev == "cpu" else xd.backend.to_numpy
+            np.testing.assert_allclose(to_np(xd.sum()), target, rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(xd.T.sum()), target, rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(xd.mean()), target / 4.0, rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(xd.T.mean()), target / 4.0, rtol=1e-10, atol=0.0)
+
+        row_sig = sscm.SSCMMatrix(np.array([[1, 1, 1]], dtype=np.uint32)) * np.array([big, small, -big])
+        v_tr = row_sig.T
+        np.testing.assert_allclose(v_tr.reduce(col_sum=True)["col_sum"], [small], rtol=1e-10, atol=0.0)
+        np.testing.assert_allclose(v_tr.group_reduce([0, 0, 0], 1)["sum"], [[small]], rtol=1e-10, atol=0.0)
+        np.testing.assert_allclose(
+            v_tr.group_reduce([0, 0, 0], 1, clip_hi=np.array([2.0 * big]))["sum"], [[small]], rtol=1e-10, atol=0.0
+        )
+
+    for e_pow in (55, 85, 110):
+        b_lvl = 2.0**e_pow
+        terms = [b_lvl, 1.0, 2.0**-20, -b_lvl, -1.0, 2.0**-50]
+        v_lvl = sscm.SSCMMatrix(np.zeros((len(terms), 1), dtype=np.uint32)) + np.array(terms)[:, None]
+        ex_lvl = math.fsum(terms)
+        assert float(v_lvl.sum(0).item()) == ex_lvl
+        assert float(v_lvl.group_reduce([0] * len(terms), 1)["sum"].item()) == ex_lvl
+
+    # 3. Grouped clipping preserves structural pattern on transposes across zero, negative, and per-group caps
+    sym = sscm.SSCMMatrix(np.array([[0, 1], [1, 0]], dtype=np.uint32))
+    for lim in (1.0, 0.0, -1.0):
+        cap_1d = np.full(2, lim, dtype=np.float64)
+        d_gr = sym.group_reduce([0, 0], 1, clip_hi=cap_1d)
+        t_gr = sym.T.group_reduce([0, 0], 1, clip_hi=cap_1d)
+        for key, ref_v in (("nnz", 1), ("sum", lim), ("sumsq", lim * lim)):
+            np.testing.assert_array_equal(d_gr[key], [[ref_v, ref_v]])
+            np.testing.assert_array_equal(t_gr[key], d_gr[key])
+
+    cap_2d = np.array([[0.0, -1.5], [-0.5, 2.0]], dtype=np.float64)
+    asym = sscm.SSCMMatrix(np.array([[0, 2, 1], [3, 0, 0], [1, 4, 0]], dtype=np.uint32))
+    asym_t_equiv = sscm.SSCMMatrix(asym.toarray().T).T
+    codes_3 = np.array([0, 1, 0], dtype=np.int32)
+    for view_a, view_b in (
+        (asym, asym_t_equiv),
+        (asym.astype(np.float64), asym_t_equiv.astype(np.float64)),
+        (asym.astype(np.float32), asym_t_equiv.astype(np.float32)),
+        (asym * 0.5, asym_t_equiv * 0.5),
+    ):
+        ga = view_a.group_reduce(codes_3, 2, clip_hi=cap_2d[:, :3] if cap_2d.shape[1] >= 3 else np.resize(cap_2d, (2, 3)), clip_per_group=True)
+        gb = view_b.group_reduce(codes_3, 2, clip_hi=cap_2d[:, :3] if cap_2d.shape[1] >= 3 else np.resize(cap_2d, (2, 3)), clip_per_group=True)
+        for k_out in ("nnz", "sum", "sumsq"):
+            np.testing.assert_allclose(ga[k_out], gb[k_out], rtol=1e-12, atol=0.0)
+
+
+def test_metamorphic_representation_orientation_partition_and_format_invariance() -> None:
+    """Metamorphic invariance suite holding mathematical inputs fixed while varying representation,
+    orientation (`.T`), `vstack` partitioning, 1-group vs axis reductions, and dense vs CSR sparse product formats.
+    """
+    rng = np.random.default_rng(20261227)
+    R, C = 17, 13
+    counts_u32 = rng.integers(0, 8, size=(R, C), dtype=np.uint32)
+    counts_u32[rng.random((R, C)) < 0.55] = 0
+    r_fac = rng.choice(np.array([-2.0**40, -1.5, 0.25, 1.0, 2.0**40], dtype=np.float64), size=(R, 1))
+    c_fac = rng.choice(np.array([-0.5, 0.125, 1.0, 3.0], dtype=np.float64), size=(1, C))
+    dense_exact = counts_u32.astype(np.float64) * r_fac * c_fac
+
+    perm_c = rng.permutation(C)
+    inv_c = np.argsort(perm_c)
+
+    # Four representations of the exact same mathematical matrix `dense_exact`:
+    rep_scaled = sscm.SSCMMatrix(counts_u32, tile_height=1) * r_fac * c_fac
+    rep_perm = (sscm.SSCMMatrix(counts_u32[:, perm_c], tile_height=4) * r_fac * c_fac[:, perm_c])[:, inv_c]
+    rep_offset = sscm.SSCMMatrix(np.zeros((R, C), dtype=np.uint32)).add_offset(
+        sscm.LowRankOffset(dense_exact, np.eye(C, dtype=np.float64))
+    )
+    rep_stack = sscm.vstack([rep_scaled[:7], rep_offset[7:12], rep_perm[12:]])
+    rep_trans = (sscm.SSCMMatrix(counts_u32.T, tile_height=4) * c_fac.T * r_fac.T).T
+
+    exact_tot = math.fsum(dense_exact.ravel())
+    exact_cs = np.array([math.fsum(dense_exact[:, j]) for j in range(C)], dtype=np.float64)
+    exact_rs = np.array([math.fsum(dense_exact[i, :]) for i in range(R)], dtype=np.float64)
+    one_grp = np.zeros(R, dtype=np.int32)
+
+    for rep in (rep_scaled, rep_perm, rep_offset, rep_stack, rep_trans):
+        np.testing.assert_array_equal(rep.toarray(), dense_exact)
+        # Orientation & fused/1-group equivalence
+        np.testing.assert_allclose(rep.sum(), exact_tot, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.T.sum(), exact_tot, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.mean(), exact_tot / (R * C), rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.T.mean(), exact_tot / (R * C), rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.var(), rep.T.var(), rtol=1e-11, atol=0.0)
+        np.testing.assert_allclose(rep.sum(axis=0), exact_cs, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.T.sum(axis=1), exact_cs, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.sum(axis=1), exact_rs, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(rep.T.sum(axis=0), exact_rs, rtol=1e-12, atol=0.0)
+
+        red = rep.reduce(row_sum=True, col_sum=True, col_sumsq=True)
+        np.testing.assert_allclose(red["row_sum"], exact_rs, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(red["col_sum"], exact_cs, rtol=1e-12, atol=0.0)
+
+        gr1 = rep.group_reduce(one_grp, 1)
+        np.testing.assert_allclose(gr1["sum"][0], exact_cs, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(gr1["sumsq"][0], red["col_sumsq"], rtol=1e-11, atol=0.0)
+        mv_m, mv_v = rep.mean_var(axis=0)
+        gm_m, gm_v, _ = rep.group_mean_var(one_grp, 1)
+        np.testing.assert_allclose(gm_m[0], mv_m, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(gm_v[0], mv_v, rtol=1e-11, atol=0.0)
+
+    # Dense vs CSR output format & duplicate-slot sparse format invariance in float32 and float64
+    x_sp_views = [
+        sscm.SSCMMatrix(counts_u32, dtype=np.float32),
+        (sscm.SSCMMatrix(counts_u32[:, perm_c], dtype=np.float32, tile_height=4))[:, inv_c],
+        sscm.SSCMMatrix(counts_u32.T, dtype=np.float32).T,
+    ]
+    rows_w = rng.integers(2, C, size=24)
+    cols_w = rng.integers(1, 5, size=24)
+    # Column 0 has ONLY the deliberate duplicate coordinates `(0, 0): [2**24, 1]` and `(1, 0): [-2**24]`;
+    # columns 1..4 test general multi-format sparse accumulation within Higham's condition-scaled forward bound.
+    rows_w[:3] = [0, 0, 1]
+    cols_w[:3] = [0, 0, 0]
+    vals_w = rng.choice(np.array([-1.0, 0.25, 0.5, 1.5], dtype=np.float32), size=24)
+    vals_w[:3] = np.array([2.0**24, 1.0, -(2.0**24)], dtype=np.float32)
+    w_coo = sp.coo_matrix((vals_w, (rows_w, cols_w)), shape=(C, 5))
+    # Build an uncoalesced CSR with the exact same 3 slots in rows 0..1 plus canonical rows 2..C-1
+    w_tail = sp.coo_matrix((vals_w[3:], (rows_w[3:] - 2, cols_w[3:])), shape=(C - 2, 5)).tocsr()
+    w_csr_dup = sp.csr_matrix(
+        (
+            np.concatenate([vals_w[:3], w_tail.data]),
+            np.concatenate([np.array([0, 0, 0], dtype=np.int32), w_tail.indices]),
+            np.concatenate([np.array([0, 2, 3], dtype=np.int32), w_tail.indptr[1:] + 3]),
+        ),
+        shape=(C, 5),
+    )
+
+    for out_dt in (np.dtype("float32"), np.dtype("float64")):
+        eps = float(np.finfo(out_dt).eps)
+        w_abs = np.abs(w_coo.astype(np.float64).tocsr().astype(out_dt).toarray()).astype(np.float64)
+        ref_dense = None
+        ref_nnz = None
+        for xv in x_sp_views:
+            cond_atol = C * eps * (np.abs(xv.toarray().astype(np.float64)) @ w_abs)
+            for wf in (w_coo, w_csr_dup):
+                d_out = xv.matmul_sparse(wf, dense=True, dtype=out_dt)
+                c_out = xv.matmul_sparse_csr(wf, dtype=out_dt)
+                l_dense = xv.T.rmatmul_sparse(wf.T, dense=True, dtype=out_dt).T
+                l_csr = xv.T.rmatmul_sparse_csr(wf.T, dtype=out_dt).T.tocsr()
+                assert d_out.dtype == c_out.dtype == l_dense.dtype == l_csr.dtype == out_dt
+                # Column 0 (`[2**24 + 1, -2**24]`) must match identically across dense/CSR/orientations & sparsity
+                np.testing.assert_array_equal(c_out.toarray()[:, 0], d_out[:, 0])
+                np.testing.assert_array_equal(l_dense[:, 0], d_out[:, 0])
+                np.testing.assert_array_equal(l_csr.toarray()[:, 0], d_out[:, 0])
+                assert c_out.nnz == int(np.count_nonzero(d_out)) == l_csr.nnz
+                assert bool(np.all(np.abs(c_out.toarray() - d_out) <= cond_atol))
+                assert bool(np.all(np.abs(l_dense - d_out) <= cond_atol))
+                assert bool(np.all(np.abs(l_csr.toarray() - d_out) <= cond_atol))
+                if ref_dense is None:
+                    ref_dense = d_out
+                    ref_nnz = c_out.nnz
+                else:
+                    assert c_out.nnz == ref_nnz
+                    assert bool(np.all(np.abs(d_out - ref_dense) <= cond_atol))
+
+
+
 
 
 

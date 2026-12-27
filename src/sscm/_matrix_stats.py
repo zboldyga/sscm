@@ -446,13 +446,16 @@ class SSCMStatsMixin:
             cv = self._core_view(force_f64=False)
             nz_only = self._pipe.eval_mode != M.EVAL_RAW
             nt = get_num_threads()
+            signed_l1 = not self._guarantees_nonnegative()
+            need_rss = row_sumsq or (row_sum and signed_l1)
+            need_css = col_sumsq or (col_sum and signed_l1)
             rs = np.zeros(R, dtype=np.float64) if row_sum else None
-            rss = np.zeros(R, dtype=np.float64) if row_sumsq else None
+            rss = np.zeros(R, dtype=np.float64) if need_rss else None
             rn = np.zeros(R, dtype=np.int64) if row_nnz else None
             rmin = np.empty(R, dtype=np.float64) if row_min else None
             rmax = np.empty(R, dtype=np.float64) if row_max else None
             cs = np.zeros(C, dtype=np.float64) if col_sum else None
-            css = np.zeros(C, dtype=np.float64) if col_sumsq else None
+            css = np.zeros(C, dtype=np.float64) if need_css else None
             cn = np.zeros(C, dtype=np.int64) if col_nnz else None
             cmin = np.empty(C, dtype=np.float64) if col_min else None
             cmax = np.empty(C, dtype=np.float64) if col_max else None
@@ -471,14 +474,47 @@ class SSCMStatsMixin:
                 col_min=cmin,
                 col_max=cmax,
             )
+            if signed_l1 and rs is not None and rss is not None and R > 0 and C > 0:
+                l1_r = np.sqrt(float(C) * np.maximum(rss, 0.0))
+                bad_r = np.isfinite(l1_r) & (l1_r > 0.0) & (np.abs(rs) <= 1e-3 * l1_r)
+                if bool(np.any(bad_r)):
+                    bad_rows = np.flatnonzero(bad_r)
+                    nbr = len(bad_rows)
+                    p_z = self._pipe.layer1_f64_pipeline(max_value=int(self._store.max_value))
+                    z_sub = self._from_parts(self._store, p_z, row_idx=self._row_idx, col_idx=self._col_idx)[bad_rows, :]
+                    step_br = max(1, min(nbr, (8 << 20) // max(C * 8, 1)))
+                    for i0 in range(0, nbr, step_br):
+                        i1 = min(i0 + step_br, nbr)
+                        hi_b, lo_b = _eval_block_106(z_sub, None, i0, i1)
+                        for k_loc in range(i1 - i0):
+                            r_acc = _ExactFsumAcc()
+                            r_acc.add_pair(hi_b[k_loc], lo_b[k_loc])
+                            rs[bad_rows[i0 + k_loc]] = r_acc.value()
+            if signed_l1 and cs is not None and css is not None and R > 0 and C > 0:
+                l1_c = np.sqrt(float(R) * np.maximum(css, 0.0))
+                bad_c = np.isfinite(l1_c) & (l1_c > 0.0) & (np.abs(cs) <= 1e-3 * l1_c)
+                if bool(np.any(bad_c)):
+                    bad_cols = np.flatnonzero(bad_c)
+                    nb = len(bad_cols)
+                    p_z = self._pipe.layer1_f64_pipeline(max_value=int(self._store.max_value))
+                    z_sub = self._from_parts(self._store, p_z, row_idx=self._row_idx, col_idx=self._col_idx)
+                    step_r = max(1, min(R, (8 << 20) // max(nb * 8, 1)))
+                    accs_c = [_ExactFsumAcc() for _ in range(nb)]
+                    for r0 in range(0, R, step_r):
+                        r1 = min(r0 + step_r, R)
+                        hi_b, lo_b = _eval_block_106(z_sub, None, r0, r1, bad_cols)
+                        for j_loc in range(nb):
+                            accs_c[j_loc].add_pair(hi_b[:, j_loc], lo_b[:, j_loc])
+                    for j_loc in range(nb):
+                        cs[bad_cols[j_loc]] = accs_c[j_loc].value()
             for k, arr in (
                 ("row_sum", rs),
-                ("row_sumsq", rss),
+                ("row_sumsq", rss if row_sumsq else None),
                 ("row_nnz", rn),
                 ("row_min", rmin),
                 ("row_max", rmax),
                 ("col_sum", cs),
-                ("col_sumsq", css),
+                ("col_sumsq", css if col_sumsq else None),
                 ("col_nnz", cn),
                 ("col_min", cmin),
                 ("col_max", cmax),
@@ -665,6 +701,43 @@ class SSCMStatsMixin:
 
         # Transformed or offset-bearing float64 accumulation
         if ax is None:
+            if bR == 0 or bC == 0:
+                return self._wrap_axis_result(_cast_float_reduction(0.0, tgt_dt), None, (R, C), keepdims, out)
+            if base.has_offset or not base._guarantees_nonnegative():
+                parts_g = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
+                rs_all = np.zeros(bR, dtype=np.float64)
+                tot_l1_g = 0.0
+                for sub, out_r in parts_g:
+                    nr = len(out_r)
+                    cv = sub._core_view(force_f64=sub.has_offset)
+                    sub_rs = np.zeros(nr, dtype=np.float64)
+                    sub_rss = np.zeros(nr, dtype=np.float64)
+                    M.reduce(cv, nz_only=False, nthreads=nt, row_sum=sub_rs, row_sumsq=sub_rss)
+                    off = sub._pipe.offset
+                    rs_all[out_r] = sub_rs + off.row_sums() if off is not None else sub_rs
+                    l1_p = np.sqrt(float(bC) * np.maximum(sub_rss, 0.0))
+                    if off is not None:
+                        l1_p = l1_p + off.row_l1_bounds()
+                    tot_l1_g += float(l1_p.sum(dtype=np.float64))
+                s_tot_f = (
+                    float(math.fsum(rs_all))
+                    if bool(np.all(np.isfinite(rs_all)))
+                    else float(rs_all.sum(dtype=np.float64))
+                )
+                if math.isfinite(tot_l1_g) and tot_l1_g > 0.0 and abs(s_tot_f) <= 1e-3 * tot_l1_g:
+                    g_acc = _ExactFsumAcc()
+                    for sub, out_r in parts_g:
+                        nr = len(out_r)
+                        p_z = sub._pipe.layer1_f64_pipeline(max_value=int(sub._store.max_value))
+                        z_sub = self._from_parts(sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx)
+                        off_p = sub._pipe.offset
+                        step_g = max(1, min(nr, (8 << 20) // max(bC * 8, 1)))
+                        for r0 in range(0, nr, step_g):
+                            r1 = min(r0 + step_g, nr)
+                            hi_b, lo_b = _eval_block_106(z_sub, off_p, r0, r1)
+                            g_acc.add_pair(hi_b, lo_b)
+                    s_tot_f = g_acc.value()
+                return self._wrap_axis_result(_cast_float_reduction(s_tot_f, tgt_dt), None, (R, C), keepdims, out)
             r_sums = np.asarray(self.sum(axis=1, dtype=np.float64), dtype=np.float64)
             s_tot_f = float(math.fsum(r_sums)) if bool(np.all(np.isfinite(r_sums))) else float(r_sums.sum(dtype=np.float64))
             val_f = _cast_float_reduction(s_tot_f, tgt_dt)
@@ -1395,43 +1468,149 @@ class SSCMStatsMixin:
         else:
             clip_per_group = bool(clip_per_group)
 
-        if self._T and clip_arr is None:
-            # Copying a view preserves its orientation. Reduce selected columns
-            # of the underlying store directly, one group at a time.
-            for g in np.unique(c_arr[(c_arr >= 0) & (c_arr < K)]):
-                red = self[c_arr == g, :].reduce(col_sum=want_sum, col_sumsq=want_sumsq, col_nnz=want_nnz)
-                if out_nnz is not None:
-                    out_nnz[g] = red["col_nnz"]
-                if out_sum is not None:
-                    out_sum[g] = red["col_sum"]
-                if out_sumsq is not None:
-                    out_sumsq[g] = red["col_sumsq"]
-        elif self.has_offset or self._T:
-            # Clipped transposes and offset-bearing views accumulate over bounded 106-bit blocks so requesting
-            # subsets of `(nnz, sum, sumsq)` never changes the remaining outputs or suffers cancellation.
-            if self._T:
-                for r0, r1 in self.chunk_ranges(axis=0):
-                    sub_codes = c_arr[r0:r1]
-                    valid = (sub_codes >= 0) & (sub_codes < K)
-                    if not np.any(valid):
+        if self._T and not self.has_offset:
+            # Sparse `O(nnz)` transposed evaluation: rows of `base` (`shape = (C, R)`) are columns `0 .. C - 1`
+            # of `self`, and CSR column indices within each `base` row are row indices `0 .. R - 1` of `self`.
+            # Clipping applies strictly to stored slots and obeys `nz_only = (eval_mode != EVAL_RAW)`, matching
+            # `sscm_group_accum_one` in `ops_reduce.h` across positive, zero, and negative caps.
+            base = self._base_matrix()
+            signed_tr = not base._guarantees_nonnegative() or (
+                clip_arr is not None and bool(np.any(clip_arr < 0.0))
+            )
+            step_c = 1024
+            for c0 in range(0, C, step_c):
+                c1 = min(c0 + step_c, C)
+                sub_b = base[c0:c1]
+                part_tuples = (
+                    [(sub_b, np.arange(c1 - c0, dtype=np.int64))]
+                    if sub_b._multi is None
+                    else list(sub_b._iter_partitions())
+                )
+                for p_sub, out_c in part_tuples:
+                    if len(out_c) == 0:
                         continue
-                    blk = self[r0:r1].toarray().astype(np.float64, copy=False)
+                    p_nz_only = p_sub._pipe.eval_mode != M.EVAL_RAW
+                    p_ip, p_idx, p_dat = p_sub._tocsr_raw(indptr_int64=True)
+                    p_dat_f = p_dat.astype(np.float64, copy=False)
+                    for loc_i, rel_c in enumerate(out_c):
+                        p0, p1 = int(p_ip[loc_i]), int(p_ip[loc_i + 1])
+                        if p0 >= p1:
+                            continue
+                        co = c0 + int(rel_c)
+                        g_codes = c_arr[p_idx[p0:p1]]
+                        valid_m = (g_codes >= 0) & (g_codes < K)
+                        if not np.any(valid_m):
+                            continue
+                        g_v = g_codes[valid_m]
+                        val_v = p_dat_f[p0:p1][valid_m]
+                        if clip_arr is not None:
+                            hi_v = clip_arr[g_v, co] if clip_per_group else clip_arr[co]
+                            val_v = np.minimum(val_v, hi_v)
+                        if out_nnz is not None:
+                            g_cnt = g_v[val_v != 0.0] if p_nz_only else g_v
+                            if len(g_cnt) > 0:
+                                out_nnz[:, co] += np.bincount(g_cnt, minlength=K)[:K]
+                        if out_sum is not None:
+                            s_co = np.bincount(g_v, weights=val_v, minlength=K)[:K]
+                            if signed_tr:
+                                abs_co = np.bincount(g_v, weights=np.abs(val_v), minlength=K)[:K]
+                                bad_g = np.isfinite(abs_co) & (abs_co > 0.0) & (np.abs(s_co) <= 1e-3 * abs_co)
+                                if bool(np.any(bad_g)):
+                                    for g_idx in np.flatnonzero(bad_g):
+                                        gv_sub = val_v[g_v == g_idx]
+                                        s_co[g_idx] = (
+                                            math.fsum(gv_sub)
+                                            if bool(np.all(np.isfinite(gv_sub)))
+                                            else float(gv_sub.sum())
+                                        )
+                            out_sum[:, co] += s_co
+                        if out_sumsq is not None:
+                            out_sumsq[:, co] += np.bincount(g_v, weights=val_v * val_v, minlength=K)[:K]
+        elif self.has_offset:
+            # Offset-bearing views (both normal and transposed) accumulate over bounded 106-bit blocks so requesting
+            # subsets of `(nnz, sum, sumsq)` never changes the remaining outputs or suffers cancellation.
+            from . import _memory
+
+            if self._T:
+                base = self._base_matrix()
+                sum_hi_t = np.zeros((K, C), dtype=np.float64) if want_sum else None
+                sum_lo_t = np.zeros((K, C), dtype=np.float64) if want_sum else None
+                sum_abs_t = np.zeros((K, C), dtype=np.float64) if want_sum else None
+                step_c = max(1, min(C, _memory.chunk_bytes(8 << 20) // max(R * 8, 1)))
+                for c0 in range(0, C, step_c):
+                    c1 = min(c0 + step_c, C)
+                    sub_b = base[c0:c1]
+                    nc_blk = c1 - c0
+                    d_hi_t = np.empty((R, nc_blk), dtype=np.float64)
+                    d_lo_t = np.empty((R, nc_blk), dtype=np.float64)
+                    for p_sub, out_c in sub_b._iter_partitions():
+                        if len(out_c) == 0:
+                            continue
+                        p_z = p_sub._pipe.layer1_f64_pipeline(max_value=int(p_sub._store.max_value))
+                        z_p = self._from_parts(p_sub._store, p_z, row_idx=p_sub._row_idx, col_idx=p_sub._col_idx)
+                        ph, pl = _eval_block_106(z_p, p_sub._pipe.offset, 0, len(out_c))
+                        d_hi_t[:, out_c] = ph.T
+                        d_lo_t[:, out_c] = pl.T
+                    val_blk = d_hi_t + d_lo_t
+                    csel = slice(c0, c1)
                     for g in range(K):
-                        gm = sub_codes == g
+                        gm = c_arr == g
                         if not np.any(gm):
                             continue
-                        sub_b = blk[gm]
+                        g_hi = d_hi_t[gm]
+                        g_lo = d_lo_t[gm]
+                        g_val = val_blk[gm]
                         if clip_arr is not None:
-                            hi = clip_arr[g] if clip_per_group else clip_arr
-                            sub_b = np.minimum(sub_b, hi)
+                            hi_lim = (clip_arr[g] if clip_per_group else clip_arr)[csel]
+                            clipped = g_val > hi_lim
+                            if np.any(clipped):
+                                g_val = np.minimum(g_val, hi_lim)
+                                g_hi = np.where(clipped, g_val, g_hi)
+                                g_lo = np.where(clipped, 0.0, g_lo)
                         if out_nnz is not None:
-                            out_nnz[g] += np.count_nonzero(sub_b, axis=0)
-                        if out_sum is not None:
-                            out_sum[g] += sub_b.sum(axis=0)
+                            out_nnz[g, csel] += np.count_nonzero(g_val, axis=0)
+                        if sum_hi_t is not None and sum_lo_t is not None and sum_abs_t is not None:
+                            sum_abs_t[g, csel] += np.abs(g_hi).sum(axis=0) + np.abs(g_lo).sum(axis=0)
+                            for k_loc in range(g_hi.shape[0]):
+                                sum_hi_t[g, csel], sum_lo_t[g, csel] = _two_sum_add(
+                                    sum_hi_t[g, csel], sum_lo_t[g, csel], g_hi[k_loc]
+                                )
+                                sum_hi_t[g, csel], sum_lo_t[g, csel] = _two_sum_add(
+                                    sum_hi_t[g, csel], sum_lo_t[g, csel], g_lo[k_loc]
+                                )
                         if out_sumsq is not None:
-                            out_sumsq[g] += (sub_b * sub_b).sum(axis=0)
+                            out_sumsq[g, csel] += (g_val * g_val).sum(axis=0)
+                if out_sum is not None and sum_hi_t is not None and sum_lo_t is not None and sum_abs_t is not None:
+                    out_sum[:] = sum_hi_t + sum_lo_t
+                    deep_t = (
+                        np.isfinite(sum_abs_t) & (sum_abs_t > 0.0) & (np.abs(out_sum) <= 1e-3 * sum_abs_t)
+                    )
+                    if bool(np.any(deep_t)):
+                        bad_c_any = np.flatnonzero(np.any(deep_t, axis=0))
+                        for co in bad_c_any:
+                            sub_co = base[int(co) : int(co) + 1]
+                            p_sub0, _ = next(sub_co._iter_partitions())
+                            pz0 = p_sub0._pipe.layer1_f64_pipeline(max_value=int(p_sub0._store.max_value))
+                            zp0 = self._from_parts(
+                                p_sub0._store, pz0, row_idx=p_sub0._row_idx, col_idx=p_sub0._col_idx
+                            )
+                            ph0, pl0 = _eval_block_106(zp0, p_sub0._pipe.offset, 0, 1)
+                            ch0, cl0 = ph0[0], pl0[0]
+                            for g in np.flatnonzero(deep_t[:, co]):
+                                gm = c_arr == g
+                                gh_c, gl_c = ch0[gm], cl0[gm]
+                                if clip_arr is not None:
+                                    hi_s = float(clip_arr[g, co] if clip_per_group else clip_arr[co])
+                                    gv_c = gh_c + gl_c
+                                    clp_c = gv_c > hi_s
+                                    if np.any(clp_c):
+                                        gv_c = np.minimum(gv_c, hi_s)
+                                        gh_c = np.where(clp_c, gv_c, gh_c)
+                                        gl_c = np.where(clp_c, 0.0, gl_c)
+                                acc_c = _ExactFsumAcc()
+                                acc_c.add_pair(gh_c, gl_c)
+                                out_sum[g, co] = acc_c.value()
             else:
-                from . import _memory
 
                 fast_sum_done = False
                 off_cur = self._pipe.offset if self._multi is None else None
@@ -1511,7 +1690,7 @@ class SSCMStatsMixin:
                     if out_sum is not None and sum_hi is not None and sum_lo is not None and sum_abs is not None:
                         out_sum[:] = sum_hi + sum_lo
                         deep_cancel = (
-                            np.isfinite(sum_abs) & (sum_abs > 0.0) & (np.abs(out_sum) <= 1e-30 * sum_abs)
+                            np.isfinite(sum_abs) & (sum_abs > 0.0) & (np.abs(out_sum) <= 1e-3 * sum_abs)
                         )
                         if bool(np.any(deep_cancel)):
                             for g in range(K):

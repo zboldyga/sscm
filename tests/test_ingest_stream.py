@@ -768,7 +768,7 @@ def test_peak_rss_1x_from_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None
         "    st_b = int(f['X/data'].shape[0]) + int(f['X/aux'].shape[0])\n"
         "print(rss0 * scale, rss1 * scale, py_peak, st_b)\n"
     )
-    _, rss_c1, py_c1, st_c1 = [
+    rss0_c1, rss_c1, py_c1, st_c1 = [
         int(x)
         for x in subprocess.check_output(
             [sys.executable, "-c", conv_probe, str(src_small), str(tmp_path / "out_s.h5ad")], env=env, text=True
@@ -786,13 +786,14 @@ def test_peak_rss_1x_from_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None
     assert py_c2 < st_c2 * 0.25, f"convert_h5ad py_peak {py_c2} >= 0.25 * st_bytes {st_c2}"
     # 2. Even including C worker threads & OS allocator magazines, total RSS delta is strictly < 1.0x Store!
     assert (rss_c2 - rss0_c2) < st_c2, f"convert_h5ad total RSS delta {rss_c2 - rss0_c2} >= st_bytes {st_c2}"
-    conv_growth_ratio = (rss_c2 - rss_c1) / float(d_store)
+    conv_growth_ratio = ((rss_c2 - rss0_c2) - (rss_c1 - rss0_c1)) / float(d_store)
     assert conv_growth_ratio < 0.55, f"convert_h5ad RSS grew {conv_growth_ratio:.2f}x with Store size"
 
     enc_probe = (
         "import resource, sys, h5py, numpy as np, scipy.sparse as sp, sscm\n"
         "bi = np.empty(1024 * 600, dtype=np.int32)\n"
         "bd = np.empty(1024 * 600, dtype=np.int32)\n"
+        "rss0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "def gen():\n"
         "    with h5py.File(sys.argv[1], 'r') as f:\n"
         "        xg = f['X']\n"
@@ -813,18 +814,18 @@ def test_peak_rss_1x_from_csr_chunks_and_o1_chunk_convert_h5ad(tmp_path) -> None
         "st = sscm.Store.from_csr_chunks(gen)\n"
         "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "scale = 1 if sys.platform == 'darwin' else 1024\n"
-        "print(rss * scale, st.nbytes)\n"
+        "print(rss0 * scale, rss * scale, st.nbytes)\n"
     )
-    rss_e1, st_e1 = [
+    rss0_e1, rss_e1, st_e1 = [
         int(x)
         for x in subprocess.check_output([sys.executable, "-c", enc_probe, str(src_small)], env=env, text=True).split()
     ]
-    rss_e2, st_e2 = [
+    rss0_e2, rss_e2, st_e2 = [
         int(x)
         for x in subprocess.check_output([sys.executable, "-c", enc_probe, str(src_large)], env=env, text=True).split()
     ]
     # Section 6 provenance `origin` ("write" vs "from_csr_chunks") can differ by one 8-byte alignment word
     assert abs((st_e2 - st_e1) - d_store) <= 16
     # `Store.from_csr_chunks` marginal RSS growth must be ~1.0x Store size (well below the old 2.0x double-buffering)!
-    enc_growth_ratio = (rss_e2 - rss_e1) / float(d_store)
+    enc_growth_ratio = ((rss_e2 - rss0_e2) - (rss_e1 - rss0_e1)) / float(d_store)
     assert enc_growth_ratio < 1.35, f"Store.from_csr_chunks RSS grew {enc_growth_ratio:.2f}x with Store size (expected ~1.0x)"

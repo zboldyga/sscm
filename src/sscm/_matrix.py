@@ -2019,6 +2019,21 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         return dt
 
     @staticmethod
+    def _quantize_sparse_operand_for_target(w_csr: sp.csr_matrix, target_dt: np.dtype) -> sp.csr_matrix:
+        """Round coalesced `float64` sparse operand coefficients once to `target_dt` before kernel dispatch."""
+        if target_dt != np.dtype("float32") or w_csr.nnz == 0:
+            return w_csr
+        with np.errstate(over="ignore"):
+            q_dat = w_csr.data.astype(np.float32).astype(np.float64)
+        q_csr = sp.csr_matrix((q_dat, w_csr.indices.copy(), w_csr.indptr.copy()), shape=w_csr.shape)
+        q_csr._has_sorted_indices = True
+        if bool(np.all(q_dat != 0.0)):
+            q_csr._has_canonical_format = True
+        else:
+            q_csr.eliminate_zeros()
+        return q_csr
+
+    @staticmethod
     def _dense_in_matmul_band(arr: np.ndarray, out_dt: np.dtype) -> bool:
         if arr.size == 0:
             return True
@@ -2509,6 +2524,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             )
         m_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
         c_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        m_csr = self._quantize_sparse_operand_for_target(m_csr, c_dt)
         if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(m_csr.data, c_dt)):
             return self._matmul_oob_sparse_csr(m_csr, c_dt)
         if self._T:
@@ -2537,6 +2553,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             )
         w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
         c_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        w_csr = self._quantize_sparse_operand_for_target(w_csr, c_dt)
         if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(w_csr.data, c_dt)):
             w_t_csr, _ = self._normalize_sparse_matmul_operand(w_csr.T)
             res_t = self.T._matmul_oob_sparse_csr(w_t_csr, c_dt)
@@ -2572,6 +2589,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             raise ValueError(f"matmul shape mismatch: {self.shape} @ {other.shape}")
         w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
         out_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        w_csr = self._quantize_sparse_operand_for_target(w_csr, out_dt)
         c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
         if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(w_csr.data, c_dt)):
             return self._matmul_oob_sparse_dense(w_csr, c_dt).astype(out_dt, copy=False)
@@ -2613,6 +2631,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             raise ValueError(f"rmatmul shape mismatch: {other.shape} @ {self.shape}")
         w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
         out_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        w_csr = self._quantize_sparse_operand_for_target(w_csr, out_dt)
         c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
         if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(w_csr.data, c_dt)):
             w_t_csr, _ = self._normalize_sparse_matmul_operand(w_csr.T)
