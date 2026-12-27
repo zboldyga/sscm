@@ -737,6 +737,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         pipes_m = self._multi.pipes if self._multi is not None else (self._pipe,)
         return all(p.in_matmul_band(out_dt, max_value=mv) for p in pipes_m)
 
+    def _guarantees_nonnegative(self) -> bool:
+        pipes_m = self._multi.pipes if self._multi is not None else (self._pipe,)
+        return all(p.guarantees_nonnegative() for p in pipes_m)
+
     def shallow_copy(self) -> SSCMMatrix:
         """Return an `O(1)` wrapper clone sharing `self._store` and immutable pipeline/index views."""
         return SSCMMatrix._from_parts(
@@ -1963,7 +1967,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
     @staticmethod
     def _normalize_sparse_matmul_operand(sp_mat: sp.spmatrix | sp.sparray) -> tuple[sp.csr_matrix, bool]:
-        """Normalize any numeric/boolean `scipy.sparse` operand to canonical sorted `float64` CSR without source-dtype wraparound or caller mutation."""
+        """Normalize any 2D numeric/boolean `scipy.sparse` operand to canonical sorted `float64` CSR without source-dtype wraparound or caller mutation."""
+        if getattr(sp_mat, "ndim", 2) != 2:
+            raise ValueError(
+                f"Sparse matrix multiplication requires a 2D scipy.sparse operand, got {sp_mat.ndim}D with shape={sp_mat.shape}"
+            )
         orig_dt = np.dtype(sp_mat.dtype)
         if orig_dt.kind not in ("b", "i", "u", "f"):
             raise TypeError(
@@ -2488,6 +2496,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         """Compute sparse `self @ other` -> canonical `scipy.sparse.csr_matrix` with zero `tocsr()` or dense `[R, K]`."""
         if not sp.issparse(other):
             raise TypeError(f"matmul_sparse_csr requires a scipy.sparse matrix/array, got {type(other)!r}")
+        if getattr(other, "ndim", 2) != 2:
+            raise ValueError(
+                f"Sparse matrix multiplication requires a 2D scipy.sparse operand, got {other.ndim}D with shape={other.shape}"
+            )
         if other.shape[0] != self.shape[1]:
             raise ValueError(f"matmul_sparse_csr shape mismatch: {self.shape} @ {other.shape}")
         if self.has_offset:
@@ -2512,6 +2524,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         """Compute sparse `other @ self` -> canonical `scipy.sparse.csr_matrix` with zero `tocsr()` or dense `[M, C]`."""
         if not sp.issparse(other):
             raise TypeError(f"rmatmul_sparse_csr requires a scipy.sparse matrix/array, got {type(other)!r}")
+        if getattr(other, "ndim", 2) != 2:
+            raise ValueError(
+                f"Sparse matrix multiplication requires a 2D scipy.sparse operand, got {other.ndim}D with shape={other.shape}"
+            )
         if other.shape[1] != self.shape[0]:
             raise ValueError(f"rmatmul_sparse_csr shape mismatch: {other.shape} @ {self.shape}")
         if self.has_offset:
@@ -2548,6 +2564,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return self.__matmul__(other)
         if not dense:
             return self.matmul_sparse_csr(other, dtype=dtype)
+        if getattr(other, "ndim", 2) != 2:
+            raise ValueError(
+                f"Sparse matrix multiplication requires a 2D scipy.sparse operand, got {other.ndim}D with shape={other.shape}"
+            )
         if other.shape[0] != self.shape[1]:
             raise ValueError(f"matmul shape mismatch: {self.shape} @ {other.shape}")
         w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
@@ -2585,6 +2605,10 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return self.__rmatmul__(other)
         if not dense:
             return self.rmatmul_sparse_csr(other, dtype=dtype)
+        if getattr(other, "ndim", 2) != 2:
+            raise ValueError(
+                f"Sparse matrix multiplication requires a 2D scipy.sparse operand, got {other.ndim}D with shape={other.shape}"
+            )
         if other.shape[1] != self.shape[0]:
             raise ValueError(f"rmatmul shape mismatch: {other.shape} @ {self.shape}")
         w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)

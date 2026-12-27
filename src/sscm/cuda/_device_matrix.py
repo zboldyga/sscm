@@ -1872,19 +1872,24 @@ class DeviceSSCMMatrix:
         bC = base._base_cols
 
         if base_ax == 1:
+            from .._matrix_stats import _ExactFsumAcc
+
             acc = self.backend.zeros(base._base_rows, dtype=np.float64)
             for sub, out_r in base._iter_partitions():
                 nr = len(out_r)
                 if nr == 0:
                     continue
                 rs, rss, _, _, _, _ = self._layer1_reduce_single(sub, want_row=True, want_col=False)
-                if sub._pipe.offset is not None:
+                can_cancel_r = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
+                if can_cancel_r:
                     off = sub._pipe.offset
-                    rs_cand = rs + self.backend.asarray(off.row_sums(), dtype=np.float64)
+                    rs_cand = rs + self.backend.asarray(off.row_sums(), dtype=np.float64) if off is not None else rs
                     if bC > 0:
                         rss_h = self.backend.to_numpy(rss)
                         rs_h = self.backend.to_numpy(rs_cand)
-                        l1_r = np.sqrt(float(bC) * np.maximum(rss_h, 0.0)) + off.row_l1_bounds()
+                        l1_r = np.sqrt(float(bC) * np.maximum(rss_h, 0.0))
+                        if off is not None:
+                            l1_r = l1_r + off.row_l1_bounds()
                         bad_r = np.isfinite(l1_r) & (l1_r > 0.0) & (np.abs(rs_h) <= 1e-3 * l1_r)
                         if bool(np.any(bad_r)):
                             bad_rows = np.flatnonzero(bad_r)
@@ -1896,7 +1901,7 @@ class DeviceSSCMMatrix:
                                 if s64._store is self._cpu._store
                                 else DeviceSSCMMatrix(s64, backend=self.backend)
                             )
-                            off_sub = off.slice(bad_rows, None)
+                            off_sub = None if off is None else off.slice(bad_rows, None)
                             step_br = max(1, min(nbr, (8 << 20) // max(bC * 8, 1)))
                             for i0 in range(0, nbr, step_br):
                                 i1 = min(i0 + step_br, nbr)
@@ -1906,30 +1911,36 @@ class DeviceSSCMMatrix:
                                 hi_h = self.backend.to_numpy(hi_d)
                                 lo_h = self.backend.to_numpy(lo_d)
                                 for k_loc in range(i1 - i0):
-                                    rh, rl = hi_h[k_loc], lo_h[k_loc]
-                                    if bool(np.all(np.isfinite(rh))):
-                                        rs_h[bad_rows[i0 + k_loc]] = math.fsum(rh) + math.fsum(rl)
-                                    else:
-                                        rs_h[bad_rows[i0 + k_loc]] = float((rh + rl).sum())
+                                    r_acc = _ExactFsumAcc()
+                                    r_acc.add_pair(hi_h[k_loc], lo_h[k_loc])
+                                    rs_h[bad_rows[i0 + k_loc]] = r_acc.value()
                             rs_cand = self.backend.asarray(rs_h, dtype=np.float64)
                     rs = rs_cand
                 acc[self.backend.asarray(out_r, dtype=np.int64)] = rs
         else:
+            from .._matrix_stats import _ExactFsumAcc
+
             parts_cs = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
             multi_cs = len(parts_cs) > 1
+            any_signed_cs = any(
+                sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative() for sub, _ in parts_cs
+            )
             acc = self.backend.zeros(base._base_cols, dtype=np.float64)
             acc_err = self.backend.zeros(base._base_cols, dtype=np.float64)
             tot_l1_cs = np.zeros(base._base_cols, dtype=np.float64)
             for sub, out_r in parts_cs:
                 nr = len(out_r)
                 _, _, _, cs, css, _ = self._layer1_reduce_single(sub, want_row=False, want_col=True)
-                if sub._pipe.offset is not None:
+                sub_can_cancel = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
+                if sub_can_cancel:
                     off = sub._pipe.offset
-                    cs_cand = cs + self.backend.asarray(off.col_sums(), dtype=np.float64)
+                    cs_cand = cs + self.backend.asarray(off.col_sums(), dtype=np.float64) if off is not None else cs
                     if bC > 0:
                         css_h = self.backend.to_numpy(css)
                         cs_h = self.backend.to_numpy(cs_cand)
-                        l1_c = np.sqrt(float(nr) * np.maximum(css_h, 0.0)) + off.col_l1_bounds()
+                        l1_c = np.sqrt(float(nr) * np.maximum(css_h, 0.0))
+                        if off is not None:
+                            l1_c = l1_c + off.col_l1_bounds()
                         tot_l1_cs = tot_l1_cs + l1_c
                         bad_c = np.isfinite(l1_c) & (l1_c > 0.0) & (np.abs(cs_h) <= 1e-3 * l1_c)
                         if bool(np.any(bad_c)):
@@ -1943,7 +1954,7 @@ class DeviceSSCMMatrix:
                                 else DeviceSSCMMatrix(s64, backend=self.backend)
                             )
                             step_r = max(1, min(nr, (8 << 20) // max(nb * 8, 1)))
-                            col_parts: list[list[float]] = [[] for _ in range(nb)]
+                            accs_c = [_ExactFsumAcc() for _ in range(nb)]
                             for r0 in range(0, nr, step_r):
                                 r1 = min(r0 + step_r, nr)
                                 hi_d, lo_d = self._dev_eval_block_106(
@@ -1952,29 +1963,23 @@ class DeviceSSCMMatrix:
                                 hi_h = self.backend.to_numpy(hi_d)
                                 lo_h = self.backend.to_numpy(lo_d)
                                 for j_loc in range(nb):
-                                    col_parts[j_loc].extend(hi_h[:, j_loc].tolist())
-                                    col_parts[j_loc].extend(lo_h[:, j_loc].tolist())
+                                    accs_c[j_loc].add_pair(hi_h[:, j_loc], lo_h[:, j_loc])
                             for j_loc in range(nb):
-                                pts = col_parts[j_loc]
-                                cs_h[bad_cols[j_loc]] = (
-                                    math.fsum(pts)
-                                    if all(np.isfinite(pts))
-                                    else float(np.sum(pts))
-                                )
+                                cs_h[bad_cols[j_loc]] = accs_c[j_loc].value()
                             cs_cand = self.backend.asarray(cs_h, dtype=np.float64)
                     cs = cs_cand
-                elif multi_cs and bC > 0:
+                elif multi_cs and any_signed_cs and bC > 0:
                     css_h = self.backend.to_numpy(css)
                     tot_l1_cs = tot_l1_cs + np.sqrt(float(nr) * np.maximum(css_h, 0.0))
                 acc, acc_err = self._dev_two_sum_add(acc, acc_err, cs)
             acc = acc + acc_err
-            if multi_cs and bC > 0:
+            if multi_cs and any_signed_cs and bC > 0:
                 acc_h = self.backend.to_numpy(acc)
                 x_bad_cs = np.isfinite(tot_l1_cs) & (tot_l1_cs > 0.0) & (np.abs(acc_h) <= 1e-3 * tot_l1_cs)
                 if bool(np.any(x_bad_cs)):
                     bad_cols = np.flatnonzero(x_bad_cs)
                     nb = len(bad_cols)
-                    col_parts_x: list[list[float]] = [[] for _ in range(nb)]
+                    accs_x = [_ExactFsumAcc() for _ in range(nb)]
                     for sub_p, out_rp in parts_cs:
                         nr_p = len(out_rp)
                         p_z = sub_p._pipe.layer1_f64_pipeline(max_value=int(sub_p._store.max_value))
@@ -1994,13 +1999,9 @@ class DeviceSSCMMatrix:
                             hi_h = self.backend.to_numpy(hi_d)
                             lo_h = self.backend.to_numpy(lo_d)
                             for j_loc in range(nb):
-                                col_parts_x[j_loc].extend(hi_h[:, j_loc].tolist())
-                                col_parts_x[j_loc].extend(lo_h[:, j_loc].tolist())
+                                accs_x[j_loc].add_pair(hi_h[:, j_loc], lo_h[:, j_loc])
                     for j_loc in range(nb):
-                        pts = col_parts_x[j_loc]
-                        acc_h[bad_cols[j_loc]] = (
-                            math.fsum(pts) if all(np.isfinite(pts)) else float(np.sum(pts))
-                        )
+                        acc_h[bad_cols[j_loc]] = accs_x[j_loc].value()
                     acc = self.backend.asarray(acc_h, dtype=np.float64)
 
         res = acc.astype(tgt_dt, copy=False)
@@ -2036,6 +2037,8 @@ class DeviceSSCMMatrix:
         if denom_n == 0:
             nan_a = self.backend.asarray(np.full(out_len, np.nan, dtype=np.float64))
             return nan_a, nan_a.copy()
+
+        from .._matrix_stats import _ExactFsumAcc
 
         base = self._cpu._base_matrix()
         base_ax = (1 - ax) if self._cpu._T else ax
@@ -2094,8 +2097,9 @@ class DeviceSSCMMatrix:
 
                 if base._base_cols > 0:
                     raw_pm_h = self.backend.to_numpy(raw_part_mean)
+                    can_cancel_c = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
                     mean_cancel_c = (
-                        sub._pipe.offset is not None
+                        can_cancel_c
                         and np.isfinite(l1_col_h)
                         & (l1_col_h > 0.0)
                         & (np.abs(raw_pm_h) * float(nr) <= 1e-3 * l1_col_h)
@@ -2116,13 +2120,18 @@ class DeviceSSCMMatrix:
                         off_c = sub._pipe.offset
                         step_r = max(1, min(nr, (8 << 20) // max(nb * 8, 1)))
                         bad_idx_d = self.backend.asarray(bad_cols, dtype=np.int64)
-                        pm_sub_c = part_mean[bad_idx_d]
-                        mu_c = xp.where(xp.isfinite(pm_sub_c), pm_sub_c, 0.0)
+                        pm_sub_h = self.backend.to_numpy(part_mean[bad_idx_d])
+                        mu_c_h = np.where(np.isfinite(pm_sub_h), pm_sub_h, 0.0)
+                        corr_acc_p = np.zeros(nb, dtype=np.float64)
                         for _pass in range(2):
-                            s1_hi = self.backend.zeros(nb, dtype=np.float64)
-                            s1_lo = self.backend.zeros(nb, dtype=np.float64)
+                            accs_p = [_ExactFsumAcc() for _ in range(nb)]
                             s2_d = self.backend.zeros(nb, dtype=np.float64)
-                            shifts_c_d = (-mu_c[None, :],)
+                            mu_p_d = self.backend.asarray(-mu_c_h[None, :], dtype=np.float64)
+                            shifts_c_d: tuple[Any, ...] = (
+                                (mu_p_d, self.backend.asarray(-corr_acc_p[None, :], dtype=np.float64))
+                                if bool(np.any(corr_acc_p != 0.0))
+                                else (mu_p_d,)
+                            )
                             for r0 in range(0, nr, step_r):
                                 r1 = min(r0 + step_r, nr)
                                 d_hi, d_lo = self._dev_eval_block_106(
@@ -2131,22 +2140,11 @@ class DeviceSSCMMatrix:
                                 diff = d_hi + d_lo
                                 d_hi_h = self.backend.to_numpy(d_hi)
                                 d_lo_h = self.backend.to_numpy(d_lo)
-                                chunk_s = np.empty(nb, dtype=np.float64)
                                 for j_loc in range(nb):
-                                    ch, cl = d_hi_h[:, j_loc], d_lo_h[:, j_loc]
-                                    chunk_s[j_loc] = (
-                                        math.fsum(ch) + math.fsum(cl)
-                                        if bool(np.all(np.isfinite(ch)))
-                                        else float((ch + cl).sum())
-                                    )
-                                s1_hi, s1_lo = self._dev_two_sum_add(
-                                    s1_hi, s1_lo, self.backend.asarray(chunk_s, dtype=np.float64)
-                                )
+                                    accs_p[j_loc].add_pair(d_hi_h[:, j_loc], d_lo_h[:, j_loc])
                                 s2_d = s2_d + (diff * diff).sum(axis=0)
-                            s1_d = s1_hi + s1_lo
-                            corr = s1_d / float(nr)
-                            mu_ref = mu_c + corr
-                            corr_h = self.backend.to_numpy(corr)
+                            s1_p_h = np.array([a_j.value() for a_j in accs_p], dtype=np.float64)
+                            corr_h = s1_p_h / float(nr)
                             s2_h = self.backend.to_numpy(s2_d)
                             if _pass == 0 and bool(
                                 np.any(
@@ -2157,15 +2155,25 @@ class DeviceSSCMMatrix:
                                     )
                                 )
                             ):
-                                mu_c = xp.where(xp.isfinite(mu_ref), mu_ref, 0.0)
+                                corr_acc_p = corr_acc_p + np.where(np.isfinite(corr_h), corr_h, 0.0)
                                 continue
                             break
                         if nr > 1:
+                            s1_d = self.backend.asarray(s1_p_h, dtype=np.float64)
                             ss_ref = xp.where(
                                 xp.isnan(s2_d), xp.nan, xp.maximum(s2_d - (s1_d * s1_d) / float(nr), 0.0)
                             )
                             part_ss[bad_idx_d] = ss_ref
-                        part_mean[bad_idx_d] = mu_ref
+                        mu_p_base = self.backend.asarray(mu_c_h, dtype=np.float64)
+                        pm_hi, pm_lo = self._dev_two_sum_add(
+                            mu_p_base,
+                            self.backend.zeros(nb, dtype=np.float64),
+                            self.backend.asarray(corr_acc_p, dtype=np.float64),
+                        )
+                        pm_hi, pm_lo = self._dev_two_sum_add(
+                            pm_hi, pm_lo, self.backend.asarray(corr_h, dtype=np.float64)
+                        )
+                        part_mean[bad_idx_d] = pm_hi + pm_lo
 
                     pm_h_fin = self.backend.to_numpy(part_mean)
                     scale_s2_h = self.backend.to_numpy(scale_s2)
@@ -2188,8 +2196,13 @@ class DeviceSSCMMatrix:
             if len(parts_list) > 1 and n_acc > 0 and base._base_cols > 0:
                 mean_h = self.backend.to_numpy(mean)
                 ss_h = self.backend.to_numpy(ss_centered)
+                any_signed_mv = any(
+                    sub_p._pipe.offset is not None or not sub_p._pipe.guarantees_nonnegative()
+                    for sub_p, _ in parts_list
+                )
                 x_mean_cancel = (
-                    np.isfinite(tot_l1_col)
+                    any_signed_mv
+                    and np.isfinite(tot_l1_col)
                     & (tot_l1_col > 0.0)
                     & (np.abs(mean_h) * float(n_acc) <= 1e-3 * tot_l1_col)
                 )
@@ -2210,9 +2223,7 @@ class DeviceSSCMMatrix:
                     mu_c_h = np.where(np.isfinite(mean_h[bad_cols]), mean_h[bad_cols], 0.0)
                     corr_acc_h = np.zeros(nb, dtype=np.float64)
                     for _pass in range(2):
-                        col_parts_m: list[list[float]] = [[] for _ in range(nb)]
-                        col_has_nf = np.zeros(nb, dtype=bool)
-                        col_nf_acc = np.zeros(nb, dtype=np.float64)
+                        accs_m = [_ExactFsumAcc() for _ in range(nb)]
                         s2_d = self.backend.zeros(nb, dtype=np.float64)
                         mu_c_d = self.backend.asarray(-mu_c_h[None, :], dtype=np.float64)
                         shifts_x_d: tuple[Any, ...] = (
@@ -2231,24 +2242,9 @@ class DeviceSSCMMatrix:
                                 d_hi_h = self.backend.to_numpy(d_hi)
                                 d_lo_h = self.backend.to_numpy(d_lo)
                                 for j_loc in range(nb):
-                                    ch, cl = d_hi_h[:, j_loc], d_lo_h[:, j_loc]
-                                    if not col_has_nf[j_loc] and bool(np.all(np.isfinite(ch))):
-                                        col_parts_m[j_loc].append(math.fsum(ch))
-                                        col_parts_m[j_loc].append(math.fsum(cl))
-                                    else:
-                                        if not col_has_nf[j_loc]:
-                                            col_nf_acc[j_loc] = math.fsum(col_parts_m[j_loc])
-                                            col_parts_m[j_loc].clear()
-                                            col_has_nf[j_loc] = True
-                                        col_nf_acc[j_loc] += float((ch + cl).sum())
+                                    accs_m[j_loc].add_pair(d_hi_h[:, j_loc], d_lo_h[:, j_loc])
                                 s2_d = s2_d + (diff * diff).sum(axis=0)
-                        s1_h = np.array(
-                            [
-                                col_nf_acc[j] if col_has_nf[j] else math.fsum(col_parts_m[j])
-                                for j in range(nb)
-                            ],
-                            dtype=np.float64,
-                        )
+                        s1_h = np.array([a_j.value() for a_j in accs_m], dtype=np.float64)
                         s2_h = self.backend.to_numpy(s2_d)
                         corr_h = s1_h / float(n_acc)
                         if _pass == 0 and bool(
@@ -2314,8 +2310,9 @@ class DeviceSSCMMatrix:
 
                 if nr > 0 and bC > 0:
                     pm_h = self.backend.to_numpy(part_rmean)
+                    can_cancel_r = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
                     mean_cancel_r = (
-                        sub._pipe.offset is not None
+                        can_cancel_r
                         and np.isfinite(l1_row_h)
                         & (l1_row_h > 0.0)
                         & (np.abs(pm_h) * bC_f <= 1e-3 * l1_row_h)
@@ -2339,28 +2336,30 @@ class DeviceSSCMMatrix:
                             i1 = min(i0 + step_br, nbr)
                             sl_idx = bad_rows[i0:i1]
                             sl_idx_d = self.backend.asarray(sl_idx, dtype=np.int64)
-                            pm_sub = part_rmean[sl_idx_d]
-                            mu_r = xp.where(xp.isfinite(pm_sub), pm_sub, 0.0)
+                            pm_sub_h = self.backend.to_numpy(part_rmean[sl_idx_d])
+                            mu_r_h = np.where(np.isfinite(pm_sub_h), pm_sub_h, 0.0)
+                            corr_acc_r = np.zeros(i1 - i0, dtype=np.float64)
                             for _pass in range(2):
+                                mu_r_d = self.backend.asarray(-mu_r_h[:, None], dtype=np.float64)
+                                shifts_r_d: tuple[Any, ...] = (
+                                    (mu_r_d, self.backend.asarray(-corr_acc_r[:, None], dtype=np.float64))
+                                    if bool(np.any(corr_acc_r != 0.0))
+                                    else (mu_r_d,)
+                                )
                                 d_hi, d_lo = self._dev_eval_block_106(
-                                    dev_z_sub, off_r, sl_idx, i0, i1, shifts=(-mu_r[:, None],)
+                                    dev_z_sub, off_r, sl_idx, i0, i1, shifts=shifts_r_d
                                 )
                                 diff = d_hi + d_lo
                                 d_hi_h = self.backend.to_numpy(d_hi)
                                 d_lo_h = self.backend.to_numpy(d_lo)
                                 s1_h = np.empty(i1 - i0, dtype=np.float64)
                                 for k_loc in range(i1 - i0):
-                                    rh, rl = d_hi_h[k_loc], d_lo_h[k_loc]
-                                    s1_h[k_loc] = (
-                                        math.fsum(rh) + math.fsum(rl)
-                                        if bool(np.all(np.isfinite(rh)))
-                                        else float((rh + rl).sum())
-                                    )
+                                    r_acc = _ExactFsumAcc()
+                                    r_acc.add_pair(d_hi_h[k_loc], d_lo_h[k_loc])
+                                    s1_h[k_loc] = r_acc.value()
                                 s1_d = self.backend.asarray(s1_h, dtype=np.float64)
                                 s2_d = (diff * diff).sum(axis=1)
-                                corr = s1_d / bC_f
-                                mu_ref = mu_r + corr
-                                corr_h = self.backend.to_numpy(corr)
+                                corr_h = s1_h / bC_f
                                 s2_h = self.backend.to_numpy(s2_d)
                                 if _pass == 0 and bool(
                                     np.any(
@@ -2371,14 +2370,23 @@ class DeviceSSCMMatrix:
                                         )
                                     )
                                 ):
-                                    mu_r = xp.where(xp.isfinite(mu_ref), mu_ref, 0.0)
+                                    corr_acc_r = corr_acc_r + np.where(np.isfinite(corr_h), corr_h, 0.0)
                                     continue
                                 break
                             if bC > 1:
                                 part_rss[sl_idx_d] = xp.where(
                                     xp.isnan(s2_d), xp.nan, xp.maximum(s2_d - (s1_d * s1_d) / bC_f, 0.0)
                                 )
-                            part_rmean[sl_idx_d] = mu_ref
+                            mu_r_base = self.backend.asarray(mu_r_h, dtype=np.float64)
+                            rm_hi, rm_lo = self._dev_two_sum_add(
+                                mu_r_base,
+                                self.backend.zeros(i1 - i0, dtype=np.float64),
+                                self.backend.asarray(corr_acc_r, dtype=np.float64),
+                            )
+                            rm_hi, rm_lo = self._dev_two_sum_add(
+                                rm_hi, rm_lo, self.backend.asarray(corr_h, dtype=np.float64)
+                            )
+                            part_rmean[sl_idx_d] = rm_hi + rm_lo
 
                 idx_d = self.backend.asarray(out_r, dtype=np.int64)
                 mean[idx_d] = part_rmean
@@ -2438,13 +2446,13 @@ class DeviceSSCMMatrix:
                     )
                     z_dev_subs.append((dev_zg, sub_g._pipe.offset, nr_g))
 
+                from .._matrix_stats import _ExactFsumAcc
+
                 global_mu = m_all_h
                 corr_acc = 0.0
                 step_g = max(1, min(bR_g, (8 << 20) // max(bC_g * 8, 1)))
                 for _pass_g in range(2):
-                    s1_parts: list[float] = []
-                    s1_has_nf = False
-                    s1_nf_acc = 0.0
+                    s1_acc = _ExactFsumAcc()
                     s2_d = self.backend.zeros((), dtype=np.float64)
                     shifts_g: tuple[float, ...] = (-global_mu, -corr_acc) if corr_acc != 0.0 else (-global_mu,)
                     for dev_zg, off_g, nr_g in z_dev_subs:
@@ -2456,14 +2464,9 @@ class DeviceSSCMMatrix:
                             diff_g = d_hi + d_lo
                             d_hi_h = self.backend.to_numpy(d_hi)
                             d_lo_h = self.backend.to_numpy(d_lo)
-                            if bool(np.all(np.isfinite(d_hi_h))):
-                                s1_parts.append(math.fsum(d_hi_h.flat))
-                                s1_parts.append(math.fsum(d_lo_h.flat))
-                            else:
-                                s1_has_nf = True
-                                s1_nf_acc += float(self.backend.to_numpy(diff_g.sum()))
+                            s1_acc.add_pair(d_hi_h, d_lo_h)
                             s2_d = s2_d + (diff_g * diff_g).sum()
-                    s1_h = (s1_nf_acc + sum(s1_parts)) if s1_has_nf else math.fsum(s1_parts)
+                    s1_h = s1_acc.value()
                     s1_d = self.backend.asarray(s1_h, dtype=np.float64)
                     s2_h = float(self.backend.to_numpy(s2_d))
                     corr_g = s1_h / float(n_tot)
@@ -2494,6 +2497,11 @@ class DeviceSSCMMatrix:
         return self.backend.xp.sqrt(self.var(axis=axis, ddof=ddof, keepdims=keepdims))
 
     def __matmul__(self, other: Any) -> Any:
+        if sp.issparse(other) or (hasattr(other, "indptr") and not isinstance(other, np.ndarray)):
+            raise TypeError(
+                "DeviceSSCMMatrix @ other requires a dense 1D or 2D array; "
+                "use self.to_cpu() @ other for sparse operands."
+            )
         rhs = self.backend.asarray(other)
         if rhs.ndim not in (1, 2):
             raise ValueError(f"DeviceSSCMMatrix @ rhs expects 1D or 2D array, got {rhs.ndim}D")
@@ -2560,6 +2568,11 @@ class DeviceSSCMMatrix:
         return res[:, 0] if is_1d else res
 
     def __rmatmul__(self, other: Any) -> Any:
+        if sp.issparse(other) or (hasattr(other, "indptr") and not isinstance(other, np.ndarray)):
+            raise TypeError(
+                "other @ DeviceSSCMMatrix requires a dense 1D or 2D array; "
+                "use other @ self.to_cpu() for sparse operands."
+            )
         lhs = self.backend.asarray(other)
         if lhs.ndim == 1:
             return (self.T @ lhs)

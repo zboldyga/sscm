@@ -1225,5 +1225,120 @@ def test_rc_review_stacked_moments_integer_reductions_and_sparse_products() -> N
                 _ = getattr(one, mname)(w_ok, dtype=bad_dt)
 
 
+def test_cross_partition_expansion_expm1_bases_and_policy_boundaries() -> None:
+    """Permanent regressions for `c5f2b0b` review findings and policy boundaries:
+    1. Streaming Shewchuk partial-expansion sums/means across chunk & partition boundaries (`[big, small, -big]`),
+       both offset-bearing and signed Layer-1 views, across CPU, `emu`, and `emu64`.
+    2. Base-aware `OP_EXPM1` (`base=2`, `base=e`, `base=10`) interval bounds on both sides of the fast-path threshold.
+    3. C11 truncation-toward-zero integer reduction boundaries (`255.5` vs `256.0`, `-0.5` vs `-1.0`), `float32`
+       duplicate sparse slot target-precision evaluation, 1D sparse `ValueError`, and GPU sparse `TypeError`.
+    """
+    # 1. Cross-partition & signed-Layer-1 `[big, small, -big]` residual preservation
+    for big, small in ((2.0**54, 1.0), (1.0e9, 0.1), (1.0e9, 1.0e-8), (1.0, 1.0e-16)):
+        a_off = sscm.SSCMMatrix(np.array([[0], [0]], dtype=np.uint32)) + np.array([[big], [small]])
+        b_neg = sscm.SSCMMatrix(np.array([[1]], dtype=np.uint32)) * (-float(big))
+        a_sig = sscm.SSCMMatrix(np.array([[1], [1]], dtype=np.uint32)) * np.array([[big], [small]])
+        direct_sig = sscm.SSCMMatrix(np.array([[1], [1], [1]], dtype=np.uint32)) * np.array([[big], [small], [-big]])
+        for mat in (sscm.vstack([a_off, b_neg]), sscm.vstack([a_sig, b_neg]), direct_sig):
+            exact_s = math.fsum(mat.toarray().ravel())
+            assert exact_s == small
+            exp_m = exact_s / 3.0
+            assert float(mat.sum()) == exact_s
+            assert float(mat.group_reduce([0, 0, 0], 1)["sum"].item()) == exact_s
+            gm, _, gcnt = mat.group_mean_var([0, 0, 0], 1)
+            assert int(gcnt.item()) == 3
+            np.testing.assert_allclose(gm, [[exp_m]], rtol=1e-10, atol=0.0)
+            for dev in ("cpu", "emu", "emu64"):
+                md = mat if dev == "cpu" else mat.to(dev)
+                to_np = (lambda z: np.asarray(z)) if dev == "cpu" else md.backend.to_numpy
+                np.testing.assert_allclose(to_np(md.sum(axis=0)), [exact_s], rtol=1e-10, atol=0.0)
+                np.testing.assert_allclose(to_np(md.mean(axis=0)), [exp_m], rtol=1e-10, atol=0.0)
+                mv_m, _ = md.mean_var(axis=0)
+                np.testing.assert_allclose(to_np(mv_m), [exp_m], rtol=1e-10, atol=0.0)
+                # Transposed axis=1 parity
+                mdt = md.T
+                np.testing.assert_allclose(to_np(mdt.sum(axis=1)), [exact_s], rtol=1e-10, atol=0.0)
+                mv_mt, _ = mdt.mean_var(axis=1)
+                np.testing.assert_allclose(to_np(mv_mt), [exp_m], rtol=1e-10, atol=0.0)
+
+    # 2. Base-aware `expm1(base=...)` fast-path eligibility and sequential OOB fallback (`base in {None, 2, 10}`)
+    for base_v, in_cnt, out_cnt, scale_rhs in ((None, 50, 500, 1.0e80), (2, 100, 500, 1.0e150), (10, 50, 200, 1.0e108)):
+        m_in = sscm.SSCMMatrix(np.array([[in_cnt]], dtype=np.uint32)).expm1(base=base_v)
+        m_out = sscm.SSCMMatrix(np.array([[out_cnt]], dtype=np.uint32)).expm1(base=base_v)
+        assert m_in._in_matmul_band(np.dtype("float64")) is True
+        assert m_out._in_matmul_band(np.dtype("float64")) is False
+
+        y_two = sscm.SSCMMatrix(np.array([[out_cnt], [out_cnt]], dtype=np.uint32)).expm1(base=base_v)
+        stacked = sscm.vstack([-m_out, y_two])
+        rhs = np.full((3, 1), scale_rhs, dtype=np.float64)
+        col_vals = stacked.toarray()[:, 0]
+        want = 0.0
+        for cv in col_vals:
+            want += float(cv) * scale_rhs
+        assert math.isfinite(want)
+        np.testing.assert_array_equal(stacked.T @ rhs, [[want]])
+        np.testing.assert_array_equal(stacked.T @ sp.csr_matrix(rhs), [[want]])
+        np.testing.assert_array_equal(stacked.T.matmul_sparse_csr(sp.csr_matrix(rhs)).toarray(), [[want]])
+        for dev in ("emu", "emu64"):
+            d_st = stacked.T.to(dev)
+            np.testing.assert_array_equal(d_st.backend.to_numpy(d_st @ d_st.backend.asarray(rhs)), [[want]])
+
+        perm_m = sscm.SSCMMatrix(np.array([[out_cnt, out_cnt, out_cnt]], dtype=np.uint32)).expm1(base=base_v)[
+            :, [0, 2, 1]
+        ]
+        rhs_p = np.array([[scale_rhs], [-scale_rhs], [scale_rhs]], dtype=np.float64)
+        w_p = sp.csr_matrix(rhs_p)
+        exp_p = float(perm_m.toarray()[0, 0]) * scale_rhs
+        assert math.isfinite(exp_p)
+        np.testing.assert_array_equal(perm_m @ w_p, [[exp_p]])
+        np.testing.assert_array_equal(perm_m.matmul_sparse_csr(w_p).toarray(), [[exp_p]])
+
+    # 3a. C11 truncation-toward-zero integer reduction boundaries (`255.5 -> 255` vs `256.0 -> OverflowError`,
+    #     `-0.5 -> 0` vs `-1.0 -> OverflowError`)
+    x_255_5 = sscm.SSCMMatrix(np.array([[255, 256]], dtype=np.uint32))
+    out_u8 = np.array([91], dtype=np.uint8)
+    assert int(x_255_5.mean(axis=1, dtype=np.uint8)[0]) == 255
+    assert int(x_255_5.mean(axis=1, out=out_u8)[0]) == 255
+    assert int(x_255_5.nanmean(dtype=np.uint8)) == 255
+    x_256 = sscm.SSCMMatrix(np.array([[256, 256]], dtype=np.uint32))
+    out_u8_hi = np.array([91], dtype=np.uint8)
+    with pytest.raises(OverflowError):
+        _ = x_256.mean(axis=1, dtype=np.uint8, out=out_u8_hi)
+    assert int(out_u8_hi[0]) == 91
+
+    x_neg_half = sscm.SSCMMatrix(np.array([[0, 1]], dtype=np.uint32)) - 1.0
+    out_u8_z = np.array([91], dtype=np.uint8)
+    assert int(x_neg_half.mean(axis=1, dtype=np.uint8)[0]) == 0
+    assert int(x_neg_half.mean(axis=1, out=out_u8_z)[0]) == 0
+    x_neg_one = sscm.SSCMMatrix(np.array([[0, 0]], dtype=np.uint32)) - 1.0
+    out_u8_neg = np.array([91], dtype=np.uint8)
+    with pytest.raises(OverflowError):
+        _ = x_neg_one.mean(axis=1, dtype=np.uint8, out=out_u8_neg)
+    assert int(out_u8_neg[0]) == 91
+
+    # 3b. `float32` duplicate sparse slots evaluate in product precision (`inf` in `float32`, `2^127` in `float64`)
+    v_f32 = sscm.SSCMMatrix(np.array([[1]], dtype=np.uint32), dtype=np.float32) * np.float32(0.5)
+    dup_f32 = sp.coo_matrix((np.array([2.0**127, 2.0**127], dtype=np.float32), ([0, 0], [0, 0])), shape=(1, 1))
+    with np.errstate(over="ignore"):
+        assert np.isinf((v_f32 @ dup_f32).item())
+        assert np.isinf(v_f32.matmul_sparse_csr(dup_f32).toarray().item())
+    assert float(v_f32.matmul_sparse(dup_f32, dtype=np.float64).item()) == 2.0**127
+
+    # 3c. 1D `scipy.sparse` arrays raise `ValueError`; sparse operands on `DeviceSSCMMatrix` raise `TypeError`
+    x_2x3 = sscm.SSCMMatrix(np.array([[1, 2, 3], [2, 1, 3]], dtype=np.uint32))
+    w_1d = sp.csr_array([1.0, 0.0, 3.0])
+    with pytest.raises(ValueError, match="2D scipy.sparse operand"):
+        _ = x_2x3 @ w_1d
+    with pytest.raises(ValueError, match="2D scipy.sparse operand"):
+        _ = w_1d @ x_2x3.T
+    for dev in ("emu", "emu64"):
+        dx = x_2x3.to(dev)
+        with pytest.raises(TypeError, match="dense 1D or 2D array"):
+            _ = dx @ sp.csr_matrix([[1.0], [0.0], [3.0]])
+        with pytest.raises(TypeError, match="dense 1D or 2D array"):
+            _ = sp.csr_matrix([[1.0, 2.0]]) @ dx
+
+
+
 
 

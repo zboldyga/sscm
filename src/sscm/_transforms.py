@@ -1801,6 +1801,82 @@ class TransformPipeline:
     def has_offset(self) -> bool:
         return self.offset is not None
 
+    def guarantees_nonnegative(self) -> bool:
+        """Return True when every evaluated entry is guaranteed finite and `>= 0.0` (so sums cannot cancel)."""
+        if self.offset is not None:
+            return False
+
+        def _vec_nonneg(vec: RowVec | np.ndarray) -> bool | None:
+            v = vec.dict_vals if isinstance(vec, DictVec) else np.asarray(vec, dtype=np.float64)
+            if v.size == 0:
+                return True
+            if not bool(np.all(np.isfinite(v))):
+                return None
+            return bool(np.all(v >= 0.0))
+
+        nonneg = True
+        for op in self.ops:
+            c = op.code
+            if c == OP_MUL:
+                a = float(op.arg)
+                if not math.isfinite(a):
+                    return False
+                if a < 0.0:
+                    nonneg = False
+            elif c in (OP_ROWMUL, OP_COLMUL):
+                assert op.vec is not None
+                vn = _vec_nonneg(op.vec)
+                if vn is None:
+                    return False
+                if not vn:
+                    nonneg = False
+            elif c in (OP_LOG1P, OP_SQRT):
+                if not nonneg:
+                    return False
+            elif c == OP_POW:
+                if not nonneg or not (math.isfinite(float(op.arg)) and float(op.arg) > 0.0):
+                    return False
+            elif c == OP_CLIP:
+                clo, chi = float(op.arg), float(op.arg2)
+                if not (math.isfinite(clo) and math.isfinite(chi)) or clo > chi:
+                    return False
+                if clo >= 0.0:
+                    nonneg = True
+            elif c in (OP_ABS, OP_BOOL):
+                nonneg = True
+            elif c == OP_GT:
+                if op.vec is not None:
+                    v_gt = op.vec.dict_vals if isinstance(op.vec, DictVec) else np.asarray(op.vec, dtype=np.float64)
+                    if v_gt.size > 0 and not bool(np.all(np.isfinite(v_gt))):
+                        return False
+                elif not math.isfinite(float(op.arg)):
+                    return False
+                nonneg = True
+            elif c == OP_INT_CAST:
+                mode = int(op.arg)
+                if mode in (2, 4, 6, 8):
+                    nonneg = True
+                elif mode != 9:
+                    nonneg = False
+            elif c in (OP_EXPM1, OP_ASINH, OP_SIGN, OP_FLOOR, OP_CEIL, OP_RINT, OP_TRUNC):
+                pass
+            else:
+                return False
+
+        if self.r_post is not None:
+            rn = _vec_nonneg(self.r_post)
+            if rn is None:
+                return False
+            if not rn:
+                nonneg = False
+        if self.c_post is not None:
+            cn = _vec_nonneg(self.c_post)
+            if cn is None:
+                return False
+            if not cn:
+                nonneg = False
+        return nonneg
+
     def guarantees_finite_values(self) -> bool:
         """Conservatively bound every intermediate via signed closed-interval propagation `[lo, hi]`."""
         def _mul_interval(lo_v: float, hi_v: float, s_lo: float, s_hi: float) -> tuple[float, float] | None:
@@ -1992,10 +2068,16 @@ class TransformPipeline:
                 inv_b = (1.0 / math.log(2.0)) if op.arg == 2.0 else ((1.0 / math.log(10.0)) if op.arg == 10.0 else 1.0)
                 lo, hi = math.log1p(lo) * inv_b, math.log1p(hi) * inv_b
             elif op.code == OP_EXPM1:
-                max_exp = 25.0 if is_f32 else 300.0
-                if lo < -700.0 or hi > max_exp:
+                if op.arg not in (0.0, 2.0, 10.0):
                     return False
-                lo, hi = math.expm1(lo), math.expm1(hi)
+                scale_e = math.log(2.0) if op.arg == 2.0 else (math.log(10.0) if op.arg == 10.0 else 1.0)
+                s_lo = lo * scale_e
+                s_hi = hi * scale_e
+                max_exp = 25.0 if is_f32 else 300.0
+                if not (math.isfinite(s_lo) and math.isfinite(s_hi)) or s_lo < -700.0 or s_hi > max_exp:
+                    return False
+                lo = math.expm1(s_lo) * (1.0 - 1e-12) - 1e-15
+                hi = math.expm1(s_hi) * (1.0 + 1e-12) + 1e-15
             elif op.code == OP_SQRT:
                 if lo < 0.0:
                     return False

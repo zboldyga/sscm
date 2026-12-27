@@ -83,6 +83,53 @@ def _two_sum_add(s: np.ndarray, err: np.ndarray, x: np.ndarray | float) -> tuple
     return t, err
 
 
+class _ExactFsumAcc:
+    """Bounded `O(1)`-memory exact floating-point accumulator (`<= 40` non-overlapping Shewchuk partials)."""
+
+    __slots__ = ("partials", "nonfinite", "fallback")
+
+    def __init__(self) -> None:
+        self.partials: list[float] = []
+        self.nonfinite = False
+        self.fallback = 0.0
+
+    def add_pair(self, hi: np.ndarray, lo: np.ndarray) -> None:
+        hi_1d = np.asarray(hi, dtype=np.float64).ravel()
+        lo_1d = np.asarray(lo, dtype=np.float64).ravel()
+        if hi_1d.size == 0:
+            return
+        if not self.nonfinite and bool(np.all(np.isfinite(hi_1d)) and np.all(np.isfinite(lo_1d))):
+            work = [*self.partials, *hi_1d.tolist(), *lo_1d.tolist()]
+            new_p: list[float] = []
+            ok = True
+            while True:
+                try:
+                    p = math.fsum(work)
+                except OverflowError:
+                    ok = False
+                    break
+                if p == 0.0:
+                    break
+                new_p.append(p)
+                work.append(-p)
+            if ok:
+                self.partials = new_p
+                return
+        if not self.nonfinite:
+            try:
+                self.fallback = math.fsum(self.partials)
+            except OverflowError:
+                self.fallback = float(np.sum(self.partials, dtype=np.float64))
+            self.partials.clear()
+            self.nonfinite = True
+        self.fallback += float((hi_1d + lo_1d).sum(dtype=np.float64))
+
+    def value(self) -> float:
+        if self.nonfinite:
+            return self.fallback
+        return math.fsum(self.partials)
+
+
 def _eval_block_106(
     z_sub: Any,
     off: OffsetTerm | None,
@@ -620,12 +667,7 @@ class SSCMStatsMixin:
         if ax is None:
             r_sums = np.asarray(self.sum(axis=1, dtype=np.float64), dtype=np.float64)
             s_tot_f = float(math.fsum(r_sums)) if bool(np.all(np.isfinite(r_sums))) else float(r_sums.sum(dtype=np.float64))
-            if tgt_dt.kind in ("b", "i", "u"):
-                if not math.isfinite(s_tot_f):
-                    raise OverflowError(f"Cannot convert non-finite sum {s_tot_f} to integer dtype {tgt_dt}")
-                val_f = _checked_scalar_int(int(round(s_tot_f)), tgt_dt)
-            else:
-                val_f = tgt_dt.type(s_tot_f)
+            val_f = _cast_float_reduction(s_tot_f, tgt_dt)
             return self._wrap_axis_result(val_f, None, (R, C), keepdims, out)
 
         base_ax = (1 - ax) if self._T else ax
@@ -637,41 +679,43 @@ class SSCMStatsMixin:
                     continue
                 cv = sub._core_view(force_f64=sub.has_offset)
                 sub_rs = np.zeros(nr, dtype=np.float64)
-                if sub._pipe.offset is not None:
+                can_cancel_r = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
+                if can_cancel_r:
                     sub_rss = np.zeros(nr, dtype=np.float64)
                     M.reduce(cv, nz_only=False, nthreads=nt, row_sum=sub_rs, row_sumsq=sub_rss)
                     off = sub._pipe.offset
-                    off_rs = off.row_sums()
-                    cand_rs = sub_rs + off_rs
+                    cand_rs = sub_rs + off.row_sums() if off is not None else sub_rs
                     if bC > 0:
-                        l1_bound = np.sqrt(float(bC) * np.maximum(sub_rss, 0.0)) + off.row_l1_bounds()
+                        l1_bound = np.sqrt(float(bC) * np.maximum(sub_rss, 0.0))
+                        if off is not None:
+                            l1_bound = l1_bound + off.row_l1_bounds()
                         bad_r = np.isfinite(l1_bound) & (l1_bound > 0.0) & (np.abs(cand_rs) <= 1e-3 * l1_bound)
                         if bool(np.any(bad_r)):
                             bad_rows = np.flatnonzero(bad_r)
                             nbr = len(bad_rows)
                             p_z = sub._pipe.layer1_f64_pipeline(max_value=int(sub._store.max_value))
                             z_sub = self._from_parts(sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx)[bad_rows, :]
-                            off_sub = off.slice(bad_rows, None)
+                            off_sub = None if off is None else off.slice(bad_rows, None)
                             step_br = max(1, min(nbr, (8 << 20) // max(bC * 8, 1)))
                             for i0 in range(0, nbr, step_br):
                                 i1 = min(i0 + step_br, nbr)
                                 hi_b, lo_b = _eval_block_106(z_sub, off_sub, i0, i1)
                                 for k_loc in range(i1 - i0):
-                                    rh = hi_b[k_loc]
-                                    rl = lo_b[k_loc]
-                                    if bool(np.all(np.isfinite(rh))):
-                                        cand_rs[bad_rows[i0 + k_loc]] = math.fsum(rh) + math.fsum(rl)
-                                    else:
-                                        cand_rs[bad_rows[i0 + k_loc]] = float((rh + rl).sum())
+                                    r_acc = _ExactFsumAcc()
+                                    r_acc.add_pair(hi_b[k_loc], lo_b[k_loc])
+                                    cand_rs[bad_rows[i0 + k_loc]] = r_acc.value()
                     sub_rs = cand_rs
                 else:
                     M.reduce(cv, nz_only=False, nthreads=nt, row_sum=sub_rs)
                 rs[out_r] = sub_rs
-            out_rs_f = _checked_array_int(np.round(rs), tgt_dt) if tgt_dt.kind in ("i", "u") else rs.astype(tgt_dt, copy=False)
+            out_rs_f = _cast_float_reduction(rs, tgt_dt)
             return self._wrap_axis_result(out_rs_f, ax, (R, C), keepdims, out)
 
         parts_cs = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
         multi_cs = len(parts_cs) > 1
+        any_signed_cs = any(
+            sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative() for sub, _ in parts_cs
+        )
         cs_hi = np.zeros(bC, dtype=np.float64)
         cs_lo = np.zeros(bC, dtype=np.float64)
         tot_l1_cs = np.zeros(bC, dtype=np.float64)
@@ -679,14 +723,16 @@ class SSCMStatsMixin:
             nr = len(out_r)
             cv = sub._core_view(force_f64=sub.has_offset)
             sub_cs = np.zeros(bC, dtype=np.float64)
-            if sub._pipe.offset is not None:
+            sub_can_cancel = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
+            if sub_can_cancel:
                 sub_css = np.zeros(bC, dtype=np.float64)
                 M.reduce(cv, nz_only=False, nthreads=nt, col_sum=sub_cs, col_sumsq=sub_css)
                 off = sub._pipe.offset
-                off_cs = off.col_sums()
-                cand_cs = sub_cs + off_cs
+                cand_cs = sub_cs + off.col_sums() if off is not None else sub_cs
                 if bC > 0:
-                    l1_c = np.sqrt(float(nr) * np.maximum(sub_css, 0.0)) + off.col_l1_bounds()
+                    l1_c = np.sqrt(float(nr) * np.maximum(sub_css, 0.0))
+                    if off is not None:
+                        l1_c = l1_c + off.col_l1_bounds()
                     tot_l1_cs = tot_l1_cs + l1_c
                     bad_c = np.isfinite(l1_c) & (l1_c > 0.0) & (np.abs(cand_cs) <= 1e-3 * l1_c)
                     if bool(np.any(bad_c)):
@@ -695,25 +741,16 @@ class SSCMStatsMixin:
                         p_z = sub._pipe.layer1_f64_pipeline(max_value=int(sub._store.max_value))
                         z_sub = self._from_parts(sub._store, p_z, row_idx=sub._row_idx, col_idx=sub._col_idx)
                         step_r = max(1, min(nr, (8 << 20) // max(nb * 8, 1)))
-                        acc_h = np.zeros(nb, dtype=np.float64)
-                        acc_l = np.zeros(nb, dtype=np.float64)
+                        accs_c = [_ExactFsumAcc() for _ in range(nb)]
                         for r0 in range(0, nr, step_r):
                             r1 = min(r0 + step_r, nr)
                             hi_b, lo_b = _eval_block_106(z_sub, off, r0, r1, bad_cols)
                             for j_loc in range(nb):
-                                ch = hi_b[:, j_loc]
-                                cl = lo_b[:, j_loc]
-                                s_chunk = (
-                                    math.fsum(ch) + math.fsum(cl)
-                                    if bool(np.all(np.isfinite(ch)))
-                                    else float((ch + cl).sum())
-                                )
-                                acc_h[j_loc : j_loc + 1], acc_l[j_loc : j_loc + 1] = _two_sum_add(
-                                    acc_h[j_loc : j_loc + 1], acc_l[j_loc : j_loc + 1], s_chunk
-                                )
-                        cand_cs[bad_cols] = acc_h + acc_l
+                                accs_c[j_loc].add_pair(hi_b[:, j_loc], lo_b[:, j_loc])
+                        for j_loc in range(nb):
+                            cand_cs[bad_cols[j_loc]] = accs_c[j_loc].value()
                 sub_cs = cand_cs
-            elif multi_cs:
+            elif multi_cs and any_signed_cs:
                 sub_css = np.zeros(bC, dtype=np.float64)
                 M.reduce(cv, nz_only=False, nthreads=nt, col_sum=sub_cs, col_sumsq=sub_css)
                 if bC > 0:
@@ -722,14 +759,12 @@ class SSCMStatsMixin:
                 M.reduce(cv, nz_only=False, nthreads=nt, col_sum=sub_cs)
             cs_hi, cs_lo = _two_sum_add(cs_hi, cs_lo, sub_cs)
         cs = cs_hi + cs_lo
-        if multi_cs and bC > 0:
+        if multi_cs and any_signed_cs and bC > 0:
             x_bad_cs = np.isfinite(tot_l1_cs) & (tot_l1_cs > 0.0) & (np.abs(cs) <= 1e-3 * tot_l1_cs)
             if bool(np.any(x_bad_cs)):
                 bad_cols = np.flatnonzero(x_bad_cs)
                 nb = len(bad_cols)
-                col_parts_cs: list[list[float]] = [[] for _ in range(nb)]
-                col_nf_cs = np.zeros(nb, dtype=bool)
-                col_nf_acc = np.zeros(nb, dtype=np.float64)
+                accs_x = [_ExactFsumAcc() for _ in range(nb)]
                 for sub_p, out_rp in parts_cs:
                     nr_p = len(out_rp)
                     p_z = sub_p._pipe.layer1_f64_pipeline(max_value=int(sub_p._store.max_value))
@@ -740,22 +775,10 @@ class SSCMStatsMixin:
                         r1 = min(r0 + step_r, nr_p)
                         hi_b, lo_b = _eval_block_106(z_sub, off_p, r0, r1, bad_cols)
                         for j_loc in range(nb):
-                            ch = hi_b[:, j_loc]
-                            cl = lo_b[:, j_loc]
-                            if not col_nf_cs[j_loc] and bool(np.all(np.isfinite(ch))):
-                                col_parts_cs[j_loc].append(math.fsum(ch))
-                                col_parts_cs[j_loc].append(math.fsum(cl))
-                            else:
-                                if not col_nf_cs[j_loc]:
-                                    col_nf_acc[j_loc] = math.fsum(col_parts_cs[j_loc])
-                                    col_parts_cs[j_loc].clear()
-                                    col_nf_cs[j_loc] = True
-                                col_nf_acc[j_loc] += float((ch + cl).sum())
+                            accs_x[j_loc].add_pair(hi_b[:, j_loc], lo_b[:, j_loc])
                 for j_loc in range(nb):
-                    cs[bad_cols[j_loc]] = (
-                        col_nf_acc[j_loc] if col_nf_cs[j_loc] else math.fsum(col_parts_cs[j_loc])
-                    )
-        out_cs_f = _checked_array_int(np.round(cs), tgt_dt) if tgt_dt.kind in ("i", "u") else cs.astype(tgt_dt, copy=False)
+                    cs[bad_cols[j_loc]] = accs_x[j_loc].value()
+        out_cs_f = _cast_float_reduction(cs, tgt_dt)
         return self._wrap_axis_result(out_cs_f, ax, (R, C), keepdims, out)
 
     def mean(self: Any, axis: int | None = None, dtype=None, out: np.ndarray | None = None, keepdims: bool = False):
@@ -882,8 +905,9 @@ class SSCMStatsMixin:
                     part_mean = z_mean.copy()
 
                 if base._base_cols > 0:
+                    can_cancel_c = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
                     mean_cancel_c = (
-                        sub._pipe.offset is not None
+                        can_cancel_c
                         and np.isfinite(l1_col_bound)
                         & (l1_col_bound > 0.0)
                         & (np.abs(raw_part_mean) * float(nr) <= 1e-3 * l1_col_bound)
@@ -900,11 +924,15 @@ class SSCMStatsMixin:
                         off_c = sub._pipe.offset
                         step_r = max(1, min(nr, (8 << 20) // max(nb * 8, 1)))
                         mu_c = np.where(np.isfinite(part_mean[bad_cols]), part_mean[bad_cols], 0.0)
+                        corr_acc_p = np.zeros(nb, dtype=np.float64)
                         for _pass in range(2):
-                            s1_hi = np.zeros(nb, dtype=np.float64)
-                            s1_lo = np.zeros(nb, dtype=np.float64)
+                            accs_p = [_ExactFsumAcc() for _ in range(nb)]
                             s2_d = np.zeros(nb, dtype=np.float64)
-                            shifts_c = (-mu_c[None, :],)
+                            shifts_c: tuple[np.ndarray, ...] = (
+                                (-mu_c[None, :], -corr_acc_p[None, :])
+                                if bool(np.any(corr_acc_p != 0.0))
+                                else (-mu_c[None, :],)
+                            )
                             for r0 in range(0, nr, step_r):
                                 r1 = min(r0 + step_r, nr)
                                 d_hi, d_lo = _eval_block_106(
@@ -912,20 +940,10 @@ class SSCMStatsMixin:
                                 )
                                 diff = d_hi + d_lo
                                 for j_loc in range(nb):
-                                    ch = d_hi[:, j_loc]
-                                    cl = d_lo[:, j_loc]
-                                    sc_j = (
-                                        math.fsum(ch) + math.fsum(cl)
-                                        if bool(np.all(np.isfinite(ch)))
-                                        else float((ch + cl).sum())
-                                    )
-                                    s1_hi[j_loc : j_loc + 1], s1_lo[j_loc : j_loc + 1] = _two_sum_add(
-                                        s1_hi[j_loc : j_loc + 1], s1_lo[j_loc : j_loc + 1], sc_j
-                                    )
+                                    accs_p[j_loc].add_pair(d_hi[:, j_loc], d_lo[:, j_loc])
                                 s2_d += (diff * diff).sum(axis=0)
-                            s1_d = s1_hi + s1_lo
+                            s1_d = np.array([a_j.value() for a_j in accs_p], dtype=np.float64)
                             corr = s1_d / float(nr)
-                            mu_ref = mu_c + corr
                             if _pass == 0 and bool(
                                 np.any(
                                     np.isfinite(corr)
@@ -935,7 +953,7 @@ class SSCMStatsMixin:
                                     )
                                 )
                             ):
-                                mu_c = np.where(np.isfinite(mu_ref), mu_ref, 0.0)
+                                corr_acc_p = corr_acc_p + np.where(np.isfinite(corr), corr, 0.0)
                                 continue
                             break
                         if nr > 1:
@@ -943,7 +961,9 @@ class SSCMStatsMixin:
                                 np.isnan(s2_d), np.nan, np.maximum(s2_d - (s1_d * s1_d) / float(nr), 0.0)
                             )
                             part_ss[bad_cols] = ss_ref
-                        part_mean[bad_cols] = mu_ref
+                        pm_hi, pm_lo = _two_sum_add(mu_c, np.zeros_like(mu_c), corr_acc_p)
+                        pm_hi, pm_lo = _two_sum_add(pm_hi, pm_lo, corr)
+                        part_mean[bad_cols] = pm_hi + pm_lo
 
                     tot_l1_col = tot_l1_col + l1_col_bound
                     tot_scale_s2 = tot_scale_s2 + np.maximum(
@@ -962,8 +982,13 @@ class SSCMStatsMixin:
                     n_acc = n_new
 
             if len(parts_list) > 1 and n_acc > 0 and base._base_cols > 0:
+                any_signed_mv = any(
+                    sub_p._pipe.offset is not None or not sub_p._pipe.guarantees_nonnegative()
+                    for sub_p, _ in parts_list
+                )
                 x_mean_cancel = (
-                    np.isfinite(tot_l1_col)
+                    any_signed_mv
+                    and np.isfinite(tot_l1_col)
                     & (tot_l1_col > 0.0)
                     & (np.abs(mean) * float(n_acc) <= 1e-3 * tot_l1_col)
                 )
@@ -983,9 +1008,7 @@ class SSCMStatsMixin:
                     mu_c = np.where(np.isfinite(mean[bad_cols]), mean[bad_cols], 0.0)
                     corr_acc = np.zeros(nb, dtype=np.float64)
                     for _pass in range(2):
-                        col_parts: list[list[float]] = [[] for _ in range(nb)]
-                        col_has_nf = np.zeros(nb, dtype=bool)
-                        col_nf_acc = np.zeros(nb, dtype=np.float64)
+                        accs_m = [_ExactFsumAcc() for _ in range(nb)]
                         s2_d = np.zeros(nb, dtype=np.float64)
                         shifts_x: tuple[np.ndarray, ...] = (
                             (-mu_c[None, :], -corr_acc[None, :])
@@ -999,25 +1022,9 @@ class SSCMStatsMixin:
                                 d_hi, d_lo = _eval_block_106(z_sub_p, off_p, r0, r1, bad_cols, shifts=shifts_x)
                                 diff = d_hi + d_lo
                                 for j_loc in range(nb):
-                                    ch = d_hi[:, j_loc]
-                                    cl = d_lo[:, j_loc]
-                                    if not col_has_nf[j_loc] and bool(np.all(np.isfinite(ch))):
-                                        col_parts[j_loc].append(math.fsum(ch))
-                                        col_parts[j_loc].append(math.fsum(cl))
-                                    else:
-                                        if not col_has_nf[j_loc]:
-                                            col_nf_acc[j_loc] = math.fsum(col_parts[j_loc])
-                                            col_parts[j_loc].clear()
-                                            col_has_nf[j_loc] = True
-                                        col_nf_acc[j_loc] += float((ch + cl).sum())
+                                    accs_m[j_loc].add_pair(d_hi[:, j_loc], d_lo[:, j_loc])
                                 s2_d += (diff * diff).sum(axis=0)
-                        s1_d = np.array(
-                            [
-                                col_nf_acc[j] if col_has_nf[j] else math.fsum(col_parts[j])
-                                for j in range(nb)
-                            ],
-                            dtype=np.float64,
-                        )
+                        s1_d = np.array([a_j.value() for a_j in accs_m], dtype=np.float64)
                         corr = s1_d / float(n_acc)
                         if _pass == 0 and bool(
                             np.any(
@@ -1069,8 +1076,9 @@ class SSCMStatsMixin:
                     part_rmean = z_rmean
 
                 if nr > 0 and bC > 0:
+                    can_cancel_r = sub._pipe.offset is not None or not sub._pipe.guarantees_nonnegative()
                     mean_cancel_r = (
-                        sub._pipe.offset is not None
+                        can_cancel_r
                         and np.isfinite(l1_row_bound)
                         & (l1_row_bound > 0.0)
                         & (np.abs(part_rmean) * bC_f <= 1e-3 * l1_row_bound)
@@ -1090,23 +1098,22 @@ class SSCMStatsMixin:
                             i1 = min(i0 + step_br, nbr)
                             sl_idx = bad_rows[i0:i1]
                             mu_r = np.where(np.isfinite(part_rmean[sl_idx]), part_rmean[sl_idx], 0.0)
+                            corr_acc_r = np.zeros(i1 - i0, dtype=np.float64)
                             for _pass in range(2):
-                                d_hi, d_lo = _eval_block_106(
-                                    z_sub_r, off_r, i0, i1, shifts=(-mu_r[:, None],)
+                                shifts_r: tuple[np.ndarray, ...] = (
+                                    (-mu_r[:, None], -corr_acc_r[:, None])
+                                    if bool(np.any(corr_acc_r != 0.0))
+                                    else (-mu_r[:, None],)
                                 )
+                                d_hi, d_lo = _eval_block_106(z_sub_r, off_r, i0, i1, shifts=shifts_r)
                                 diff = d_hi + d_lo
                                 s1_d = np.empty(i1 - i0, dtype=np.float64)
                                 for k_loc in range(i1 - i0):
-                                    rh = d_hi[k_loc]
-                                    rl = d_lo[k_loc]
-                                    s1_d[k_loc] = (
-                                        math.fsum(rh) + math.fsum(rl)
-                                        if bool(np.all(np.isfinite(rh)))
-                                        else float((rh + rl).sum())
-                                    )
+                                    r_acc = _ExactFsumAcc()
+                                    r_acc.add_pair(d_hi[k_loc], d_lo[k_loc])
+                                    s1_d[k_loc] = r_acc.value()
                                 s2_d = (diff * diff).sum(axis=1)
                                 corr = s1_d / bC_f
-                                mu_ref = mu_r + corr
                                 if _pass == 0 and bool(
                                     np.any(
                                         np.isfinite(corr)
@@ -1116,14 +1123,16 @@ class SSCMStatsMixin:
                                         )
                                     )
                                 ):
-                                    mu_r = np.where(np.isfinite(mu_ref), mu_ref, 0.0)
+                                    corr_acc_r = corr_acc_r + np.where(np.isfinite(corr), corr, 0.0)
                                     continue
                                 break
                             if bC > 1:
                                 part_rss[sl_idx] = np.where(
                                     np.isnan(s2_d), np.nan, np.maximum(s2_d - (s1_d * s1_d) / bC_f, 0.0)
                                 )
-                            part_rmean[sl_idx] = mu_ref
+                            rm_hi, rm_lo = _two_sum_add(mu_r, np.zeros_like(mu_r), corr_acc_r)
+                            rm_hi, rm_lo = _two_sum_add(rm_hi, rm_lo, corr)
+                            part_rmean[sl_idx] = rm_hi + rm_lo
 
                 mean[out_r] = part_rmean
                 ss_centered[out_r] = part_rss
@@ -1189,9 +1198,7 @@ class SSCMStatsMixin:
                 corr_acc = 0.0
                 step_g = max(1, min(bR_g, _memory.chunk_bytes(8 << 20) // max(bC_g * 8, 1)))
                 for _pass_g in range(2):
-                    s1_parts: list[float] = []
-                    s1_has_nonfinite = False
-                    s1_nonfinite_acc = 0.0
+                    s1_acc = _ExactFsumAcc()
                     s2_g = 0.0
                     shifts_g: tuple[float, ...] = (-global_mu, -corr_acc) if corr_acc != 0.0 else (-global_mu,)
                     for z_mat_g, off_g, nr_g in z_subs:
@@ -1199,14 +1206,9 @@ class SSCMStatsMixin:
                             r1_g = min(r0_g + step_g, nr_g)
                             d_hi, d_lo = _eval_block_106(z_mat_g, off_g, r0_g, r1_g, shifts=shifts_g)
                             diff_g = d_hi + d_lo
-                            if bool(np.all(np.isfinite(d_hi))):
-                                s1_parts.append(math.fsum(d_hi.flat))
-                                s1_parts.append(math.fsum(d_lo.flat))
-                            else:
-                                s1_has_nonfinite = True
-                                s1_nonfinite_acc += float(diff_g.sum())
+                            s1_acc.add_pair(d_hi, d_lo)
                             s2_g += float((diff_g * diff_g).sum())
-                    s1_g = (s1_nonfinite_acc + sum(s1_parts)) if s1_has_nonfinite else math.fsum(s1_parts)
+                    s1_g = s1_acc.value()
                     corr_g = s1_g / float(n_tot)
                     if (
                         _pass_g == 0
@@ -1462,6 +1464,7 @@ class SSCMStatsMixin:
                 if not fast_sum_done:
                     sum_hi = np.zeros((K, C), dtype=np.float64) if want_sum else None
                     sum_lo = np.zeros((K, C), dtype=np.float64) if want_sum else None
+                    sum_abs = np.zeros((K, C), dtype=np.float64) if want_sum else None
                     step_r = max(1, min(R, _memory.chunk_bytes(8 << 20) // max(C * 8, 1)))
                     for sub, out_r in self._iter_partitions():
                         nr = len(out_r)
@@ -1498,22 +1501,68 @@ class SSCMStatsMixin:
                                         g_lo = np.where(clipped, 0.0, g_lo)
                                 if out_nnz is not None:
                                     out_nnz[g] += np.count_nonzero(g_val, axis=0)
-                                if sum_hi is not None and sum_lo is not None:
+                                if sum_hi is not None and sum_lo is not None and sum_abs is not None:
+                                    sum_abs[g] += np.abs(g_hi).sum(axis=0) + np.abs(g_lo).sum(axis=0)
                                     for k_loc in range(g_hi.shape[0]):
                                         sum_hi[g], sum_lo[g] = _two_sum_add(sum_hi[g], sum_lo[g], g_hi[k_loc])
                                         sum_hi[g], sum_lo[g] = _two_sum_add(sum_hi[g], sum_lo[g], g_lo[k_loc])
                                 if out_sumsq is not None:
                                     out_sumsq[g] += (g_val * g_val).sum(axis=0)
-                    if out_sum is not None and sum_hi is not None and sum_lo is not None:
+                    if out_sum is not None and sum_hi is not None and sum_lo is not None and sum_abs is not None:
                         out_sum[:] = sum_hi + sum_lo
+                        deep_cancel = (
+                            np.isfinite(sum_abs) & (sum_abs > 0.0) & (np.abs(out_sum) <= 1e-30 * sum_abs)
+                        )
+                        if bool(np.any(deep_cancel)):
+                            for g in range(K):
+                                if not bool(np.any(deep_cancel[g])):
+                                    continue
+                                bcols = np.flatnonzero(deep_cancel[g])
+                                nb_g = len(bcols)
+                                accs_g = [_ExactFsumAcc() for _ in range(nb_g)]
+                                for sub_p, out_rp in self._iter_partitions():
+                                    nr_p = len(out_rp)
+                                    if nr_p == 0:
+                                        continue
+                                    pc_p = c_arr[out_rp]
+                                    if not np.any(pc_p == g):
+                                        continue
+                                    pz_p = sub_p._pipe.layer1_f64_pipeline(max_value=int(sub_p._store.max_value))
+                                    zs_p = self._from_parts(
+                                        sub_p._store, pz_p, row_idx=sub_p._row_idx, col_idx=sub_p._col_idx
+                                    )
+                                    step_g = max(1, min(nr_p, (8 << 20) // max(nb_g * 8, 1)))
+                                    for r0_p in range(0, nr_p, step_g):
+                                        r1_p = min(r0_p + step_g, nr_p)
+                                        gm_p = pc_p[r0_p:r1_p] == g
+                                        if not np.any(gm_p):
+                                            continue
+                                        dh_p, dl_p = _eval_block_106(zs_p, sub_p._pipe.offset, r0_p, r1_p, bcols)
+                                        gh_p, gl_p = dh_p[gm_p], dl_p[gm_p]
+                                        if clip_arr is not None:
+                                            hi_lim = (clip_arr[g] if clip_per_group else clip_arr)[bcols]
+                                            gv_p = gh_p + gl_p
+                                            clp = gv_p > hi_lim
+                                            if np.any(clp):
+                                                gv_p = np.minimum(gv_p, hi_lim)
+                                                gh_p = np.where(clp, gv_p, gh_p)
+                                                gl_p = np.where(clp, 0.0, gl_p)
+                                        for j_loc in range(nb_g):
+                                            accs_g[j_loc].add_pair(gh_p[:, j_loc], gl_p[:, j_loc])
+                                for j_loc in range(nb_g):
+                                    out_sum[g, bcols[j_loc]] = accs_g[j_loc].value()
         else:
             nt = get_num_threads()
+            need_cancel_chk = want_sum and not self._guarantees_nonnegative()
+            chk_sumsq = out_sumsq if (want_sumsq and out_sumsq is not None) else (
+                np.zeros((K, C), dtype=np.float64) if need_cancel_chk else None
+            )
             for sub, out_r in self._iter_partitions():
                 cv = sub._core_view(force_f64=False)
                 nz_only = sub._pipe.eval_mode != M.EVAL_RAW
                 p_nnz = np.zeros((K, C), dtype=np.int64) if want_nnz else None
                 p_sum = np.zeros((K, C), dtype=np.float64) if want_sum else None
-                p_sumsq = np.zeros((K, C), dtype=np.float64) if want_sumsq else None
+                p_sumsq = np.zeros((K, C), dtype=np.float64) if (want_sumsq or need_cancel_chk) else None
                 M.group_reduce(
                     cv,
                     np.ascontiguousarray(c_arr[out_r], dtype=np.int32),
@@ -1532,6 +1581,50 @@ class SSCMStatsMixin:
                     out_sum += p_sum
                 if out_sumsq is not None and p_sumsq is not None:
                     out_sumsq += p_sumsq
+                elif chk_sumsq is not None and p_sumsq is not None:
+                    chk_sumsq += p_sumsq
+            if need_cancel_chk and out_sum is not None and chk_sumsq is not None:
+                valid_all = (c_arr >= 0) & (c_arr < K)
+                n_g = (
+                    np.bincount(c_arr[valid_all], minlength=K)[:K].astype(np.float64)[:, None]
+                    if np.any(valid_all)
+                    else np.zeros((K, 1), dtype=np.float64)
+                )
+                l1_ub = np.sqrt(n_g * np.maximum(chk_sumsq, 0.0))
+                bad_gc = np.isfinite(l1_ub) & (l1_ub > 0.0) & (np.abs(out_sum) <= 1e-3 * l1_ub)
+                if bool(np.any(bad_gc)):
+                    for g in range(K):
+                        if not bool(np.any(bad_gc[g])):
+                            continue
+                        bcols = np.flatnonzero(bad_gc[g])
+                        nb_g = len(bcols)
+                        accs_g = [_ExactFsumAcc() for _ in range(nb_g)]
+                        for sub_p, out_rp in self._iter_partitions():
+                            nr_p = len(out_rp)
+                            if nr_p == 0:
+                                continue
+                            pc_p = c_arr[out_rp]
+                            if not np.any(pc_p == g):
+                                continue
+                            pz_p = sub_p._pipe.layer1_f64_pipeline(max_value=int(sub_p._store.max_value))
+                            zs_p = self._from_parts(
+                                sub_p._store, pz_p, row_idx=sub_p._row_idx, col_idx=sub_p._col_idx
+                            )
+                            step_g = max(1, min(nr_p, (8 << 20) // max(nb_g * 8, 1)))
+                            for r0_p in range(0, nr_p, step_g):
+                                r1_p = min(r0_p + step_g, nr_p)
+                                gm_p = pc_p[r0_p:r1_p] == g
+                                if not np.any(gm_p):
+                                    continue
+                                dh_p, dl_p = _eval_block_106(zs_p, None, r0_p, r1_p, bcols)
+                                gh_p, gl_p = dh_p[gm_p], dl_p[gm_p]
+                                if clip_arr is not None:
+                                    hi_lim = (clip_arr[g] if clip_per_group else clip_arr)[bcols]
+                                    gh_p = np.minimum(gh_p, hi_lim)
+                                for j_loc in range(nb_g):
+                                    accs_g[j_loc].add_pair(gh_p[:, j_loc], gl_p[:, j_loc])
+                        for j_loc in range(nb_g):
+                            out_sum[g, bcols[j_loc]] = accs_g[j_loc].value()
 
         res = {}
         if out_nnz is not None:
@@ -1664,10 +1757,15 @@ class SSCMStatsMixin:
             dof = cnt_col - float(correction)
             ss = np.maximum(s2 - s1 * mean, 0.0)
             var = np.where(dof > 0.0, ss / dof, np.nan)
+        signed_l1 = not self._guarantees_nonnegative()
         for g in range(K):
-            if int(counts[g]) <= 1:
+            ng = int(counts[g])
+            if ng == 0:
                 continue
-            bad_c = (s2[g] > 0.0) & (ss[g] <= 1e-3 * s2[g])
+            bad_c = ((s2[g] > 0.0) & (ss[g] <= 1e-3 * s2[g])) if ng > 1 else np.zeros(C, dtype=bool)
+            if signed_l1:
+                l1_g = np.sqrt(float(ng) * np.maximum(s2[g], 0.0))
+                bad_c = bad_c | (np.isfinite(l1_g) & (l1_g > 0.0) & (np.abs(s1[g]) <= 1e-3 * l1_g))
             if bool(np.any(bad_c)):
                 bad_cols = np.flatnonzero(bad_c)
                 rows_g = np.flatnonzero(c_arr == g)
