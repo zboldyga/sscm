@@ -732,6 +732,11 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         pipes_m = self._multi.pipes if self._multi is not None else (self._pipe,)
         return all(p.guarantees_finite_values() for p in pipes_m)
 
+    def _in_matmul_band(self, out_dt: np.dtype) -> bool:
+        mv = int(self._store.max_value)
+        pipes_m = self._multi.pipes if self._multi is not None else (self._pipe,)
+        return all(p.in_matmul_band(out_dt, max_value=mv) for p in pipes_m)
+
     def shallow_copy(self) -> SSCMMatrix:
         """Return an `O(1)` wrapper clone sharing `self._store` and immutable pipeline/index views."""
         return SSCMMatrix._from_parts(
@@ -1956,12 +1961,341 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         return out[:, 0] if is_1d else out
 
+    @staticmethod
+    def _normalize_sparse_matmul_operand(sp_mat: sp.spmatrix | sp.sparray) -> tuple[sp.csr_matrix, bool]:
+        """Normalize any numeric/boolean `scipy.sparse` operand to canonical sorted `float64` CSR without source-dtype wraparound or caller mutation."""
+        orig_dt = np.dtype(sp_mat.dtype)
+        if orig_dt.kind not in ("b", "i", "u", "f"):
+            raise TypeError(
+                f"Sparse matrix multiplication requires a numeric or boolean sparse operand, got dtype={orig_dt}"
+            )
+        orig_is_f32 = orig_dt == np.dtype("float32")
+        if (
+            isinstance(sp_mat, (sp.csr_matrix, sp.csr_array))
+            and orig_dt == np.dtype("float64")
+            and bool(getattr(sp_mat, "has_sorted_indices", False))
+            and bool(getattr(sp_mat, "has_canonical_format", False))
+        ):
+            if isinstance(sp_mat, sp.csr_matrix):
+                return sp_mat, False
+            csr_wrap = sp.csr_matrix((sp_mat.data, sp_mat.indices, sp_mat.indptr), shape=sp_mat.shape)
+            csr_wrap._has_sorted_indices = True
+            csr_wrap._has_canonical_format = True
+            return csr_wrap, False
+
+        sp_f64 = sp_mat if orig_dt == np.dtype("float64") else sp_mat.astype(np.float64, copy=False)
+        csr = sp_f64.tocsr()
+        if not bool(getattr(csr, "has_sorted_indices", False)):
+            csr = csr.sorted_indices()
+        if not bool(getattr(csr, "has_canonical_format", False)):
+            if csr is sp_mat:
+                csr = csr.copy()
+            csr.sum_duplicates()
+        if not isinstance(csr, sp.csr_matrix):
+            csr_m = sp.csr_matrix((csr.data, csr.indices, csr.indptr), shape=csr.shape)
+            csr_m._has_sorted_indices = True
+            csr_m._has_canonical_format = True
+            return csr_m, orig_is_f32
+        return csr, orig_is_f32
+
+    @staticmethod
+    def _resolve_sparse_matmul_dtype(self_dt: np.dtype, other_is_f32: bool, dtype: Any) -> np.dtype:
+        if dtype is None:
+            return np.dtype("float32") if (self_dt == np.dtype("float32") and other_is_f32) else np.dtype("float64")
+        dt = np.dtype(dtype)
+        if dt not in (np.dtype("float32"), np.dtype("float64")):
+            raise TypeError(
+                f"Unsupported sparse matrix multiplication output dtype {dt!r}; "
+                "supported output dtypes are float32 and float64."
+            )
+        return dt
+
+    @staticmethod
+    def _dense_in_matmul_band(arr: np.ndarray, out_dt: np.dtype) -> bool:
+        if arr.size == 0:
+            return True
+        is_f32 = out_dt == np.dtype("float32")
+        if arr.dtype.kind in ("b", "i", "u"):
+            if not is_f32 or arr.dtype.itemsize <= 4:
+                return True
+        hi_band = 2.0**40 if is_f32 else 2.0**450
+        lo_band = 2.0**-40 if is_f32 else 2.0**-450
+        if arr.dtype.kind == "f":
+            finfo = np.finfo(arr.dtype)
+            if hi_band >= float(finfo.max) and lo_band <= float(finfo.smallest_subnormal):
+                return bool(np.all(np.isfinite(arr)))
+            hi_s = arr.dtype.type(hi_band)
+            lo_s = arr.dtype.type(lo_band)
+            af = np.abs(arr)
+            return bool(np.all(np.isfinite(arr) & (af <= hi_s) & ((af == 0) | (af >= lo_s))))
+        af = np.abs(arr.astype(np.float64, copy=False))
+        return bool(np.all(np.isfinite(af) & (af <= hi_band) & ((af == 0) | (af >= lo_band))))
+
+    def _decode_base_chunk_csr_arrays(
+        self, r0: int, r1: int, out_dt: np.dtype
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Decode rows `r0:r1` of un-transposed offset-free `self` into sorted CSR `(indptr, indices, data)` without calling `.tocsr()`."""
+        assert not self._T and not self.has_offset
+        sub_chunk = self[r0:r1]
+        if sub_chunk._multi is None:
+            ip, idx, dat = sub_chunk._tocsr_raw(indptr_int64=True)
+            return ip, idx, dat.astype(out_dt, copy=False)
+        nr = r1 - r0
+        parts_raw: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        row_lens = np.zeros(nr, dtype=np.int64)
+        for p_sub, out_r in sub_chunk._iter_partitions():
+            if len(out_r) == 0:
+                continue
+            p_ip, p_idx, p_dat = p_sub._tocsr_raw(indptr_int64=True)
+            parts_raw.append((out_r, p_ip, p_idx, p_dat.astype(out_dt, copy=False)))
+            row_lens[out_r] = np.diff(p_ip)
+        ip = np.zeros(nr + 1, dtype=np.int64)
+        np.cumsum(row_lens, dtype=np.int64, out=ip[1:])
+        tot_nnz = int(ip[nr])
+        idx = np.empty(tot_nnz, dtype=np.int64)
+        dat = np.empty(tot_nnz, dtype=out_dt)
+        for out_r, p_ip, p_idx, p_dat_c in parts_raw:
+            for loc_i, dst_r in enumerate(out_r):
+                s0, s1 = int(p_ip[loc_i]), int(p_ip[loc_i + 1])
+                cnt = s1 - s0
+                if cnt > 0:
+                    d0 = int(ip[dst_r])
+                    idx[d0 : d0 + cnt] = p_idx[s0:s1]
+                    dat[d0 : d0 + cnt] = p_dat_c[s0:s1]
+        return ip, idx, dat
+
+    def _eval_base_chunk_combined_dense(self, r0: int, r1: int, out_dt: np.dtype) -> np.ndarray:
+        """Evaluate rows `r0:r1` of un-transposed offset-bearing `self` in 106-bit `(Z + Offset)` before rounding to `out_dt`."""
+        from ._matrix_stats import _eval_block_106
+
+        assert not self._T
+        sub_chunk = self[r0:r1]
+        nr = r1 - r0
+        bC = self._base_cols
+        if sub_chunk._multi is None:
+            p_z = sub_chunk._pipe.layer1_f64_pipeline(max_value=int(sub_chunk._store.max_value))
+            z_sub = SSCMMatrix._from_parts(sub_chunk._store, p_z, row_idx=sub_chunk._row_idx, col_idx=sub_chunk._col_idx)
+            hi_b, lo_b = _eval_block_106(z_sub, sub_chunk._pipe.offset, 0, nr)
+            return (hi_b + lo_b).astype(out_dt, copy=False)
+        blk = np.empty((nr, bC), dtype=out_dt)
+        for p_sub, out_r in sub_chunk._iter_partitions():
+            if len(out_r) == 0:
+                continue
+            p_z = p_sub._pipe.layer1_f64_pipeline(max_value=int(p_sub._store.max_value))
+            z_sub = SSCMMatrix._from_parts(p_sub._store, p_z, row_idx=p_sub._row_idx, col_idx=p_sub._col_idx)
+            hi_b, lo_b = _eval_block_106(z_sub, p_sub._pipe.offset, 0, len(out_r))
+            blk[out_r] = (hi_b + lo_b).astype(out_dt, copy=False)
+        return blk
+
+    def _matmul_oob_dense(self, B: np.ndarray, out_dt: np.dtype) -> np.ndarray:
+        """Sequential logical-inner-dimension fallback for out-of-band dense `self @ B`."""
+        is_1d = B.ndim == 1
+        R, C = self.shape
+        b2 = np.asarray(B, dtype=out_dt)
+        if is_1d:
+            b2 = b2.reshape(C, 1)
+        K = int(b2.shape[1])
+        out = np.zeros((R, K), dtype=out_dt)
+        if R == 0 or C == 0 or K == 0:
+            return out[:, 0] if is_1d else out
+
+        if not self.has_offset and not self._T:
+            res_l1 = self._layer1_matmul(b2)
+            res = res_l1.astype(out_dt, copy=False)
+            return res[:, 0] if is_1d else res
+
+        if not self.has_offset and self._T:
+            base = self._base_matrix()
+            step = 1024
+            for t0 in range(0, C, step):
+                t1 = min(t0 + step, C)
+                ip, idx, dat = base._decode_base_chunk_csr_arrays(t0, t1, out_dt)
+                for t_loc in range(t1 - t0):
+                    p0, p1 = int(ip[t_loc]), int(ip[t_loc + 1])
+                    if p0 < p1:
+                        cols = idx[p0:p1]
+                        vals = dat[p0:p1][:, None]
+                        out[cols, :] += vals * b2[t0 + t_loc : t0 + t_loc + 1, :]
+            return out[:, 0] if is_1d else out
+
+        if not self._T:
+            step = max(1, min(R, (8 << 20) // max(C * 8, 1)))
+            for r0 in range(0, R, step):
+                r1 = min(r0 + step, R)
+                blk = self._eval_base_chunk_combined_dense(r0, r1, out_dt)
+                y_blk = np.zeros((r1 - r0, K), dtype=out_dt)
+                for t in range(C):
+                    y_blk += blk[:, t : t + 1] * b2[t : t + 1, :]
+                out[r0:r1, :] = y_blk
+            return out[:, 0] if is_1d else out
+
+        base = self._base_matrix()
+        step = max(1, min(C, (8 << 20) // max(R * 8, 1)))
+        for t0 in range(0, C, step):
+            t1 = min(t0 + step, C)
+            blk = base._eval_base_chunk_combined_dense(t0, t1, out_dt)
+            for t_loc in range(t1 - t0):
+                out += blk[t_loc : t_loc + 1, :].T * b2[t0 + t_loc : t0 + t_loc + 1, :]
+        return out[:, 0] if is_1d else out
+
+    def _matmul_oob_sparse_dense(self, w_csr: sp.csr_matrix, out_dt: np.dtype) -> np.ndarray:
+        """Sequential logical-inner-dimension fallback for out-of-band sparse-RHS `self @ w_csr -> dense`."""
+        R, C = self.shape
+        K = int(w_csr.shape[1])
+        out = np.zeros((R, K), dtype=out_dt)
+        if R == 0 or C == 0 or K == 0 or w_csr.nnz == 0:
+            return out
+        if not self.has_offset and not self._T:
+            return self._layer1_matmul_sparse(w_csr, out_dt=out_dt).astype(out_dt, copy=False)
+
+        w_ip = w_csr.indptr
+        w_idx = w_csr.indices
+        w_dat = w_csr.data.astype(out_dt, copy=False)
+        if not self.has_offset and self._T:
+            base = self._base_matrix()
+            step = 1024
+            for t0 in range(0, C, step):
+                t1 = min(t0 + step, C)
+                if int(w_ip[t0]) == int(w_ip[t1]):
+                    continue
+                ip, idx, dat = base._decode_base_chunk_csr_arrays(t0, t1, out_dt)
+                for t_loc in range(t1 - t0):
+                    q0, q1 = int(w_ip[t0 + t_loc]), int(w_ip[t0 + t_loc + 1])
+                    if q0 >= q1:
+                        continue
+                    p0, p1 = int(ip[t_loc]), int(ip[t_loc + 1])
+                    if p0 >= p1:
+                        continue
+                    a_cols = idx[p0:p1]
+                    a_vals = dat[p0:p1]
+                    b_cols = w_idx[q0:q1]
+                    b_vals = w_dat[q0:q1]
+                    out[np.ix_(a_cols, b_cols)] += a_vals[:, None] * b_vals[None, :]
+            return out
+
+        if not self._T:
+            step = max(1, min(R, (8 << 20) // max(C * 8, 1)))
+            for r0 in range(0, R, step):
+                r1 = min(r0 + step, R)
+                blk = self._eval_base_chunk_combined_dense(r0, r1, out_dt)
+                y_blk = np.zeros((r1 - r0, K), dtype=out_dt)
+                for t in range(C):
+                    q0, q1 = int(w_ip[t]), int(w_ip[t + 1])
+                    if q0 < q1:
+                        b_cols = w_idx[q0:q1]
+                        b_vals = w_dat[q0:q1][None, :]
+                        y_blk[:, b_cols] += blk[:, t : t + 1] * b_vals
+                out[r0:r1, :] = y_blk
+            return out
+
+        base = self._base_matrix()
+        step = max(1, min(C, (8 << 20) // max(R * 8, 1)))
+        for t0 in range(0, C, step):
+            t1 = min(t0 + step, C)
+            if int(w_ip[t0]) == int(w_ip[t1]):
+                continue
+            blk = base._eval_base_chunk_combined_dense(t0, t1, out_dt)
+            for t_loc in range(t1 - t0):
+                q0, q1 = int(w_ip[t0 + t_loc]), int(w_ip[t0 + t_loc + 1])
+                if q0 < q1:
+                    b_cols = w_idx[q0:q1]
+                    b_vals = w_dat[q0:q1][None, :]
+                    out[:, b_cols] += blk[t_loc : t_loc + 1, :].T * b_vals
+        return out
+
+    def _matmul_oob_sparse_csr(self, m_csr: sp.csr_matrix, c_dt: np.dtype) -> sp.csr_matrix:
+        """Sequential logical-inner-dimension fallback for out-of-band `self @ m_csr -> csr_matrix`."""
+        assert not self.has_offset
+        R, C = self.shape
+        K = int(m_csr.shape[1])
+        if R == 0 or C == 0 or K == 0 or m_csr.nnz == 0:
+            return sp.csr_matrix((R, K), dtype=c_dt)
+        m_ip = m_csr.indptr
+        m_idx = m_csr.indices
+        m_dat = m_csr.data.astype(c_dt, copy=False)
+        is_f32 = c_dt == np.dtype("float32")
+        f32 = np.float32
+
+        if not self._T:
+            out_indptr = np.zeros(R + 1, dtype=np.int64)
+            cols_list: list[int] = []
+            vals_list: list[Any] = []
+            step = 1024
+            for r0 in range(0, R, step):
+                r1 = min(r0 + step, R)
+                a_ip, a_idx, a_dat = self._decode_base_chunk_csr_arrays(r0, r1, c_dt)
+                for r_loc in range(r1 - r0):
+                    p0, p1 = int(a_ip[r_loc]), int(a_ip[r_loc + 1])
+                    if p0 >= p1:
+                        continue
+                    row_acc: dict[int, Any] = {}
+                    for p in range(p0, p1):
+                        co = int(a_idx[p])
+                        av = f32(a_dat[p]) if is_f32 else float(a_dat[p])
+                        if av == 0.0:
+                            continue
+                        for q in range(int(m_ip[co]), int(m_ip[co + 1])):
+                            jc = int(m_idx[q])
+                            prod = f32(av * f32(m_dat[q])) if is_f32 else (av * float(m_dat[q]))
+                            prev = row_acc.get(jc)
+                            row_acc[jc] = prod if prev is None else (f32(prev + prod) if is_f32 else (prev + prod))
+                    kept_c = sorted(jc for jc, v in row_acc.items() if v != 0.0)
+                    cols_list.extend(kept_c)
+                    vals_list.extend(row_acc[jc] for jc in kept_c)
+                    out_indptr[r0 + r_loc + 1] = len(kept_c)
+            np.cumsum(out_indptr, dtype=np.int64, out=out_indptr)
+        else:
+            base = self._base_matrix()
+            rows_acc: list[dict[int, Any]] = [{} for _ in range(R)]
+            step = 1024
+            for t0 in range(0, C, step):
+                t1 = min(t0 + step, C)
+                if int(m_ip[t0]) == int(m_ip[t1]):
+                    continue
+                a_ip, a_idx, a_dat = base._decode_base_chunk_csr_arrays(t0, t1, c_dt)
+                for t_loc in range(t1 - t0):
+                    q0, q1 = int(m_ip[t0 + t_loc]), int(m_ip[t0 + t_loc + 1])
+                    if q0 >= q1:
+                        continue
+                    p0, p1 = int(a_ip[t_loc]), int(a_ip[t_loc + 1])
+                    if p0 >= p1:
+                        continue
+                    for p in range(p0, p1):
+                        ri = int(a_idx[p])
+                        av = f32(a_dat[p]) if is_f32 else float(a_dat[p])
+                        if av == 0.0:
+                            continue
+                        rdict = rows_acc[ri]
+                        for q in range(q0, q1):
+                            jc = int(m_idx[q])
+                            prod = f32(av * f32(m_dat[q])) if is_f32 else (av * float(m_dat[q]))
+                            prev = rdict.get(jc)
+                            rdict[jc] = prod if prev is None else (f32(prev + prod) if is_f32 else (prev + prod))
+            out_indptr = np.zeros(R + 1, dtype=np.int64)
+            cols_list = []
+            vals_list = []
+            for ri, rdict in enumerate(rows_acc):
+                if rdict:
+                    kept_c = sorted(jc for jc, v in rdict.items() if v != 0.0)
+                    cols_list.extend(kept_c)
+                    vals_list.extend(rdict[jc] for jc in kept_c)
+                    out_indptr[ri + 1] = len(kept_c)
+            np.cumsum(out_indptr, dtype=np.int64, out=out_indptr)
+
+        tot_nnz = int(out_indptr[-1])
+        use_i64 = tot_nnz > int(np.iinfo(np.int32).max) or K > int(np.iinfo(np.int32).max)
+        idx_dt = np.int64 if use_i64 else np.int32
+        ip_arr = out_indptr if use_i64 else out_indptr.astype(np.int32)
+        idx_arr = np.array(cols_list, dtype=idx_dt)
+        dat_arr = np.array(vals_list, dtype=c_dt)
+        return _make_canonical_csr(dat_arr, idx_arr, ip_arr, (R, K))
+
     def _layer1_matmul_sparse(
         self, W: sp.spmatrix | sp.sparray, *, out_dt: np.dtype | None = None
     ) -> np.ndarray:
         """Compute dense `[R, k]` Layer-1 product `Z @ W_sparse` without materializing `Z`."""
         assert not self._T
-        w_csr = W.tocsr()
+        w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(W)
         if w_csr.shape[0] != self._base_cols:
             raise ValueError(f"Dimension mismatch in matmul_sparse: {self.shape} @ {w_csr.shape}")
         R, C = self._base_rows, self._base_cols
@@ -1971,7 +2305,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if out_dt is not None
             else (
                 np.dtype("float32")
-                if (w_csr.dtype == np.float32 and self.dtype == np.float32 and not self.has_offset)
+                if (orig_is_f32 and self.dtype == np.float32 and not self.has_offset)
                 else np.dtype("float64")
             )
         )
@@ -2002,7 +2336,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     ) -> np.ndarray:
         """Compute dense `[M_w, C]` Layer-1 product `W_sparse @ Z` without materializing `Z`."""
         assert not self._T
-        w_csr = W.tocsr()
+        w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(W)
         if w_csr.shape[1] != self._base_rows:
             raise ValueError(f"Dimension mismatch in rmatmul_sparse: {w_csr.shape} @ {self.shape}")
         R, C = self._base_rows, self._base_cols
@@ -2012,7 +2346,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if out_dt is not None
             else (
                 np.dtype("float32")
-                if (w_csr.dtype == np.float32 and self.dtype == np.float32 and not self.has_offset)
+                if (orig_is_f32 and self.dtype == np.float32 and not self.has_offset)
                 else np.dtype("float64")
             )
         )
@@ -2025,7 +2359,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
 
         if self._multi is not None:
             for sub, out_r in self._iter_partitions():
-                w_sub = w_csr[:, out_r].tocsr()
+                w_sub, _ = self._normalize_sparse_matmul_operand(w_csr[:, out_r])
                 if w_sub.nnz == 0:
                     continue
                 ip_s = np.ascontiguousarray(w_sub.indptr, dtype=np.int64)
@@ -2069,7 +2403,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     def _layer1_matmul_sparse_csr(self, M_sp: sp.spmatrix | sp.sparray, c_dt: np.dtype) -> sp.csr_matrix:
         """Compute canonical CSR `Z @ M_sparse` directly from compressed SSCM tiles via Gustavson SPA."""
         assert not self._T and not self.has_offset
-        m_csr = M_sp.tocsr()
+        m_csr, _ = self._normalize_sparse_matmul_operand(M_sp)
         if m_csr.shape[0] != self._base_cols:
             raise ValueError(f"Dimension mismatch in matmul_sparse_csr: {self.shape} @ {m_csr.shape}")
         R, C = self._base_rows, self._base_cols
@@ -2110,7 +2444,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
     def _layer1_rmatmul_sparse_csr(self, W_sp: sp.spmatrix | sp.sparray, c_dt: np.dtype) -> sp.csr_matrix:
         """Compute canonical CSR `W_sparse @ Z` directly from compressed SSCM tiles via Gustavson SPA."""
         assert not self._T and not self.has_offset
-        w_csr = W_sp.tocsr()
+        w_csr, _ = self._normalize_sparse_matmul_operand(W_sp)
         if w_csr.shape[1] != self._base_rows:
             raise ValueError(f"Dimension mismatch in rmatmul_sparse_csr: {w_csr.shape} @ {self.shape}")
         R, C = self._base_rows, self._base_cols
@@ -2124,7 +2458,7 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if self._multi is not None:
             acc_csr: sp.csr_matrix | None = None
             for sub, out_r in self._iter_partitions():
-                w_sub = w_csr[:, out_r].tocsr()
+                w_sub, _ = self._normalize_sparse_matmul_operand(w_csr[:, out_r])
                 if w_sub.nnz == 0:
                     continue
                 ip_s = np.ascontiguousarray(w_sub.indptr, dtype=np.int64)
@@ -2161,24 +2495,18 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 "matmul_sparse_csr requires a sparse (offset-free) SSCMMatrix; "
                 "use X.matmul_sparse(M, dense=True) or X @ M for matrices with an implicit dense Offset."
             )
-        req_dt = (
-            np.dtype(dtype)
-            if dtype is not None
-            else (
-                np.dtype("float32")
-                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
-                else np.dtype("float64")
-            )
-        )
-        c_dt = np.dtype("float32") if req_dt == np.dtype("float32") else np.dtype("float64")
+        m_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
+        c_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(m_csr.data, c_dt)):
+            return self._matmul_oob_sparse_csr(m_csr, c_dt)
         if self._T:
             base = self._base_matrix()
-            res_t = base._layer1_rmatmul_sparse_csr(other.T, c_dt)
+            res_t = base._layer1_rmatmul_sparse_csr(m_csr.T, c_dt)
             res = res_t.T.tocsr()
             res.sort_indices()
         else:
-            res = self._layer1_matmul_sparse_csr(other, c_dt)
-        return res if res.dtype == req_dt else res.astype(req_dt)
+            res = self._layer1_matmul_sparse_csr(m_csr, c_dt)
+        return res if res.dtype == c_dt else res.astype(c_dt)
 
     def rmatmul_sparse_csr(self, other: sp.spmatrix | sp.sparray, *, dtype: Any = None) -> sp.csr_matrix:
         """Compute sparse `other @ self` -> canonical `scipy.sparse.csr_matrix` with zero `tocsr()` or dense `[M, C]`."""
@@ -2191,24 +2519,22 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
                 "rmatmul_sparse_csr requires a sparse (offset-free) SSCMMatrix; "
                 "use X.rmatmul_sparse(W, dense=True) or W @ X for matrices with an implicit dense Offset."
             )
-        req_dt = (
-            np.dtype(dtype)
-            if dtype is not None
-            else (
-                np.dtype("float32")
-                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
-                else np.dtype("float64")
-            )
-        )
-        c_dt = np.dtype("float32") if req_dt == np.dtype("float32") else np.dtype("float64")
+        w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
+        c_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(w_csr.data, c_dt)):
+            w_t_csr, _ = self._normalize_sparse_matmul_operand(w_csr.T)
+            res_t = self.T._matmul_oob_sparse_csr(w_t_csr, c_dt)
+            res = res_t.T.tocsr()
+            res.sort_indices()
+            return res if res.dtype == c_dt else res.astype(c_dt)
         if self._T:
             base = self._base_matrix()
-            res_t = base._layer1_matmul_sparse_csr(other.T, c_dt)
+            res_t = base._layer1_matmul_sparse_csr(w_csr.T, c_dt)
             res = res_t.T.tocsr()
             res.sort_indices()
         else:
-            res = self._layer1_rmatmul_sparse_csr(other, c_dt)
-        return res if res.dtype == req_dt else res.astype(req_dt)
+            res = self._layer1_rmatmul_sparse_csr(w_csr, c_dt)
+        return res if res.dtype == c_dt else res.astype(c_dt)
 
     def matmul_sparse(
         self,
@@ -2224,33 +2550,27 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return self.matmul_sparse_csr(other, dtype=dtype)
         if other.shape[0] != self.shape[1]:
             raise ValueError(f"matmul shape mismatch: {self.shape} @ {other.shape}")
-        out_dt = (
-            np.dtype(dtype)
-            if dtype is not None
-            else (
-                np.dtype("float32")
-                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
-                else np.dtype("float64")
-            )
-        )
+        w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
+        out_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
         c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
+        if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(w_csr.data, c_dt)):
+            return self._matmul_oob_sparse_dense(w_csr, c_dt).astype(out_dt, copy=False)
         if self._T:
             base = self._base_matrix()
-            res_t = base._layer1_rmatmul_sparse(other.T, out_dt=c_dt)
+            res_t = base._layer1_rmatmul_sparse(w_csr.T, out_dt=c_dt)
             res = np.ascontiguousarray(res_t.T)
             if base.has_offset:
                 res = res.astype(np.float64, copy=False)
-                other_csr = other.tocsr()
                 for sub, out_r in base._iter_partitions():
                     if sub._pipe.offset is not None:
-                        res += sub._pipe.offset.rmatmat(other_csr[out_r, :])
+                        res += sub._pipe.offset.rmatmat(w_csr[out_r, :])
             return res.astype(out_dt, copy=False)
-        res = self._layer1_matmul_sparse(other, out_dt=c_dt)
+        res = self._layer1_matmul_sparse(w_csr, out_dt=c_dt)
         if self.has_offset:
             res = res.astype(np.float64, copy=False)
             for sub, out_r in self._iter_partitions():
                 if sub._pipe.offset is not None:
-                    res[out_r, :] += sub._pipe.offset.matmat(other)
+                    res[out_r, :] += sub._pipe.offset.matmat(w_csr)
         return res.astype(out_dt, copy=False)
 
     def rmatmul_sparse(
@@ -2267,23 +2587,19 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             return self.rmatmul_sparse_csr(other, dtype=dtype)
         if other.shape[1] != self.shape[0]:
             raise ValueError(f"rmatmul shape mismatch: {other.shape} @ {self.shape}")
-        out_dt = (
-            np.dtype(dtype)
-            if dtype is not None
-            else (
-                np.dtype("float32")
-                if (self.dtype == np.dtype("float32") and other.dtype == np.dtype("float32"))
-                else np.dtype("float64")
-            )
-        )
+        w_csr, orig_is_f32 = self._normalize_sparse_matmul_operand(other)
+        out_dt = self._resolve_sparse_matmul_dtype(self.dtype, orig_is_f32, dtype)
+        c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
+        if not (self._in_matmul_band(c_dt) and self._dense_in_matmul_band(w_csr.data, c_dt)):
+            w_t_csr, _ = self._normalize_sparse_matmul_operand(w_csr.T)
+            res_t = self.T._matmul_oob_sparse_dense(w_t_csr, c_dt)
+            return np.ascontiguousarray(res_t.T).astype(out_dt, copy=False)
         if self._T:
             base = self._base_matrix()
-            return np.ascontiguousarray(base.matmul_sparse(other.T, dense=True, dtype=out_dt).T)
-        c_dt = np.dtype("float32") if (out_dt == np.dtype("float32") and not self.has_offset) else np.dtype("float64")
-        res = self._layer1_rmatmul_sparse(other, out_dt=c_dt)
+            return np.ascontiguousarray(base.matmul_sparse(w_csr.T, dense=True, dtype=out_dt).T)
+        res = self._layer1_rmatmul_sparse(w_csr, out_dt=c_dt)
         if self.has_offset:
             res = res.astype(np.float64, copy=False)
-            w_csr = other.tocsr()
             for sub, out_r in self._iter_partitions():
                 if sub._pipe.offset is not None:
                     res += sub._pipe.offset.rmatmat(w_csr[:, out_r].T).T
@@ -2293,6 +2609,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
         if sp.issparse(other):
             return self.matmul_sparse(other)  # type: ignore[return-value]
         arr = np.asarray(other)
+        if arr.dtype.kind not in ("b", "i", "u", "f"):
+            raise TypeError(f"Matrix multiplication requires a numeric or boolean operand, got dtype={arr.dtype}")
         if arr.ndim not in (1, 2):
             raise ValueError(f"SSCMMatrix @ other requires a 1D or 2D array, got {arr.ndim}D")
         if arr.shape[0] != self.shape[1]:
@@ -2303,6 +2621,8 @@ class SSCMMatrix(SSCMUfuncMixin, SSCMStatsMixin):
             if (self.dtype == np.dtype("float32") and arr.dtype == np.dtype("float32"))
             else np.dtype("float64")
         )
+        if not (self._in_matmul_band(out_dt) and self._dense_in_matmul_band(arr, out_dt)):
+            return self._matmul_oob_dense(arr, out_dt)
 
         if self._T:
             base = self._base_matrix()

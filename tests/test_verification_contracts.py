@@ -1114,4 +1114,116 @@ def test_0_1_release_review_regressions_grouped_stats_offset_f64_out_buffer_and_
         np.testing.assert_array_equal(d_perm.backend.to_numpy(d_perm @ d_perm.backend.asarray(rhs_d)), [[big]])
 
 
+def test_rc_review_stacked_moments_integer_reductions_and_sparse_products() -> None:
+    """Permanent regressions for stacked (`vstack`) moments, integer `dtype=`/`out=` casts, OOB SpGEMM/transpose/offsets, and duplicate COO operands."""
+    # 1. Stacked matrix statistics (`vstack`) across CPU, `emu`, and `emu64`
+    one = sscm.SSCMMatrix(np.array([[1]], dtype=np.uint32))
+    for a, b, bottom in (
+        (one * (2.0**54) - (2.0**54), one, 1.0),
+        (sscm.SSCMMatrix(np.array([[2**26]], dtype=np.uint32)) - float(2**26), one * 1.0e-8, 1.0e-8),
+    ):
+        y = sscm.vstack([a, b])
+        expected = np.array([[0.0], [bottom]], dtype=np.float64)
+        np.testing.assert_array_equal(y.toarray(), expected)
+        if bottom == 1.0:
+            gm, gv, gn = y.group_mean_var([0, 0], 1)
+            assert int(gn.item()) == 2 and float(gm.item()) == 0.5 and float(gv.item()) == 0.25
+            assert float(y.group_reduce([0, 0], 1)["sumsq"].item()) == 1.0
+            assert float(y.reduce(col_sumsq=True)["col_sumsq"].item()) == 1.0
+        for dev in ("cpu", "emu", "emu64"):
+            yd = y if dev == "cpu" else y.to(dev)
+            to_np = (lambda z: np.asarray(z)) if dev == "cpu" else yd.backend.to_numpy
+            np.testing.assert_allclose(to_np(yd.sum(axis=0)), expected.sum(0), rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(yd.mean(axis=0)), expected.mean(0), rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(yd.var()), expected.var(), rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(yd.var(axis=0)), expected.var(0), rtol=1e-10, atol=0.0)
+            mv_m, mv_v = yd.mean_var(0)
+            np.testing.assert_allclose(to_np(mv_m), expected.mean(0), rtol=1e-10, atol=0.0)
+            np.testing.assert_allclose(to_np(mv_v), expected.var(0), rtol=1e-10, atol=0.0)
+
+    y_ord = sscm.vstack(
+        [
+            sscm.SSCMMatrix(np.array([[10**9]], dtype=np.uint32)) * 3.0 - 3.0e9,
+            sscm.SSCMMatrix(np.array([[0], [0], [1]], dtype=np.uint32)),
+        ]
+    )
+    np.testing.assert_allclose(y_ord.var(axis=0), [3.0 / 16.0], rtol=1e-10, atol=0.0)
+
+    # 2. Explicit narrow integer `dtype=` on `mean`, `nanmean`, `var`, `std` checks bounds before touching `out=`
+    x_int = sscm.SSCMMatrix(np.array([[0, 600]], dtype=np.uint32))
+    for op_name in ("mean", "var", "std"):
+        fn = getattr(x_int, op_name)
+        for axis, sentinel in ((None, np.array(91, dtype=np.uint8)), (1, np.array([91], dtype=np.uint8))):
+            out_buf = sentinel.copy()
+            with pytest.raises(OverflowError):
+                _ = fn(axis=axis, out=out_buf)
+            np.testing.assert_array_equal(out_buf, sentinel, strict=True)
+            with pytest.raises(OverflowError):
+                _ = fn(axis=axis, dtype=np.uint8)
+            with pytest.raises(OverflowError):
+                _ = fn(axis=axis, dtype=np.uint8, out=out_buf)
+            np.testing.assert_array_equal(out_buf, sentinel, strict=True)
+    with pytest.raises(OverflowError):
+        _ = x_int.nanmean(axis=1, dtype=np.uint8)
+    for dev in ("emu", "emu64"):
+        with pytest.raises(OverflowError):
+            _ = x_int.to(dev).mean(axis=1, dtype=np.uint8)
+
+    # 3. Out-of-band `matmul_sparse_csr`, unsorted CSR rows, stacked transposes, and unfactored offsets
+    for dt, exp_p in ((np.float32, 127), (np.float64, 1023)):
+        big = 2.0**exp_p
+        w_sp = sp.csr_matrix(np.array([[big], [-big / 2.0], [big]], dtype=dt))
+        for view in (
+            sscm.SSCMMatrix(np.array([[1, 1, 2]], dtype=np.uint32))[:, [0, 2, 1]].astype(dt),
+            sscm.SSCMMatrix(np.array([[1, 2]], dtype=np.uint32))[:, [0, 1, 0]].astype(dt),
+        ):
+            np.testing.assert_array_equal(view @ w_sp, np.array([[big]], dtype=dt))
+            np.testing.assert_array_equal(view.matmul_sparse_csr(w_sp).toarray(), np.array([[big]], dtype=dt))
+
+    big64 = 2.0**1023
+    x_stack = sscm.vstack(
+        [
+            sscm.SSCMMatrix(np.array([[1]], dtype=np.uint32)),
+            sscm.SSCMMatrix(np.array([[1], [1]], dtype=np.uint32)) * 2.0,
+        ]
+    )
+    rhs_stack = np.array([big64, -big64 / 2.0, -big64 / 2.0], dtype=np.float64)
+    for dev in ("cpu", "emu", "emu64"):
+        xs = x_stack if dev == "cpu" else x_stack.to(dev)
+        got_s = xs.T @ (rhs_stack if dev == "cpu" else xs.backend.asarray(rhs_stack))
+        got_np = np.asarray(got_s) if dev == "cpu" else xs.backend.to_numpy(got_s)
+        np.testing.assert_array_equal(got_np, [-big64])
+
+    x_col = sscm.SSCMMatrix(np.array([[1], [2], [1]], dtype=np.uint32))
+    w_unsorted = sp.csr_matrix(([big64, big64, -big64 / 2.0], [0, 2, 1], [0, 3]), shape=(1, 3))
+    np.testing.assert_array_equal(w_unsorted @ x_col, [[big64]])
+    np.testing.assert_array_equal(x_col.rmatmul_sparse_csr(w_unsorted).toarray(), [[big64]])
+
+    x_off = sscm.SSCMMatrix(np.array([[2]], dtype=np.uint32)) - 1.0
+    np.testing.assert_array_equal(x_off @ np.array([big64]), [big64])
+    np.testing.assert_array_equal(x_off @ sp.csr_matrix([[big64]]), [[big64]])
+
+    # 4. Duplicate narrow-integer sparse operands widen to `float64` before duplicate coalescing; invalid output `dtype=` rejected
+    for kind in ("coo", "csr", "csc"):
+        for dt_in, a_v, b_v in ((np.uint8, 200, 100), (np.int8, 100, 100), (np.uint32, 2**32 - 1, 1)):
+            if kind == "coo":
+                w_dup = sp.coo_matrix((np.array([a_v, b_v], dtype=dt_in), ([0, 0], [0, 0])), shape=(1, 1))
+            elif kind == "csr":
+                w_dup = sp.csr_matrix((np.array([a_v, b_v], dtype=dt_in), [0, 0], [0, 2]), shape=(1, 1))
+            else:
+                w_dup = sp.csc_matrix((np.array([a_v, b_v], dtype=dt_in), [0, 0], [0, 2]), shape=(1, 1))
+            exp_sum = float(a_v + b_v)
+            assert float((one @ w_dup).item()) == exp_sum
+            assert float((w_dup @ one).item()) == exp_sum
+            assert float(one.matmul_sparse_csr(w_dup).toarray().item()) == exp_sum
+            assert float(one.rmatmul_sparse_csr(w_dup).toarray().item()) == exp_sum
+
+    w_ok = sp.csr_matrix([[300.0]])
+    for bad_dt in (np.uint8, np.int8, np.bool_, np.int32, np.float16):
+        for mname in ("matmul_sparse", "rmatmul_sparse", "matmul_sparse_csr", "rmatmul_sparse_csr"):
+            with pytest.raises(TypeError, match="Unsupported sparse matrix multiplication output dtype"):
+                _ = getattr(one, mname)(w_ok, dtype=bad_dt)
+
+
+
 

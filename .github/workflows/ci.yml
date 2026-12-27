@@ -107,10 +107,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CBMC, Clang sanitizers, and solvers
+      - name: Install CBMC, Clang sanitizers, MPFR, and solvers
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang z3 time
+          sudo apt-get install -y clang z3 time libmpfr-dev libgmp-dev
           sudo apt-get install -y bitwuzla || true
           CBMC_DEB="ubuntu-24.04-cbmc-6.11.0-Linux.deb"
           if curl -fsSL "https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/${CBMC_DEB}" -o "/tmp/${CBMC_DEB}"; then
@@ -120,6 +120,9 @@ jobs:
           fi
           cbmc --version
           clang --version
+
+      - name: Run 128-bit MPFR & exhaustive 2^32 float32 numerical accuracy audit
+        run: make -f verify/Makefile mpfr-exhaustive
 
       - name: Run concrete ASan/UBSan proof suite and 100% cover gate
         run: python verify/cbmc/run_cbmc.py --concrete

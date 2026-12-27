@@ -49,6 +49,31 @@ def _checked_array_int(arr: np.ndarray, dt_i: np.dtype) -> np.ndarray:
     return arr.astype(dt_i, copy=False)
 
 
+def _cast_float_reduction(val: Any, tgt_dt: np.dtype) -> Any:
+    """Convert a floating-point reduction scalar or array to `tgt_dt` with checked integer bounds."""
+    if tgt_dt.kind in ("i", "u"):
+        if np.ndim(val) == 0:
+            fv = float(val)
+            if not math.isfinite(fv):
+                raise OverflowError(f"Cannot convert non-finite reduction {fv} to integer dtype {tgt_dt}")
+            return _checked_scalar_int(int(math.trunc(fv)), tgt_dt)
+        arr = np.asarray(val, dtype=np.float64)
+        if not bool(np.all(np.isfinite(arr))):
+            raise OverflowError(f"Cannot convert non-finite reduction values to integer dtype {tgt_dt}")
+        tr = np.trunc(arr)
+        info = np.iinfo(tgt_dt)
+        lo_i, hi_i = int(info.min), int(info.max)
+        vals = [int(x) for x in tr.flat]
+        if any(x < lo_i or x > hi_i for x in vals):
+            raise OverflowError(f"Reduction value is out of range for requested integer dtype {tgt_dt}")
+        return np.array(vals, dtype=tgt_dt).reshape(arr.shape)
+    if tgt_dt == np.dtype("bool"):
+        return np.bool_(bool(val)) if np.ndim(val) == 0 else np.asarray(val).astype(np.bool_, copy=False)
+    if tgt_dt.kind == "f":
+        return tgt_dt.type(val) if np.ndim(val) == 0 else np.asarray(val).astype(tgt_dt, copy=False)
+    raise TypeError(f"Unsupported reduction dtype {tgt_dt!r}")
+
+
 def _two_sum_add(s: np.ndarray, err: np.ndarray, x: np.ndarray | float) -> tuple[np.ndarray, np.ndarray]:
     """Branchless Knuth 2Sum step accumulating `x` into 106-bit `(s, err)` (`NaN`/`Inf`-safe)."""
     t = s + x
@@ -645,12 +670,13 @@ class SSCMStatsMixin:
             out_rs_f = _checked_array_int(np.round(rs), tgt_dt) if tgt_dt.kind in ("i", "u") else rs.astype(tgt_dt, copy=False)
             return self._wrap_axis_result(out_rs_f, ax, (R, C), keepdims, out)
 
+        parts_cs = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
+        multi_cs = len(parts_cs) > 1
         cs_hi = np.zeros(bC, dtype=np.float64)
         cs_lo = np.zeros(bC, dtype=np.float64)
-        for sub, out_r in base._iter_partitions():
+        tot_l1_cs = np.zeros(bC, dtype=np.float64)
+        for sub, out_r in parts_cs:
             nr = len(out_r)
-            if nr == 0:
-                continue
             cv = sub._core_view(force_f64=sub.has_offset)
             sub_cs = np.zeros(bC, dtype=np.float64)
             if sub._pipe.offset is not None:
@@ -661,6 +687,7 @@ class SSCMStatsMixin:
                 cand_cs = sub_cs + off_cs
                 if bC > 0:
                     l1_c = np.sqrt(float(nr) * np.maximum(sub_css, 0.0)) + off.col_l1_bounds()
+                    tot_l1_cs = tot_l1_cs + l1_c
                     bad_c = np.isfinite(l1_c) & (l1_c > 0.0) & (np.abs(cand_cs) <= 1e-3 * l1_c)
                     if bool(np.any(bad_c)):
                         bad_cols = np.flatnonzero(bad_c)
@@ -686,10 +713,48 @@ class SSCMStatsMixin:
                                 )
                         cand_cs[bad_cols] = acc_h + acc_l
                 sub_cs = cand_cs
+            elif multi_cs:
+                sub_css = np.zeros(bC, dtype=np.float64)
+                M.reduce(cv, nz_only=False, nthreads=nt, col_sum=sub_cs, col_sumsq=sub_css)
+                if bC > 0:
+                    tot_l1_cs = tot_l1_cs + np.sqrt(float(nr) * np.maximum(sub_css, 0.0))
             else:
                 M.reduce(cv, nz_only=False, nthreads=nt, col_sum=sub_cs)
             cs_hi, cs_lo = _two_sum_add(cs_hi, cs_lo, sub_cs)
         cs = cs_hi + cs_lo
+        if multi_cs and bC > 0:
+            x_bad_cs = np.isfinite(tot_l1_cs) & (tot_l1_cs > 0.0) & (np.abs(cs) <= 1e-3 * tot_l1_cs)
+            if bool(np.any(x_bad_cs)):
+                bad_cols = np.flatnonzero(x_bad_cs)
+                nb = len(bad_cols)
+                col_parts_cs: list[list[float]] = [[] for _ in range(nb)]
+                col_nf_cs = np.zeros(nb, dtype=bool)
+                col_nf_acc = np.zeros(nb, dtype=np.float64)
+                for sub_p, out_rp in parts_cs:
+                    nr_p = len(out_rp)
+                    p_z = sub_p._pipe.layer1_f64_pipeline(max_value=int(sub_p._store.max_value))
+                    z_sub = self._from_parts(sub_p._store, p_z, row_idx=sub_p._row_idx, col_idx=sub_p._col_idx)
+                    off_p = sub_p._pipe.offset
+                    step_r = max(1, min(nr_p, (8 << 20) // max(nb * 8, 1)))
+                    for r0 in range(0, nr_p, step_r):
+                        r1 = min(r0 + step_r, nr_p)
+                        hi_b, lo_b = _eval_block_106(z_sub, off_p, r0, r1, bad_cols)
+                        for j_loc in range(nb):
+                            ch = hi_b[:, j_loc]
+                            cl = lo_b[:, j_loc]
+                            if not col_nf_cs[j_loc] and bool(np.all(np.isfinite(ch))):
+                                col_parts_cs[j_loc].append(math.fsum(ch))
+                                col_parts_cs[j_loc].append(math.fsum(cl))
+                            else:
+                                if not col_nf_cs[j_loc]:
+                                    col_nf_acc[j_loc] = math.fsum(col_parts_cs[j_loc])
+                                    col_parts_cs[j_loc].clear()
+                                    col_nf_cs[j_loc] = True
+                                col_nf_acc[j_loc] += float((ch + cl).sum())
+                for j_loc in range(nb):
+                    cs[bad_cols[j_loc]] = (
+                        col_nf_acc[j_loc] if col_nf_cs[j_loc] else math.fsum(col_parts_cs[j_loc])
+                    )
         out_cs_f = _checked_array_int(np.round(cs), tgt_dt) if tgt_dt.kind in ("i", "u") else cs.astype(tgt_dt, copy=False)
         return self._wrap_axis_result(out_cs_f, ax, (R, C), keepdims, out)
 
@@ -700,7 +765,7 @@ class SSCMStatsMixin:
         if axis is None:
             denom = R * C
             s = float(self.sum(axis=None, dtype=np.float64))
-            val = tgt_dt.type(s / denom if denom > 0 else np.nan)
+            val = _cast_float_reduction(s / denom if denom > 0 else np.nan, tgt_dt)
             return self._wrap_axis_result(val, None, (R, C), keepdims, out)
         ax = axis if axis >= 0 else axis + 2
         if ax not in (0, 1):
@@ -709,7 +774,7 @@ class SSCMStatsMixin:
         s = np.asarray(self.sum(axis=ax, dtype=np.float64), dtype=np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
             m = s / denom if denom > 0 else np.full_like(s, np.nan)
-        return self._wrap_axis_result(m.astype(tgt_dt, copy=False), ax, (R, C), keepdims, out)
+        return self._wrap_axis_result(_cast_float_reduction(m, tgt_dt), ax, (R, C), keepdims, out)
 
     def nanmean(self: Any, axis: int | None = None, dtype=None) -> np.ndarray | np.floating:
         """Compute `NaN`-ignoring mean without full-matrix decoding."""
@@ -718,9 +783,9 @@ class SSCMStatsMixin:
         tgt_dt = np.dtype(dtype) if dtype is not None else default_dt
         if R == 0 or C == 0:
             if axis is None:
-                return tgt_dt.type(np.nan)
+                return _cast_float_reduction(np.nan, tgt_dt)
             ax = axis if axis >= 0 else axis + 2
-            return np.full(C if ax == 0 else R, np.nan, dtype=tgt_dt)
+            return _cast_float_reduction(np.full(C if ax == 0 else R, np.nan, dtype=np.float64), tgt_dt)
 
         s_probe = self.sum(axis=None, dtype=np.float64)
         if np.isfinite(s_probe):
@@ -735,7 +800,7 @@ class SSCMStatsMixin:
                 fin = ~np.isnan(blk)
                 tot_n += int(fin.sum())
                 tot_s += float(np.nansum(blk))
-            return tgt_dt.type(tot_s / tot_n if tot_n > 0 else np.nan)
+            return _cast_float_reduction(tot_s / tot_n if tot_n > 0 else np.nan, tgt_dt)
 
         ax = axis if axis >= 0 else axis + 2
         base_ax = (1 - ax) if self._T else ax
@@ -746,7 +811,7 @@ class SSCMStatsMixin:
                 blk = base[r0:r1].toarray().astype(np.float64, copy=False)
                 with np.errstate(invalid="ignore"):
                     res[r0:r1] = np.nanmean(blk, axis=1)
-            return res.astype(tgt_dt, copy=False)
+            return _cast_float_reduction(res, tgt_dt)
 
         col_s = np.zeros(bC, dtype=np.float64)
         col_n = np.zeros(bC, dtype=np.int64)
@@ -756,7 +821,7 @@ class SSCMStatsMixin:
             col_s += np.nansum(blk, axis=0)
         with np.errstate(divide="ignore", invalid="ignore"):
             m = np.where(col_n > 0, col_s / col_n, np.nan)
-        return m.astype(tgt_dt, copy=False)
+        return _cast_float_reduction(m, tgt_dt)
 
     def mean_var(self: Any, axis: int = 0, *, correction: int | float = 0) -> tuple[np.ndarray, np.ndarray]:
         """Exact `float64` `(mean, var)` along `axis` (`0` or `1`) in 1 pass, including `Offset` cross-terms."""
@@ -780,14 +845,10 @@ class SSCMStatsMixin:
 
         if base_ax == 0:
             parts_list = [(sub, out_r) for sub, out_r in base._iter_partitions() if len(out_r) > 0]
-            c_ref: np.ndarray | None = None
-            if len(parts_list) > 1 and any(sub._pipe.offset is not None for sub, _ in parts_list):
-                for sub_p, out_p in parts_list:
-                    if sub_p._pipe.offset is not None:
-                        c_ref = sub_p._pipe.offset.col_sums() / float(len(out_p))
-                        break
             mean = np.zeros(base._base_cols, dtype=np.float64)
             ss_centered = np.zeros(base._base_cols, dtype=np.float64)
+            tot_l1_col = np.zeros(base._base_cols, dtype=np.float64)
+            tot_scale_s2 = np.zeros(base._base_cols, dtype=np.float64)
             n_acc = 0
             for sub, out_r in parts_list:
                 nr = len(out_r)
@@ -805,7 +866,8 @@ class SSCMStatsMixin:
                     off_cs = off.col_sums()
                     l1_col_bound = l1_col_bound + off.col_l1_bounds()
                     raw_part_mean = (z_s1 + off_cs) / float(nr)
-                    part_mean = z_mean + off.shifted_col_means(c_ref) if c_ref is not None else raw_part_mean
+                    part_mean = raw_part_mean.copy()
+                    scale_s2 = np.maximum(z_s2, (l1_col_bound * l1_col_bound) / float(nr))
                     if nr > 1:
                         z_only = _layer1_z_sub(sub)
                         do2, cross_c = off.centered_col_ss_and_cross(
@@ -817,7 +879,7 @@ class SSCMStatsMixin:
                         part_ss = np.maximum(z_ss_raw + do2 + 2.0 * cross_c, 0.0)
                 else:
                     raw_part_mean = z_mean
-                    part_mean = (z_mean - c_ref) if c_ref is not None else z_mean
+                    part_mean = z_mean.copy()
 
                 if base._base_cols > 0:
                     mean_cancel_c = (
@@ -838,14 +900,11 @@ class SSCMStatsMixin:
                         off_c = sub._pipe.offset
                         step_r = max(1, min(nr, (8 << 20) // max(nb * 8, 1)))
                         mu_c = np.where(np.isfinite(part_mean[bad_cols]), part_mean[bad_cols], 0.0)
-                        c_ref_sh: tuple[np.ndarray, ...] = (
-                            (-c_ref[bad_cols][None, :],) if c_ref is not None else ()
-                        )
                         for _pass in range(2):
                             s1_hi = np.zeros(nb, dtype=np.float64)
                             s1_lo = np.zeros(nb, dtype=np.float64)
                             s2_d = np.zeros(nb, dtype=np.float64)
-                            shifts_c = (*c_ref_sh, -mu_c[None, :])
+                            shifts_c = (-mu_c[None, :],)
                             for r0 in range(0, nr, step_r):
                                 r1 = min(r0 + step_r, nr)
                                 d_hi, d_lo = _eval_block_106(
@@ -886,6 +945,11 @@ class SSCMStatsMixin:
                             part_ss[bad_cols] = ss_ref
                         part_mean[bad_cols] = mu_ref
 
+                    tot_l1_col = tot_l1_col + l1_col_bound
+                    tot_scale_s2 = tot_scale_s2 + np.maximum(
+                        scale_s2, float(nr) * np.where(np.isfinite(part_mean), part_mean * part_mean, 0.0)
+                    )
+
                 if n_acc == 0:
                     mean = part_mean
                     ss_centered = part_ss
@@ -896,8 +960,84 @@ class SSCMStatsMixin:
                     mean = mean + delta * (float(nr) / float(n_new))
                     ss_centered = ss_centered + part_ss + (delta * delta) * (float(n_acc) * float(nr) / float(n_new))
                     n_acc = n_new
-            if c_ref is not None and n_acc > 0:
-                mean = mean + c_ref
+
+            if len(parts_list) > 1 and n_acc > 0 and base._base_cols > 0:
+                x_mean_cancel = (
+                    np.isfinite(tot_l1_col)
+                    & (tot_l1_col > 0.0)
+                    & (np.abs(mean) * float(n_acc) <= 1e-3 * tot_l1_col)
+                )
+                x_var_cancel = (
+                    (n_acc > 1)
+                    & np.isfinite(tot_scale_s2)
+                    & (tot_scale_s2 > 0.0)
+                    & (ss_centered <= 1e-3 * tot_scale_s2)
+                )
+                x_bad = x_mean_cancel | x_var_cancel
+                if bool(np.any(x_bad)):
+                    bad_cols = np.flatnonzero(x_bad)
+                    nb = len(bad_cols)
+                    part_z_offs = [
+                        (_layer1_z_sub(sub_p), sub_p._pipe.offset, len(out_rp)) for sub_p, out_rp in parts_list
+                    ]
+                    mu_c = np.where(np.isfinite(mean[bad_cols]), mean[bad_cols], 0.0)
+                    corr_acc = np.zeros(nb, dtype=np.float64)
+                    for _pass in range(2):
+                        col_parts: list[list[float]] = [[] for _ in range(nb)]
+                        col_has_nf = np.zeros(nb, dtype=bool)
+                        col_nf_acc = np.zeros(nb, dtype=np.float64)
+                        s2_d = np.zeros(nb, dtype=np.float64)
+                        shifts_x: tuple[np.ndarray, ...] = (
+                            (-mu_c[None, :], -corr_acc[None, :])
+                            if bool(np.any(corr_acc != 0.0))
+                            else (-mu_c[None, :],)
+                        )
+                        for z_sub_p, off_p, nr_p in part_z_offs:
+                            step_r = max(1, min(nr_p, (8 << 20) // max(nb * 8, 1)))
+                            for r0 in range(0, nr_p, step_r):
+                                r1 = min(r0 + step_r, nr_p)
+                                d_hi, d_lo = _eval_block_106(z_sub_p, off_p, r0, r1, bad_cols, shifts=shifts_x)
+                                diff = d_hi + d_lo
+                                for j_loc in range(nb):
+                                    ch = d_hi[:, j_loc]
+                                    cl = d_lo[:, j_loc]
+                                    if not col_has_nf[j_loc] and bool(np.all(np.isfinite(ch))):
+                                        col_parts[j_loc].append(math.fsum(ch))
+                                        col_parts[j_loc].append(math.fsum(cl))
+                                    else:
+                                        if not col_has_nf[j_loc]:
+                                            col_nf_acc[j_loc] = math.fsum(col_parts[j_loc])
+                                            col_parts[j_loc].clear()
+                                            col_has_nf[j_loc] = True
+                                        col_nf_acc[j_loc] += float((ch + cl).sum())
+                                s2_d += (diff * diff).sum(axis=0)
+                        s1_d = np.array(
+                            [
+                                col_nf_acc[j] if col_has_nf[j] else math.fsum(col_parts[j])
+                                for j in range(nb)
+                            ],
+                            dtype=np.float64,
+                        )
+                        corr = s1_d / float(n_acc)
+                        if _pass == 0 and bool(
+                            np.any(
+                                np.isfinite(corr)
+                                & (
+                                    (np.abs(corr) > 1e-4 * np.sqrt(np.maximum(s2_d / float(n_acc), 0.0)))
+                                    | ((s2_d == 0.0) & (corr != 0.0))
+                                )
+                            )
+                        ):
+                            corr_acc = corr_acc + np.where(np.isfinite(corr), corr, 0.0)
+                            continue
+                        break
+                    if n_acc > 1:
+                        ss_centered[bad_cols] = np.where(
+                            np.isnan(s2_d), np.nan, np.maximum(s2_d - (s1_d * s1_d) / float(n_acc), 0.0)
+                        )
+                    m_hi, m_lo = _two_sum_add(mu_c, np.zeros_like(mu_c), corr_acc)
+                    m_hi, m_lo = _two_sum_add(m_hi, m_lo, corr)
+                    mean[bad_cols] = m_hi + m_lo
         else:
             mean = np.zeros(base._base_rows, dtype=np.float64)
             ss_centered = np.zeros(base._base_rows, dtype=np.float64)
@@ -1007,12 +1147,12 @@ class SSCMStatsMixin:
         tgt_dt = np.dtype(dtype) if dtype is not None else np.dtype("float64")
         if axis is None:
             if self._T:
-                val_t = self.T.var(axis=None, dtype=tgt_dt, ddof=ddof, keepdims=False)
-                return self._wrap_axis_result(tgt_dt.type(val_t), None, (R, C), keepdims, out)
+                val_t = self.T.var(axis=None, dtype=np.float64, ddof=ddof, keepdims=False)
+                return self._wrap_axis_result(_cast_float_reduction(val_t, tgt_dt), None, (R, C), keepdims, out)
             n_tot = R * C
             dof = n_tot - float(ddof)
             if n_tot == 0 or dof <= 0:
-                return self._wrap_axis_result(tgt_dt.type(np.nan), None, (R, C), keepdims, out)
+                return self._wrap_axis_result(_cast_float_reduction(np.nan, tgt_dt), None, (R, C), keepdims, out)
             from ._transforms import _center_2pass
 
             m_row, v_row = self.mean_var(axis=1, correction=0)
@@ -1080,10 +1220,10 @@ class SSCMStatsMixin:
                         continue
                     break
                 ss_all = float("nan") if math.isnan(s2_g) else max(s2_g - (s1_g * s1_g) / float(n_tot), 0.0)
-            val = tgt_dt.type(max(ss_all, 0.0) / dof if not math.isnan(ss_all) else np.nan)
+            val = _cast_float_reduction(max(ss_all, 0.0) / dof if not math.isnan(ss_all) else np.nan, tgt_dt)
             return self._wrap_axis_result(val, None, (R, C), keepdims, out)
         _, v = self.mean_var(axis=axis, correction=ddof)
-        return self._wrap_axis_result(v.astype(tgt_dt, copy=False), axis, (R, C), keepdims, out)
+        return self._wrap_axis_result(_cast_float_reduction(v, tgt_dt), axis, (R, C), keepdims, out)
 
     def std(
         self: Any,
@@ -1093,13 +1233,10 @@ class SSCMStatsMixin:
         ddof: int | float = 0,
         keepdims: bool = False,
     ):
-        v = self.var(axis=axis, dtype=np.float64, ddof=ddof, keepdims=keepdims)
+        v = self.var(axis=axis, dtype=np.float64, ddof=ddof, keepdims=False)
         s = np.sqrt(v)
         tgt_dt = np.dtype(dtype) if dtype is not None else np.dtype("float64")
-        res = s.astype(tgt_dt, copy=False) if isinstance(s, np.ndarray) else tgt_dt.type(s)
-        if out is not None:
-            return self._assign_reduction_out(res, out)
-        return res
+        return self._wrap_axis_result(_cast_float_reduction(s, tgt_dt), axis, self.shape, keepdims, out)
 
     def _extrema(
         self: Any, is_max: bool, axis: int | None = None, keepdims: bool = False, out: np.ndarray | None = None

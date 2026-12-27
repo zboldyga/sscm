@@ -1940,6 +1940,157 @@ class TransformPipeline:
         limit = float(np.finfo(np.float32 if self.dtype == np.dtype("float32") else np.float64).max)
         return bool(math.isfinite(lo) and math.isfinite(hi) and max(abs(lo), abs(hi)) <= limit)
 
+    def in_matmul_band(self, out_dt: np.dtype, *, max_value: int = 0xFFFFFFFF) -> bool:
+        """Return True when every Layer-1 / Layer-2 stage stays within the overflow/underflow-safe matmul exponent band."""
+        is_f32 = np.dtype(out_dt) == np.dtype("float32")
+        hi_band = 2.0**40 if is_f32 else 2.0**450
+        lo_band = 2.0**-40 if is_f32 else 2.0**-450
+
+        def _mul_interval(lo_v: float, hi_v: float, s_lo: float, s_hi: float) -> tuple[float, float] | None:
+            if not (math.isfinite(s_lo) and math.isfinite(s_hi)):
+                return None
+            cands = (lo_v * s_lo, lo_v * s_hi, hi_v * s_lo, hi_v * s_hi)
+            if not all(math.isfinite(c) for c in cands):
+                return None
+            return min(cands), max(cands)
+
+        def _vec_band_bounds(vec: RowVec | np.ndarray) -> tuple[float, float] | None:
+            v = vec.dict_vals if isinstance(vec, DictVec) else np.asarray(vec, dtype=np.float64)
+            if v.size == 0:
+                return (0.0, 0.0)
+            if not bool(np.all(np.isfinite(v))):
+                return None
+            av = np.abs(v)
+            if bool(np.any((av > hi_band) | ((av != 0.0) & (av < lo_band)))):
+                return None
+            return float(np.min(v)), float(np.max(v))
+
+        lo, hi = 0.0, float(max(0, int(max_value)))
+        if hi > hi_band:
+            return False
+        for op in self.ops:
+            if op.code == OP_MUL:
+                a = float(op.arg)
+                if not math.isfinite(a) or abs(a) > hi_band or (a != 0.0 and abs(a) < lo_band):
+                    return False
+                res = _mul_interval(lo, hi, a, a)
+                if res is None:
+                    return False
+                lo, hi = res
+            elif op.code in (OP_ROWMUL, OP_COLMUL):
+                assert op.vec is not None
+                vb = _vec_band_bounds(op.vec)
+                if vb is None:
+                    return False
+                res = _mul_interval(lo, hi, vb[0], vb[1])
+                if res is None:
+                    return False
+                lo, hi = res
+            elif op.code == OP_LOG1P:
+                if lo <= -1.0 or not math.isfinite(hi):
+                    return False
+                inv_b = (1.0 / math.log(2.0)) if op.arg == 2.0 else ((1.0 / math.log(10.0)) if op.arg == 10.0 else 1.0)
+                lo, hi = math.log1p(lo) * inv_b, math.log1p(hi) * inv_b
+            elif op.code == OP_EXPM1:
+                max_exp = 25.0 if is_f32 else 300.0
+                if lo < -700.0 or hi > max_exp:
+                    return False
+                lo, hi = math.expm1(lo), math.expm1(hi)
+            elif op.code == OP_SQRT:
+                if lo < 0.0:
+                    return False
+                lo, hi = math.sqrt(lo), math.sqrt(hi)
+            elif op.code == OP_POW:
+                p = float(op.arg)
+                if not (math.isfinite(p) and p > 0.0) or lo < 0.0:
+                    return False
+                try:
+                    lo, hi = (0.0 if lo == 0.0 else math.pow(lo, p)), (0.0 if hi == 0.0 else math.pow(hi, p))
+                except OverflowError:
+                    return False
+            elif op.code == OP_ASINH:
+                lo, hi = math.asinh(lo), math.asinh(hi)
+            elif op.code == OP_ABS:
+                if hi <= 0.0:
+                    lo, hi = -hi, -lo
+                elif lo < 0.0:
+                    lo, hi = 0.0, max(-lo, hi)
+            elif op.code == OP_CLIP:
+                clo, chi = float(op.arg), float(op.arg2)
+                if not (math.isfinite(clo) and math.isfinite(chi)) or clo > chi:
+                    return False
+                lo = min(max(lo, clo), chi)
+                hi = min(max(hi, clo), chi)
+            elif op.code == OP_GT:
+                if op.vec is not None:
+                    v_gt = op.vec.dict_vals if isinstance(op.vec, DictVec) else np.asarray(op.vec, dtype=np.float64)
+                    if v_gt.size > 0 and not bool(np.all(np.isfinite(v_gt))):
+                        return False
+                elif not math.isfinite(float(op.arg)):
+                    return False
+                lo, hi = 0.0, 1.0
+            elif op.code == OP_BOOL:
+                lo, hi = 0.0, 1.0
+            elif op.code == OP_SIGN:
+                lo = -1.0 if lo < 0.0 else (1.0 if lo > 0.0 else 0.0)
+                hi = 1.0 if hi > 0.0 else (-1.0 if hi < 0.0 else 0.0)
+            elif op.code == OP_FLOOR:
+                lo, hi = float(math.floor(lo)), float(math.floor(hi))
+            elif op.code == OP_CEIL:
+                lo, hi = float(math.ceil(lo)), float(math.ceil(hi))
+            elif op.code == OP_RINT:
+                lo, hi = float(round(lo)), float(round(hi))
+            elif op.code == OP_TRUNC:
+                lo, hi = float(math.trunc(lo)), float(math.trunc(hi))
+            elif op.code == OP_INT_CAST:
+                mode = int(op.arg)
+                if mode == 9:
+                    if max(abs(lo), abs(hi)) > hi_band:
+                        return False
+                else:
+                    return False
+            else:
+                return False
+            if not (math.isfinite(lo) and math.isfinite(hi)) or max(abs(lo), abs(hi)) > hi_band:
+                return False
+
+        if self.r_post is not None:
+            vb = _vec_band_bounds(self.r_post)
+            if vb is None:
+                return False
+            res = _mul_interval(lo, hi, vb[0], vb[1])
+            if res is None:
+                return False
+            lo, hi = res
+            if max(abs(lo), abs(hi)) > hi_band:
+                return False
+        if self.c_post is not None:
+            vb = _vec_band_bounds(self.c_post)
+            if vb is None:
+                return False
+            res = _mul_interval(lo, hi, vb[0], vb[1])
+            if res is None:
+                return False
+            lo, hi = res
+            if max(abs(lo), abs(hi)) > hi_band:
+                return False
+        if self.offset is not None:
+            for term in self.offset.iter_terms():
+                if isinstance(term, LowRankOffset):
+                    if _vec_band_bounds(term.u) is None or _vec_band_bounds(term.v) is None:
+                        return False
+                else:
+                    if _vec_band_bounds(term.table) is None or (
+                        term.row_scale is not None and _vec_band_bounds(term.row_scale) is None
+                    ):
+                        return False
+            ob = _offset_bound(self.offset)
+            if not math.isfinite(ob) or ob > hi_band:
+                return False
+            lo -= ob
+            hi += ob
+        return bool(math.isfinite(lo) and math.isfinite(hi) and max(abs(lo), abs(hi)) <= hi_band)
+
     def effective_eval_mode(self, max_value: int = 0) -> int:
         vt = vt_for_dtype(self.dtype)
         if self.offset is not None and vt == M.VT_F32:
