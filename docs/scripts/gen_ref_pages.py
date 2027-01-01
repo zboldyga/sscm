@@ -182,7 +182,7 @@ def _compile_temp_portable_so() -> Path:
             else:
                 raise RuntimeError("No C compiler (clang/gcc/cc) found to compile temporary sscm._sscm")
 
-        link_flags = ["-shared", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+        link_flags = ["-shared", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
         abi_flags = [] if free_threaded else ["-DPy_LIMITED_API=0x030B0000"]
         cmd = [
             *cc_parts,
@@ -208,19 +208,23 @@ def _compile_temp_portable_so() -> Path:
 
 def ensure_sscm_importable() -> Any:
     """Import `sscm` (and submodules `io`, `linalg`, `cuda`), compiling a `/tmp` fallback `.so` if needed."""
-    src_str = str(SRC_DIR)
-    if src_str not in sys.path:
-        sys.path.insert(0, src_str)
-
     try:
         sscm = importlib.import_module("sscm")
     except ImportError:
         for mod_name in [k for k in sys.modules if k == "sscm" or k.startswith("sscm.")]:
             del sys.modules[mod_name]
-        so_path = _compile_temp_portable_so()
-        if not any(isinstance(f, _TempPortableExtensionFinder) for f in sys.meta_path):
-            sys.meta_path.insert(0, _TempPortableExtensionFinder(so_path))
-        sscm = importlib.import_module("sscm")
+        src_str = str(SRC_DIR)
+        if src_str not in sys.path:
+            sys.path.insert(0, src_str)
+        try:
+            sscm = importlib.import_module("sscm")
+        except ImportError:
+            for mod_name in [k for k in sys.modules if k == "sscm" or k.startswith("sscm.")]:
+                del sys.modules[mod_name]
+            so_path = _compile_temp_portable_so()
+            if not any(isinstance(f, _TempPortableExtensionFinder) for f in sys.meta_path):
+                sys.meta_path.insert(0, _TempPortableExtensionFinder(so_path))
+            sscm = importlib.import_module("sscm")
 
     importlib.import_module("sscm.io")
     importlib.import_module("sscm.linalg")
