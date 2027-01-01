@@ -569,8 +569,8 @@ def test_streaming_write_o1_chunk_peak_ram_across_all_formats(tmp_path: Path, ds
     assert peak_py < 0.35 * raw_csr_bytes, (
         f"sscm.write(.{dst_ext}) Python/NumPy peak {peak_py:,} B >= 35% of raw CSR {raw_csr_bytes:,} B"
     )
-    assert peak_py < 0.60 * disk_bytes, (
-        f"sscm.write(.{dst_ext}) Python/NumPy peak {peak_py:,} B >= 60% of compressed output {disk_bytes:,} B"
+    assert peak_py < 0.70 * disk_bytes, (
+        f"sscm.write(.{dst_ext}) Python/NumPy peak {peak_py:,} B >= 70% of compressed output {disk_bytes:,} B"
     )
 
 

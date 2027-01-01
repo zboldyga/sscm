@@ -26,7 +26,12 @@ import sscm
 
 def test_worktree_import_origin() -> None:
     expected = (Path(__file__).resolve().parents[1] / "src" / "sscm" / "__init__.py").resolve()
-    assert Path(sscm.__file__).resolve() == expected
+    actual = Path(sscm.__file__).resolve()
+    if any(expected.parent.glob("_sscm*")):
+        assert actual == expected
+    else:
+        assert actual.is_file()
+        assert any(part in ("site-packages", "dist-packages") for part in actual.parts)
 
 
 def _ref_group_reduce(

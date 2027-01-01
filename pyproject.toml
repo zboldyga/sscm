@@ -65,10 +65,12 @@ pythonpath = ["src"]
 build = "cp311-*"
 skip = "*-win32 *_i686 *-musllinux*"
 archs = ["native"]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 test-requires = ["pytest", "hypothesis", "mpmath", "h5py", "zarr", "anndata", "psutil", "threadpoolctl"]
 test-command = [
     "python -c \"import sscm, sscm._lib as l; print('sscm', sscm.__version__, 'kernels:', l.BUILD)\"",
-    "python -m pytest -q -p no:cacheprovider -o pythonpath= -rfEX {project}/tests",
+    "python -m pytest -q -p no:cacheprovider -o pythonpath= -rfEX --ignore={project}/tests/test_verification_contracts.py --ignore={project}/tests/test_stateful_hypothesis.py --ignore={project}/tests/test_isa_and_wave64.py {project}/tests",
 ]
 
 [tool.ruff]

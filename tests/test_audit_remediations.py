@@ -854,7 +854,7 @@ def test_public_extension_hooks_lazy_imports_and_api_fixes_3_4_5(tmp_path: Path)
         check=True,
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        env={**os.environ, "PYTHONPATH": str(Path(sscm.__file__).resolve().parents[1])},
     )
     assert proc.returncode == 0
 

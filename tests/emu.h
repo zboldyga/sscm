@@ -15,15 +15,20 @@
 #define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 1
 #endif
 
+#include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 using std::isfinite;
 using std::isinf;
@@ -61,16 +66,159 @@ struct dim3 {
 
 namespace sscm_emu {
 
+class FastBarrier {
+    std::atomic<u64> state_{0};
+    std::atomic<u32> phase_{0};
+
+public:
+    explicit FastBarrier(unsigned count = SSCM_EMU_WARP_SIZE) { reset(count); }
+
+    void reset(unsigned count) {
+        u64 c = static_cast<u64>(count & 0xFFFFu);
+        state_.store((c << 16) | c, std::memory_order_relaxed);
+        phase_.store(0u, std::memory_order_relaxed);
+    }
+
+    void arrive_and_wait() {
+        u64 s = state_.load(std::memory_order_relaxed);
+        for (;;) {
+            u32 g = static_cast<u32>(s >> 32);
+            u32 exp = static_cast<u32>((s >> 16) & 0xFFFFu);
+            u32 rem = static_cast<u32>(s & 0xFFFFu);
+            if (rem <= 1u) {
+                u64 next = (static_cast<u64>(g + 1u) << 32) | (static_cast<u64>(exp) << 16) | static_cast<u64>(exp);
+                if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    phase_.store(g + 1u, std::memory_order_release);
+                    phase_.notify_all();
+                    return;
+                }
+            } else {
+                u64 next = (static_cast<u64>(g) << 32) | (static_cast<u64>(exp) << 16) | static_cast<u64>(rem - 1u);
+                if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    while (phase_.load(std::memory_order_acquire) == g) {
+                        phase_.wait(g, std::memory_order_relaxed);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    void arrive_and_drop() {
+        u64 s = state_.load(std::memory_order_relaxed);
+        for (;;) {
+            u32 g = static_cast<u32>(s >> 32);
+            u32 exp = static_cast<u32>((s >> 16) & 0xFFFFu);
+            u32 rem = static_cast<u32>(s & 0xFFFFu);
+            u32 new_exp = exp > 0u ? (exp - 1u) : 0u;
+            if (rem <= 1u) {
+                u64 next =
+                    (static_cast<u64>(g + 1u) << 32) | (static_cast<u64>(new_exp) << 16) | static_cast<u64>(new_exp);
+                if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    phase_.store(g + 1u, std::memory_order_release);
+                    phase_.notify_all();
+                    return;
+                }
+            } else {
+                u64 next = (static_cast<u64>(g) << 32) | (static_cast<u64>(new_exp) << 16) | static_cast<u64>(rem - 1u);
+                if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+        }
+    }
+};
+
 struct Warp {
-    std::barrier<> bar{SSCM_EMU_WARP_SIZE};
+    FastBarrier bar{SSCM_EMU_WARP_SIZE};
     u64 slots[SSCM_EMU_WARP_SIZE];
 };
 
 inline thread_local dim3 tid, bid;
 inline dim3 bdim, gdim;
 inline thread_local int warp_id = 0, lane_id = 0;
-inline Warp *warps = nullptr;
-inline std::barrier<> *block_bar = nullptr;
+inline thread_local Warp *warps = nullptr;
+inline thread_local FastBarrier *block_bar = nullptr;
+
+class ThreadPool {
+    std::mutex mu_;
+    unsigned num_workers_ = 0;
+    const std::function<void(unsigned)> *task_ = nullptr;
+    unsigned active_bx_ = 0;
+    std::atomic<u32> gen_{0};
+    std::atomic<u32> rem_{0};
+    std::atomic<u32> done_gen_{0};
+
+    void ensure_workers(unsigned need) {
+        u32 cur_gen = gen_.load(std::memory_order_relaxed);
+        while (num_workers_ < need) {
+            unsigned t = ++num_workers_;
+            std::thread([this, t, cur_gen]() mutable {
+                u32 my_gen = cur_gen;
+                for (;;) {
+                    u32 g = gen_.load(std::memory_order_acquire);
+                    while (g == my_gen) {
+                        gen_.wait(my_gen, std::memory_order_relaxed);
+                        g = gen_.load(std::memory_order_acquire);
+                    }
+                    my_gen = g;
+                    if (t < active_bx_) {
+                        (*task_)(t);
+                    }
+                    if (rem_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                        done_gen_.fetch_add(1u, std::memory_order_release);
+                        done_gen_.notify_one();
+                    }
+                }
+            }).detach();
+        }
+    }
+
+public:
+    void dispatch(unsigned bx, const std::function<void(unsigned)> &fn) {
+        if (bx == 0u) return;
+        if (bx == 1u) {
+            fn(0u);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_workers(bx - 1u);
+        task_ = &fn;
+        active_bx_ = bx;
+        u32 dg = done_gen_.load(std::memory_order_relaxed);
+        rem_.store(num_workers_, std::memory_order_relaxed);
+        gen_.fetch_add(1u, std::memory_order_release);
+        gen_.notify_all();
+
+        fn(0u);
+
+        while (done_gen_.load(std::memory_order_acquire) == dg) {
+            done_gen_.wait(dg, std::memory_order_relaxed);
+        }
+    }
+};
+
+inline ThreadPool *g_pool_ptr = nullptr;
+inline std::mutex g_pool_init_mu;
+
+#ifndef _WIN32
+inline void reset_pool_after_fork() { g_pool_ptr = nullptr; }
+#endif
+
+inline ThreadPool &global_pool() {
+    std::lock_guard<std::mutex> lk(g_pool_init_mu);
+    if (!g_pool_ptr) {
+#ifndef _WIN32
+        static bool atfork_registered = false;
+        if (!atfork_registered) {
+            pthread_atfork(nullptr, nullptr, reset_pool_after_fork);
+            atfork_registered = true;
+        }
+#endif
+        g_pool_ptr = new ThreadPool();
+    }
+    return *g_pool_ptr;
+}
 
 template <class T>
 inline u64 to_bits(T v) {
@@ -101,36 +249,65 @@ inline void invoke(void (*fn)(P...), A... args) {
     fn(((P)args)...);
 }
 
+struct BlockCtx {
+    std::unique_ptr<Warp[]> ws;
+    FastBarrier bb;
+
+    void init(unsigned nw, unsigned ws_u, unsigned bx) {
+        ws.reset(new Warp[nw]);
+        reset(nw, ws_u, bx);
+    }
+
+    void reset(unsigned nw, unsigned ws_u, unsigned bx) {
+        for (unsigned w = 0; w < nw; w++) {
+            ws[w].bar.reset(ws_u);
+        }
+        bb.reset(bx);
+    }
+};
+
 template <class F>
 inline void launch(unsigned gx, unsigned gy, unsigned bx, F body) {
+    u64 total_blocks = static_cast<u64>(gx) * static_cast<u64>(gy);
+    if (total_blocks == 0u || bx == 0u) return;
     gdim = {gx, gy, 1};
     bdim = {bx, 1, 1};
     constexpr unsigned ws_u = (unsigned)SSCM_EMU_WARP_SIZE;
     unsigned nw = (bx + ws_u - 1u) / ws_u;
-    for (unsigned by = 0; by < gy; by++) {
-        for (unsigned bxi = 0; bxi < gx; bxi++) {
-            std::unique_ptr<Warp[]> ws(new Warp[nw]);
-            std::barrier<> bb((std::ptrdiff_t)bx);
-            warps = ws.get();
-            block_bar = &bb;
-            std::vector<std::thread> threads;
-            threads.reserve(bx);
-            for (unsigned t = 0; t < bx; t++) {
-                threads.emplace_back([=, &bb, &ws] {
-                    tid = {t, 0, 0};
-                    bid = {bxi, by, 0};
-                    warp_id = (int)(t / ws_u);
-                    lane_id = (int)(t % ws_u);
-                    body();
-                    ws[warp_id].bar.arrive_and_drop();
-                    bb.arrive_and_drop();
-                });
-            }
-            for (auto &th : threads) {
-                th.join();
+
+    BlockCtx ctx[2];
+    ctx[0].init(nw, ws_u, bx);
+    if (total_blocks > 1u) {
+        ctx[1].init(nw, ws_u, bx);
+    }
+    FastBarrier grid_bar(bx);
+
+    std::function<void(unsigned)> runner = [&](unsigned t) {
+        int w_id = static_cast<int>(t / ws_u);
+        int l_id = static_cast<int>(t % ws_u);
+        u64 blk = 0;
+        for (unsigned by = 0; by < gy; by++) {
+            for (unsigned bxi = 0; bxi < gx; bxi++, blk++) {
+                BlockCtx &cur = ctx[blk & 1u];
+                tid = {t, 0, 0};
+                bid = {bxi, by, 0};
+                warp_id = w_id;
+                lane_id = l_id;
+                warps = cur.ws.get();
+                block_bar = &cur.bb;
+                body();
+                cur.ws[w_id].bar.arrive_and_drop();
+                cur.bb.arrive_and_drop();
+                if (blk + 1u < total_blocks) {
+                    grid_bar.arrive_and_wait();
+                    if (t == 0u) {
+                        cur.reset(nw, ws_u, bx);
+                    }
+                }
             }
         }
-    }
+    };
+    global_pool().dispatch(bx, runner);
 }
 
 }  // namespace sscm_emu
