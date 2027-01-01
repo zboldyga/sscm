@@ -1,5 +1,7 @@
 # `sscm` — Succinct Sparse Count Matrix
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25861092.svg)](https://doi.org/10.5281/zenodo.25861092)
+
 > [!NOTE]
 > The full manuscript is in progress. This README is an initial rough outline, and the figures are preliminary and subject to change. Code for generating the figures and reproducing the benchmarks will be released with the paper.
 
@@ -169,4 +171,15 @@ This project does not accept external code contributions or pull requests. Feedb
 
 ## License and Citation
 
-Distributed under the [BSD 3-Clause License](https://github.com/zboldyga/sscm/blob/main/LICENSE). The software archive will receive a Zenodo DOI upon initial public release; citation details for the archive and accompanying manuscript will be posted here when available.
+Distributed under the [BSD 3-Clause License](https://github.com/zboldyga/sscm/blob/main/LICENSE). The software archive is indexed on Zenodo under DOI [`10.5281/zenodo.25861092`](https://doi.org/10.5281/zenodo.25861092); citation details for the accompanying manuscript will be posted here when available.
+
+```bibtex
+@software{boldyga_sscm,
+  author       = {Boldyga, Zach},
+  title        = {{SSCM}: Succinct Sparse Count Matrix},
+  year         = {2027},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25861092},
+  url          = {https://doi.org/10.5281/zenodo.25861092}
+}
+```

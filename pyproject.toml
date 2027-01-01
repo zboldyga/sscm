@@ -27,6 +27,7 @@ dependencies = ["numpy>=1.26", "scipy>=1.14"]
 
 [project.urls]
 Source = "https://github.com/zboldyga/sscm"
+DOI = "https://doi.org/10.5281/zenodo.25861092"
 
 [project.optional-dependencies]
 h5ad = ["h5py>=3.10", "anndata>=0.11"]
