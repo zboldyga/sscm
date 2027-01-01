@@ -111,7 +111,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/bitwuzla-0.7.0
-          key: bitwuzla-0.7.0-${{ runner.os }}-${{ runner.arch }}
+          key: bitwuzla-0.7.0-v2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install CBMC, Clang sanitizers, MPFR, and solvers
         run: |
@@ -120,7 +120,7 @@ jobs:
           BW_PREFIX="$HOME/.cache/bitwuzla-0.7.0"
           if [ ! -x "$BW_PREFIX/bin/bitwuzla" ]; then
             git clone --depth 1 --branch 0.7.0 https://github.com/bitwuzla/bitwuzla.git /tmp/bitwuzla-src
-            (cd /tmp/bitwuzla-src && ./configure.py --prefix "$BW_PREFIX" && ninja -C build install)
+            (cd /tmp/bitwuzla-src && CXXFLAGS="-include cstdint" ./configure.py --prefix "$BW_PREFIX" && ninja -C build install)
           fi
           printf '%s\n%s\n' "$BW_PREFIX/lib" "$BW_PREFIX/lib/x86_64-linux-gnu" | sudo tee /etc/ld.so.conf.d/bitwuzla.conf >/dev/null
           sudo ldconfig

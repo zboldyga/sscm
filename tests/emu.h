@@ -66,6 +66,30 @@ struct dim3 {
 
 namespace sscm_emu {
 
+#ifdef __APPLE__
+extern "C" int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout);
+extern "C" int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+inline void futex_wait_u32(std::atomic<u32> &a, u32 val) {
+    __ulock_wait(1u | 0x01000000u, &a, static_cast<uint64_t>(val), 0u);
+}
+inline void futex_wake_one_u32(std::atomic<u32> &a) {
+    __ulock_wake(1u | 0x01000000u, &a, 0ULL);
+}
+inline void futex_wake_all_u32(std::atomic<u32> &a) {
+    __ulock_wake(1u | 0x01000000u | 0x00000100u, &a, 0ULL);
+}
+#else
+inline void futex_wait_u32(std::atomic<u32> &a, u32 val) {
+    a.wait(val, std::memory_order_relaxed);
+}
+inline void futex_wake_one_u32(std::atomic<u32> &a) {
+    a.notify_one();
+}
+inline void futex_wake_all_u32(std::atomic<u32> &a) {
+    a.notify_all();
+}
+#endif
+
 class FastBarrier {
     std::atomic<u64> state_{0};
     std::atomic<u32> phase_{0};
@@ -89,14 +113,14 @@ public:
                 u64 next = (static_cast<u64>(g + 1u) << 32) | (static_cast<u64>(exp) << 16) | static_cast<u64>(exp);
                 if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                     phase_.store(g + 1u, std::memory_order_release);
-                    phase_.notify_all();
+                    futex_wake_all_u32(phase_);
                     return;
                 }
             } else {
                 u64 next = (static_cast<u64>(g) << 32) | (static_cast<u64>(exp) << 16) | static_cast<u64>(rem - 1u);
                 if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                     while (phase_.load(std::memory_order_acquire) == g) {
-                        phase_.wait(g, std::memory_order_relaxed);
+                        futex_wait_u32(phase_, g);
                     }
                     return;
                 }
@@ -116,7 +140,7 @@ public:
                     (static_cast<u64>(g + 1u) << 32) | (static_cast<u64>(new_exp) << 16) | static_cast<u64>(new_exp);
                 if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                     phase_.store(g + 1u, std::memory_order_release);
-                    phase_.notify_all();
+                    futex_wake_all_u32(phase_);
                     return;
                 }
             } else {
@@ -158,7 +182,7 @@ class ThreadPool {
                 for (;;) {
                     u32 g = gen_.load(std::memory_order_acquire);
                     while (g == my_gen) {
-                        gen_.wait(my_gen, std::memory_order_relaxed);
+                        futex_wait_u32(gen_, my_gen);
                         g = gen_.load(std::memory_order_acquire);
                     }
                     my_gen = g;
@@ -167,7 +191,7 @@ class ThreadPool {
                     }
                     if (rem_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
                         done_gen_.fetch_add(1u, std::memory_order_release);
-                        done_gen_.notify_one();
+                        futex_wake_one_u32(done_gen_);
                     }
                 }
             }).detach();
@@ -188,12 +212,12 @@ public:
         u32 dg = done_gen_.load(std::memory_order_relaxed);
         rem_.store(num_workers_, std::memory_order_relaxed);
         gen_.fetch_add(1u, std::memory_order_release);
-        gen_.notify_all();
+        futex_wake_all_u32(gen_);
 
         fn(0u);
 
         while (done_gen_.load(std::memory_order_acquire) == dg) {
-            done_gen_.wait(dg, std::memory_order_relaxed);
+            futex_wait_u32(done_gen_, dg);
         }
     }
 };

@@ -34,6 +34,7 @@ def _compile_widths_shared_lib(out_dir: Path) -> ctypes.CDLL:
         out = out_dir / "sscm_cbmc_widths_ref.dll"
         cmd = [
             cl_bin,
+            "/nologo",
             "/O2",
             "/std:c17",
             "/LD",
@@ -41,7 +42,10 @@ def _compile_widths_shared_lib(out_dir: Path) -> ctypes.CDLL:
             "/DSSCM_VERIFY_SEQ=1",
             "/DSSCM_EXPORT_WIDTHS_REF=1",
             str(src),
+            f"/Fo:{out_dir / 'sscm_cbmc_widths_ref.obj'}",
             f"/Fe:{out}",
+            "/link",
+            "/EXPORT:cbmc_compute_widths_ref",
         ]
     else:
         raw_cc = (

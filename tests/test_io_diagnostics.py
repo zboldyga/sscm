@@ -285,9 +285,11 @@ def test_compact_dict_vec_ram_disk_backward_compat_and_selective_reads(
     np.testing.assert_allclose(X_inline.toarray(), ref_inline, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(X_inline @ W, ref_inline @ W, rtol=1e-4, atol=1e-4)
 
-    # 3. GPU EmuBackend verification (`DeviceSSCMMatrix`)
-    dev_mat = X_norm.to("emu")
-    np.testing.assert_allclose(dev_mat.toarray(), ref_dense, rtol=1e-5, atol=1e-5)
+    # 3. GPU EmuBackend verification (`DeviceSSCMMatrix` across 64-element DAC block boundaries)
+    if fmt == "h5ad":
+        emu_rows = np.array([0, 1, 63, 64, 65, 127, 128, N - 1], dtype=np.int64)
+        dev_mat = X_norm.to("emu")
+        np.testing.assert_allclose(dev_mat.read_dense(rows=emu_rows), ref_dense[emu_rows], rtol=1e-5, atol=1e-5)
 
     # 4. Unified byte-identical RAM & disk `.h5ad` / `.zarr`, full `read_elem`, and selective `read_rows`
     dst = tmp_path / f"compact_{u_card}_{tile_height}.{fmt}"

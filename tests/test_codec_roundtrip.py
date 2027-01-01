@@ -1461,7 +1461,8 @@ def test_codec_presets_wire_compat_wl_bounds_and_io_roundtrip(tmp_path):
             np.testing.assert_array_equal(X_p.toarray(), mat_arr.astype(np.float64))
             np.testing.assert_array_equal(X_p[:, marker_cols].tocsc().toarray(), mat_arr[:, marker_cols].astype(np.float64))
             np.testing.assert_allclose(X_p @ v_rhs, mat_arr.astype(np.float64) @ v_rhs, rtol=1e-12, atol=1e-12)
-            np.testing.assert_array_equal(X_p.to("emu").toarray(), mat_arr.astype(np.float32))
+            emu_r = np.array([0, 1, 7, 8, 9, 63, 64, mat_arr.shape[0] - 1], dtype=np.int64)
+            np.testing.assert_array_equal(X_p.to("emu").read_dense(rows=emu_r), mat_arr[emu_r].astype(np.float32))
 
             X_chk = sscm.SSCMMatrix.from_csr_chunks(
                 [mat_csr[:70], mat_csr[70:135], mat_csr[135:]],

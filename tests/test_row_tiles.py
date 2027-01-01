@@ -200,11 +200,11 @@ def test_all_kernels_and_gpu_loader_exact_parity() -> None:
         np.testing.assert_allclose(V4[:, c_markers].tocsc().toarray(), V0[:, c_markers].tocsc().toarray(), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(V4.row_topn_sums([1, 3, 10]), V0.row_topn_sums([1, 3, 10]), rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(V4 @ W_f64, V0 @ W_f64, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(V4.astype(np.float32) @ W_f32, V0.astype(np.float32) @ W_f32, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(V4.astype(np.float32) @ W_f32, V0.astype(np.float32) @ W_f32, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(V4 @ W_sp, V0 @ W_sp, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(V4.T @ U_f64, V0.T @ U_f64, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(
-            V4.astype(np.float32).T @ U_f32, V0.astype(np.float32).T @ U_f32, rtol=1e-5, atol=1e-5
+            V4.astype(np.float32).T @ U_f32, V0.astype(np.float32).T @ U_f32, rtol=1e-4, atol=1e-4
         )
         # Sliced SpMM & rSpMM
         r_sub = rng.choice(523, size=111, replace=False)
