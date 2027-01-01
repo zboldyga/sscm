@@ -408,7 +408,7 @@ def _check_cbmc_canary(
     if concrete_mode:
         base_cmd.extend(["--concrete", "--cc", cc])
     else:
-        base_cmd.extend(["--cbmc-bin", cbmc_bin, "--skip-cover", "--jobs", "6", "--timeout", "240"])
+        base_cmd.extend(["--cbmc-bin", cbmc_bin, "--skip-cover", "--jobs", "6", "--timeout", "360"])
         if spec.cbmc_filter_define:
             for fd in spec.cbmc_filter_define.split(","):
                 if fd.strip():

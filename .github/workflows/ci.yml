@@ -107,24 +107,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache Bitwuzla 0.7.0 solver
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/bitwuzla-0.7.0
-          key: bitwuzla-0.7.0-v2-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install CBMC, Clang sanitizers, MPFR, and solvers
+      - name: Install CBMC, Clang sanitizers, MPFR, and Bitwuzla 0.11.1
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang z3 time libmpfr-dev libgmp-dev cmake meson ninja-build pkg-config
-          BW_PREFIX="$HOME/.cache/bitwuzla-0.7.0"
-          if [ ! -x "$BW_PREFIX/bin/bitwuzla" ]; then
-            git clone --depth 1 --branch 0.7.0 https://github.com/bitwuzla/bitwuzla.git /tmp/bitwuzla-src
-            (cd /tmp/bitwuzla-src && CXXFLAGS="-include cstdint" ./configure.py --prefix "$BW_PREFIX" && ninja -C build install)
-          fi
-          printf '%s\n%s\n' "$BW_PREFIX/lib" "$BW_PREFIX/lib/x86_64-linux-gnu" | sudo tee /etc/ld.so.conf.d/bitwuzla.conf >/dev/null
-          sudo ldconfig
-          sudo ln -sf "$BW_PREFIX/bin/bitwuzla" /usr/local/bin/bitwuzla
+          sudo apt-get install -y clang z3 time libmpfr-dev libgmp-dev unzip
+          curl -fsSL "https://github.com/bitwuzla/bitwuzla/releases/download/0.11.1/Bitwuzla-Linux-x86_64-static.zip" -o /tmp/bitwuzla.zip
+          unzip -q /tmp/bitwuzla.zip -d /tmp/bitwuzla-unzip
+          BW_BIN="$(find /tmp/bitwuzla-unzip -type f -name bitwuzla | head -n 1)"
+          sudo install -m 0755 "$BW_BIN" /usr/local/bin/bitwuzla
           CBMC_DEB="ubuntu-24.04-cbmc-6.11.0-Linux.deb"
           if curl -fsSL "https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/${CBMC_DEB}" -o "/tmp/${CBMC_DEB}"; then
             sudo apt-get install -y "/tmp/${CBMC_DEB}"
