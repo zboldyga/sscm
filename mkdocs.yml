@@ -1,5 +1,5 @@
 site_name: sscm — Succinct Sparse Count Matrix
-site_description: Succinct sparse count arrays with native multi-ISA C11 CPU & CUDA/HIP GPU execution
+site_description: Succinct sparse count arrays with native multi-ISA C CPU & CUDA/HIP GPU execution
 repo_url: https://github.com/zboldyga/sscm
 repo_name: zboldyga/sscm
 docs_dir: docs
@@ -67,10 +67,7 @@ plugins:
             members_order: source
 
 nav:
-  - Home: index.md
-  - Concepts:
-      - Dtypes & Numerical Semantics: concepts/dtypes-and-numerics.md
-      - Binary Format Specification: spec/format.md
+  - Usage & API Overview: index.md
   - Python API Reference:
       - Matrices & Stores: api/python/matrix.md
       - Unified & Backed I/O: api/python/io.md
@@ -78,6 +75,8 @@ nav:
       - Sparse Linear Algebra: api/python/linalg.md
       - GPU & CUDA Runtime: api/python/cuda.md
       - Runtime, Memory, Threads & Diagnostics: api/python/runtime.md
-  - C API & C11 Core Reference:
+  - Technical & Developer Reference:
+      - Dtypes & Numerical Semantics: concepts/dtypes-and-numerics.md
+      - Binary Format Specification: spec/format.md
       - Downstream C Extension ABI: api/c/c_api.md
-      - Headless C11 Core Modules: api/c/core_modules.md
+      - C Core Architecture & Modules: api/c/core_modules.md

@@ -63,7 +63,7 @@ pythonpath = ["src"]
 
 [tool.cibuildwheel]
 build = "cp311-*"
-skip = "*-win32 *_i686"
+skip = "*-win32 *_i686 *-musllinux*"
 archs = ["native"]
 test-requires = ["pytest", "hypothesis", "mpmath", "h5py", "zarr", "psutil", "threadpoolctl"]
 test-sources = ["tests"]

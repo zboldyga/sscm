@@ -1,6 +1,6 @@
-# Headless C11 Core Modules (`src/sscm/_core/`)
+# C Core Architecture & Modules (`src/sscm/_core/`)
 
-All compression, validation, two-layer lazy transformation, reduction, `SpMM`/`rSpMM`/`SpGEMM`, and CSR/CSC/dense materialization kernels in SSCM are implemented as a **self-contained, headless C11 engine** under `src/sscm/_core/`.
+All compression, validation, two-layer lazy transformation, reduction, `SpMM`/`rSpMM`/`SpGEMM`, and CSR/CSC/dense materialization kernels in SSCM are implemented as a **self-contained C engine** under `src/sscm/_core/`.
 
 Only `module.c` and the thin ISA unity entrypoints (`sscm_portable.c`, `sscm_avx2.c`, `sscm_avx512.c`, `sscm_sve.c`) include `<Python.h>`. Every core header and `.c` module compiles standalone under standard C11/C17 across GCC, Clang, MSVC, `clang-cl`, and CBMC bounded model checking (`__CPROVER__`).
 
