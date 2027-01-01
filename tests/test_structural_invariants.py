@@ -1025,11 +1025,12 @@ def test_scverse_aggregate_median_prefilter_odd_and_even_groups() -> None:
     """Verify `func='median'` in `sscm_scverse` (`_aggregate_sscm_impl` / `sc.get.aggregate`) with `group_reduce(nnz)`
     pre-filtering matches `csc_median_axis_0` across odd, even, and empty group sizes, masks, dtypes, and offsets.
     """
-    import pandas as pd
-    import scanpy as sc
+    pd = pytest.importorskip("pandas")
+    sc = pytest.importorskip("scanpy")
+    pytest.importorskip("sklearn.utils.sparsefuncs")
+    _scv_bridge = pytest.importorskip("sscm_scverse._bridge")
     from scanpy.get._aggregated import _aggregate
     from sklearn.utils.sparsefuncs import csc_median_axis_0
-    _scv_bridge = pytest.importorskip("sscm_scverse._bridge")
 
     if sscm_scverse is not None:
         sscm_scverse.enable()

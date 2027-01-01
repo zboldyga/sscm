@@ -1,6 +1,6 @@
 # SSCM Usage & API Documentation
 
-Practical usage recipes, full Python API reference, and developer internals for `sscm` (`v0.1.0`, binary format `v1.0`). For the high-level conceptual motivation, empirical benchmarks, and architectural overview, see the repository [`README.md`](../README.md).
+Practical usage recipes, full Python API reference, and developer internals for `sscm` (`v0.1.0`, binary format `v1.0`). For the high-level conceptual motivation, empirical benchmarks, and architectural overview, see the repository [`README.md`](https://github.com/zboldyga/sscm/blob/main/README.md).
 
 ---
 
@@ -206,4 +206,4 @@ Supporting specifications and internal architecture documentation for contributo
 | [**Downstream C Extension ABI (`c_api.h`)**](api/c/c_api.md) | Versioned `"sscm._C_API"` `PyCapsule` dispatch table (`sscm_c_api_v1`), `sscm.get_include()`, multithreaded `parallel_for` + `decode_row_f64` extension walkthrough, and auto-extracted `c_api.h` reference. |
 | [**C Core Architecture & Modules**](api/c/core_modules.md) | Pure-C engine architecture under `src/sscm/_core/`, multi-ISA unity compilation, persistent arena worker pool, core structs (`sscm_layout`, `sscm_store`, `sscm_view`, `sscm_rec`, `sscm_vh`, `sscm_row_cursor`), and auto-extracted 25-file module inventory. |
 
-Repository-level verification and benchmark reports: [`VERIFICATION_PLAN.md`](../VERIFICATION_PLAN.md) · [`BENCHMARKS.md`](../BENCHMARKS.md).
+Repository-level verification and benchmark reports: [`VERIFICATION_PLAN.md`](https://github.com/zboldyga/sscm/blob/main/VERIFICATION_PLAN.md) · [`BENCHMARKS.md`](https://github.com/zboldyga/sscm/blob/main/BENCHMARKS.md).

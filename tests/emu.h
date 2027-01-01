@@ -11,6 +11,10 @@
  */
 #pragma once
 
+#ifndef _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+#define _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 1
+#endif
+
 #include <atomic>
 #include <barrier>
 #include <bit>
@@ -20,6 +24,11 @@
 #include <memory>
 #include <thread>
 #include <vector>
+
+using std::isfinite;
+using std::isinf;
+using std::isnan;
+using std::signbit;
 
 #define SSCM_CUDA_EMU 1
 

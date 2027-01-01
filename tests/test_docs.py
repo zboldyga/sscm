@@ -258,7 +258,7 @@ def test_c_api_header_compiles_and_executes_downstream_extension(tmp_path: Path)
         encoding="utf-8",
     )
 
-    link_flags = ["-shared", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+    link_flags = ["-shared", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
     subprocess.run(
         [*cc, "-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{py_inc}", f"-I{inc_dir}", *link_flags, str(ext_c), "-o", str(ext_so)],
         check=True,

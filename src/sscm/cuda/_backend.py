@@ -462,6 +462,7 @@ class EmuBackend:
                         str(tmp_cpp),
                     ]
                 else:
+                    extra_host = ["-mmacosx-version-min=11.0"] if sys_name == "Darwin" else []
                     cmd = [
                         cxx,
                         "-std=c++20",
@@ -469,6 +470,7 @@ class EmuBackend:
                         "-pthread",
                         "-shared",
                         "-fPIC",
+                        *extra_host,
                         f"-I{HERE}",
                         f"-I{emu_inc}",
                         "-o",

@@ -35,7 +35,10 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 import shutil
 import signal
 import subprocess
@@ -3460,7 +3463,7 @@ def _run_timed(cmd: list[str], timeout_sec: int) -> tuple[int, str, float, float
         if m:
             rss_mb = float(m.group(1)) / 1024.0
 
-    if rss_mb <= 0.0:
+    if rss_mb <= 0.0 and resource is not None:
         ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         rss_mb = float(ru) / (1024.0 * 1024.0) if sys.platform == "darwin" else float(ru) / 1024.0
 

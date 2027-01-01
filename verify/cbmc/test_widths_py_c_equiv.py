@@ -97,7 +97,7 @@ def _compile_widths_shared_lib(out_dir: Path) -> ctypes.CDLL:
 
 
 def test_compute_widths_py_c_equivalence_10000_vectors() -> None:
-    with tempfile.TemporaryDirectory(prefix="sscm_widths_eq_") as td:
+    with tempfile.TemporaryDirectory(prefix="sscm_widths_eq_", ignore_cleanup_errors=True) as td:
         lib = _compile_widths_shared_lib(Path(td))
         _run_widths_vectors(lib)
 
